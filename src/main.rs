@@ -31582,14 +31582,14 @@ mod registration_tests {
             ("class.cog".to_string(), script),
             ("silent.cog".to_string(), undeclared),
         ]));
-        for (name, kind, cog) in [("actor", "actor", "class.cog"), ("walkplayer", "player", "class.cog"), ("silent", "actor", "silent.cog")] {
+        for (name, kind, cog) in [("actor0", "actor", "class.cog"), ("walkplayer", "player", "class.cog"), ("actor2", "actor", "class.cog"), ("silent", "actor", "silent.cog")] {
             world.level.templates.push(jkl::Template {
                 name: name.into(), base: None,
                 params: vec![("type".into(), kind.into()), ("cog".into(), cog.into())],
                 model3d: None, sprite: None,
             });
         }
-        for template in ["actor", "walkplayer", "actor", "silent"] {
+        for template in ["actor0", "walkplayer", "actor2", "silent"] {
             world.level.things.push(jkl::Thing {
                 template: template.into(),
                 pos: [0.0; 3], pitch: 0.0, yaw: 0.0, roll: 0.0, sector: 0,
