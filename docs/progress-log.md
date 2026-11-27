@@ -8328,3 +8328,25 @@ baseline has three mismatches and the changed replay has four; the latter are se
 ticks 36, 72, 108, and 144. The retail harness enables `disableai` after level load, while the
 port enables it at startup; the old combined capture does not establish the preceding actor state.
 No retail executable was run and no fixture was changed.
+
+Of the baseline's 62 oracle differences, 42 are the upper door's `doorStatus` and `moveStatus`.
+The old oracle leaves both at 1 indefinitely. The shipped `00_door.cog` checks motion on `arrived`,
+sets a two-second timer when open, and checks again after the close. `sithTrackThing_Stop`
+(`0x4fb5f0`) clears motion before sending `arrived`, so the oracle's permanently moving door is not
+an engine requirement. The remaining 20 differences concern the later exit pose, velocities,
+sector, and landing sounds; their causes are not established. The investigation also found that
+live path `blocked` and `arrived` messages are queued rather than delivered at the engine call
+sites; #151 tracks that separate ordering defect.
+
+## #151: synchronous path callbacks
+
+`sithTrackThing_Tick` (`0x4faf00`) delivers `blocked` before its final path-state check.
+`sithTrackThing_Stop` (`0x4fb5f0`) clears motion and delivers `arrived` before the next thing's
+update. The live runtime now releases its guard and dispatches those messages at the same points.
+The headless runtime still queues them for its caller. Integration tests cover the ordering,
+motion state seen by each callback, and a blocked handler retargeting the path.
+
+All 510 Rust tests pass. Two level-1 replays are identical, and their route, event, and clock checks
+pass. Their trace is byte-identical to the pre-#151 `28d47be472` replay. The gate still fails at the
+unchanged port oracle with 96 mismatches; the separate frozen retail-prefix comparison reports the
+same four sector mismatches. Prerequisite gates were skipped, and retail was not run.

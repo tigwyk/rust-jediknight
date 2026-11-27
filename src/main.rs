@@ -31924,6 +31924,79 @@ mod registration_tests {
         assert!(rt.things[2].pos[0] > -5.0, "the later actor must move using the script's velocity");
     }
 
+    fn path_message_before_player(blocked: bool) {
+        let label = if blocked { "blocked" } else { "arrived" };
+        let retarget = if blocked { "MoveToFrame(0, 0, 1);" } else { "" };
+        let script = format!(
+            "symbols\nmessage {label}\nend\ncode\n{label}:\n\
+             Print(IsThingMoving(0)); {retarget} SetThingPos(1, '7 0 0'); return;\nend\n"
+        );
+        let cogs = HashMap::from([("path.cog".to_string(), cog::parse(&script).expect("parses"))]);
+        let mut level = jkl::Level { gravity: 0.0, ..Default::default() };
+        for (name, kind, movement) in [("lift", "cog", "path"), ("walkplayer", "player", "physics")] {
+            level.templates.push(jkl::Template {
+                name: name.into(), base: None, model3d: None, sprite: None,
+                params: vec![("type".into(), kind.into()), ("move".into(), movement.into()),
+                    ("collide".into(), "1".into())],
+            });
+            level.things.push(jkl::Thing {
+                template: name.into(), pos: [0.0; 3], sector: 0, flags: 0, type_flags: None,
+                explosion_type_flags: 0, pitch: 0.0, yaw: 0.0, roll: 0.0,
+                frames: vec![[0.0; 6], [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+                vel: [0.0; 3], aiclass: None,
+            });
+        }
+        let solids = collide::test_room();
+        if blocked {
+            solids.set_things(vec![collide::ThingSolid {
+                index: 1, centre: [0.4, 0.0, 0.0], origin: [0.4, 0.0, 0.0],
+                sector: 0, radius: 0.1, z_min: -0.1, z_max: 0.1, half: None,
+                yaw: 0.0, angles: [0.0; 3], mesh: None, thing_flags: 0,
+                collide: 1, owner: None, kind: 10, item: false,
+            }]);
+        }
+        let handle = runtime::Runtime::handle(&level);
+        {
+            let mut rt = handle.borrow_mut();
+            rt.things[0].flags |= 0x400;
+            rt.things[1].pos = [0.4, 0.0, 0.0];
+            rt.thing_links.push((0, 0, 0));
+            rt.things[0].move_to_frame(1, 1.0);
+            if blocked {
+                for _ in 0..2 {
+                    rt.step(Some(&solids), 0.5);
+                }
+            }
+        }
+        let mut sim = Sim {
+            world: handle.clone(), instances: vec![("path.cog".into(), cog::Vm::with_world(handle.clone()))],
+            entities: HashMap::new(), elapsed: 0.0, reported: 0.0, escaped: Default::default(),
+        };
+        let mut player_position = None;
+        runtime::Runtime::sith_thing_update(&handle, Some(&solids), if blocked { 0.5 } else { 1.0 }, |player| {
+            if player {
+                player_position = Some(handle.borrow().things[1].pos);
+            } else {
+                pump_movement_messages(&cogs, &mut sim);
+            }
+        });
+        assert_eq!(player_position, Some([7.0, 0.0, 0.0]), "{label} ran after the player");
+        assert_eq!(sim.instances[0].1.trace.prints, [if blocked { "1" } else { "0" }]);
+        if blocked {
+            assert_eq!(handle.borrow().things[0].target.map(|(frame, _)| frame), Some(0.0));
+        }
+    }
+
+    #[test]
+    fn path_arrival_callback_runs_before_the_next_thing() {
+        path_message_before_player(false);
+    }
+
+    #[test]
+    fn path_blocked_callback_runs_before_the_next_thing() {
+        path_message_before_player(true);
+    }
+
     #[test]
     fn actor_solid_touch_runs_cog_at_contact_and_keeps_its_warp() {
         let script = "symbols\nmessage touched\nend\ncode\ntouched:\n\

@@ -92,6 +92,13 @@ impl ContactRuntime<'_> {
         }
     }
 
+    fn dispatch_pending(&mut self) {
+        match self {
+            Self::Player { dispatch, .. } | Self::Mover { dispatch, .. } => dispatch(),
+            Self::Tick(_) => {}
+        }
+    }
+
     fn position(&self, index: Option<usize>, state: &crate::collide::MoveState) -> [f32; 3] {
         let mut at = state.pos;
         match self {
@@ -514,7 +521,7 @@ impl ThingState {
         Some((self.path.direction.map(|component| component * distance), elapsed))
     }
 
-    fn finish_path_step(&mut self, elapsed: f32, requested: f32, traveled: f32) {
+    fn advance_path_step(&mut self, elapsed: f32, requested: f32, traveled: f32) {
         if self.path.moving {
             let mut consumed = elapsed;
             if traveled < requested {
@@ -526,6 +533,9 @@ impl ThingState {
                 self.path.moving = false;
             }
         }
+    }
+
+    fn finish_path_step(&mut self) {
         if !self.path.moving && !self.path.rotation.active && self.spin.is_none() {
             self.frame = self.path.next as f32;
             if self.target.is_some_and(|(goal, _)| self.path.next != goal as i32) {
@@ -553,7 +563,8 @@ impl ThingState {
             *position += delta;
         }
         let distance = Vec3::from(delta).length();
-        self.finish_path_step(elapsed, distance, distance);
+        self.advance_path_step(elapsed, distance, distance);
+        self.finish_path_step();
         true
     }
 
@@ -3771,6 +3782,7 @@ impl Runtime {
     /// the local player's own index its physics and move through `player` (the app's
     /// [`Self::step_player`] call). The runtime is released around `player`, which runs scripts
     /// synchronously at its contacts.
+    /// Path `blocked` and `arrived` handlers also run before the next thing updates.
     pub fn sith_thing_update(
         world: &World,
         geometry: Option<&crate::collide::Solids>,
@@ -4453,19 +4465,24 @@ impl Runtime {
         Self::rotate_riders(contact, pass, solids, index, old_angles, new_angles, true);
         let requested = Vec3::from(delta).length();
         let traveled = Self::sweep_path(contact, solids, index, pass.body_radius[index], delta);
-        contact.with(|rt| {
-        let thing = &mut rt.things[index];
-        thing.finish_path_step(elapsed, requested, traveled);
-        let blocked = thing.path.moving && thing.path.blocked > 2 && thing.flags & 0x400 != 0 && thing.flags & 0x100 == 0;
-        if thing.pos != previous && !pass.moved.contains(&index) { pass.moved.push(index); }
-        if rotating && !pass.turned.contains(&index) { pass.turned.push(index); }
-        if blocked {
-            pass.blocked.push(index);
-            for instance in rt.thing_instances(index) {
-                rt.pending_messages.push((instance, "blocked", [0.0; 2], None, None));
+        let blocked = contact.with(|rt| {
+            let thing = &mut rt.things[index];
+            thing.advance_path_step(elapsed, requested, traveled);
+            let blocked = thing.path.moving && thing.path.blocked > 2 && thing.flags & 0x400 != 0 && thing.flags & 0x100 == 0;
+            if thing.pos != previous && !pass.moved.contains(&index) { pass.moved.push(index); }
+            if rotating && !pass.turned.contains(&index) { pass.turned.push(index); }
+            if blocked {
+                pass.blocked.push(index);
+                for instance in rt.thing_instances(index) {
+                    rt.pending_messages.push((instance, "blocked", [0.0; 2], None, None));
+                }
             }
-        }
+            blocked
         });
+        if blocked {
+            contact.dispatch_pending();
+        }
+        contact.with(|rt| rt.things[index].finish_path_step());
     }
 
     /// `sithPhysics_UpdateThing` or the frame path, and the move.
@@ -4475,7 +4492,9 @@ impl Runtime {
         if contact.with(|rt| rt.floor_parent_move(i)) == 2 {
             Self::sith_path_pivot(contact, pass, solids, i);
             Self::sith_path_motion(contact, pass, solids, i);
-            contact.with(|rt| rt.sith_track_thing_arrived(pass, i));
+            if contact.with(|rt| rt.sith_track_thing_arrived(pass, i)) {
+                contact.dispatch_pending();
+            }
             return;
         }
         let (previous, old_angles) = contact.with(|rt| {
@@ -4723,7 +4742,7 @@ impl Runtime {
         self.sith_track_thing_arrived(pass, i);
     }
 
-    fn sith_track_thing_arrived(&mut self, pass: &mut ThingPass, index: usize) {
+    fn sith_track_thing_arrived(&mut self, pass: &mut ThingPass, index: usize) -> bool {
         if let Some(thing) = self.things.get_mut(index)
             && thing.arrived
         {
@@ -4732,6 +4751,9 @@ impl Runtime {
             for instance in self.thing_instances(index) {
                 self.pending_messages.push((instance, "arrived", [0.0; 2], None, None));
             }
+            true
+        } else {
+            false
         }
     }
 
