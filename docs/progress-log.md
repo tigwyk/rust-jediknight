@@ -8301,3 +8301,13 @@ fixture. Pre-#149 `528e1598ef` produced 1.07 units and five sector mismatches; `
 1.06 units and three mismatches. The baseline ends in sector 290 and the branch ends in sector 315.
 The release binaries had distinct SHA-256 hashes. The sector-sample drift predates #149; the branch
 reduces it on this leg.
+
+## #106: capture-window reassessment
+
+The route's `--no-ai` skips the AI scheduler, but does not set `ai_disabled_global`, which gates
+`sithAI_EmitEvent` (`0x4e9f80`). Retail's `disableai` sets the global bit checked by that function.
+Both engines still run the per-thing `sithAI_Tick` (`0x4ea5e0`), so disabling AI does not imply
+frozen actor motion. The route fixture combines walk-position samples from separate captures with
+bars and Cog state from a continuous capture; one new actor snapshot cannot reconstruct those
+earlier sessions. The standalone walk trace also runs a different setup from the `--no-ai` route.
+Investigate the port's disabled-AI event behavior before asking for a new retail capture.
