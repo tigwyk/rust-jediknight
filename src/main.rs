@@ -27992,6 +27992,10 @@ fn setup(
         let Some(script) = world.cogs.get(&inst.script) else { continue };
         let mut vm = cog::Vm::with_world(sim.world.clone());
         script.bind(&mut vm, &inst.values);
+        // `sithCog_Load` (0x4df7d0) assigns the instance index before startup.
+        vm.cog_index = sim.instances.len() as i32;
+        vm.script_name = inst.script.clone();
+        sim.world.borrow_mut().cog_names.insert(vm.cog_index, inst.script.clone());
         if script.label("startup").is_some() {
         let _ = vm.run_label(&script, "startup");
         }
@@ -28004,17 +28008,6 @@ fn setup(
                 }
             }
         }
-        // `GetSelfCog` is the instance's own index in the level's cog list, which is the order the
-        // engine creates them in — so this is the same number a script compares against.
-        // shortcut: assigned after `startup`, so a startup's `GetSelfCog`/`SendMessage` sender is 0
-        // and `CaptureThing` there records instance 0; moving it earlier shifts the door fight's
-        // deterministic AI timeline, so that is a #11 change, not this one.
-        vm.cog_index = sim.instances.len() as i32;
-        sim.world
-            .borrow_mut()
-            .cog_names
-            .insert(vm.cog_index, inst.script.clone());
-        vm.script_name = inst.script.clone();
         sim.instances.push((inst.script.clone(), vm));
     }
     // The player's class script comes from its **template**, not from a `cogs` row: every shipped
@@ -28030,15 +28023,12 @@ fn setup(
             if let Some(script) = world.cogs.get(&name) {
                 let mut vm = cog::Vm::with_world(sim.world.clone());
                 script.bind(&mut vm, &[]);
+                vm.cog_index = sim.instances.len() as i32;
+                vm.script_name = name.clone();
+                sim.world.borrow_mut().cog_names.insert(vm.cog_index, name.clone());
                 if script.label("startup").is_some() {
                     let _ = vm.run_label(script, "startup");
                 }
-                vm.cog_index = sim.instances.len() as i32;
-                sim.world
-                    .borrow_mut()
-                    .cog_names
-                    .insert(vm.cog_index, name.clone());
-                vm.script_name = name.clone();
                 sim.instances.push((name.clone(), vm));
                 // Link it to the **thing** like every other class instance: the engine's message bus
                 // addresses a thing's own cog (`sithThing_GetCog`), and `kyle.cog`'s `created:` is
@@ -31480,6 +31470,55 @@ mod registration_tests {
             sound_classes: std::collections::BTreeMap::new(),
             gob_entries: 0,
         }
+    }
+
+    #[test]
+    fn startup_handlers_see_their_cog_identity() {
+        let script = cog::parse(
+            "symbols\nmessage startup\nend\ncode\nstartup:\nPrint(GetSelfCog());\nCaptureThing(0);\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let mut world = bare_world(HashMap::from([("probe.cog".to_string(), script)]));
+        world.level.cogs = (0..2).map(|_| jkl::CogInstance {
+            script: "probe.cog".into(),
+            values: Vec::new(),
+        }).collect();
+        world.level.templates.push(jkl::Template {
+            name: "walkplayer".into(),
+            base: None,
+            params: vec![("type".into(), "player".into()), ("cog".into(), "probe.cog".into())],
+            model3d: None,
+            sprite: None,
+        });
+        world.level.things.push(jkl::Thing {
+            template: "walkplayer".into(),
+            pos: [0.0; 3],
+            pitch: 0.0, yaw: 0.0, roll: 0.0, sector: 0, flags: 0, type_flags: None,
+            explosion_type_flags: 0, frames: Vec::new(), vel: [0.0; 3], aiclass: None,
+        });
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(LevelShader(false))
+            .insert_resource(FadeTest(false))
+            .insert_resource(Overview { overview: false, capture: false })
+            .insert_resource(Near(None))
+            .insert_resource(Stand(None))
+            .insert_resource(Look(0.0))
+            .insert_resource(Deliver(false))
+            .insert_resource(AiDisabled(false))
+            .insert_resource(Ambience::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<level_mat::LevelMaterial>::default())
+            .insert_resource(Assets::<Image>::default())
+            .insert_resource(Assets::<AudioSource>::default())
+            .add_systems(Startup, setup);
+        app.update();
+        let sim = app.world().resource::<Sim>();
+        for (index, (_, vm)) in sim.instances.iter().enumerate() {
+            assert_eq!(vm.trace.prints, vec![index.to_string()], "startup for Cog {index}");
+        }
+        assert_eq!(sim.instances.len(), 3);
+        assert_eq!(sim.world.borrow().thing_capture_cog.get(&0), Some(&2));
     }
 
     /// The live `activate`/`sighted` pump. `deliver_thing_messages` is the bus the use action and the
