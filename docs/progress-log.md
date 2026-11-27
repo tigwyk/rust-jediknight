@@ -8404,3 +8404,19 @@ tree have distinct binary hashes and byte-identical level-1 route and seeded doo
 The route gate passes determinism, event, coverage, audio, and clock checks, then reports the
 existing 96 frozen port-oracle mismatches. Prerequisite gates were skipped. Retail was not run and
 no fixture changed.
+
+## #155: template-owned class Cogs
+
+`sithThing_ParseThingArg` (`0x4cecb0`) loads a class Cog when a template explicitly declares `cog=`.
+`sithThing_SetThingBasedOn` (`0x4cd8a0`) copies that pointer into derived templates and things.
+An explicit override creates a different Cog, even when it names the same script. The port currently
+creates one VM per thing. A temporary setup regression showed inherited things receive different Cog
+indices; it was removed after the diagnosis. Commit `9e6db68dda` also corrected the #154 regression
+to use distinct explicit template declarations instead of assuming per-thing Cog ownership.
+
+`sithThing_CreateThingAtPos` (`0x4cd9e0`) sends `created` during creation, while
+`sithOpenPostProcess` (`0x4c4880`) also sends it to every placed class Cog. The available decomp
+does not establish whether the level's Things loader invokes that constructor or suppresses the
+first message. Which path loads placed things, and do their Cogs receive `created` once or twice?
+The static template table's population and its ordering relative to level Cogs also remain unproven.
+No runtime change or retail capture was made for #155.
