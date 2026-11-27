@@ -8390,3 +8390,17 @@ port-oracle mismatches. Prerequisite gates were skipped. Level 10 starts with th
 but `cogstatus-after` converts string-valued template handles to numbers, so it cannot verify the
 power-core template handle. Retail was not run and no fixture changed. Issue #154 tracks the
 separate `created` dispatch order and player-class delivery.
+
+## #154: synchronous class Cog creation
+
+`sithOpenPostProcess` (`0x4c4880`) sends `created` directly to each thing's class Cog in thing
+order after the startup broadcast. The live setup now does the same, including the player, instead
+of queuing non-player messages for a later frame. `sithCog_SendMessage` (`0x4debe0`) sets the
+sender reference to the thing, sender type to 3, and sender id and source reference to 0. A setup
+regression covers that context, thing order, startup completion, and undeclared `created` labels.
+
+All 512 Rust tests pass. Same-session release builds at baseline `189db3563e` and the changed
+tree have distinct binary hashes and byte-identical level-1 route and seeded door-encounter traces.
+The route gate passes determinism, event, coverage, audio, and clock checks, then reports the
+existing 96 frozen port-oracle mismatches. Prerequisite gates were skipped. Retail was not run and
+no fixture changed.

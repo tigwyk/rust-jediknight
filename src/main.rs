@@ -28216,14 +28216,34 @@ fn setup(
             // Add the class scripts' own thing links after the placed links.
             for (instance, thing) in class_links.drain(..) {
                 rt.thing_links.push((instance, 0, thing));
-                // `sithOpenPostProcess` (`0x4c4880`) sends `created` (message 15) to every thing's
-                // class cog **at level load**, in thing order, with the thing as the sender — after
-                // the `startup` broadcast and before the autosave. It is not a sector-draw wake: the
-                // level-1 autosave is written in the same function before the 1 s `created:` timers
-                // fire, which is why that save reads bin 73 = 0 while level 2's (after level 1 was
-                // played) reads 10.5.
-                rt.pending_messages
-                    .push((instance, "created", [0.0; 2], Some(thing as i64), None));
+            }
+        }
+    }
+    // `sithOpenPostProcess` (`0x4c4880`) sends `created` (message 15) to every thing's
+    // class cog **at level load**, in thing order, with the thing as the sender — after
+    // the `startup` broadcast and before the autosave. It is not a sector-draw wake: the
+    // level-1 autosave is written in the same function before the 1 s `created:` timers
+    // fire, which is why that save reads bin 73 = 0 while level 2's (after level 1 was
+    // played) reads 10.5.
+    for thing in 0..level.things.len() {
+        let instance = sim.world.borrow().thing_class_cog.get(&thing).copied();
+        let Some(instance) = instance else { continue };
+        let (name, vm) = &mut sim.instances[instance as usize];
+        let script = &world.cogs[name];
+        if script.messages().any(|message| message.name == "created") && script.label("created").is_some() {
+            let identity = runtime::SourceSender {
+                source_type: runtime::THING_SOURCE, source: thing as i32, sender_type: 0, sender: 0,
+            };
+            let own_sender = vm.set_message_sender(Some(0), Some(&identity));
+            {
+                let mut rt = sim.world.borrow_mut();
+                rt.last_params.clear();
+                rt.last_params.extend_from_slice(&[0.0, 0.0]);
+            }
+            let result = vm.run_label(script, "created");
+            vm.restore_message_sender(own_sender);
+            if let Err(error) = result && error != cog::SLEEPING {
+                println!("trigger: `{name}`'s `created` failed: {error}");
             }
         }
     }
@@ -31548,6 +31568,65 @@ mod registration_tests {
         }
         assert!(sim.instances[2].1.trace.prints.is_empty(), "undeclared messages must not be delivered");
         assert_eq!(sim.world.borrow().thing_capture_cog.get(&0), Some(&3));
+    }
+
+    #[test]
+    fn class_created_runs_during_setup_in_thing_order() {
+        let script = cog::parse(
+            "symbols\nmessage startup\nmessage created\nend\ncode\nstartup:\nSetInv(0, 124, GetInv(0, 124) + 1);\nreturn;\ncreated:\nPrint(GetInv(0, 124));\nPrint(GetInv(0, 123));\nPrint(GetSenderId());\nPrint(GetSenderRef());\nPrint(GetSenderType());\nPrint(GetSourceRef());\nSetInv(0, 123, GetInv(0, 123) + 1);\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let undeclared = cog::parse(
+            "symbols\nend\ncode\ncreated:\nPrint(999);\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let mut world = bare_world(HashMap::from([
+            ("class.cog".to_string(), script),
+            ("silent.cog".to_string(), undeclared),
+        ]));
+        for (name, kind, cog) in [("actor", "actor", "class.cog"), ("walkplayer", "player", "class.cog"), ("silent", "actor", "silent.cog")] {
+            world.level.templates.push(jkl::Template {
+                name: name.into(), base: None,
+                params: vec![("type".into(), kind.into()), ("cog".into(), cog.into())],
+                model3d: None, sprite: None,
+            });
+        }
+        for template in ["actor", "walkplayer", "actor", "silent"] {
+            world.level.things.push(jkl::Thing {
+                template: template.into(),
+                pos: [0.0; 3], pitch: 0.0, yaw: 0.0, roll: 0.0, sector: 0,
+                flags: 0, type_flags: None, explosion_type_flags: 0,
+                frames: Vec::new(), vel: [0.0; 3], aiclass: None,
+            });
+        }
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(LevelShader(false))
+            .insert_resource(FadeTest(false))
+            .insert_resource(Overview { overview: false, capture: false })
+            .insert_resource(Near(None))
+            .insert_resource(Stand(None))
+            .insert_resource(Look(0.0))
+            .insert_resource(Deliver(false))
+            .insert_resource(AiDisabled(false))
+            .insert_resource(Ambience::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<level_mat::LevelMaterial>::default())
+            .insert_resource(Assets::<Image>::default())
+            .insert_resource(Assets::<AudioSource>::default())
+            .add_systems(Startup, setup);
+        app.update();
+        let sim = app.world().resource::<Sim>();
+        for thing in 0..3 {
+            let instance = sim.world.borrow().thing_class_cog[&thing] as usize;
+            assert_eq!(
+                sim.instances[instance].1.trace.prints,
+                vec!["3".to_string(), thing.to_string(), "0".to_string(), thing.to_string(),
+                     "3".to_string(), "0".to_string()],
+                "created sender and order for thing {thing}",
+            );
+        }
+        let silent = sim.world.borrow().thing_class_cog[&3] as usize;
+        assert!(sim.instances[silent].1.trace.prints.is_empty(), "undeclared created must not run");
     }
 
     /// The live `activate`/`sighted` pump. `deliver_thing_messages` is the bus the use action and the
