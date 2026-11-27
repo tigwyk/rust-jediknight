@@ -2201,8 +2201,7 @@ pub struct Runtime {
     /// entirely while it is in the future.
     pub ai_next_due: BTreeMap<usize, f32>,
     /// `DAT_008ee66c & 1`: the engine's global AI kill-switch, checked by `sithAI_EmitEvent`
-    /// (`0x4e9f80`) before any dispatch. Nothing in the executable's reachable paths sets it in
-    /// single player, so the port carries the gate and never raises it.
+    /// (`0x4e9f80`) before any dispatch. The replay's `--no-ai` sets this switch.
     pub ai_disabled_global: bool,
     // (talk's clock lives in `ai_inst`: the handler re-arms at its own first number.)
     /// When a **damaged** turret's `turretfire` handler kills it. `FUN_0050a0f0` arms this slot to
@@ -21205,6 +21204,19 @@ mod tests {
         let terminal = 1.5 * 0.8 * (1.0 - 3.0 / 30.0) / 3.0;
         assert!((speed - terminal).abs() < 1e-3, "settled at {speed:.4}, not {terminal:.4}: {vel:?}");
         assert!(vel[2].abs() < 1e-4, "a walker's push has no z: {vel:?}");
+        assert!(rt.things[1].pos[0] > start[0] + 0.5, "the body did not travel: {:?}", rt.things[1].pos);
+    }
+
+    #[test]
+    fn disabling_ai_events_does_not_stop_scripted_actor_movement() {
+        let (mut rt, solids) = ai_walker_runtime(-1.5, "alignment=-1.0, rank=0.5\n");
+        rt.ai_disabled_global = true;
+        let goal = [1.9, 0.0, -0.93];
+        rt.call("AISetMovePos", &[Value::Num(1.0), Value::Vec(goal.map(f64::from))]);
+        let start = rt.things[1].pos;
+        for _ in 0..90 {
+            rt.step(Some(&solids), 1.0 / 30.0);
+        }
         assert!(rt.things[1].pos[0] > start[0] + 0.5, "the body did not travel: {:?}", rt.things[1].pos);
     }
 

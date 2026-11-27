@@ -27695,7 +27695,7 @@ fn setup(
     near: Res<Near>,
     stand: Res<Stand>,
     look: Res<Look>,
-    deliver: Res<Deliver>,
+    (deliver, disabled): (Res<Deliver>, Res<AiDisabled>),
     mut ambience: ResMut<Ambience>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -27927,6 +27927,7 @@ fn setup(
         escaped: std::collections::HashSet::new(),
         reported: 0.0,
     };
+    sim.world.borrow_mut().ai_disabled_global = disabled.0;
     // How many cels each surface's material has, so `SurfaceAnim` knows where to wrap. The runtime
     // has no file access, so the loader hands the counts over once. The inventory's own `cog=`
     // column comes over the same way, so a pickup can name the script that bin runs.
@@ -29426,8 +29427,8 @@ struct ShotFrame(u32);
 #[derive(Resource, Default)]
 struct RouteReplay(Option<RoutePlan>);
 
-/// `--no-ai`: the replay's AI switch. Set only for a capture (see [`no_ai_capture_switch`]); the
-/// `sith_update` AI tick is skipped while it is set.
+/// `--no-ai`: the replay's AI switch. It suppresses the AI scheduler and event dispatch, but not
+/// per-thing AI movement. Set only for a capture (see [`no_ai_capture_switch`]).
 #[derive(Resource, Default)]
 struct AiDisabled(bool);
 
@@ -29691,6 +29692,8 @@ fn sith_update(
     mut drawn: Query<&mut Transform>,
 ) {
     let Some(mut sim) = sim else { return };
+    let ai_disabled = disabled.is_some_and(|d| d.0);
+    sim.world.borrow_mut().ai_disabled_global = ai_disabled;
     let dt = sim_dt(&time, capture.as_deref());
     // 1. `sithTime_Advance` (`0x4dd640`).
     sim.world.borrow_mut().advance_game_clock(dt);
@@ -29712,7 +29715,7 @@ fn sith_update(
     // 4. `sithAI_Process`. The route capture's `--no-ai`: retail runs the same route under
     // `disableai`, so the AI tick (and its encounter sampling) is skipped and the scripted
     // movement is measured alone.
-    if !disabled.is_some_and(|d| d.0) {
+    if !ai_disabled {
         let mut rt = sim.world.borrow_mut();
         if let Some(index) = rt.templates.iter().position(|t| t.eq_ignore_ascii_case("walkplayer")) {
             // `step_player` publishes the body onto the player thing; the AI reads that published
@@ -32865,7 +32868,7 @@ mod debug_catalog_tests {
 
 #[cfg(test)]
 mod no_ai_tests {
-    use super::no_ai_capture_switch;
+    use super::*;
 
     /// `--no-ai` exists only to measure a replay without combat: a plain run keeps the AI, and the
     /// switch is refused rather than silently ignored.
@@ -32875,6 +32878,51 @@ mod no_ai_tests {
         assert_eq!(no_ai_capture_switch(false, true), Ok(false), "a replay without the switch keeps it");
         assert_eq!(no_ai_capture_switch(true, true), Ok(true), "the capture switch is honoured");
         assert!(no_ai_capture_switch(true, false).is_err(), "--no-ai without --replay must be refused");
+    }
+
+    #[test]
+    fn disabled_ai_suppresses_event_dispatch_in_the_live_runtime() {
+        for disabled in [false, true] {
+            let mut level = jkl::Level::default();
+            level.things.push(jkl::Thing {
+                template: "actor".into(),
+                pos: [0.0; 3],
+                pitch: 0.0,
+                yaw: 0.0,
+                roll: 0.0,
+                sector: 0,
+                flags: 0,
+                type_flags: None,
+                explosion_type_flags: 0,
+                frames: Vec::new(),
+                vel: [0.0; 3],
+                aiclass: None,
+            });
+            let handle = runtime::Runtime::handle(&level);
+            {
+                let mut rt = handle.borrow_mut();
+                rt.things[0].health = 100.0;
+                rt.ai_flags.insert(0, 0x1000);
+            }
+            let sim = Sim {
+                world: handle.clone(),
+                instances: Vec::new(),
+                entities: HashMap::new(),
+                elapsed: 0.0,
+                reported: 0.0,
+                escaped: std::collections::HashSet::new(),
+            };
+            let mut app = App::new();
+            app.insert_resource(Time::<()>::default())
+                .insert_resource(CaptureDt(Some(1.0 / 30.0)))
+                .insert_resource(AiDisabled(disabled))
+                .insert_resource(sim)
+                .add_systems(Update, sith_update);
+            app.update();
+            let mut rt = handle.borrow_mut();
+            rt.emit_ai_event(0, 2, None);
+            assert_eq!(rt.ai_flags[&0] & 0x1000 != 0, disabled);
+        }
     }
 }
 

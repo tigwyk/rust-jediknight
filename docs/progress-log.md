@@ -8311,3 +8311,20 @@ frozen actor motion. The route fixture combines walk-position samples from separ
 bars and Cog state from a continuous capture; one new actor snapshot cannot reconstruct those
 earlier sessions. The standalone walk trace also runs a different setup from the `--no-ai` route.
 Investigate the port's disabled-AI event behavior before asking for a new retail capture.
+
+## #106: disabled-AI event gate
+
+The replay's `--no-ai` now sets `DAT_008ee66c & 1`'s port equivalent before scripts start and on
+each update. `sithAI_EmitEvent` (`0x4e9f80`) therefore suppresses events as well as the scheduler.
+Scripted per-thing movement still runs through `sithAI_Tick` (`0x4ea5e0`). The focused regressions
+and all 508 Rust tests pass.
+
+The level-1 route replay is deterministic and satisfies its route, event, and clock checks, but
+does not match the frozen port oracle: 96 of 1,204 fields differ. A same-session baseline built from
+`3abb660e8c` also differs from that oracle in 62 fields. Comparing the two replays directly finds
+38 differences; the spawn remains in sector 339 through tick 144 after this change, versus reaching
+349 at tick 108 on the baseline. Against the frozen retail prefix at its stated 1.70 epsilon, the
+baseline has three mismatches and the changed replay has four; the latter are sector samples at
+ticks 36, 72, 108, and 144. The retail harness enables `disableai` after level load, while the
+port enables it at startup; the old combined capture does not establish the preceding actor state.
+No retail executable was run and no fixture was changed.
