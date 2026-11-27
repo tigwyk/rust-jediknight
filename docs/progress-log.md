@@ -8350,3 +8350,13 @@ All 510 Rust tests pass. Two level-1 replays are identical, and their route, eve
 pass. Their trace is byte-identical to the pre-#151 `28d47be472` replay. The gate still fails at the
 unchanged port oracle with 96 mismatches; the separate frozen retail-prefix comparison reports the
 same four sector mismatches. Prerequisite gates were skipped, and retail was not run.
+
+## #106: exit-route oracle attribution
+
+An oracle-era build at `47532a4` reproduces the frozen port trace byte for byte. The immediate
+predecessor of `6795c18` reproduces the old exit samples, while `6795c18` produces the current
+exit samples from tick 1260 onward. That commit ported path movement and the engine's
+`MoveToFrame` speed handling (`0x502720`); it also changes the door's movement state. The exact
+causal chain from those changes to the exit trajectory remains unproven, so this comparison does
+not establish which trajectory matches retail. The frozen port oracle is not independent evidence
+against the engine-derived path port. No fixture or movement constant was changed.
