@@ -27988,6 +27988,7 @@ fn setup(
             .map(|(index, name)| (name.trim().to_ascii_lowercase(), index as i32))
             .collect();
     }
+    let mut placed_cogs = Vec::new();
     for inst in &level.cogs {
         let Some(script) = world.cogs.get(&inst.script) else { continue };
         let mut vm = cog::Vm::with_world(sim.world.clone());
@@ -27996,18 +27997,7 @@ fn setup(
         vm.cog_index = sim.instances.len() as i32;
         vm.script_name = inst.script.clone();
         sim.world.borrow_mut().cog_names.insert(vm.cog_index, inst.script.clone());
-        if script.label("startup").is_some() {
-        let _ = vm.run_label(&script, "startup");
-        }
-        if deliver.0 {
-            let labels: Vec<String> =
-                script.messages().map(|m| m.name.clone()).filter(|m| m != "startup").collect();
-            for label in labels {
-                if script.label(&label).is_some() {
-                    let _ = vm.run_label(script, &label);
-                }
-            }
-        }
+        placed_cogs.push((sim.instances.len(), inst));
         sim.instances.push((inst.script.clone(), vm));
     }
     // The player's class script comes from its **template**, not from a `cogs` row: every shipped
@@ -28026,9 +28016,6 @@ fn setup(
                 vm.cog_index = sim.instances.len() as i32;
                 vm.script_name = name.clone();
                 sim.world.borrow_mut().cog_names.insert(vm.cog_index, name.clone());
-                if script.label("startup").is_some() {
-                    let _ = vm.run_label(script, "startup");
-                }
                 sim.instances.push((name.clone(), vm));
                 // Link it to the **thing** like every other class instance: the engine's message bus
                 // addresses a thing's own cog (`sithThing_GetCog`), and `kyle.cog`'s `created:` is
@@ -28038,15 +28025,6 @@ fn setup(
                 let mut rt = sim.world.borrow_mut();
                 rt.thing_class_cog.insert(player, instance as i32);
                 rt.class_skill.insert(instance as i32, script.skill_answers());
-                // `kyle.cog`'s `init_kyle` freezes the player for 1.5 s (`SetActorFlags(player, 8)`
-                // + a timer) at level load. Retail's door fixture starts its clock only after the
-                // level has settled, so the player is damageable at its t0; the port places the
-                // encounter pose immediately, so it starts the capture under the same condition.
-                // Without this the gunner's first two bolts (at 0.02 and 0.75 s) are swallowed and
-                // the first measured hit lands at 817 ms where retail's is at 300.
-                if rt.encounter_events_enabled {
-                    rt.things[player].type_flags &= !runtime::AF_INVULNERABLE;
-                }
                 println!("scripts: started the player's class script `{name}` (from template `{template}`)");
             }
         }
@@ -28058,9 +28036,7 @@ fn setup(
     // instantiated them, so no actor's labels ran; `thing_class_cog` stayed empty and `damaged`/
     // `killed` messages had nowhere to go (`thing_instances` reads the link table this fills).
     //
-    // The class instances' thing links are collected here but **pushed after `wire_links`**: that
-    // function bails when any link table is already populated ("wire once"), so pushing them at this
-    // point left every *placed* trigger, door and goal link unwired (the `--goal` gate caught it).
+    // Collect class links separately from the per-instance placed Cog links.
     let mut class_links: Vec<(usize, usize)> = Vec::new();
     {
         let player = sim.world.borrow().player_thing();
@@ -28089,21 +28065,60 @@ fn setup(
             vm.source = index as i64;
             vm.cog_index = sim.instances.len() as i32;
             vm.script_name = name.clone();
-            if script.label("startup").is_some() {
-                let _ = vm.run_label(script, "startup");
-            }
+            sim.world.borrow_mut().cog_names.insert(vm.cog_index, name.clone());
             sim.instances.push((name.clone(), vm));
             let instance = sim.instances.len() - 1;
             let mut rt = sim.world.borrow_mut();
             rt.thing_class_cog.insert(index, instance as i32);
             rt.class_skill.insert(instance as i32, script.skill_answers());
             class_links.push((instance, index));
-            // `created:` is queued after `wire_links`, below: the engine sends it at level load
+            // `created:` is queued after placed Cog linking, below: the engine sends it at level load
             // (`sithOpenPostProcess`), not when a sector is first drawn.
             started += 1;
         }
         if started > 0 {
             println!("scripts: started {started} thing class script(s) from their templates");
+        }
+    }
+    // `sithCog_Open` (0x4de5d0) links each placed Cog, then sends `loading` (16).
+    for &(index, inst) in &placed_cogs {
+        let script = &world.cogs[&inst.script];
+        sim.world.borrow_mut().wire_cog(index, inst, script);
+        if script.messages().any(|message| message.name == "loading") && script.label("loading").is_some() {
+            let _ = sim.instances[index].1.run_label(script, "loading");
+        }
+    }
+    for (name, vm) in sim.instances.iter_mut().skip(placed_cogs.len()) {
+        let script = &world.cogs[name];
+        if script.messages().any(|message| message.name == "loading") && script.label("loading").is_some() {
+            let _ = vm.run_label(script, "loading");
+        }
+    }
+    // `sithOpenPostProcess` (0x4c4880) broadcasts `startup` (3) after all loading messages.
+    for (index, (name, vm)) in sim.instances.iter_mut().enumerate() {
+        let script = &world.cogs[name];
+        if script.messages().any(|message| message.name == "startup") && script.label("startup").is_some() {
+            let _ = vm.run_label(script, "startup");
+        }
+        if deliver.0 && index < placed_cogs.len() {
+            for message in script.messages().filter(|m| m.name != "startup" && m.name != "loading") {
+                if script.label(&message.name).is_some() {
+                    let _ = vm.run_label(script, &message.name);
+                }
+            }
+        }
+    }
+    {
+        let mut rt = sim.world.borrow_mut();
+        let player = rt.player_thing();
+        // `kyle.cog`'s `init_kyle` freezes the player for 1.5 s (`SetActorFlags(player, 8)`
+        // + a timer) at level load. Retail's door fixture starts its clock only after the
+        // level has settled, so the player is damageable at its t0; the port places the
+        // encounter pose immediately, so it starts the capture under the same condition.
+        // Without this the gunner's first two bolts (at 0.02 and 0.75 s) are swallowed and
+        // the first measured hit lands at 817 ms where retail's is at 300.
+        if rt.encounter_events_enabled && rt.thing_class_cog.contains_key(&player) {
+            rt.things[player].type_flags &= !runtime::AF_INVULNERABLE;
         }
     }
     let moving = sim.world.borrow().things.iter().filter(|t| t.is_moving()).count();
@@ -28171,11 +28186,9 @@ fn setup(
     // `sithCog_LinkCog` turns each one into a link whose `entered`/`exited` messages the sector
     // delivers (§16.10). The level's own soundtrack script uses one to start the music fade.
     {
-        // Instance values are positional over the script's non-local, non-message symbols, which is
-        // the same walk `Cog::bind` does; one pass fills the sector, thing and surface tables.
+        // `sithCog_Open` has already linked placed instances before their loading messages.
         {
             let mut rt = sim.world.borrow_mut();
-            rt.wire_links(&level.cogs, &world.cogs);
             if !rt.sector_links.is_empty() {
                 println!(
                     "triggers: {} sector link(s) from the level's scripts",
@@ -28200,8 +28213,7 @@ fn setup(
                 rt.surface_links.len(),
                 rt.sector_links.len()
             );
-            // The class scripts' own thing links, held back until `wire_links` had run: it wires the
-            // placed instances once and bails if the tables are already populated.
+            // Add the class scripts' own thing links after the placed links.
             for (instance, thing) in class_links.drain(..) {
                 rt.thing_links.push((instance, 0, thing));
                 // `sithOpenPostProcess` (`0x4c4880`) sends `created` (message 15) to every thing's
@@ -31473,19 +31485,33 @@ mod registration_tests {
     }
 
     #[test]
-    fn startup_handlers_see_their_cog_identity() {
+    fn loading_precedes_all_startup_handlers_with_cog_identity() {
         let script = cog::parse(
-            "symbols\nmessage startup\nend\ncode\nstartup:\nPrint(GetSelfCog());\nCaptureThing(0);\nreturn;\nend\n",
+            "symbols\nmessage loading\nmessage startup\nthing linked\nint water local\nend\ncode\nloading:\nwater = LoadTemplate(\"+superenerg\");\nPrint(GetSelfCog());\nPrint(GetThingFlags(0) & 0x400);\nSetInv(0, 123, GetInv(0, 123) + 1);\nreturn;\nstartup:\nPrint(GetInv(0, 123));\nPrint(GetSelfCog());\nCaptureThing(0);\nreturn;\nend\n",
         ).expect("Cog parses");
-        let mut world = bare_world(HashMap::from([("probe.cog".to_string(), script)]));
+        let undeclared = cog::parse(
+            "symbols\nend\ncode\nloading:\nPrint(999);\nreturn;\nstartup:\nPrint(999);\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let mut world = bare_world(HashMap::from([
+            ("probe.cog".to_string(), script),
+            ("undeclared.cog".to_string(), undeclared),
+        ]));
         world.level.cogs = (0..2).map(|_| jkl::CogInstance {
             script: "probe.cog".into(),
-            values: Vec::new(),
+            values: vec!["0".into()],
         }).collect();
+        world.level.cogs.push(jkl::CogInstance { script: "undeclared.cog".into(), values: Vec::new() });
         world.level.templates.push(jkl::Template {
             name: "walkplayer".into(),
             base: None,
             params: vec![("type".into(), "player".into()), ("cog".into(), "probe.cog".into())],
+            model3d: None,
+            sprite: None,
+        });
+        world.level.templates.push(jkl::Template {
+            name: "+superenerg".into(),
+            base: None,
+            params: Vec::new(),
             model3d: None,
             sprite: None,
         });
@@ -31514,11 +31540,14 @@ mod registration_tests {
             .add_systems(Startup, setup);
         app.update();
         let sim = app.world().resource::<Sim>();
-        for (index, (_, vm)) in sim.instances.iter().enumerate() {
-            assert_eq!(vm.trace.prints, vec![index.to_string()], "startup for Cog {index}");
+        assert_eq!(sim.instances.len(), 4);
+        for index in [0, 1, 3] {
+            let vm = &sim.instances[index].1;
+            assert_eq!(vm.trace.prints, vec![index.to_string(), "1024".to_string(), "3".to_string(), index.to_string()], "loading and startup for Cog {index}");
+            assert!(matches!(vm.var("water"), cog::Value::Str(name) if name == "+superenerg"));
         }
-        assert_eq!(sim.instances.len(), 3);
-        assert_eq!(sim.world.borrow().thing_capture_cog.get(&0), Some(&2));
+        assert!(sim.instances[2].1.trace.prints.is_empty(), "undeclared messages must not be delivered");
+        assert_eq!(sim.world.borrow().thing_capture_cog.get(&0), Some(&3));
     }
 
     /// The live `activate`/`sighted` pump. `deliver_thing_messages` is the bus the use action and the

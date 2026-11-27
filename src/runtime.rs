@@ -10621,49 +10621,55 @@ impl Runtime {
             return;
         }
         for (index, inst) in cogs.iter().enumerate() {
-            let Some(script) = scripts.get(&inst.script) else { continue };
-            let mut values = inst.values.iter();
-            for symbol in &script.symbols {
-                if symbol.local || symbol.kind == crate::cog::SymKind::Message {
-                    continue;
-                }
-                let Some(raw) = values.next() else { break };
-                let Ok(target) = raw.trim().parse::<usize>() else { continue };
-                if symbol.nolink {
-                    continue;
-                }
-                let link = symbol.linkid.unwrap_or(0) as i32;
-                let source_type = match symbol.kind {
-                    crate::cog::SymKind::Thing => THING_SOURCE,
-                    crate::cog::SymKind::Surface => SURFACE_SOURCE,
-                    _ => SECTOR_SOURCE,
-                };
-                if symbol.mask != 0x401 {
-                    self.link_masks.insert((source_type, index, link, target), symbol.mask);
-                }
-                match symbol.kind {
-                    crate::cog::SymKind::Thing => {
-                        // `sithCog_LinkCog` (`0x4df610`) sets `SITH_TF_CAPTURED` (0x400) on the thing as
-                        // it records the link, and that is the bit `sithRender_RenderThing` (`0x4c8070`)
-                        // and `sithPlayerActions_Activate` (`0x4fc0a0`) test before a thing can answer.
-                        if let Some(thing) = self.things.get_mut(target) {
-                            thing.flags |= TF_CAPTURED;
-                        }
-                        self.thing_links.push((index, link, target));
+            if let Some(script) = scripts.get(&inst.script) {
+                self.wire_cog(index, inst, script);
+            }
+        }
+    }
+
+    /// `sithCog_Open` (`0x4de5d0`) links each instance before its `loading` message.
+    pub fn wire_cog(&mut self, index: usize, inst: &crate::jkl::CogInstance, script: &crate::cog::Cog) {
+        let mut values = inst.values.iter();
+        for symbol in &script.symbols {
+            if symbol.local || symbol.kind == crate::cog::SymKind::Message {
+                continue;
+            }
+            let Some(raw) = values.next() else { break };
+            let Ok(target) = raw.trim().parse::<usize>() else { continue };
+            if symbol.nolink {
+                continue;
+            }
+            let link = symbol.linkid.unwrap_or(0) as i32;
+            let source_type = match symbol.kind {
+                crate::cog::SymKind::Thing => THING_SOURCE,
+                crate::cog::SymKind::Surface => SURFACE_SOURCE,
+                _ => SECTOR_SOURCE,
+            };
+            if symbol.mask != 0x401 {
+                self.link_masks.insert((source_type, index, link, target), symbol.mask);
+            }
+            match symbol.kind {
+                crate::cog::SymKind::Thing => {
+                    // `sithCog_LinkCog` (`0x4df610`) sets `SITH_TF_CAPTURED` (0x400) on the thing as
+                    // it records the link, and that is the bit `sithRender_RenderThing` (`0x4c8070`)
+                    // and `sithPlayerActions_Activate` (`0x4fc0a0`) test before a thing can answer.
+                    if let Some(thing) = self.things.get_mut(target) {
+                        thing.flags |= TF_CAPTURED;
                     }
-                    crate::cog::SymKind::Surface => {
-                        // `sithCog_LinkCog` (`0x4df610`): a surface link sets `SITH_SURFACE_COG_LINKED`
-                        // (2) in the surface's own surfflags — the word `AttachThingToSurface`'s
-                        // `entered` send tests. The shipped data usually carries the bit already; the
-                        // OR is the engine's rule, not an observation of the JKL.
-                        if let Some(flags) = self.surface_flags.get_mut(target) {
-                            *flags |= SITH_SURFACE_COG_LINKED;
-                        }
-                        self.surface_links.push((index, link, target));
-                    }
-                    crate::cog::SymKind::Sector => self.sector_links.push((index, link, target)),
-                    _ => {}
+                    self.thing_links.push((index, link, target));
                 }
+                crate::cog::SymKind::Surface => {
+                    // `sithCog_LinkCog` (`0x4df610`): a surface link sets `SITH_SURFACE_COG_LINKED`
+                    // (2) in the surface's own surfflags — the word `AttachThingToSurface`'s
+                    // `entered` send tests. The shipped data usually carries the bit already; the
+                    // OR is the engine's rule, not an observation of the JKL.
+                    if let Some(flags) = self.surface_flags.get_mut(target) {
+                        *flags |= SITH_SURFACE_COG_LINKED;
+                    }
+                    self.surface_links.push((index, link, target));
+                }
+                crate::cog::SymKind::Sector => self.sector_links.push((index, link, target)),
+                _ => {}
             }
         }
     }

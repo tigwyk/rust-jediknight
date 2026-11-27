@@ -8364,8 +8364,9 @@ against the engine-derived path port. No fixture or movement constant was change
 ## #152: Cog identity during startup
 
 `sithCog_Load` (`0x4df7d0`) assigns each instance's index before `sithCog_Open` (`0x4de5d0`)
-sends `startup`. Placed Cogs and the player's class Cog now receive their index and script name
-before startup. A real `setup` regression checks `GetSelfCog` for two placed instances and the
+sends `loading`, and before `sithOpenPostProcess` (`0x4c4880`) broadcasts `startup`. Placed Cogs and
+the player's class Cog now receive their index and script name before startup. A real `setup` regression
+checks `GetSelfCog` for two placed instances and the
 player class, and checks that `CaptureThing` records the player class as its owner.
 
 All 511 Rust tests pass. Same-session release replays of baseline `4860a01bdc` and the changed
@@ -8373,3 +8374,19 @@ build have distinct binary hashes and byte-identical level-1 route and seeded do
 Both route gates pass determinism, event, coverage, audio, and clock checks, then fail on the same
 96 frozen port-oracle fields. The route prerequisite gates were skipped; no retail executable ran
 and no fixture changed.
+
+## #153: Cog loading before startup
+
+`sithCog_Open` (`0x4de5d0`) links each placed Cog and sends its declared `loading` message.
+`sithOpenPostProcess` (`0x4c4880`) broadcasts the declared `startup` message after loading.
+The live setup now constructs instances before dispatch, links each placed instance before loading,
+then broadcasts startup. The setup regression covers multiple placed Cogs, a player class Cog,
+link visibility, template resolution, and labels without matching message declarations.
+
+All 511 Rust tests pass. Same-session release builds before and after the change have distinct
+binary hashes and byte-identical level-1 route and seeded door-encounter traces. The route gate
+passes determinism, event, coverage, audio, and clock checks, then reports the existing 96 frozen
+port-oracle mismatches. Prerequisite gates were skipped. Level 10 starts with the changed build,
+but `cogstatus-after` converts string-valued template handles to numbers, so it cannot verify the
+power-core template handle. Retail was not run and no fixture changed. Issue #154 tracks the
+separate `created` dispatch order and player-class delivery.
