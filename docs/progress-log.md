@@ -8679,3 +8679,12 @@ Their clouds remain generated from template parameters. The gameplay regression 
 material file, creates a descendant after a swap, and checks its textured particle quad.
 
 `cargo check --tests` and all 522 tests passed. Route and encounter gates were not rerun.
+
+## #155: retain static sound classes
+
+Static template sound classes, their sound rows, and referenced WAV bytes now survive level
+swaps. The gameplay regression removes the class and WAV files, then confirms the later
+level's sound request reaches the audio playback queue.
+
+`cargo check --tests` and all 522 tests passed. No audio device or route and encounter gates
+were exercised.

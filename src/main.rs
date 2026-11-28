@@ -68,6 +68,9 @@ struct StaticAssets {
     puppets: HashMap<String, std::sync::Arc<pup::Pup>>,
     keys: HashMap<String, std::sync::Arc<key::Key>>,
     ai_classes: HashMap<String, std::sync::Arc<str>>,
+    wav_bytes: HashMap<String, std::sync::Arc<[u8]>>,
+    sound_rows: HashMap<String, SoundRow>,
+    sound_classes: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<(String, f32)>>>,
 }
 
 /// Everything loaded from disk, handed to Bevy as a resource.
@@ -131,7 +134,7 @@ struct World {
     /// Lowercase `.ai` name -> the file's text, read only for the classes an actor names.
     ai_classes: HashMap<String, std::sync::Arc<str>>,
     /// Lowercase `.wav` name -> raw bytes, for the wavs the shipped `.snd` classes name.
-    wav_bytes: HashMap<String, Vec<u8>>,
+    wav_bytes: HashMap<String, std::sync::Arc<[u8]>>,
     /// Lowercase `.wav` name -> the shipped `.snd` row the mixer uses for it (`minRadius`,
     /// `maxRadius`, `maxVolume`) plus the class and event that row came from, which is the
     /// one-shot schedule's data provenance.
@@ -20243,18 +20246,23 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
 
     // The sound classes: what each shipped `.snd` names, and the fade radii it gives. Only
     // the wavs a class mentions are read, so this is a few hundred kilobytes each at most.
-    let mut wav_bytes: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut sound_rows: HashMap<String, SoundRow> = HashMap::new();
-    let mut sound_classes: std::collections::BTreeMap<
-        String,
-        std::collections::BTreeMap<String, Vec<(String, f32)>>,
-    > = std::collections::BTreeMap::new();
-    for name in gobs.names() {
-        if !name.to_ascii_lowercase().ends_with(".snd") {
+    let mut wav_bytes = static_assets.wav_bytes.clone();
+    let mut sound_rows = static_assets.sound_rows.clone();
+    let mut sound_classes = static_assets.sound_classes.clone();
+    // `sithSoundClass_Load` (0x4e66e0) resolves static template classes before level classes.
+    let static_names = level.templates.iter().take(static_template_count)
+        .filter_map(|template| level.template_param(&template.name, "soundclass"))
+        .map(|name| (name.to_ascii_lowercase(), true));
+    let archive_names = gobs.names().into_iter()
+        .filter(|name| name.to_ascii_lowercase().ends_with(".snd"))
+        .map(|name| (name, false));
+    let mut loaded_static = std::collections::HashSet::new();
+    for (name, is_static) in static_names.chain(archive_names) {
+        let class = runtime::sound_class_key(&name);
+        if static_assets.sound_classes.contains_key(&class) || (is_static && !loaded_static.insert(class.clone())) {
             continue;
         }
-        let Some(raw) = gobs.read(&name) else { continue };
-        let class = runtime::sound_class_key(&name);
+        let Some(raw) = gobs.read(&name).or_else(|| gobs.read(&format!("misc\\snd\\{name}"))) else { continue };
         for entry in snd::parse(&String::from_utf8_lossy(&raw)) {
             let wav = entry.wav.to_ascii_lowercase();
             sound_rows.entry(wav.clone()).or_insert(SoundRow {
@@ -20272,11 +20280,24 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
                 .entry(entry.event.clone())
                 .or_default()
                 .push((wav.clone(), entry.max_volume));
+            if initial_static && is_static {
+                let retained = std::sync::Arc::get_mut(&mut static_assets).unwrap();
+                retained.sound_rows.insert(wav.clone(), sound_rows[&wav].clone());
+            }
             if wav_bytes.contains_key(&wav) {
                 continue;
             }
             if let Some(bytes) = gobs.read(&format!("sound\\{wav}")).or_else(|| gobs.read(&wav)) {
+                let bytes: std::sync::Arc<[u8]> = bytes.into();
+                if initial_static && is_static {
+                    std::sync::Arc::get_mut(&mut static_assets).unwrap().wav_bytes.insert(wav.clone(), bytes.clone());
+                }
                 wav_bytes.insert(wav, bytes);
+            }
+        }
+        if initial_static && is_static {
+            if let Some(entries) = sound_classes.get(&class) {
+                std::sync::Arc::get_mut(&mut static_assets).unwrap().sound_classes.insert(class, entries.clone());
             }
         }
     }
@@ -28151,7 +28172,7 @@ fn setup(
             continue;
         }
         let Some(bytes) = world.wav_bytes.get(wav) else { continue };
-        let source = audio.add(AudioSource { bytes: bytes.clone().into() });
+        let source = audio.add(AudioSource { bytes: bytes.clone() });
         bank.clips.insert(wav.clone(), (source, row.min, row.max, row.volume));
     }
     println!("sound bank: {} clips with fade radii", bank.clips.len());
@@ -32170,11 +32191,15 @@ mod registration_tests {
         std::fs::create_dir_all(root.join("misc/spr")).unwrap();
         std::fs::create_dir_all(root.join("misc/par")).unwrap();
         std::fs::create_dir_all(root.join("ai")).unwrap();
-        std::fs::write(root.join("jkl/static.jkl"), "World cogs 1\n0: notice.cog\nend\nWorld templates 5\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\n_animated none type=actor model3d=static.3do puppet=static.pup aiclass=static.ai\n_generated none type=particle material=generated.mat count=1 elementsize=0.1 range=1\nend\n").unwrap();
+        std::fs::create_dir_all(root.join("misc/snd")).unwrap();
+        std::fs::create_dir_all(root.join("sound")).unwrap();
+        std::fs::write(root.join("jkl/static.jkl"), "World cogs 1\n0: notice.cog\nend\nWorld templates 5\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\n_animated none type=actor model3d=static.3do puppet=static.pup aiclass=static.ai soundclass=static.snd\n_generated none type=particle material=generated.mat count=1 elementsize=0.1 range=1\nend\n").unwrap();
         std::fs::write(root.join("level.jkl"), "World templates 5\n_base none type=actor cog=shadow.cog\nderived _base\nspark _spark\ncloud _cloud\ngenerated _generated\nend\nWorld things 2\n0: derived one 0 0 0 0 0 0 0\n1: derived two 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("next.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 1\nanimated _animated\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("ai/static.ai"), "alignment=-1, rank=0.5\nLookForTarget 500, 40000\n").unwrap();
-        std::fs::write(root.join("probe.cog"), "symbols\nmessage user0\nend\ncode\nuser0:\nSetInv(0, 130, AIGetMode(0));\nreturn;\nend\n").unwrap();
+        std::fs::write(root.join("probe.cog"), "symbols\nmessage user0\nmessage user1\nend\ncode\nuser0:\nSetInv(0, 130, AIGetMode(0));\nreturn;\nuser1:\nPlaySoundLocal(\"static.wav\", 1, 0, 0);\nreturn;\nend\n").unwrap();
+        std::fs::write(root.join("misc/snd/static.snd"), "create static.wav 0x0 0.1 1.5 0.8\n").unwrap();
+        std::fs::write(root.join("sound/static.wav"), b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00").unwrap();
         std::fs::write(root.join("static.pup"), "mode=0\nstand static.key 0x00 0 0\nend\n").unwrap();
         std::fs::write(root.join("static.key"), "FRAMES 2\nFPS 1\nJOINTS 1\nNODES 1\nNODE 0\nMESH NAME first\nENTRIES 2\n0: 0 0x0 1 0 0 0 0 0\n1: 1 0x0 1 0 0 0 0 0\n").unwrap();
         std::fs::write(root.join("notice.cog"), "symbols\nmessage startup\nend\ncode\nstartup:\nreturn;\nend\n").unwrap();
@@ -32260,6 +32285,8 @@ mod registration_tests {
         std::fs::remove_file(root.join("static.pup")).unwrap();
         std::fs::remove_file(root.join("static.key")).unwrap();
         std::fs::remove_file(root.join("ai/static.ai")).unwrap();
+        std::fs::remove_file(root.join("misc/snd/static.snd")).unwrap();
+        std::fs::remove_file(root.join("sound/static.wav")).unwrap();
         app.world_mut().insert_resource(Archives(gobs));
         app.world_mut().insert_resource(PendingLevel(Some("level.jkl".into())));
         swap_level(app.world_mut());
@@ -32311,6 +32338,16 @@ mod registration_tests {
             run_cog(&world.resource::<World>().cogs, &mut sim, index, "user0").unwrap();
         });
         assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&130), Some(&4100.0));
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user1").unwrap();
+        });
+        app.insert_resource(AudioLog::default());
+        let play = app.world_mut().register_system(play_requested_sounds);
+        app.world_mut().run_system(play).unwrap();
+        let played = &app.world().resource::<AudioLog>().played;
+        assert_eq!(played.len(), 1);
+        assert_eq!(played[0].wav, "static.wav");
         std::fs::remove_dir_all(root).unwrap();
     }
 
