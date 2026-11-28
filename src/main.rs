@@ -58,12 +58,19 @@ use bevy::render::view::screenshot::{save_to_disk, Screenshot, ScreenshotCapture
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+#[derive(Default)]
+struct StaticModels {
+    models: HashMap<String, std::sync::Arc<tdo::Model>>,
+    images: HashMap<String, std::sync::Arc<Image>>,
+}
+
 /// Everything loaded from disk, handed to Bevy as a resource.
 #[derive(Resource)]
 struct World {
     level: jkl::Level,
     static_level: std::sync::Arc<jkl::Level>,
     static_cogs: std::sync::Arc<HashMap<String, cog::Cog>>,
+    static_models: std::sync::Arc<StaticModels>,
     static_template_count: usize,
     /// The install's palette, which every `.mat` bitmap is decoded through. Kept so a model the
     /// level never placed — a weapon's first-person mesh, which a cog names at run time — can be
@@ -92,9 +99,9 @@ struct World {
     /// Lowercase template name -> lowercase `.3do` name.
     template_model: HashMap<String, String>,
     /// Lowercase `.3do` name -> parsed model.
-    models: HashMap<String, tdo::Model>,
+    models: HashMap<String, std::sync::Arc<tdo::Model>>,
     /// Lowercase `.mat` name -> decoded bitmap, for model materials.
-    model_images: HashMap<String, Image>,
+    model_images: HashMap<String, std::sync::Arc<Image>>,
     /// Lowercase template name -> the faces of its `sprite=`, for the effect templates that name one
     /// (`+laserhit` is `bryx.spr`). A sprite is a list of camera-facing rectangles, so every effect
     /// in the game is one of these.
@@ -13441,7 +13448,7 @@ fn swap_level(world: &mut bevy::prelude::World) {
     let (next, episode) = {
         let gobs = &world.resource::<Archives>().0;
         let current = world.resource::<World>();
-        match load(gobs, &name, Some((current.static_level.clone(), current.static_cogs.clone()))) {
+        match load(gobs, &name, Some((current.static_level.clone(), current.static_cogs.clone(), current.static_models.clone()))) {
             Ok(next) => {
                 let episode = episodes_of(gobs)
                     .into_iter()
@@ -15692,7 +15699,7 @@ fn template_models(level: &jkl::Level) -> HashMap<String, String> {
     level
         .templates
         .iter()
-        .filter_map(|t| t.model3d.as_ref().map(|m| (t.name.to_ascii_lowercase(), m.to_ascii_lowercase())))
+        .filter_map(|t| level.template_param(&t.name, "model3d").map(|m| (t.name.to_ascii_lowercase(), m.to_ascii_lowercase())))
         .collect()
 }
 
@@ -19891,13 +19898,13 @@ fn collision_faces(model: &tdo::Model) -> Vec<Vec<collide::Face>> {
     out
 }
 
-fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::Arc<jkl::Level>, std::sync::Arc<HashMap<String, cog::Cog>>)>) -> Result<World, String> {
+fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::Arc<jkl::Level>, std::sync::Arc<HashMap<String, cog::Cog>>, std::sync::Arc<StaticModels>)>) -> Result<World, String> {
     let raw = gobs
         .read(level_name)
         .ok_or_else(|| format!("level `{level_name}` not found in any archive"))?;
     let text = String::from_utf8_lossy(&raw);
-    let (static_level, static_cogs) = match static_world {
-        Some(world) => world,
+    let (static_level, static_cogs, retained_models) = match static_world {
+        Some((level, cogs, models)) => (level, cogs, Some(models)),
         None => {
             let raw = gobs.read("jkl\\static.jkl")
                 .ok_or_else(|| "level `jkl\\static.jkl` not found in any archive".to_string())?;
@@ -19914,7 +19921,7 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
                     cogs.insert(name, script);
                 }
             }
-            (std::sync::Arc::new(level), std::sync::Arc::new(cogs))
+            (std::sync::Arc::new(level), std::sync::Arc::new(cogs), None)
         }
     };
     let mut level = jkl::parse(&text);
@@ -19976,8 +19983,8 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
     // Placed objects pick their model through their template's `model3d=`.
     let template_model = template_models(&level);
 
-    let mut models: HashMap<String, tdo::Model> = HashMap::new();
-    let mut model_images: HashMap<String, Image> = HashMap::new();
+    let mut models = retained_models.as_ref().map(|static_models| static_models.models.clone()).unwrap_or_default();
+    let mut model_images = retained_models.as_ref().map(|static_models| static_models.images.clone()).unwrap_or_default();
     // Every template's model, not just the ones a placed thing happens to use: scripts
     // create things (a fired bolt, an explosion) from templates the level never places,
     // and those need their `.3do` loaded before they can be drawn.
@@ -19995,11 +20002,25 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
                 continue;
             }
             if let Some(bitmap) = gobs.read(mat).as_deref().and_then(tex::parse_mat) {
-                model_images.insert(mat.clone(), to_image(&bitmap, &palette));
+                model_images.insert(mat.clone(), std::sync::Arc::new(to_image(&bitmap, &palette)));
             }
         }
-        models.insert(model_name.clone(), model);
+        models.insert(model_name.clone(), std::sync::Arc::new(model));
     }
+    let static_models = retained_models.unwrap_or_else(|| {
+        let mut retained = StaticModels::default();
+        for template in level.templates.iter().take(static_template_count) {
+            let Some(name) = template_model.get(&template.name.to_ascii_lowercase()) else { continue };
+            let Some(model) = models.get(name) else { continue };
+            for material in &model.materials {
+                if let Some(image) = model_images.get(material) {
+                    retained.images.insert(material.clone(), image.clone());
+                }
+            }
+            retained.models.insert(name.clone(), model.clone());
+        }
+        std::sync::Arc::new(retained)
+    });
     println!("{} models parsed for the level's templates", models.len());
 
     // Effect templates name a `sprite=` instead of a `model3d=`: `+laserhit` is `bryx.spr`. That
@@ -20049,7 +20070,7 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
                     );
                 }
                 sprite_cels.insert(face.material.clone(), bitmap.cels);
-                model_images.insert(face.material.clone(), image_from_rgba(bitmap.width, bitmap.height, keyed));
+                model_images.insert(face.material.clone(), std::sync::Arc::new(image_from_rgba(bitmap.width, bitmap.height, keyed)));
             }
         }
         template_sprite.insert(template.name.to_ascii_lowercase(), faces);
@@ -20380,6 +20401,7 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
         level,
         static_level,
         static_cogs,
+        static_models,
         static_template_count,
         images,
         item_cogs: gobs
@@ -20447,14 +20469,14 @@ fn effect_material_cels(
     gobs: &gob::GobSet,
     palette: &tex::Palette,
     material: &str,
-    model_images: &mut HashMap<String, Image>,
+    model_images: &mut HashMap<String, std::sync::Arc<Image>>,
 ) -> u32 {
     let Some(data) = gobs.read(material) else { return 1 };
     let header_cels = tex::material_header(&data).map(|(_, cels, _)| cels).unwrap_or(1);
     let Some(bitmap) = tex::parse_mat(&data) else { return header_cels };
     if !model_images.contains_key(material) {
         let keyed = keyed_rgba(&bitmap, palette);
-        model_images.insert(material.to_string(), image_from_rgba(bitmap.width, bitmap.height, keyed));
+        model_images.insert(material.to_string(), std::sync::Arc::new(image_from_rgba(bitmap.width, bitmap.height, keyed)));
     }
     bitmap.cels
 }
@@ -21739,7 +21761,7 @@ fn spawn_models(
                         ..default()
                     };
                     match world.model_images.get(&mat_name) {
-                        Some(image) => sm.base_color_texture = Some(images.add(image.clone())),
+                        Some(image) => sm.base_color_texture = Some(images.add(image.as_ref().clone())),
                         None => sm.base_color = Color::srgb(0.55, 0.55, 0.58),
                     }
                     let h = materials.add(sm);
@@ -26811,7 +26833,7 @@ fn draw_created(
                         ..default()
                     };
                     material.base_color_texture =
-                        world.model_images.get(&face.material).map(|image| images.add(image.clone()));
+                        world.model_images.get(&face.material).map(|image| images.add(image.as_ref().clone()));
                     // `BK_SPRITE_DEBUG=1` draws the quad untextured red and opaque. It is the A/B
                     // that separates "the material rasterises nothing" from "the quad never
                     // reaches the rasteriser", which are different bugs with the same black frame.
@@ -26867,7 +26889,7 @@ fn draw_created(
                         ..default()
                     };
                     material.base_color_texture =
-                        world.model_images.get(&cloud.material).map(|image| images.add(image.clone()));
+                        world.model_images.get(&cloud.material).map(|image| images.add(image.as_ref().clone()));
                     let offset = particle_element_offset(cloud, [thing.pitch, thing.yaw, thing.roll], element);
                     let mut entity = commands.spawn((
                         Mesh3d(mesh),
@@ -26941,7 +26963,7 @@ fn draw_created(
                     ..default()
                 };
                 match world.model_images.get(&mat_name) {
-                    Some(image) => material.base_color_texture = Some(images.add(image.clone())),
+                    Some(image) => material.base_color_texture = Some(images.add(image.as_ref().clone())),
                     None => material.base_color = Color::srgb(0.9, 0.75, 0.3),
                 }
                 let entity = commands
@@ -28797,7 +28819,7 @@ fn setup(
                     .template_model
                     .get(&t.template.to_ascii_lowercase())
                     .and_then(|m| world.models.get(m))
-                    .map(model_radius)
+                    .map(|model| model_radius(model))
                     .unwrap_or(1.0);
                 // Look from the sector centre (a convex room's centre is inside the
                 // room) so the camera never ends up buried in a wall.
@@ -31911,6 +31933,7 @@ mod registration_tests {
             level: jkl::Level::default(),
             static_level: std::sync::Arc::new(jkl::Level::default()),
             static_cogs: std::sync::Arc::new(HashMap::new()),
+            static_models: std::sync::Arc::new(StaticModels::default()),
             static_template_count: 0,
             palette: [[0; 3]; 256],
             images: HashMap::new(),
@@ -32089,10 +32112,20 @@ mod registration_tests {
     fn static_template_class_cog_is_shared_across_level_things() {
         let root = std::env::temp_dir().join(format!("bk-static-template-{}", std::process::id()));
         std::fs::create_dir_all(root.join("jkl")).unwrap();
-        std::fs::write(root.join("jkl/static.jkl"), "World cogs 1\n0: notice.cog\nend\nWorld templates 1\n_base none type=actor cog=class.cog\nend\n").unwrap();
+        std::fs::write(root.join("jkl/static.jkl"), "World cogs 1\n0: notice.cog\nend\nWorld templates 1\n_base none type=actor model3d=static.3do cog=class.cog\nend\n").unwrap();
         std::fs::write(root.join("level.jkl"), "World templates 2\n_base none type=actor cog=shadow.cog\nderived _base\nend\nWorld things 2\n0: derived one 0 0 0 0 0 0 0\n1: derived two 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("notice.cog"), "symbols\nmessage startup\nend\ncode\nstartup:\nreturn;\nend\n").unwrap();
         std::fs::write(root.join("class.cog"), "symbols\nmessage created\nmessage user0\nint count=0 local\nend\ncode\ncreated:\ncount = count + 1;\nSetInv(0, 120, count);\nSetInv(0, 121, GetSelfCog());\nSetInv(0, 122, GetThingClassCog(0));\nreturn;\nuser0:\nSetInv(0, 123, GetThingClassCog(0));\nreturn;\nend\n").unwrap();
+        std::fs::write(root.join("static.3do"), "SECTION: MODELRESOURCE\nMATERIALS 1\n0: static.mat\nSECTION: GEOMETRYDEF\nGEOSETS 1\nGEOSET 0\nMESHES 1\nMESH 0\nVERTICES 3\n0: 0 0 0\n1: 1 0 0\n2: 0 1 0\nTEXTURE VERTICES 3\n0: 0 0\n1: 1 0\n2: 0 1\nFACES 1\n0: 0 0x0 4 3 1 0 3 0, 0 1, 1 2, 2\n").unwrap();
+        let mut mat = b"MAT ".to_vec();
+        for value in [50u32, 2, 1, 1] { mat.extend_from_slice(&value.to_le_bytes()); }
+        mat.resize(76, 0);
+        mat.extend_from_slice(&8u32.to_le_bytes());
+        mat.resize(mat.len() + 24 - 4 + 16 - 4, 0);
+        mat.extend_from_slice(&0u32.to_le_bytes());
+        for value in [2u32, 2, 0, 0, 0, 1] { mat.extend_from_slice(&value.to_le_bytes()); }
+        mat.extend_from_slice(&[1; 4]);
+        std::fs::write(root.join("static.mat"), mat).unwrap();
         let gobs = gob::GobSet::open(&root).unwrap();
         let world = load(&gobs, "level.jkl", None).unwrap();
         let mut app = App::new();
@@ -32117,6 +32150,11 @@ mod registration_tests {
         assert_eq!(sim.world.borrow().inv.get(&120), Some(&2.0));
         assert_eq!(sim.world.borrow().inv.get(&121), Some(&32769.0));
         assert_eq!(sim.world.borrow().inv.get(&122), Some(&32769.0));
+        assert_eq!(app.world_mut().query::<&Mesh3d>().iter(app.world()).count(), 2);
+        let handles: Vec<_> = app.world_mut().query::<&MeshMaterial3d<StandardMaterial>>().iter(app.world()).map(|handle| handle.0.clone()).collect();
+        assert_eq!(handles.len(), 2);
+        let materials = app.world().resource::<Assets<StandardMaterial>>();
+        assert!(handles.iter().all(|handle| materials.get(handle).unwrap().base_color_texture.is_some()));
         app.world_mut().resource_mut::<World>().cogs.insert("item.cog".into(), cog::parse("symbols\nmessage startup\nend\ncode\nstartup:\nreturn;\nend\n").unwrap());
         app.world().resource::<Sim>().world.borrow_mut().pending_cogs.push("item.cog".into());
         app.add_systems(Update, load_item_cogs);
@@ -32129,9 +32167,16 @@ mod registration_tests {
         assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&123), Some(&32769.0));
         std::fs::remove_file(root.join("class.cog")).unwrap();
         std::fs::remove_file(root.join("notice.cog")).unwrap();
+        std::fs::remove_file(root.join("static.3do")).unwrap();
+        std::fs::remove_file(root.join("static.mat")).unwrap();
         app.world_mut().insert_resource(Archives(gobs));
         app.world_mut().insert_resource(PendingLevel(Some("level.jkl".into())));
         swap_level(app.world_mut());
+        assert_eq!(app.world_mut().query::<&Mesh3d>().iter(app.world()).count(), 2);
+        let handles: Vec<_> = app.world_mut().query::<&MeshMaterial3d<StandardMaterial>>().iter(app.world()).map(|handle| handle.0.clone()).collect();
+        assert_eq!(handles.len(), 2);
+        let materials = app.world().resource::<Assets<StandardMaterial>>();
+        assert!(handles.iter().all(|handle| materials.get(handle).unwrap().base_color_texture.is_some()));
         let sim = app.world().resource::<Sim>();
         assert_eq!(sim.world.borrow().inv.get(&120), Some(&4.0));
         assert_eq!(sim.world.borrow().inv.get(&121), Some(&32769.0));

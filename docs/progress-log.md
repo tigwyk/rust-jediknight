@@ -8631,3 +8631,14 @@ is deterministic and matches the earlier port trace; the gate still reports 96 f
 mismatches, with prerequisites skipped. Static models, materials, animations, and other assets
 still need their original ownership and lifetime; raw template loader provenance remains unproven.
 No retail executable was launched.
+
+## #155: retain static template models
+
+Template model resolution now follows inherited `model3d` parameters. Parsed models and their
+decoded materials referenced by static templates survive level swaps without being reloaded.
+The gameplay regression removes both model and material files before a real swap and verifies
+that both placed descendants still render textured meshes afterward.
+
+`cargo check --tests` and all 522 tests passed. The level-1 route is deterministic and matches
+the preceding port trace; the gate still reports 96 frozen-fixture mismatches with prerequisites
+skipped. Static sprites, particles, animations, sounds, and other asset lifetimes remain open.
