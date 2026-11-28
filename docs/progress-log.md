@@ -8455,8 +8455,8 @@ were not changed.
 
 ## #106: historical exit divergence
 
-Two instrumented release builds from `6795c18^` and `6795c18` replayed the same frozen level-1 route.
-They are port-only observations, not a retail capture. Their player bodies match through tick 976;
+Two instrumented release builds from `6795c18^` and `6795c18` replayed the same frozen level-1 route
+in windowed mode. They are port-only observations, not a retail capture. Their player bodies match through tick 976;
 at tick 977 the earlier build is at y=13.869912 with y velocity 1.0046678, while the path build is
 at y=13.851257 with y velocity 0.0718848. Both are grounded on surface 3979 in sector 407.
 Thing 47 starts opening at tick 976. The earlier build stores target speed 8 and advances its frame
@@ -8467,8 +8467,26 @@ velocity change or whether the newer behavior matches retail. The engine's `Move
 (`0x502720`) scales its input before starting a path, and `sithTrackThing_Tick` (`0x4faf00`) moves
 the thing through `sithCollision_MoveThing`.
 
-These paired runs do not reproduce the prior session's movement samples: both earlier recorded
-builds remain at the door at tick 1008, while both new builds have passed it. Their first sampled
-movement difference is also at tick 1008, rather than tick 1260 in the earlier session. The source
-of the cross-session variation is unknown. Do not update the frozen oracle or attribute the exit
-discrepancy to the path change until the replay state and mover/player collision are isolated.
+These windowed runs did not reproduce the prior session's headless movement samples: both prior
+traces remain at the door at tick 1008, while both windowed builds have passed it. The first sampled
+movement difference is also at tick 1008, rather than tick 1260 in the prior headless session. With
+`BK_HEADLESS=1`, both instrumented builds reproduce all prior sampled position, sector and velocity
+fields; their player bodies match through tick 1150. A second windowed run of the same path binary
+also reproduces its own sampled movement fields. The reason windowed and headless movement differ
+is unknown. Do not update the frozen oracle or attribute the exit discrepancy solely to the path
+change until the relevant replay mode and mover/player collision are isolated.
+
+In the matching headless runs, player bodies remain identical through tick 1225. At tick 1226 the
+earlier build is at y=14.939713 with y velocity 1.1616977; the path build is at y=14.9178915 with
+y velocity 0.07068595. Both remain grounded on slope surface 2193 in sector 229. An instrumented
+path build logs `StopThing` for the player between ticks 1224 and 1225; the player consumes the
+updated thing velocity on its next physics step. The older implementation only clears a path
+target, while the newer implementation also clears physics velocity.
+
+Ghidra's registration identifies the shipped `StopThing` entry at `0x502c40`. Its instructions
+branch on movement type: type 1 calls `sithPhysics_ResetThingMovement` (`0x4f61a0`), while type 2
+calls `sithTrackThing_Stop` (`0x4fb5f0`). Ghidra byte evidence
+`ev_67f1bcdb10473172fd5a1f87b2ab5dcaed10fae1dec9d8e9e7cea799cb262fec` comes from the installed
+`JK.EXE` SHA-256 `12e8c8c3c078e7538733175f93dafa62e309973e814d8ecb975f04c3a57efe44`.
+The old build's unchanged player velocity is therefore not evidence that the new stop behavior is
+wrong. The cause of the windowed/headless scenario difference remains unproven.
