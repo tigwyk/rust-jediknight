@@ -2488,7 +2488,7 @@ pub struct Runtime {
     /// The level's `.ai` classes by name (`"picup.ai"` -> its text), so `AISetClass` can swap an
     /// actor's instincts mid-fight: level 11's `endlevel` gives Pic and Gorc a new class when the
     /// fight changes phase. Filled by the loader; the runtime cannot read the archives.
-    pub ai_classes: BTreeMap<String, String>,
+    pub ai_classes: BTreeMap<String, std::sync::Arc<str>>,
     /// Per-template `weapon=` — the template an actor fires.
     pub template_weapon: BTreeMap<String, String>,
     /// (`thing + 0x55`; the Ree-Yees punches with `+ry_punch` at `fltArg[7]` chance 1.00).

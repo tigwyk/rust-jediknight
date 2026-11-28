@@ -8663,3 +8663,11 @@ resulting actor's posed mesh.
 `cargo check --tests` and all 522 tests passed. The route and encounter gates were not rerun for
 this change. Static sound, AI, generated particles, other asset ownership, and the native save
 format remain open.
+
+## #155: retain static AI classes
+
+Static template AI classes now remain available after level swaps. The gameplay regression
+removes an unplaced template's AI file, loads its descendant in a later level, and checks
+`AIGetMode` through a Cog.
+
+`cargo check --tests` and all 522 tests passed. Route and encounter gates were not rerun.

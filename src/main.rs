@@ -67,6 +67,7 @@ struct StaticAssets {
     sprite_cels: HashMap<String, u32>,
     puppets: HashMap<String, std::sync::Arc<pup::Pup>>,
     keys: HashMap<String, std::sync::Arc<key::Key>>,
+    ai_classes: HashMap<String, std::sync::Arc<str>>,
 }
 
 /// Everything loaded from disk, handed to Bevy as a resource.
@@ -128,7 +129,7 @@ struct World {
     /// Lowercase `.key` name -> parsed keyframe, for the states those puppets use.
     keys: HashMap<String, std::sync::Arc<key::Key>>,
     /// Lowercase `.ai` name -> the file's text, read only for the classes an actor names.
-    ai_classes: HashMap<String, String>,
+    ai_classes: HashMap<String, std::sync::Arc<str>>,
     /// Lowercase `.wav` name -> raw bytes, for the wavs the shipped `.snd` classes name.
     wav_bytes: HashMap<String, Vec<u8>>,
     /// Lowercase `.wav` name -> the shipped `.snd` row the mixer uses for it (`minRadius`,
@@ -20196,7 +20197,13 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
 
     // The instinct classes the level's actors name. `aiclass=` resolves through the template
     // chain, so an actor that inherits one still gets the class.
-    let mut ai_classes: HashMap<String, String> = HashMap::new();
+    // `sithThing_ParseThingArg` (0x4cecb0) loads static template classes through
+    // `sithAIClass_Load` (0x4f14a0) into the static world's global class cache.
+    let mut ai_classes = static_assets.ai_classes.clone();
+    let static_ai_names: std::collections::HashSet<_> = level.templates.iter().take(static_template_count)
+        .filter_map(|t| level.template_param(&t.name, "aiclass"))
+        .map(str::to_ascii_lowercase)
+        .collect();
     let mut ai_names: Vec<String> = level
         .templates
         .iter()
@@ -20215,8 +20222,13 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
     ai_names.sort();
     ai_names.dedup();
     for name in &ai_names {
+        if ai_classes.contains_key(name) { continue; }
         if let Some(raw) = gobs.read(&format!("ai\\{name}")) {
-            ai_classes.insert(name.clone(), String::from_utf8_lossy(&raw).into_owned());
+            let class: std::sync::Arc<str> = String::from_utf8_lossy(&raw).into_owned().into();
+            if initial_static && static_ai_names.contains(name) {
+                std::sync::Arc::get_mut(&mut static_assets).unwrap().ai_classes.insert(name.clone(), class.clone());
+            }
+            ai_classes.insert(name.clone(), class);
         }
     }
 
@@ -32148,9 +32160,12 @@ mod registration_tests {
         std::fs::create_dir_all(root.join("jkl")).unwrap();
         std::fs::create_dir_all(root.join("misc/spr")).unwrap();
         std::fs::create_dir_all(root.join("misc/par")).unwrap();
-        std::fs::write(root.join("jkl/static.jkl"), "World cogs 1\n0: notice.cog\nend\nWorld templates 4\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\n_animated none type=actor model3d=static.3do puppet=static.pup\nend\n").unwrap();
+        std::fs::create_dir_all(root.join("ai")).unwrap();
+        std::fs::write(root.join("jkl/static.jkl"), "World cogs 1\n0: notice.cog\nend\nWorld templates 4\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\n_animated none type=actor model3d=static.3do puppet=static.pup aiclass=static.ai\nend\n").unwrap();
         std::fs::write(root.join("level.jkl"), "World templates 4\n_base none type=actor cog=shadow.cog\nderived _base\nspark _spark\ncloud _cloud\nend\nWorld things 2\n0: derived one 0 0 0 0 0 0 0\n1: derived two 0 0 0 0 0 0 0\nend\n").unwrap();
-        std::fs::write(root.join("next.jkl"), "World templates 1\nanimated _animated\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::write(root.join("next.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 1\nanimated _animated\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::write(root.join("ai/static.ai"), "alignment=-1, rank=0.5\nLookForTarget 500, 40000\n").unwrap();
+        std::fs::write(root.join("probe.cog"), "symbols\nmessage user0\nend\ncode\nuser0:\nSetInv(0, 130, AIGetMode(0));\nreturn;\nend\n").unwrap();
         std::fs::write(root.join("static.pup"), "mode=0\nstand static.key 0x00 0 0\nend\n").unwrap();
         std::fs::write(root.join("static.key"), "FRAMES 2\nFPS 1\nJOINTS 1\nNODES 1\nNODE 0\nMESH NAME first\nENTRIES 2\n0: 0 0x0 1 0 0 0 0 0\n1: 1 0x0 1 0 0 0 0 0\n").unwrap();
         std::fs::write(root.join("notice.cog"), "symbols\nmessage startup\nend\ncode\nstartup:\nreturn;\nend\n").unwrap();
@@ -32233,6 +32248,7 @@ mod registration_tests {
         std::fs::remove_file(root.join("misc/par/cloud.par")).unwrap();
         std::fs::remove_file(root.join("static.pup")).unwrap();
         std::fs::remove_file(root.join("static.key")).unwrap();
+        std::fs::remove_file(root.join("ai/static.ai")).unwrap();
         app.world_mut().insert_resource(Archives(gobs));
         app.world_mut().insert_resource(PendingLevel(Some("level.jkl".into())));
         swap_level(app.world_mut());
@@ -32271,6 +32287,11 @@ mod registration_tests {
         let positions = app.world().resource::<Assets<Mesh>>().get(&mesh).unwrap().attribute(Mesh::ATTRIBUTE_POSITION).unwrap();
         let bevy::mesh::VertexAttributeValues::Float32x3(positions) = positions else { panic!("expected 3D positions") };
         assert!((positions[0][0] - model_scale()).abs() < 0.001, "actor must render its retained stand keyframe");
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user0").unwrap();
+        });
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&130), Some(&4100.0));
         std::fs::remove_dir_all(root).unwrap();
     }
 
