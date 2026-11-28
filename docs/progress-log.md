@@ -8714,3 +8714,11 @@ cache. Preserve static rows and their materials even when no static template nam
 The gameplay regression deletes both files, swaps levels, and renders the textured model.
 
 `cargo check --tests` and all 522 tests passed. Other static asset sections remain unverified.
+
+## #155: retain static sprite table entries
+
+The sprite section callback at 0x4f2190 loads named rows into the loading world's cache.
+Retain these sprites and their materials independently of templates. The gameplay regression
+deletes both files and creates a textured sprite after level swaps.
+
+`cargo check --tests` and all 522 tests passed. Other static asset sections remain unverified.
