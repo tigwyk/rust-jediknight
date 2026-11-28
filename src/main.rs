@@ -62,6 +62,7 @@ use std::path::PathBuf;
 #[derive(Resource)]
 struct World {
     level: jkl::Level,
+    static_cogs: Vec<jkl::CogInstance>,
     /// The install's palette, which every `.mat` bitmap is decoded through. Kept so a model the
     /// level never placed — a weapon's first-person mesh, which a cog names at run time — can be
     /// textured on demand.
@@ -13441,6 +13442,24 @@ fn swap_level(world: &mut bevy::prelude::World) {
         next.level.things.len(),
         next.level.sectors.len()
     );
+    // `sithCog_Close` (0x4de7e0) broadcasts shutdown before the current world is freed.
+    if world.contains_resource::<Sim>() {
+        world.resource_scope(|world, mut sim: Mut<Sim>| {
+            let cogs = &world.resource::<World>().cogs;
+            for static_world in [true, false] {
+                for index in 0..sim.instances.len() {
+                    if (sim.instances[index].1.cog_index & 0x8000 != 0) != static_world {
+                        continue;
+                    }
+                    let script = &cogs[&sim.instances[index].0];
+                    if script.messages().any(|message| message.name == "shutdown") && script.label("shutdown").is_some() {
+                        let _ = run_cog(cogs, &mut sim, index, "shutdown");
+                    }
+                }
+            }
+            pump_cog_messages(cogs, &mut sim);
+        });
+    }
     // What the *player* keeps: the engine's `jkPlayer_*` state outlives the level, and this build
     // rebuilds the runtime from the incoming `.jkl`, so it has to be taken off the old one first.
     // It rides on the incoming `World` and `setup` applies it before the new level's scripts run.
@@ -19781,6 +19800,9 @@ fn load(gobs: &gob::GobSet, level_name: &str) -> Result<World, String> {
         .read(level_name)
         .ok_or_else(|| format!("level `{level_name}` not found in any archive"))?;
     let text = String::from_utf8_lossy(&raw);
+    let static_raw = gobs.read("jkl\\static.jkl")
+        .ok_or_else(|| "level `jkl\\static.jkl` not found in any archive".to_string())?;
+    let static_cogs = jkl::parse(&String::from_utf8_lossy(&static_raw)).cogs;
     let level = jkl::parse(&text);
 
     // The level's colormaps select the 256-colour palette the world textures are
@@ -20102,7 +20124,7 @@ fn load(gobs: &gob::GobSet, level_name: &str) -> Result<World, String> {
     // The level's own scripts, parsed once here so the app can bind them without
     // touching the archives again.
     let mut cogs: HashMap<String, cog::Cog> = HashMap::new();
-    for inst in &level.cogs {
+    for inst in static_cogs.iter().chain(&level.cogs) {
         if cogs.contains_key(&inst.script) {
             continue;
         }
@@ -20235,6 +20257,7 @@ fn load(gobs: &gob::GobSet, level_name: &str) -> Result<World, String> {
     Ok(World {
         palette: <[[u8; 3]; 256]>::try_from(palette.0).unwrap_or([[0u8; 3]; 256]),
         level,
+        static_cogs,
         images,
         item_cogs: gobs
             .read("misc\\items.dat")
@@ -23023,7 +23046,9 @@ impl CogHost<'_> {
         let Some(script) = self.cogs.get(name) else {
             return Err(format!("missing Cog script `{name}`"));
         };
-        let mut active = std::mem::replace(vm, cog::Vm::parked());
+        let mut parked = cog::Vm::parked();
+        parked.cog_index = vm.cog_index;
+        let mut active = std::mem::replace(vm, parked);
         let result = active.run_label_rt(script, label, rt, self);
         self.instances[index].1 = active;
         result
@@ -23036,9 +23061,9 @@ impl cog::CogDispatch for CogHost<'_> {
         target: usize, thing: usize,
     ) {
         let index = match active.as_deref() {
-            Some(vm) => match usize::try_from(vm.cog_index) {
-                Ok(index) if index < self.instances.len() => Some(index),
-                _ => return,
+            Some(vm) => match self.instances.iter().position(|(_, candidate)| candidate.cog_index == vm.cog_index) {
+                Some(index) => Some(index),
+                None => return,
             },
             None => None,
         };
@@ -25477,10 +25502,10 @@ fn load_item_cogs(
         };
         let mut vm = cog::Vm::with_world(sim.world.clone());
         script.bind(&mut vm, &[]);
-        let index = sim.instances.len();
+        let index = sim.instances.iter().position(|(_, vm)| vm.cog_index & 0x8000 != 0).unwrap_or(sim.instances.len());
         vm.cog_index = index as i32;
         vm.script_name = name.clone();
-        sim.instances.push((key.clone(), vm));
+        sim.instances.insert(index, (key.clone(), vm));
         let started = if script.label("startup").is_some() {
             run_cog(&world.cogs, sim, index, "startup").is_ok()
         } else {
@@ -27795,7 +27820,7 @@ fn play_script_loops(
 
 fn setup(
     mut commands: Commands,
-    world: Res<World>,
+    (world, mut old_sim): (Res<World>, Option<ResMut<Sim>>),
     level_shader: Res<LevelShader>,
     fade_test: Res<FadeTest>,
     overview: Res<Overview>,
@@ -28026,6 +28051,11 @@ fn setup(
     // here it feeds the renderer: `startup` always runs (that is what the engine does
     // at load); `--sim` also delivers each declared message once so animated geometry
     // acts without a player to trigger it.
+    let mut static_vms: Vec<_> = old_sim.as_deref_mut().map(|old| {
+        std::mem::take(&mut old.instances).into_iter()
+            .filter(|(_, vm)| vm.cog_index & 0x8000 != 0)
+            .collect()
+    }).unwrap_or_default();
     let mut sim = Sim {
         world: runtime::Runtime::handle_with_geometry(level, &geometry),
         instances: Vec::new(),
@@ -28219,6 +28249,28 @@ fn setup(
             rt.thing_links.push((instance, 0, thing));
         }
     }
+    let static_start = sim.instances.len();
+    for (row, inst) in world.static_cogs.iter().enumerate() {
+        let Some(script) = world.cogs.get(&inst.script) else { continue };
+        let id = 0x8000 | row as i32;
+        let mut vm = if let Some(index) = static_vms.iter().position(|(_, vm)| vm.cog_index == id) {
+            static_vms.remove(index).1
+        } else {
+            cog::Vm::with_world(sim.world.clone())
+        };
+        vm.rebind_world(sim.world.clone());
+        script.bind(&mut vm, &[]);
+        vm.cog_index = id;
+        vm.script_name = inst.script.clone();
+        sim.world.borrow_mut().cog_names.insert(vm.cog_index, inst.script.clone());
+        sim.instances.push((inst.script.clone(), vm));
+    }
+    for index in static_start..sim.instances.len() {
+        let script = &world.cogs[&sim.instances[index].0];
+        if script.messages().any(|message| message.name == "loading") && script.label("loading").is_some() {
+            let _ = run_cog(&world.cogs, &mut sim, index, "loading");
+        }
+    }
     // `sithCog_Open` (0x4de5d0) links each placed Cog, then sends `loading` (16).
     for &(index, inst) in &placed_cogs {
         let script = &world.cogs[&inst.script];
@@ -28228,7 +28280,7 @@ fn setup(
         }
     }
     let defaults = jkl::CogInstance { script: String::new(), values: Vec::new() };
-    for index in placed_cogs.len()..sim.instances.len() {
+    for index in placed_cogs.len()..static_start {
         let script = &world.cogs[&sim.instances[index].0];
         sim.world.borrow_mut().wire_cog(index, &defaults, script);
         if script.messages().any(|message| message.name == "loading") && script.label("loading").is_some() {
@@ -28236,7 +28288,7 @@ fn setup(
         }
     }
     // `sithOpenPostProcess` (0x4c4880) broadcasts `startup` (3) after all loading messages.
-    for index in 0..sim.instances.len() {
+    for index in (static_start..sim.instances.len()).chain(0..static_start) {
         let script = &world.cogs[&sim.instances[index].0];
         if script.messages().any(|message| message.name == "startup") && script.label("startup").is_some() {
             let _ = run_cog(&world.cogs, &mut sim, index, "startup");
@@ -31605,6 +31657,7 @@ mod registration_tests {
     pub(super) fn bare_world(cogs: HashMap<String, cog::Cog>) -> World {
         World {
             level: jkl::Level::default(),
+            static_cogs: Vec::new(),
             palette: [[0; 3]; 256],
             images: HashMap::new(),
             material_cels: HashMap::new(),
@@ -31627,6 +31680,81 @@ mod registration_tests {
             sound_classes: std::collections::BTreeMap::new(),
             gob_entries: 0,
         }
+    }
+
+    #[test]
+    fn static_cogs_load_before_level_and_use_encoded_identity() {
+        let static_code = "symbols\nmessage loading\nmessage startup\nmessage shutdown\nmessage user0\nint value=7\nint persist local\nend\ncode\nloading:\nSetInv(0, 121, GetInv(0, 121) * 10 + 1);\nreturn;\nstartup:\nPrint(GetSelfCog());\nPrint(value);\nSetInv(0, 121, GetInv(0, 121) * 10 + 3);\nreturn;\nshutdown:\npersist = persist + 1;\nSetInv(0, 122, GetInv(0, 122) * 10 + 1);\nreturn;\nuser0:\nPrint(42);\nCreateThing(\"item\", 0);\nPrint(GetInv(0, 123));\nreturn;\nend\n";
+        let level_code = "symbols\nmessage loading\nmessage startup\nmessage shutdown\nend\ncode\nloading:\nSetInv(0, 121, GetInv(0, 121) * 10 + 2);\nreturn;\nstartup:\nSetInv(0, 121, GetInv(0, 121) * 10 + 4);\nSendMessage(32768, user0);\nreturn;\nshutdown:\nSetInv(0, 122, GetInv(0, 122) * 10 + 2);\nreturn;\nend\n";
+        let static_script = cog::parse(static_code).unwrap();
+        let level_script = cog::parse(level_code).unwrap();
+        let mut world = bare_world(HashMap::from([("static.cog".into(), static_script), ("level.cog".into(), level_script)]));
+        world.static_cogs.push(jkl::CogInstance { script: "static.cog".into(), values: vec!["9".into()] });
+        world.level.cogs.push(jkl::CogInstance { script: "level.cog".into(), values: Vec::new() });
+        world.cogs.insert("class.cog".into(), cog::parse("symbols\nmessage created\nend\ncode\ncreated:\nSetInv(0, 123, 7);\nreturn;\nend\n").unwrap());
+        world.level.templates.push(jkl::Template {
+            name: "item".into(), base: None, model3d: None, sprite: None,
+            params: vec![("type".into(), "item".into()), ("cog".into(), "class.cog".into())],
+        });
+        world.level.things.push(jkl::Thing {
+            template: "driver".into(), pos: [0.0; 3], pitch: 0.0, yaw: 0.0, roll: 0.0,
+            sector: 0, flags: 0, type_flags: None, explosion_type_flags: 0,
+            frames: Vec::new(), vel: [0.0; 3], aiclass: None, cogs: Vec::new(),
+        });
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(LevelShader(false))
+            .insert_resource(FadeTest(false))
+            .insert_resource(Overview { overview: false, capture: false })
+            .insert_resource(Near(None))
+            .insert_resource(Stand(None))
+            .insert_resource(Look(0.0))
+            .insert_resource(Deliver(false))
+            .insert_resource(AiDisabled(false))
+            .insert_resource(Ambience::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<level_mat::LevelMaterial>::default())
+            .insert_resource(Assets::<Image>::default())
+            .insert_resource(Assets::<AudioSource>::default())
+            .add_systems(Startup, setup);
+        app.update();
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            pump_cog_messages(&world.resource::<World>().cogs, &mut sim);
+        });
+        let sim = app.world().resource::<Sim>();
+        assert_eq!(sim.world.borrow().inv.get(&121), Some(&1234.0));
+        let vm = &sim.instances.iter().find(|(_, vm)| vm.cog_index == 0x8000).unwrap().1;
+        assert_eq!(vm.trace.prints, vec!["32768", "7", "42", "7"]);
+        app.world_mut().resource_mut::<World>().cogs.insert(
+            "item.cog".into(),
+            cog::parse("symbols\nmessage startup\nend\ncode\nstartup:\nPrint(GetSelfCog());\nreturn;\nend\n").unwrap(),
+        );
+        app.world().resource::<Sim>().world.borrow_mut().pending_cogs.push("item.cog".into());
+        let item_loader = app.world_mut().register_system(load_item_cogs);
+        app.world_mut().run_system(item_loader).unwrap();
+        let sim = app.world().resource::<Sim>();
+        assert_eq!(sim.instances[2].1.trace.prints, vec!["2"]);
+        assert_eq!(sim.instances[3].1.cog_index, 0x8000);
+        {
+            let mut sim = app.world_mut().resource_mut::<Sim>();
+            let vm = &mut sim.instances.iter_mut().find(|(_, vm)| vm.cog_index == 0x8000).unwrap().1;
+            vm.set_var("persist", cog::Value::Num(17.0));
+        }
+        let root = std::env::temp_dir().join(format!("bk-static-cogs-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("jkl")).unwrap();
+        std::fs::write(root.join("jkl/static.jkl"), "World cogs 1\n0: static.cog 9\nend\n").unwrap();
+        std::fs::write(root.join("next.jkl"), "World cogs 1\n0: level.cog\nend\n").unwrap();
+        std::fs::write(root.join("static.cog"), static_code).unwrap();
+        std::fs::write(root.join("level.cog"), level_code).unwrap();
+        app.insert_resource(Archives(gob::GobSet::open(&root).unwrap()))
+            .insert_resource(PendingLevel(Some("next.jkl".into())));
+        swap_level(app.world_mut());
+        let sim = app.world().resource::<Sim>();
+        assert_eq!(sim.world.borrow().inv.get(&122), Some(&12.0));
+        let vm = &sim.instances.iter().find(|(_, vm)| vm.cog_index == 0x8000).unwrap().1;
+        assert!(matches!(vm.var("persist"), cog::Value::Num(18.0)));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

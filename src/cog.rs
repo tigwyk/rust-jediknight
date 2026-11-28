@@ -1160,6 +1160,10 @@ impl Vm {
         Self { world: Some(world), ..Self::new() }
     }
 
+    pub fn rebind_world(&mut self, world: crate::runtime::World) {
+        self.world = Some(world);
+    }
+
     /// A script variable, or else one of `sithCog_Startup`'s global message keywords (`user0` is 27):
     /// `03_goals.cog` sends `user0` without declaring it.
     pub fn var(&self, name: &str) -> Value {
