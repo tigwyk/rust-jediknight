@@ -59,9 +59,12 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Default)]
-struct StaticModels {
+struct StaticAssets {
     models: HashMap<String, std::sync::Arc<tdo::Model>>,
     images: HashMap<String, std::sync::Arc<Image>>,
+    sprites: HashMap<String, std::sync::Arc<Vec<spr::Face>>>,
+    particles: HashMap<String, (std::sync::Arc<par::Par>, u32)>,
+    sprite_cels: HashMap<String, u32>,
 }
 
 /// Everything loaded from disk, handed to Bevy as a resource.
@@ -70,7 +73,7 @@ struct World {
     level: jkl::Level,
     static_level: std::sync::Arc<jkl::Level>,
     static_cogs: std::sync::Arc<HashMap<String, cog::Cog>>,
-    static_models: std::sync::Arc<StaticModels>,
+    static_assets: std::sync::Arc<StaticAssets>,
     static_template_count: usize,
     /// The install's palette, which every `.mat` bitmap is decoded through. Kept so a model the
     /// level never placed — a weapon's first-person mesh, which a cog names at run time — can be
@@ -105,11 +108,11 @@ struct World {
     /// Lowercase template name -> the faces of its `sprite=`, for the effect templates that name one
     /// (`+laserhit` is `bryx.spr`). A sprite is a list of camera-facing rectangles, so every effect
     /// in the game is one of these.
-    template_sprite: HashMap<String, Vec<spr::Face>>,
+    template_sprite: HashMap<String, std::sync::Arc<Vec<spr::Face>>>,
     /// Lowercase template name -> its `particle=` cloud (`PAR 1.0` elements, `INSERT OFFSET`,
     /// element size) plus the cloud material's cel count. `rdParticle_Draw` builds one camera-facing
     /// quad per element, `SIZE` across, showing that element's cel.
-    template_particle: HashMap<String, (par::Par, u32)>,
+    template_particle: HashMap<String, (std::sync::Arc<par::Par>, u32)>,
     /// Lowercase `.mat` name -> its cel count from the `.mat` header. A sprite draws one cel of the
     /// strip at a time; the count is the engine's (`num_texinfo`), not the bitmap's aspect.
     sprite_cels: HashMap<String, u32>,
@@ -13448,7 +13451,7 @@ fn swap_level(world: &mut bevy::prelude::World) {
     let (next, episode) = {
         let gobs = &world.resource::<Archives>().0;
         let current = world.resource::<World>();
-        match load(gobs, &name, Some((current.static_level.clone(), current.static_cogs.clone(), current.static_models.clone()))) {
+        match load(gobs, &name, Some((current.static_level.clone(), current.static_cogs.clone(), current.static_assets.clone()))) {
             Ok(next) => {
                 let episode = episodes_of(gobs)
                     .into_iter()
@@ -19898,7 +19901,7 @@ fn collision_faces(model: &tdo::Model) -> Vec<Vec<collide::Face>> {
     out
 }
 
-fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::Arc<jkl::Level>, std::sync::Arc<HashMap<String, cog::Cog>>, std::sync::Arc<StaticModels>)>) -> Result<World, String> {
+fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::Arc<jkl::Level>, std::sync::Arc<HashMap<String, cog::Cog>>, std::sync::Arc<StaticAssets>)>) -> Result<World, String> {
     let raw = gobs
         .read(level_name)
         .ok_or_else(|| format!("level `{level_name}` not found in any archive"))?;
@@ -20007,8 +20010,9 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
         }
         models.insert(model_name.clone(), std::sync::Arc::new(model));
     }
-    let static_models = retained_models.unwrap_or_else(|| {
-        let mut retained = StaticModels::default();
+    let initial_static = retained_models.is_none();
+    let mut static_assets = retained_models.unwrap_or_else(|| {
+        let mut retained = StaticAssets::default();
         for template in level.templates.iter().take(static_template_count) {
             let Some(name) = template_model.get(&template.name.to_ascii_lowercase()) else { continue };
             let Some(model) = models.get(name) else { continue };
@@ -20028,21 +20032,23 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
     // `.mat` — so it loads the same way a model does, and its materials come through the same
     // texture path. Sprites are the whole visual layer of combat: a bolt's impact, the explosion
     // chain, sparks, smoke, the force effects.
-    let mut template_sprite: HashMap<String, Vec<spr::Face>> = HashMap::new();
+    let mut template_sprite: HashMap<String, std::sync::Arc<Vec<spr::Face>>> = HashMap::new();
     // Material -> how many cels its bitmap holds, straight out of the `.mat` header
     // (`num_texinfo`, offset 12). A sprite draws one cel at a time and this is the only reliable
     // count: the bitmap's height does not divide evenly by its width (`bryx.mat` is 8 x 78).
-    let mut sprite_cels: HashMap<String, u32> = HashMap::new();
-    for template in &level.templates {
+    let mut sprite_cels = static_assets.sprite_cels.clone();
+    for (template_index, template) in level.templates.iter().enumerate() {
         let Some(name) = level.template_param(&template.name, "sprite") else { continue };
-        let Some(raw) = gobs.read(&format!("misc\\spr\\{}", name.to_ascii_lowercase())) else {
-            continue;
+        let key = name.to_ascii_lowercase();
+        let faces = if let Some(faces) = static_assets.sprites.get(&key) {
+            faces.clone()
+        } else {
+            let Some(raw) = gobs.read(&format!("misc\\spr\\{key}")) else { continue };
+            let faces = spr::parse(&String::from_utf8_lossy(&raw));
+            if faces.is_empty() { continue; }
+            std::sync::Arc::new(faces)
         };
-        let faces = spr::parse(&String::from_utf8_lossy(&raw));
-        if faces.is_empty() {
-            continue;
-        }
-        for face in &faces {
+        for face in faces.iter() {
             if model_images.contains_key(&face.material) {
                 continue;
             }
@@ -20073,6 +20079,18 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
                 model_images.insert(face.material.clone(), std::sync::Arc::new(image_from_rgba(bitmap.width, bitmap.height, keyed)));
             }
         }
+        if initial_static && template_index < static_template_count {
+            let retained = std::sync::Arc::get_mut(&mut static_assets).unwrap();
+            for face in faces.iter() {
+                if let Some(image) = model_images.get(&face.material) {
+                    retained.images.insert(face.material.clone(), image.clone());
+                }
+                if let Some(cels) = sprite_cels.get(&face.material) {
+                    retained.sprite_cels.insert(face.material.clone(), *cels);
+                }
+            }
+            retained.sprites.insert(key, faces.clone());
+        }
         template_sprite.insert(template.name.to_ascii_lowercase(), faces);
     }
     println!(
@@ -20088,22 +20106,30 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
     // A `particle=` template draws a `PAR 1.0` cloud instead of a model or sprite (`+force_shield`,
     // `particle=sphere.par`, is the only shipped user). `rdParticle_LoadEntry` gives the cloud's
     // elements and their material cels; the material comes through the same `.mat` path as a sprite's.
-    let mut template_particle: HashMap<String, (par::Par, u32)> = HashMap::new();
-    for template in &level.templates {
+    let mut template_particle: HashMap<String, (std::sync::Arc<par::Par>, u32)> = HashMap::new();
+    for (template_index, template) in level.templates.iter().enumerate() {
         let Some(name) = level.template_param(&template.name, "particle") else { continue };
         let key = name.trim().to_ascii_lowercase();
-        let Some(raw) = gobs.read(&format!("misc\\par\\{key}")).or_else(|| gobs.read(&key)) else {
-            continue;
-        };
-        let cloud = par::parse(&String::from_utf8_lossy(&raw));
-        if !cloud.is_complete() {
-            continue;
-        }
         // The cloud's material is an **effect** material: `00teleport.mat` carries no bitmap at all
         // (196 bytes, `num_textures == 0`), so there is nothing to texture the element quads with —
         // `rdParticle_Draw` draws them through the material's own effect state. The cel count still
         // comes from the header (`rdParticle_LoadEntry` bounds-checks against it).
-        let cels = effect_material_cels(gobs, &palette, &cloud.material, &mut model_images);
+        let (cloud, cels) = if let Some(cloud) = static_assets.particles.get(&key) {
+            cloud.clone()
+        } else {
+            let Some(raw) = gobs.read(&format!("misc\\par\\{key}")).or_else(|| gobs.read(&key)) else { continue };
+            let cloud = par::parse(&String::from_utf8_lossy(&raw));
+            if !cloud.is_complete() { continue; }
+            let cels = effect_material_cels(gobs, &palette, &cloud.material, &mut model_images);
+            (std::sync::Arc::new(cloud), cels)
+        };
+        if initial_static && template_index < static_template_count {
+            let retained = std::sync::Arc::get_mut(&mut static_assets).unwrap();
+            if let Some(image) = model_images.get(&cloud.material) {
+                retained.images.insert(cloud.material.clone(), image.clone());
+            }
+            retained.particles.insert(key, (cloud.clone(), cels));
+        }
         sprite_cels.insert(cloud.material.clone(), cels);
         template_particle.insert(template.name.to_ascii_lowercase(), (cloud, cels));
     }
@@ -20146,7 +20172,7 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
             typeflags,
             cels,
         );
-        template_particle.insert(template.name.to_ascii_lowercase(), (cloud, cels));
+        template_particle.insert(template.name.to_ascii_lowercase(), (std::sync::Arc::new(cloud), cels));
     }
     if !template_particle.is_empty() {
         println!(
@@ -20401,7 +20427,7 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
         level,
         static_level,
         static_cogs,
-        static_models,
+        static_assets,
         static_template_count,
         images,
         item_cogs: gobs
@@ -26816,7 +26842,7 @@ fn draw_created(
             // version is a quad billboarded to the camera (`billboard_sprites`).
             if let Some(faces) = world.template_sprite.get(&template_key) {
                 let mut spawned = Vec::new();
-                for face in faces {
+                for face in faces.iter() {
                     // One cel of the strip. The count comes from the material's cel table.
                     let cels = world.sprite_cels.get(&face.material).copied().unwrap_or(1);
                     let key = (template_key.clone(), face.material.clone(), 0);
@@ -26978,7 +27004,7 @@ fn draw_created(
         } else if let Some(faces) = world.template_sprite.get(&template_key) {
             // The sprite's frame comes from the thing's life, so a spark walks its eight cels as
             // it burns out (`Runtime::sprite_cel`).
-            for (entity, face) in entities.iter().zip(faces) {
+            for (entity, face) in entities.iter().zip(faces.iter()) {
                 let cels = world.sprite_cels.get(&face.material).copied().unwrap_or(1);
                 let cel = rt.sprite_cel(index, cels);
                 let key = (template_key.clone(), face.material.clone(), cel);
@@ -31933,7 +31959,7 @@ mod registration_tests {
             level: jkl::Level::default(),
             static_level: std::sync::Arc::new(jkl::Level::default()),
             static_cogs: std::sync::Arc::new(HashMap::new()),
-            static_models: std::sync::Arc::new(StaticModels::default()),
+            static_assets: std::sync::Arc::new(StaticAssets::default()),
             static_template_count: 0,
             palette: [[0; 3]; 256],
             images: HashMap::new(),
@@ -32112,10 +32138,12 @@ mod registration_tests {
     fn static_template_class_cog_is_shared_across_level_things() {
         let root = std::env::temp_dir().join(format!("bk-static-template-{}", std::process::id()));
         std::fs::create_dir_all(root.join("jkl")).unwrap();
-        std::fs::write(root.join("jkl/static.jkl"), "World cogs 1\n0: notice.cog\nend\nWorld templates 1\n_base none type=actor model3d=static.3do cog=class.cog\nend\n").unwrap();
-        std::fs::write(root.join("level.jkl"), "World templates 2\n_base none type=actor cog=shadow.cog\nderived _base\nend\nWorld things 2\n0: derived one 0 0 0 0 0 0 0\n1: derived two 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::create_dir_all(root.join("misc/spr")).unwrap();
+        std::fs::create_dir_all(root.join("misc/par")).unwrap();
+        std::fs::write(root.join("jkl/static.jkl"), "World cogs 1\n0: notice.cog\nend\nWorld templates 3\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\nend\n").unwrap();
+        std::fs::write(root.join("level.jkl"), "World templates 4\n_base none type=actor cog=shadow.cog\nderived _base\nspark _spark\ncloud _cloud\nend\nWorld things 2\n0: derived one 0 0 0 0 0 0 0\n1: derived two 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("notice.cog"), "symbols\nmessage startup\nend\ncode\nstartup:\nreturn;\nend\n").unwrap();
-        std::fs::write(root.join("class.cog"), "symbols\nmessage created\nmessage user0\nint count=0 local\nend\ncode\ncreated:\ncount = count + 1;\nSetInv(0, 120, count);\nSetInv(0, 121, GetSelfCog());\nSetInv(0, 122, GetThingClassCog(0));\nreturn;\nuser0:\nSetInv(0, 123, GetThingClassCog(0));\nreturn;\nend\n").unwrap();
+        std::fs::write(root.join("class.cog"), "symbols\nmessage created\nmessage user0\nmessage user1\nmessage user2\nint count=0 local\nend\ncode\ncreated:\ncount = count + 1;\nSetInv(0, 120, count);\nSetInv(0, 121, GetSelfCog());\nSetInv(0, 122, GetThingClassCog(0));\nreturn;\nuser0:\nSetInv(0, 123, GetThingClassCog(0));\nreturn;\nuser1:\nCreateThing(\"spark\", 0);\nreturn;\nuser2:\nCreateThing(\"cloud\", 0);\nreturn;\nend\n").unwrap();
         std::fs::write(root.join("static.3do"), "SECTION: MODELRESOURCE\nMATERIALS 1\n0: static.mat\nSECTION: GEOMETRYDEF\nGEOSETS 1\nGEOSET 0\nMESHES 1\nMESH 0\nVERTICES 3\n0: 0 0 0\n1: 1 0 0\n2: 0 1 0\nTEXTURE VERTICES 3\n0: 0 0\n1: 1 0\n2: 0 1\nFACES 1\n0: 0 0x0 4 3 1 0 3 0, 0 1, 1 2, 2\n").unwrap();
         let mut mat = b"MAT ".to_vec();
         for value in [50u32, 2, 1, 1] { mat.extend_from_slice(&value.to_le_bytes()); }
@@ -32125,6 +32153,10 @@ mod registration_tests {
         mat.extend_from_slice(&0u32.to_le_bytes());
         for value in [2u32, 2, 0, 0, 0, 1] { mat.extend_from_slice(&value.to_le_bytes()); }
         mat.extend_from_slice(&[1; 4]);
+        std::fs::write(root.join("fx.mat"), &mat).unwrap();
+        std::fs::write(root.join("cloud.mat"), &mat).unwrap();
+        std::fs::write(root.join("misc/par/cloud.par"), "PAR 1.0\nSIZE 0.1\nMATERIAL cloud.mat\nRADIUS 1\nVERTICES 1\n0: 0 0 0 0\n").unwrap();
+        std::fs::write(root.join("misc/spr/flash.spr"), "fx.mat 0 0.05 0.05 4 0 0 0 0 0 0\n").unwrap();
         std::fs::write(root.join("static.mat"), mat).unwrap();
         let gobs = gob::GobSet::open(&root).unwrap();
         let world = load(&gobs, "level.jkl", None).unwrap();
@@ -32165,10 +32197,29 @@ mod registration_tests {
             run_cog(scripts, &mut sim, index, "user0").unwrap();
         });
         assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&123), Some(&32769.0));
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.world.borrow().thing_class_cog[&0] as usize;
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user1").unwrap();
+        });
+        app.add_systems(Update, draw_created);
+        app.update();
+        assert_eq!(app.world_mut().query::<&Sprite3d>().iter(app.world()).count(), 1);
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.world.borrow().thing_class_cog[&0] as usize;
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user2").unwrap();
+        });
+        app.update();
+        assert_eq!(app.world_mut().query::<&Sprite3d>().iter(app.world()).count(), 2);
+        let old_sprites: Vec<_> = app.world_mut().query_filtered::<Entity, With<Sprite3d>>().iter(app.world()).collect();
+        for entity in old_sprites { app.world_mut().despawn(entity); }
         std::fs::remove_file(root.join("class.cog")).unwrap();
         std::fs::remove_file(root.join("notice.cog")).unwrap();
         std::fs::remove_file(root.join("static.3do")).unwrap();
         std::fs::remove_file(root.join("static.mat")).unwrap();
+        std::fs::remove_file(root.join("fx.mat")).unwrap();
+        std::fs::remove_file(root.join("misc/spr/flash.spr")).unwrap();
+        std::fs::remove_file(root.join("cloud.mat")).unwrap();
+        std::fs::remove_file(root.join("misc/par/cloud.par")).unwrap();
         app.world_mut().insert_resource(Archives(gobs));
         app.world_mut().insert_resource(PendingLevel(Some("level.jkl".into())));
         swap_level(app.world_mut());
@@ -32180,6 +32231,24 @@ mod registration_tests {
         let sim = app.world().resource::<Sim>();
         assert_eq!(sim.world.borrow().inv.get(&120), Some(&4.0));
         assert_eq!(sim.world.borrow().inv.get(&121), Some(&32769.0));
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.world.borrow().thing_class_cog[&0] as usize;
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user1").unwrap();
+        });
+        app.update();
+        assert_eq!(app.world_mut().query::<&Sprite3d>().iter(app.world()).count(), 1);
+        let material = app.world_mut().query_filtered::<&MeshMaterial3d<StandardMaterial>, With<Sprite3d>>().single(app.world()).unwrap().0.clone();
+        assert!(app.world().resource::<Assets<StandardMaterial>>().get(&material).unwrap().base_color_texture.is_some());
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.world.borrow().thing_class_cog[&0] as usize;
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user2").unwrap();
+        });
+        app.update();
+        assert_eq!(app.world_mut().query::<&Sprite3d>().iter(app.world()).count(), 2);
+        let handles: Vec<_> = app.world_mut().query_filtered::<&MeshMaterial3d<StandardMaterial>, With<Sprite3d>>().iter(app.world()).map(|handle| handle.0.clone()).collect();
+        let materials = app.world().resource::<Assets<StandardMaterial>>();
+        assert_eq!(handles.len(), 2);
+        assert!(handles.iter().all(|handle| materials.get(handle).unwrap().base_color_texture.is_some()));
         std::fs::remove_dir_all(root).unwrap();
     }
 

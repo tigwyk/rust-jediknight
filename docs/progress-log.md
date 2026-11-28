@@ -8642,3 +8642,13 @@ that both placed descendants still render textured meshes afterward.
 `cargo check --tests` and all 522 tests passed. The level-1 route is deterministic and matches
 the preceding port trace; the gate still reports 96 frozen-fixture mismatches with prerequisites
 skipped. Static sprites, particles, animations, sounds, and other asset lifetimes remain open.
+
+## #155: retain static sprite and particle assets
+
+Static template sprites and file-backed particle clouds now retain parsed geometry, decoded
+materials, and cel counts across level swaps. Descendant templates reuse those assets. The
+gameplay regression removes the source `.spr`, `.par`, and `.mat` files before a real swap,
+then creates both descendants and verifies their textured quads.
+
+`cargo check --tests` and all 522 tests passed. Generated particle templates and static
+animation, sound, and other asset ownership still need investigation.
