@@ -20284,9 +20284,19 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
         }
     }
 
-    // The sound classes: what each shipped `.snd` names, and the fade radii it gives. Only
-    // the wavs a class mentions are read, so this is a few hundred kilobytes each at most.
+    // The sound classes: what each shipped `.snd` names, and the fade radii it gives. Apart from
+    // explicit static sound rows, only the wavs a class mentions are read.
     let mut wav_bytes = static_assets.wav_bytes.clone();
+    if initial_static {
+        for asset in static_level.assets.iter().filter(|asset| asset.kind == jkl::AssetKind::Sound) {
+            let name = asset.name.to_ascii_lowercase();
+            if let Some(bytes) = gobs.read(&format!("sound\\{name}")).or_else(|| gobs.read(&name)) {
+                let bytes: std::sync::Arc<[u8]> = bytes.into();
+                std::sync::Arc::get_mut(&mut static_assets).unwrap().wav_bytes.insert(name.clone(), bytes.clone());
+                wav_bytes.insert(name, bytes);
+            }
+        }
+    }
     let mut sound_rows = static_assets.sound_rows.clone();
     let mut sound_classes = static_assets.sound_classes.clone();
     // The sound class section callback (0x4e64c0) also loads explicit static rows.
@@ -28235,6 +28245,13 @@ fn setup(
         let source = audio.add(AudioSource { bytes: bytes.clone() });
         bank.clips.insert(wav.clone(), (source, row.min, row.max, row.volume));
     }
+    for (wav, bytes) in &world.static_assets.wav_bytes {
+        if !bank.clips.contains_key(wav) {
+            let source = audio.add(AudioSource { bytes: bytes.clone() });
+            // shortcut: standalone positional sounds lack request radii, upgrade when one-shot requests retain them.
+            bank.clips.insert(wav.clone(), (source, 0.0, 0.0, 1.0));
+        }
+    }
     println!("sound bank: {} clips with fade radii", bank.clips.len());
     commands.insert_resource(bank);
 
@@ -32253,7 +32270,7 @@ mod registration_tests {
         std::fs::create_dir_all(root.join("ai")).unwrap();
         std::fs::create_dir_all(root.join("misc/snd")).unwrap();
         std::fs::create_dir_all(root.join("sound")).unwrap();
-        std::fs::write(root.join("jkl/static.jkl"), "World materials 3\n0: free.mat 1.0 1.0\n1: free-sprite.mat 1.0 1.0\n2: free-particle.mat 1.0 1.0\nend\nWorld models 1\n0: table.3do\nend\nWorld sprites 1\n0: table.spr\nend\nWorld keyframes 1\n0: orphan.key\nend\nWorld puppets 1\n0: table.pup\nend\nWorld aiclasses 1\n0: table.ai\nend\nWorld soundclasses 1\n0: table.snd\nend\nWorld cogs 1\n0: notice.cog\nend\nWorld templates 5\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\n_animated none type=actor model3d=static.3do puppet=static.pup aiclass=static.ai soundclass=static.snd\n_generated none type=particle material=generated.mat count=1 elementsize=0.1 range=1\nend\n").unwrap();
+        std::fs::write(root.join("jkl/static.jkl"), "World materials 3\n0: free.mat 1.0 1.0\n1: free-sprite.mat 1.0 1.0\n2: free-particle.mat 1.0 1.0\nend\nWorld sounds 1\norphan.wav\nend\nWorld models 1\n0: table.3do\nend\nWorld sprites 1\n0: table.spr\nend\nWorld keyframes 1\n0: orphan.key\nend\nWorld puppets 1\n0: table.pup\nend\nWorld aiclasses 1\n0: table.ai\nend\nWorld soundclasses 1\n0: table.snd\nend\nWorld cogs 1\n0: notice.cog\nend\nWorld templates 5\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\n_animated none type=actor model3d=static.3do puppet=static.pup aiclass=static.ai soundclass=static.snd\n_generated none type=particle material=generated.mat count=1 elementsize=0.1 range=1\nend\n").unwrap();
         std::fs::write(root.join("level.jkl"), "World templates 5\n_base none type=actor cog=shadow.cog\nderived _base\nspark _spark\ncloud _cloud\ngenerated _generated\nend\nWorld things 2\n0: derived one 0 0 0 0 0 0 0\n1: derived two 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("next.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 1\nanimated _animated\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("next2.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 2\nanimated _animated model3d=table.3do puppet=table.pup aiclass=table.ai soundclass=table.snd health=100\ntablefx none type=actor sprite=table.spr\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
@@ -32262,12 +32279,13 @@ mod registration_tests {
         std::fs::write(root.join("table.pup"), "mode=0\nstand table.key 0x00 0 0\nend\n").unwrap();
         std::fs::write(root.join("table.key"), "FRAMES 2\nFPS 1\nJOINTS 1\nNODES 1\nNODE 0\nMESH NAME first\nENTRIES 2\n0: 0 0x0 2 0 0 0 0 0\n1: 1 0x0 2 0 0 0 0 0\n").unwrap();
         std::fs::write(root.join("ai/static.ai"), "alignment=-1, rank=0.5\nLookForTarget 500, 40000\n").unwrap();
-        std::fs::write(root.join("probe.cog"), "symbols\nmessage user0\nmessage user1\nmessage user2\nmessage user3\nmessage user4\nkeyframe clip=orphan.key local\nend\ncode\nuser0:\nSetInv(0, 130, AIGetMode(0));\nreturn;\nuser1:\nPlaySoundLocal(\"static.wav\", 1, 0, 0);\nreturn;\nuser2:\nSetInv(0, 131, GetKeyLen(clip));\nreturn;\nuser3:\nCreateThing(\"tablefx\", 0);\nreturn;\nuser4:\nCreateThing(\"tableparticle\", 0);\nreturn;\nend\n").unwrap();
+        std::fs::write(root.join("probe.cog"), "symbols\nmessage user0\nmessage user1\nmessage user2\nmessage user3\nmessage user4\nmessage user5\nkeyframe clip=orphan.key local\nend\ncode\nuser0:\nSetInv(0, 130, AIGetMode(0));\nreturn;\nuser1:\nPlaySoundLocal(\"static.wav\", 1, 0, 0);\nreturn;\nuser2:\nSetInv(0, 131, GetKeyLen(clip));\nreturn;\nuser3:\nCreateThing(\"tablefx\", 0);\nreturn;\nuser4:\nCreateThing(\"tableparticle\", 0);\nreturn;\nuser5:\nPlaySoundLocal(\"orphan.wav\", 1, 0, 0);\nreturn;\nend\n").unwrap();
         std::fs::write(root.join("orphan.key"), "FRAMES 17\nFPS 1\n").unwrap();
         std::fs::write(root.join("misc/snd/static.snd"), "create static.wav 0x0 0.1 1.5 0.8\n").unwrap();
         std::fs::write(root.join("sound/static.wav"), b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00").unwrap();
         std::fs::write(root.join("misc/snd/table.snd"), "hurtimpact table.wav 0x4000 0.1 1.5 0.8\n").unwrap();
         std::fs::copy(root.join("sound/static.wav"), root.join("sound/table.wav")).unwrap();
+        std::fs::copy(root.join("sound/static.wav"), root.join("sound/orphan.wav")).unwrap();
         std::fs::write(root.join("static.pup"), "mode=0\nstand static.key 0x00 0 0\nend\n").unwrap();
         std::fs::write(root.join("static.key"), "FRAMES 2\nFPS 1\nJOINTS 1\nNODES 1\nNODE 0\nMESH NAME first\nENTRIES 2\n0: 0 0x0 1 0 0 0 0 0\n1: 1 0x0 1 0 0 0 0 0\n").unwrap();
         std::fs::write(root.join("notice.cog"), "symbols\nmessage startup\nend\ncode\nstartup:\nreturn;\nend\n").unwrap();
@@ -32391,6 +32409,7 @@ mod registration_tests {
         std::fs::remove_file(root.join("sound/static.wav")).unwrap();
         std::fs::remove_file(root.join("misc/snd/table.snd")).unwrap();
         std::fs::remove_file(root.join("sound/table.wav")).unwrap();
+        std::fs::remove_file(root.join("sound/orphan.wav")).unwrap();
         app.world_mut().insert_resource(Archives(gobs));
         app.world_mut().insert_resource(PendingLevel(Some("level.jkl".into())));
         swap_level(app.world_mut());
@@ -32452,6 +32471,12 @@ mod registration_tests {
         let played = &app.world().resource::<AudioLog>().played;
         assert_eq!(played.len(), 1);
         assert_eq!(played[0].wav, "static.wav");
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user5").unwrap();
+        });
+        app.world_mut().run_system(play).unwrap();
+        assert!(app.world().resource::<AudioLog>().played.iter().any(|sound| sound.wav == "orphan.wav"), "static sound table must survive level swaps");
         app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
             let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
             run_cog(&world.resource::<World>().cogs, &mut sim, index, "user2").unwrap();

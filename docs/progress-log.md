@@ -8741,3 +8741,12 @@ and sprite cel layout.
 
 `cargo check --tests` and all 522 tests passed. Static-versus-dynamic palette fidelity remains
 unverified.
+
+## #155: retain static sound table entries
+
+The sound section callback at 0x4eef00 loads explicit static sound rows. Retain their WAV
+data independently of sound classes and make those clips available after level transitions.
+The gameplay regression removes an unreferenced WAV and plays it locally after a swap.
+
+`cargo check --tests` and all 522 tests passed. Audio device playback was not checked.
+Standalone positional one-shots do not yet retain their requested attenuation radii.
