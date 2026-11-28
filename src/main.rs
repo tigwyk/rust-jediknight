@@ -27572,7 +27572,11 @@ fn play_requested_sounds(
         let Some((clip, min, max, volume)) = bank.clips.get(&wav) else {
             continue;
         };
-        let (min, max, volume) = request.radii.map(|(min, max)| (min, max, 1.0)).unwrap_or((*min, *max, *volume));
+        let (min, max, volume) = if request.pos.is_none() {
+            (0.0, 0.0, 1.0)
+        } else {
+            request.radii.map(|(min, max)| (min, max, 1.0)).unwrap_or((*min, *max, *volume))
+        };
         let (distance, forward) = match request.pos {
             Some(pos) => {
                 let (dx, dy, dz) = (pos[0] - eye[0], pos[1] - eye[1], pos[2] - eye[2]);
@@ -27582,7 +27586,8 @@ fn play_requested_sounds(
             }
             None => (0.0, 1.0),
         };
-        let gain = snd::volume(volume * request.volume, distance, min, max, forward);
+        let channel_volume = channel_volume.get(request.channel).copied().unwrap_or(request.volume).max(0.0);
+        let gain = snd::volume(volume * channel_volume, distance, min, max, forward);
         if gain <= 0.002 {
             continue;
         }
@@ -27590,20 +27595,12 @@ fn play_requested_sounds(
         // ramp a sound that is already playing, but a request that arrives after the change reads the
         // channel's own volume and rate — which is what `sithSoundMixer_FadeVolume`/`SetPitch` leave
         // behind for the next play.
-        let (channel_volume, channel_pitch) = channel_volume
-            .get(request.channel)
-            .copied()
-            .map(|v| (v.max(0.0), 1.0))
-            .unwrap_or((1.0, 1.0));
-        let channel_pitch = channel_pitch_of
-            .get(request.channel)
-            .copied()
-            .unwrap_or(channel_pitch);
+        let channel_pitch = channel_pitch_of.get(request.channel).copied().unwrap_or(1.0);
         commands.spawn((
             AudioPlayer::new(clip.clone()),
             PlaybackSettings {
                 mode: PlaybackMode::Despawn,
-                volume: Volume::Linear(gain * channel_volume * sound_gain()),
+                volume: Volume::Linear(gain * sound_gain()),
                 speed: channel_pitch.clamp(0.01, 4.0),
                 ..default()
             },
@@ -32273,7 +32270,7 @@ mod registration_tests {
         std::fs::create_dir_all(root.join("sound")).unwrap();
         std::fs::write(root.join("jkl/static.jkl"), "World materials 4\n0: free.mat 1.0 1.0\n1: free-sprite.mat 1.0 1.0\n2: free-particle.mat 1.0 1.0\n3: file-particle.mat 1.0 1.0\nend\nWorld sounds 1\norphan.wav\nend\nWorld models 1\n0: table.3do\nend\nWorld sprites 1\n0: table.spr\nend\nWorld keyframes 1\n0: orphan.key\nend\nWorld puppets 1\n0: table.pup\nend\nWorld aiclasses 1\n0: table.ai\nend\nWorld soundclasses 1\n0: table.snd\nend\nWorld cogs 1\n0: notice.cog\nend\nWorld templates 5\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\n_animated none type=actor model3d=static.3do puppet=static.pup aiclass=static.ai soundclass=static.snd\n_generated none type=particle material=generated.mat count=1 elementsize=0.1 range=1\nend\n").unwrap();
         std::fs::write(root.join("level.jkl"), "World templates 5\n_base none type=actor cog=shadow.cog\nderived _base\nspark _spark\ncloud _cloud\ngenerated _generated\nend\nWorld things 2\n0: derived one 0 0 0 0 0 0 0\n1: derived two 0 0 0 0 0 0 0\nend\n").unwrap();
-        std::fs::write(root.join("next.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 1\nanimated _animated\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::write(root.join("next.jkl"), "World cogs 2\n0: probe.cog\n1: localvolume.cog\nend\nWorld templates 1\nanimated _animated\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("next2.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 2\nanimated _animated model3d=table.3do puppet=table.pup aiclass=table.ai soundclass=table.snd health=100\ntablefx none type=actor sprite=table.spr\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("next3.jkl"), "World cogs 2\n0: probe.cog\n1: fileprobe.cog\nend\nWorld templates 4\nanimated _animated model3d=dynamic.3do\ntablefx none type=actor sprite=free.spr\ntableparticle none type=particle material=free-particle.mat count=1 elementsize=0.1 range=1\nfileparticle none type=actor particle=free.par\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("ai/table.ai"), "alignment=-1, rank=0.5\nLookForTarget 500, 40000\n").unwrap();
@@ -32282,6 +32279,7 @@ mod registration_tests {
         std::fs::write(root.join("ai/static.ai"), "alignment=-1, rank=0.5\nLookForTarget 500, 40000\n").unwrap();
         std::fs::write(root.join("probe.cog"), "symbols\nmessage user0\nmessage user1\nmessage user2\nmessage user3\nmessage user4\nmessage user5\nmessage user6\nmessage user7\nmessage user8\nkeyframe clip=orphan.key local\nend\ncode\nuser0:\nSetInv(0, 130, AIGetMode(0));\nreturn;\nuser1:\nPlaySoundLocal(\"static.wav\", 1, 0, 0);\nreturn;\nuser2:\nSetInv(0, 131, GetKeyLen(clip));\nreturn;\nuser3:\nCreateThing(\"tablefx\", 0);\nreturn;\nuser4:\nCreateThing(\"tableparticle\", 0);\nreturn;\nuser5:\nPlaySoundLocal(\"orphan.wav\", 1, 0, 0);\nreturn;\nuser6:\nPlaySoundThing(\"orphan.wav\", 0, 1, 1, 3, 0);\nreturn;\nuser7:\nPlaySoundThing(\"static.wav\", 0, 1, 1, 3, 0);\nreturn;\nuser8:\nPlaySoundPos(\"orphan.wav\", GetThingPos(0), 1, 1, 3, 0);\nreturn;\nend\n").unwrap();
         std::fs::write(root.join("fileprobe.cog"), "symbols\nmessage user0\nend\ncode\nuser0:\nCreateThing(\"fileparticle\", 0);\nreturn;\nend\n").unwrap();
+        std::fs::write(root.join("localvolume.cog"), "symbols\nmessage user0\nmessage user1\nend\ncode\nuser0:\nPlaySoundLocal(\"static.wav\", 0.5, 0, 0);\nreturn;\nuser1:\nPlaySoundThing(\"static.wav\", 0, 0.5, 1, 3, 0);\nreturn;\nend\n").unwrap();
         std::fs::write(root.join("orphan.key"), "FRAMES 17\nFPS 1\n").unwrap();
         std::fs::write(root.join("misc/snd/static.snd"), "create static.wav 0x0 0.1 1.5 0.8\n").unwrap();
         std::fs::write(root.join("sound/static.wav"), b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00").unwrap();
@@ -32476,6 +32474,18 @@ mod registration_tests {
         let played = &app.world().resource::<AudioLog>().played;
         assert_eq!(played.len(), 1);
         assert_eq!(played[0].wav, "static.wav");
+        app.insert_resource(AudioLog::default());
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "localvolume.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user0").unwrap();
+        });
+        app.world_mut().run_system(play).unwrap();
+        let sound = &app.world().resource::<AudioLog>().played[0];
+        assert!((sound.gain - 0.375).abs() < 0.001, "local sound volume must not inherit the sound class volume");
+        let expected_volume = 0.375 * sound_gain();
+        assert!(app.world_mut().query::<&PlaybackSettings>().iter(app.world()).any(|settings|
+            matches!(settings.volume, Volume::Linear(volume) if (volume - expected_volume).abs() < 0.001)
+        ), "local playback must apply the requested volume only once");
         app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
             let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
             run_cog(&world.resource::<World>().cogs, &mut sim, index, "user5").unwrap();
@@ -32512,6 +32522,18 @@ mod registration_tests {
         app.world_mut().run_system(play).unwrap();
         let sound = &app.world().resource::<AudioLog>().played[0];
         assert!((sound.gain - 0.375).abs() < 0.001, "PlaySoundPos must use the vector position");
+        app.insert_resource(AudioLog::default());
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "localvolume.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user1").unwrap();
+        });
+        app.world_mut().run_system(play).unwrap();
+        let sound = &app.world().resource::<AudioLog>().played[0];
+        assert!((sound.gain - 0.1875).abs() < 0.001, "positional sound must apply the requested volume once");
+        let expected_volume = 0.1875 * sound_gain();
+        assert!(app.world_mut().query::<&PlaybackSettings>().iter(app.world()).any(|settings|
+            matches!(settings.volume, Volume::Linear(volume) if (volume - expected_volume).abs() < 0.001)
+        ), "positional playback must apply the requested volume once");
         app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
             let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
             run_cog(&world.resource::<World>().cogs, &mut sim, index, "user2").unwrap();

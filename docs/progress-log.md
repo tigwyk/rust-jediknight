@@ -8777,3 +8777,13 @@ material row after its source `.mat` has been removed. It checks the keyed image
 two-cel UV layout alongside the generated-particle path.
 
 The focused regression passed. Palette lifetime across transitions remains under investigation.
+
+## #155: scripted one-shot volume
+
+`sithSoundMixer_PlaySound` (0x4db4f0) uses the local sound's requested volume, not the
+sound-class volume attached to the same WAV. The playback queue now uses the channel's
+volume once for local and positional one-shots, and records the resulting gain.
+
+The level-swap gameplay regression checks both local and positional half-volume sounds,
+including their playback settings. `cargo check --tests` and all 522 tests passed.
+Audio-device output was not checked.
