@@ -10620,15 +10620,24 @@ impl Runtime {
         let class = (source_type == THING_SOURCE)
             .then(|| self.thing_class_cog.get(&source).copied())
             .flatten();
-        let mut class_sent = false;
+        let capture = (source_type == THING_SOURCE)
+            .then(|| self.thing_capture_cog.get(&source).copied())
+            .flatten();
+        for instance in [class, capture].into_iter().flatten() {
+            self.pending_messages
+                .push((instance as usize, msg, [0.0; 2], Some(0), Some(identity)));
+            sent += 1;
+        }
+        let mut skip_class = class.is_some();
         for (instance, link, linked) in links {
             if linked != source {
                 continue;
             }
-            let is_class = !class_sent && link == 0 && class == Some(instance as i32);
-            if is_class {
-                class_sent = true;
-            } else if !self.link_hears(source_type, instance, link, source, sender) {
+            if skip_class && link == 0 && class == Some(instance as i32) {
+                skip_class = false;
+                continue;
+            }
+            if !self.link_hears(source_type, instance, link, source, sender) {
                 continue;
             }
             self.pending_messages
@@ -21142,6 +21151,19 @@ mod tests {
         assert_eq!(link, Some(0));
         assert_eq!(identity, Some(SourceSender::new(THING_SOURCE, 1, None)));
         assert_eq!(rt.sith_cog_sector_send_message(5, None, "entered"), 0);
+    }
+
+    #[test]
+    fn thing_messages_send_class_and_capture_before_masked_links() {
+        let mut rt = door_runtime();
+        rt.types = vec![5, 2];
+        rt.thing_class_cog.insert(1, 3);
+        rt.thing_capture_cog.insert(1, 4);
+        rt.thing_links = vec![(3, 0, 1), (5, 6, 1), (6, 7, 1)];
+        rt.link_masks.insert((THING_SOURCE, 5, 6, 1), 1 << 5);
+        assert_eq!(rt.sith_cog_thing_send_message(1, Some(0), "touched"), 3);
+        let recipients: Vec<_> = rt.pending_messages.iter().map(|(cog, _, _, link, _)| (*cog, *link)).collect();
+        assert_eq!(recipients, vec![(3, Some(0)), (4, Some(0)), (5, Some(6))]);
     }
 
     /// A surface crossing carries its own link id as the sender, which is what tells an

@@ -8442,8 +8442,11 @@ AI, impact and lifetime callers need a synchronous dispatch boundary before #155
 template ownership and Cog ordering also remain unresolved.
 Class Cog symbol defaults are linked before `loading`, and class messages do not use subscriber masks.
 The use sweep excludes its own body; otherwise the player's new class link makes it target itself.
+`sithCog_ThingSendMessageEx` (`0x4dfaf0`) sends the class and capture Cogs before masked subscribers;
+the generic thing-message path now preserves that ordering and delivers to the capture Cog.
 
-Same-session release traces before and after this change were byte-identical for the level-1 route and
-seeded door encounter. The route gate failed against the committed port oracle both before and after
-the change, with 96 mismatched fields; both runs passed determinism and route-evidence checks. All 515
-Rust tests passed. No retail executable or capture was run, and frozen fixtures were not changed.
+Same-session release traces before and after the scripted-creation cutover were byte-identical for the
+level-1 route and seeded door encounter. The route gate failed against the committed port oracle both
+before and after that cutover, with 96 mismatched fields; both runs passed determinism and route-evidence
+checks. All 515 Rust tests then passed. No retail executable or capture was run, and frozen fixtures
+were not changed.
