@@ -20215,6 +20215,8 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
     let static_ai_names: std::collections::HashSet<_> = level.templates.iter().take(static_template_count)
         .filter_map(|t| level.template_param(&t.name, "aiclass"))
         .map(str::to_ascii_lowercase)
+        .chain(static_level.assets.iter().filter(|asset| asset.kind == jkl::AssetKind::AiClass)
+            .map(|asset| asset.name.to_ascii_lowercase()))
         .collect();
     let mut ai_names: Vec<String> = level
         .templates
@@ -20230,6 +20232,7 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
                 .filter_map(|t| t.aiclass.as_deref())
                 .map(str::to_ascii_lowercase),
         )
+        .chain(static_ai_names.iter().cloned())
         .collect();
     ai_names.sort();
     ai_names.dedup();
@@ -20319,9 +20322,13 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
             keys.insert(name, key);
         }
     }
-    let static_names = level.templates.iter().take(static_template_count)
-        .filter_map(|t| level.template_param(&t.name, "puppet"))
-        .map(|n| (n.to_ascii_lowercase(), true));
+    // The puppet and AI section callbacks (0x4e4ed0, 0x4f1230) load explicit static rows.
+    let static_names = static_level.assets.iter()
+        .filter(|asset| asset.kind == jkl::AssetKind::Puppet)
+        .map(|asset| (asset.name.to_ascii_lowercase(), true))
+        .chain(level.templates.iter().take(static_template_count)
+            .filter_map(|t| level.template_param(&t.name, "puppet"))
+            .map(|n| (n.to_ascii_lowercase(), true)));
     let placed_names = level.things.iter()
         .filter_map(|t| level.template_param(&t.template, "puppet"))
         .map(|n| (n.to_ascii_lowercase(), false));
@@ -32204,9 +32211,13 @@ mod registration_tests {
         std::fs::create_dir_all(root.join("ai")).unwrap();
         std::fs::create_dir_all(root.join("misc/snd")).unwrap();
         std::fs::create_dir_all(root.join("sound")).unwrap();
-        std::fs::write(root.join("jkl/static.jkl"), "World keyframes 1\n0: orphan.key\nend\nWorld cogs 1\n0: notice.cog\nend\nWorld templates 5\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\n_animated none type=actor model3d=static.3do puppet=static.pup aiclass=static.ai soundclass=static.snd\n_generated none type=particle material=generated.mat count=1 elementsize=0.1 range=1\nend\n").unwrap();
+        std::fs::write(root.join("jkl/static.jkl"), "World keyframes 1\n0: orphan.key\nend\nWorld puppets 1\n0: table.pup\nend\nWorld aiclasses 1\n0: table.ai\nend\nWorld cogs 1\n0: notice.cog\nend\nWorld templates 5\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\n_animated none type=actor model3d=static.3do puppet=static.pup aiclass=static.ai soundclass=static.snd\n_generated none type=particle material=generated.mat count=1 elementsize=0.1 range=1\nend\n").unwrap();
         std::fs::write(root.join("level.jkl"), "World templates 5\n_base none type=actor cog=shadow.cog\nderived _base\nspark _spark\ncloud _cloud\ngenerated _generated\nend\nWorld things 2\n0: derived one 0 0 0 0 0 0 0\n1: derived two 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("next.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 1\nanimated _animated\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::write(root.join("next2.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 1\nanimated _animated puppet=table.pup aiclass=table.ai\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::write(root.join("ai/table.ai"), "alignment=-1, rank=0.5\nLookForTarget 500, 40000\n").unwrap();
+        std::fs::write(root.join("table.pup"), "mode=0\nstand table.key 0x00 0 0\nend\n").unwrap();
+        std::fs::write(root.join("table.key"), "FRAMES 2\nFPS 1\nJOINTS 1\nNODES 1\nNODE 0\nMESH NAME first\nENTRIES 2\n0: 0 0x0 2 0 0 0 0 0\n1: 1 0x0 2 0 0 0 0 0\n").unwrap();
         std::fs::write(root.join("ai/static.ai"), "alignment=-1, rank=0.5\nLookForTarget 500, 40000\n").unwrap();
         std::fs::write(root.join("probe.cog"), "symbols\nmessage user0\nmessage user1\nmessage user2\nkeyframe clip=orphan.key local\nend\ncode\nuser0:\nSetInv(0, 130, AIGetMode(0));\nreturn;\nuser1:\nPlaySoundLocal(\"static.wav\", 1, 0, 0);\nreturn;\nuser2:\nSetInv(0, 131, GetKeyLen(clip));\nreturn;\nend\n").unwrap();
         std::fs::write(root.join("orphan.key"), "FRAMES 17\nFPS 1\n").unwrap();
@@ -32297,6 +32308,9 @@ mod registration_tests {
         std::fs::remove_file(root.join("static.pup")).unwrap();
         std::fs::remove_file(root.join("static.key")).unwrap();
         std::fs::remove_file(root.join("orphan.key")).unwrap();
+        std::fs::remove_file(root.join("table.pup")).unwrap();
+        std::fs::remove_file(root.join("table.key")).unwrap();
+        std::fs::remove_file(root.join("ai/table.ai")).unwrap();
         std::fs::remove_file(root.join("ai/static.ai")).unwrap();
         std::fs::remove_file(root.join("misc/snd/static.snd")).unwrap();
         std::fs::remove_file(root.join("sound/static.wav")).unwrap();
@@ -32366,6 +32380,18 @@ mod registration_tests {
             run_cog(&world.resource::<World>().cogs, &mut sim, index, "user2").unwrap();
         });
         assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&131), Some(&17.0));
+        app.world_mut().insert_resource(PendingLevel(Some("next2.jkl".into())));
+        swap_level(app.world_mut());
+        let mesh = app.world_mut().query_filtered::<&Mesh3d, Without<Sprite3d>>().single(app.world()).unwrap().0.clone();
+        app.world_mut().run_system(animate).unwrap();
+        let positions = app.world().resource::<Assets<Mesh>>().get(&mesh).unwrap().attribute(Mesh::ATTRIBUTE_POSITION).unwrap();
+        let bevy::mesh::VertexAttributeValues::Float32x3(positions) = positions else { panic!("expected 3D positions") };
+        assert!((positions[0][0] - 2.0 * model_scale()).abs() < 0.001, "actor must render the static puppet table keyframe");
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user0").unwrap();
+        });
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&130), Some(&4100.0));
         std::fs::remove_dir_all(root).unwrap();
     }
 

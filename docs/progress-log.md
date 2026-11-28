@@ -8697,3 +8697,12 @@ survive level swaps even when no static puppet names them. The gameplay regressi
 the source file and reads its frame count from a Cog in a later level.
 
 `cargo check --tests` and all 522 tests passed. Other static asset sections remain unverified.
+
+## #155: retain static puppet and AI class tables
+
+The section callbacks at 0x4e4ed0 and 0x4f1230 load explicit puppet and AI class rows into
+the static world. Preserve these rows and puppet keyframes even when no static template names
+them. The gameplay regression removes their files, swaps levels, renders the retained pose,
+and reads the retained AI mode.
+
+`cargo check --tests` and all 522 tests passed. Other static asset sections remain unverified.
