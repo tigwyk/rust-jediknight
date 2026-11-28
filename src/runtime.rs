@@ -846,6 +846,7 @@ pub struct Snapshot {
     pub adjoin_flags: Vec<u16>,
     pub sector_light: Vec<f32>,
     pub attachments: Option<Vec<AttachmentSave>>,
+    pub(crate) cog_timer_events: Option<Vec<CogTimerEvent>>,
 }
 
 /// The snapshot's on-disk bytes. Little-endian, length-prefixed strings, one record per thing:
@@ -985,6 +986,16 @@ impl Snapshot {
                 for value in attachment.offset { out.extend_from_slice(&value.to_le_bytes()); }
             }
         }
+        if let Some(events) = &self.cog_timer_events {
+            out.extend_from_slice(b"BKE1");
+            out.extend_from_slice(&(events.len() as u32).to_le_bytes());
+            for event in events {
+                out.extend_from_slice(&event.deadline.to_le_bytes());
+                out.extend_from_slice(&event.cog.to_le_bytes());
+                out.extend_from_slice(&event.id.to_le_bytes());
+                for param in event.params { out.extend_from_slice(&param.to_le_bytes()); }
+            }
+        }
         out
     }
 
@@ -1106,8 +1117,8 @@ impl Snapshot {
                         _ => return None,
                     }
                 }
-                if at.at < data.len() {
-                    if at.take(4)? != b"BKA1" { return None; }
+                if data[at.at..].starts_with(b"BKA1") {
+                    at.take(4)?;
                     let count = at.u32()? as usize;
                     if count > save.things.len() { return None; }
                     let mut attachments = Vec::with_capacity(count);
@@ -1155,9 +1166,27 @@ impl Snapshot {
                             parent = attachments.iter().find(|entry| entry.child == index).and_then(|entry| entry.parent);
                         }
                     }
-                    if at.at != data.len() { return None; }
                     save.attachments = Some(attachments);
                 }
+                if at.at < data.len() {
+                    if at.take(4)? != b"BKE1" { return None; }
+                    let count = at.u32()? as usize;
+                    if count > 256 { return None; }
+                    let mut events = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        events.push(CogTimerEvent {
+                            deadline: at.u32()?,
+                            cog: at.i32()?,
+                            id: i64::from_le_bytes(at.take(8)?.try_into().ok()?),
+                            params: [
+                                f64::from_le_bytes(at.take(8)?.try_into().ok()?),
+                                f64::from_le_bytes(at.take(8)?.try_into().ok()?),
+                            ],
+                        });
+                    }
+                    save.cog_timer_events = Some(events);
+                }
+                if at.at != data.len() { return None; }
             }
         }
         Some(save)
@@ -1684,6 +1713,7 @@ pub(crate) enum SpawnEvent {
     Backpack { thing: usize },
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CogTimerEvent {
     pub deadline: u32,
     pub cog: i32,
@@ -11935,6 +11965,7 @@ impl Runtime {
     /// sector state.
     /// Type flag inclusion follows `sithDSSThing_FullDescription` (`0x4f4210`).
     pub fn snapshot(&self) -> Snapshot {
+        let now_ms = self.game_clock.as_millis() as u32;
         Snapshot {
             time: self.time,
             things: self
@@ -11972,6 +12003,11 @@ impl Runtime {
                     floor: thing.floor_attach, offset: thing.attach_offset,
                 })
             }).collect()),
+            cog_timer_events: Some(self.cog_timer_events.iter().map(|event| {
+                let mut saved = event.clone();
+                saved.deadline = saved.deadline.wrapping_sub(now_ms);
+                saved
+            }).collect()),
         }
     }
 
@@ -11981,6 +12017,12 @@ impl Runtime {
     pub fn restore(&mut self, save: &Snapshot) {
         self.time = save.time;
         self.game_clock = std::time::Duration::try_from_secs_f32(save.time).unwrap_or_default();
+        let now_ms = self.game_clock.as_millis() as u32;
+        self.cog_timer_events = save.cog_timer_events.as_deref().unwrap_or_default().iter().map(|event| {
+            let mut restored = event.clone();
+            restored.deadline = restored.deadline.wrapping_add(now_ms);
+            restored
+        }).collect();
         for (index, saved) in save.things.iter().enumerate() {
             let Some(thing) = self.things.get_mut(index) else { break };
             thing.pos = saved.pos;
@@ -17197,6 +17239,7 @@ mod tests {
         let extension_start = bytes.windows(4).position(|window| window == b"BKT1").unwrap();
         let path_start = extension_start + 13;
         let attachment_start = bytes.windows(4).rposition(|window| window == b"BKA1").unwrap();
+        let event_start = bytes.windows(4).rposition(|window| window == b"BKE1").unwrap();
         assert_eq!(&bytes[extension_start..extension_start + 4], b"BKT1");
 
         let current = Snapshot::from_bytes(&bytes).unwrap();
@@ -17219,7 +17262,7 @@ mod tests {
         assert_eq!(item.things[0].type_flags, 0x80);
 
         for end in extension_start + 1..bytes.len() {
-            if end != path_start && end != attachment_start {
+            if end != path_start && end != attachment_start && end != event_start {
                 assert!(Snapshot::from_bytes(&bytes[..end]).is_none(), "accepted truncated extension at {end}");
             }
         }
@@ -17250,6 +17293,7 @@ mod tests {
 
         let path_start = bytes.windows(4).position(|window| window == b"BKP1").unwrap();
         let attachment_start = bytes.windows(4).rposition(|window| window == b"BKA1").unwrap();
+        let event_start = bytes.windows(4).rposition(|window| window == b"BKE1").unwrap();
         let old = Snapshot::from_bytes(&bytes[..path_start]).unwrap();
         restored.things[0].path.remaining = 99.0;
         restored.things[0].target = None;
@@ -17259,7 +17303,7 @@ mod tests {
         assert_eq!(restored.things[0].target, None);
         assert!(!restored.things[0].paused);
         for end in path_start + 1..bytes.len() {
-            if end != attachment_start { assert!(Snapshot::from_bytes(&bytes[..end]).is_none()); }
+            if end != attachment_start && end != event_start { assert!(Snapshot::from_bytes(&bytes[..end]).is_none()); }
         }
         let mut malformed = bytes.clone();
         malformed[path_start + 8] = 2;

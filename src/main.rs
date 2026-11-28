@@ -31839,9 +31839,27 @@ mod registration_tests {
             let index = sim.instances.iter().position(|(_, vm)| vm.cog_index == 0x8000).unwrap();
             run_cog(&world.resource::<World>().cogs, &mut sim, index, "user1").unwrap();
         });
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(_, vm)| vm.cog_index == 0).unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user2").unwrap();
+        });
+        let saved = {
+            let sim = app.world().resource::<Sim>();
+            let bytes = sim.world.borrow().snapshot().to_bytes();
+            runtime::Snapshot::from_bytes(&bytes).unwrap()
+        };
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(_, vm)| vm.cog_index == 0).unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user2").unwrap();
+        });
         app.insert_resource(Time::<()>::default()).insert_resource(CaptureDt(Some(0.01)));
         app.world_mut().run_system(update).unwrap();
         assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&124), Some(&9.0));
+        app.world().resource::<Sim>().world.borrow_mut().restore(&saved);
+        app.world_mut().run_system(update).unwrap();
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&124), Some(&9.0));
+        for _ in 0..13 { app.world_mut().run_system(update).unwrap(); }
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&125), Some(&123092.0));
         app.world_mut().resource_mut::<World>().cogs.insert(
             "item.cog".into(),
             cog::parse("symbols\nmessage startup\nend\ncode\nstartup:\nPrint(GetSelfCog());\nreturn;\nend\n").unwrap(),

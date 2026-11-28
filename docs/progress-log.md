@@ -8574,3 +8574,14 @@ before the fix and now covers delayed setup, the old-world boundary and repeated
 `cargo check --tests` and all 519 tests passed. The level-1 route trace matched the previous
 build byte for byte; the gate still reports 96 committed-fixture mismatches. Cog VM and event
 state are not yet included in saves. No retail executable was launched.
+
+## #155: save queued Cog events
+
+Runtime snapshots now save queued `SetTimerEx` events in their existing order with deadlines
+relative to the game clock, following `sithDSS_SendSyncTimers` (`0x4f9f20`). Restore replaces
+the live queue; older snapshots restore an empty queue. The gameplay regression saves events
+for static and level Cogs, fires one, restores, and checks both order and removal of events
+created after the save.
+
+`cargo check --tests` and all 519 tests passed. The event format is the port's own snapshot
+extension, not a retail record. Cog VM state remains unported. No retail executable was launched.

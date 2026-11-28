@@ -284,7 +284,7 @@ is the player-facing version of this.
 - **The save-slot picker is keys only** (`,`/`.` choose a slot, `F5`/`F9` save/load); retail's
   slot-list screen is not drawn.
   Cross-level restores wait until the target level is installed; repeated loads keep their pending
-  restore resource. Cog VM and event state are not yet restored.
+  restore resource. Cog VM state is not yet restored.
 - **Cutscene palette**: 29 of 768 palette bytes still differ from libsmacker's decode.
 - **Multiplayer is out of scope**, deliberately.
 
@@ -304,7 +304,7 @@ is the player-facing version of this.
 - **Static-world Cog rows** retain their encoded identities and VM state across level swaps.
   `sithCog_Open` (`0x4de5d0`) sends static `loading` before level Cogs; startup and shutdown
   also visit static Cogs first. Static templates and Cog VM save/restore remain unported.
-  Extended timers use a global, stable deadline queue, but Cog and event state are not saved yet.
+  Extended timers use a global, stable deadline queue and are saved relative to the game clock.
 - **Force powers run the shipped scripts, and six of them are gated.** Jump, speed, healing, seeing,
   pull and grip execute the install's own `force_*.cog` and are checked (`--force*`, `--pull`, `--mana`);
   the remaining powers have their scripts and verbs but no check that they change anything.
