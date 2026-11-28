@@ -12795,7 +12795,7 @@ fn main() {
                     actors_follow_runtime,
                     things_follow_geomode,
                     autosave,
-                    restore_pending,
+                    restore_pending.after(swap_level).after(quick_save).before(sith_update),
                     load_item_cogs,
                     saber_blade,
                     draw_viewmodel,
@@ -13448,6 +13448,9 @@ fn swap_level(world: &mut bevy::prelude::World) {
             }
             Err(e) => {
                 println!("level: could not load {name}: {e}");
+                if let Some(mut pending) = world.get_resource_mut::<PendingRestore>() {
+                    pending.0 = None;
+                }
                 return;
             }
         }
@@ -14065,19 +14068,20 @@ fn grant_level_powers(
 
 /// Put a loaded savegame onto the level that just finished loading.
 fn restore_pending(
-    mut commands: Commands,
     mut pending: ResMut<PendingRestore>,
+    pending_level: Res<PendingLevel>,
     sim: Option<Res<Sim>>,
     world: Option<Res<World>>,
 ) {
-    let (Some(snapshot), Some(sim), Some(world)) = (pending.0.take(), sim, world) else { return };
+    if pending_level.0.is_some() { return; }
+    let (Some(sim), Some(world)) = (sim, world) else { return };
+    let Some(snapshot) = pending.0.take() else { return };
     sim.world.borrow_mut().restore(&snapshot);
     println!(
         "quicksave: restored {} thing(s) onto the loaded level ({} things)",
         snapshot.things.len(),
         world.level.things.len()
     );
-    commands.remove_resource::<PendingRestore>();
 }
 
 /// The screens recovered from the executable.
@@ -31729,6 +31733,38 @@ mod registration_tests {
             sound_classes: std::collections::BTreeMap::new(),
             gob_entries: 0,
         }
+    }
+
+    #[test]
+    fn pending_save_waits_for_level_and_remains_available_for_later_loads() {
+        let mut app = App::new();
+        let snapshot = runtime::Snapshot { time: 42.0, ..Default::default() };
+        app.insert_resource(PendingRestore(Some(snapshot.clone())))
+            .insert_resource(PendingLevel(Some("next.jkl".into())))
+            .add_systems(Update, restore_pending);
+        app.update();
+        assert!(app.world().resource::<PendingRestore>().0.is_some());
+
+        let world = bare_world(HashMap::new());
+        let sim = Sim {
+            world: runtime::Runtime::handle(&world.level),
+            instances: Vec::new(),
+            entities: HashMap::new(),
+            elapsed: 0.0,
+            reported: 0.0,
+            escaped: Default::default(),
+        };
+        app.insert_resource(world).insert_resource(sim);
+        app.update();
+        assert_ne!(app.world().resource::<Sim>().world.borrow().time, 42.0);
+        app.world_mut().resource_mut::<PendingLevel>().0 = None;
+        app.update();
+        assert_eq!(app.world().resource::<Sim>().world.borrow().time, 42.0);
+        assert!(app.world().resource::<PendingRestore>().0.is_none());
+        app.world_mut().resource_mut::<PendingRestore>().0 = Some(snapshot);
+        app.world().resource::<Sim>().world.borrow_mut().time = 0.0;
+        app.update();
+        assert_eq!(app.world().resource::<Sim>().world.borrow().time, 42.0);
     }
 
     /// `kyle.cog` arms two timers in one frame — the 1.5 s respawn-invulnerability clear (id 1) and

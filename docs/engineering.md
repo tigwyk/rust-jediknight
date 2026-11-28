@@ -283,6 +283,8 @@ is the player-facing version of this.
   been captured or gated yet.
 - **The save-slot picker is keys only** (`,`/`.` choose a slot, `F5`/`F9` save/load); retail's
   slot-list screen is not drawn.
+  Cross-level restores wait until the target level is installed; repeated loads keep their pending
+  restore resource. Cog VM and event state are not yet restored.
 - **Cutscene palette**: 29 of 768 palette bytes still differ from libsmacker's decode.
 - **Multiplayer is out of scope**, deliberately.
 

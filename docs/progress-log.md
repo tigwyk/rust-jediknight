@@ -8563,3 +8563,14 @@ and timers armed by another timer.
 seeded encounter traces matched baseline `b051e37b2f` byte for byte. The route gate still has
 96 committed-fixture mismatches; the encounter gate passed. Static templates, event save/restore,
 and Cog VM save/restore remain unported. No retail executable was launched.
+
+## #155: pending save restore
+
+Cross-level saves now wait for the requested level to finish loading before applying their
+snapshot. A failed level load discards the pending restore instead of applying it to the old
+level. The pending resource remains available for later loads. A gameplay regression failed
+before the fix and now covers delayed setup, the old-world boundary and repeated restores.
+
+`cargo check --tests` and all 519 tests passed. The level-1 route trace matched the previous
+build byte for byte; the gate still reports 96 committed-fixture mismatches. Cog VM and event
+state are not yet included in saves. No retail executable was launched.
