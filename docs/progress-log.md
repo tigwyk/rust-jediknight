@@ -8551,3 +8551,15 @@ and shutdown ordering. Static templates and Cog VM save/restore remain unported.
 `cargo check --tests` and all 519 tests passed. The same-session level-1 route and seeded door
 encounter traces matched baseline commit `6f9c031f9c` byte for byte. The route gate retained its
 96 committed-fixture mismatches; encounter passed. No retail executable was launched.
+
+## #155: globally ordered Cog timer events
+
+`SetTimerEx` now uses a shared, 256-entry event queue with native deadline ordering and encoded
+Cog identities. Events run before AI, and Cog clocks advance before event handlers can arm
+`SetTimer`. A gameplay regression covers cross-world ordering, strict deadlines, sender fields,
+and timers armed by another timer.
+
+`cargo check --tests`, all 518 tests, and the activation probe passed. Same-session route and
+seeded encounter traces matched baseline `b051e37b2f` byte for byte. The route gate still has
+96 committed-fixture mismatches; the encounter gate passed. Static templates, event save/restore,
+and Cog VM save/restore remain unported. No retail executable was launched.

@@ -302,8 +302,7 @@ is the player-facing version of this.
 - **Static-world Cog rows** retain their encoded identities and VM state across level swaps.
   `sithCog_Open` (`0x4de5d0`) sends static `loading` before level Cogs; startup and shutdown
   also visit static Cogs first. Static templates and Cog VM save/restore remain unported.
-  `SetTimerEx(0, ...)` is accepted, but extended timers still use per-Cog queues rather than the
-  engine's globally ordered event queue and are not saved.
+  Extended timers use a global, stable deadline queue, but Cog and event state are not saved yet.
 - **Force powers run the shipped scripts, and six of them are gated.** Jump, speed, healing, seeing,
   pull and grip execute the install's own `force_*.cog` and are checked (`--force*`, `--pull`, `--mana`);
   the remaining powers have their scripts and verbs but no check that they change anything.

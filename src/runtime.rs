@@ -6,7 +6,7 @@
 //! that read or write it. Everything starts from the level file and is then mutated
 //! by scripts, exactly as the engine does.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use bevy::math::Vec3;
 
@@ -1684,6 +1684,13 @@ pub(crate) enum SpawnEvent {
     Backpack { thing: usize },
 }
 
+pub(crate) struct CogTimerEvent {
+    pub deadline: u32,
+    pub cog: i32,
+    pub id: i64,
+    pub params: [f64; 2],
+}
+
 pub struct Runtime {
     pub things: Vec<ThingState>,
     /// Template name per thing, for `GetThingTemplate`.
@@ -2169,6 +2176,7 @@ pub struct Runtime {
     update_frame: u32,
     /// The millisecond game clock (`0x836c14`) sampled by the item collision handler.
     game_clock: std::time::Duration,
+    pub(crate) cog_timer_events: VecDeque<CogTimerEvent>,
     /// `SetFireWait`: the player's weapon cooldown, and the level time the next shot is allowed at.
     /// `sithWeapon_SetFireWait` arms `nextFire = now + wait`, and exactly -1 clears both.
     pub fire_wait: f32,
@@ -3172,6 +3180,7 @@ impl Runtime {
             time: 0.0,
             update_frame: 0,
             game_clock: std::time::Duration::ZERO,
+            cog_timer_events: VecDeque::new(),
             fire_wait: 0.0,
             next_fire: 0.0,
             master_cog: None,
@@ -8257,6 +8266,27 @@ impl Runtime {
     /// Keep the fractional remainder of a pinned port frame; the engine clock reads whole ms.
     pub fn advance_game_clock(&mut self, dt: f32) {
         self.game_clock += std::time::Duration::from_secs_f32(dt.clamp(0.01, 0.5));
+    }
+
+    /// `sithEvent_CreateEvent` (0x4f2780): insert after equal deadlines in the 256-slot queue.
+    pub(crate) fn queue_cog_timer(&mut self, delay_ms: u32, cog: i32, id: i64, params: [f64; 2]) {
+        if self.cog_timer_events.len() == 256 {
+            return;
+        }
+        let deadline = (self.game_clock.as_millis() as u32).wrapping_add(delay_ms);
+        let index = self.cog_timer_events.iter().position(|event| event.deadline > deadline)
+            .unwrap_or(self.cog_timer_events.len());
+        self.cog_timer_events.insert(index, CogTimerEvent { deadline, cog, id, params });
+    }
+
+    /// `sithEvent_Process` (0x4f28b0) fires only events strictly before the current clock.
+    pub(crate) fn take_cog_timer(&mut self) -> Option<CogTimerEvent> {
+        let now = self.game_clock.as_millis() as u32;
+        if self.cog_timer_events.front().is_some_and(|event| event.deadline < now) {
+            self.cog_timer_events.pop_front()
+        } else {
+            None
+        }
     }
 
     pub fn set_player_collision(&mut self, eye: f32, radius: f32) {

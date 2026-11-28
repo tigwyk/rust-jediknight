@@ -1062,15 +1062,6 @@ pub struct Vm {
     /// message 4 with no sender id or parameters. A later `SetTimer` overwrites it. Scripts that need
     /// an id or parameters use `SetTimerEx`, which queues an event instead.
     pub timer: Option<f32>,
-    /// This cog's one-shot timers (`SITH_COG_TIMER_SET`), each firing the `timer` message once when
-    /// due. `SetTimerEx(seconds, id, val, val2)` also stores the id the handler reads back through
-    /// `GetSenderId()` and the two parameter words — the shipped actor scripts branch on exactly
-    /// that id (`timer:` in `actor_<class>.cog`: id 0 resets a count, id 1 credits the level's
-    /// population bin). A **list**, not one slot: `kyle.cog`'s `init_kyle` arms the 1.5 s respawn
-    /// invulnerability clear (id 1) and its `startup` then arms the bubbles timer (id 2) in the same
-    /// frame, and with one slot the overwrite left the player `SetActorFlags(player, 0x8)` frozen for
-    /// the whole level (the door capture swallowed every bolt).
-    pub timers: Vec<(f32, i64, [f64; 2])>,
     /// Seconds this cog has been running, which is what pulse and timer deadlines are measured against.
     pub now: f32,
     /// When a `sleep` in the interrupted label may continue.
@@ -1143,7 +1134,6 @@ impl Vm {
             script_name: String::new(),
             pulse: None,
             timer: None,
-            timers: Vec::new(),
             now: 0.0,
             sleep_until: 0.0,
             resume: None,
@@ -1189,31 +1179,14 @@ impl Vm {
         self.resume.as_ref().map(|(name, _, _)| name.as_str())
     }
 
-    /// Run one label to completion. Errors are returned rather than panicking: a
-    /// single bad script must not take the whole level down.
-    /// Take every timer that is due at `now`, earliest first, and leave the rest armed.
-    ///
-    /// A cog may hold more than one timer (`kyle.cog` arms its 1.5 s respawn-invulnerability clear and
-    /// its bubbles timer in the same frame), so the slot is a list and a due batch is collected in
-    /// deadline order -- a handler that re-arms sees the later timers still pending.
-    pub fn take_due_timers(&mut self) -> Vec<(i64, [f64; 2])> {
-        let now = self.now;
-        let mut due: Vec<(f32, i64, [f64; 2])> = Vec::new();
-        // `SetTimer`'s single slot fires with no sender id or parameters
-        // (`sithCog_ProcessCog` sends `SendMessage(cog, 4, 0, 0, 0, 0, 0)`), so a handler that reads
-        // `GetSenderId()` sees 0 — `actor_fn.cog`'s `timer:` takes its id-0 branch and credits nothing.
-        if let Some(at) = self.timer
-            && now >= at
-        {
-            due.push((at, 0, [0.0; 2]));
+    /// Take the cog's due single-slot `SetTimer` event.
+    pub fn take_due_timers(&mut self) -> Option<(i64, [f64; 2])> {
+        if self.timer.is_some_and(|at| self.now >= at) {
             self.timer = None;
+            Some((0, [0.0; 2]))
+        } else {
+            None
         }
-        let (fired, pending): (Vec<_>, Vec<_>) =
-            self.timers.drain(..).partition(|(at, _, _)| now >= *at);
-        self.timers = pending;
-        due.extend(fired);
-        due.sort_by(|a, b| a.0.total_cmp(&b.0));
-        due.into_iter().map(|(_, id, params)| (id, params)).collect()
     }
 
     /// Write the message's sender onto this VM, as `sithCog_SendMessageEx` (`0x4dedc0`) does when it
@@ -1244,6 +1217,8 @@ impl Vm {
         (self.sender, self.sender_ref, self.sender_type, self.source) = own;
     }
 
+    /// Run one label to completion. Errors are returned rather than panicking: a
+    /// single bad script must not take the whole level down.
     pub fn run_label(&mut self, cog: &Cog, label: &str) -> Result<Value, String> {
         let world = self.world.clone();
         let mut guard = world.as_ref().map(|world| world.borrow_mut());
@@ -1656,10 +1631,7 @@ impl Vm {
         // World-facing verbs go to the runtime first: it knows the things, sectors
         // and inventory the script is talking about. The pure builtins below run
         // when the runtime does not implement the verb.
-        // Pulse and timer state belongs to the *cog*, not the world (§16.10): `SetPulse(seconds)`
-        // arms an interval that sends this cog's `pulse` message, `SetTimer(seconds)` arms the
-        // single-slot `timer`, and `SetTimerEx` queues a timer event with an id and two parameters.
-        // `sithCogFunction.c` keeps all three on the cog struct.
+        // Pulse and `SetTimer` state belongs to the cog; `SetTimerEx` uses the world event queue.
         match name.to_ascii_lowercase().as_str() {
             "setpulse" => {
                 let value = args.first().map(|v| v.num()).unwrap_or(0.0) as f32;
@@ -1695,16 +1667,16 @@ impl Vm {
                 self.timer = (value > 0.0).then(|| self.now + value);
                 return Value::Nil;
             }
-            // `sithCogFunction_SetTimerEx` (0x5063f0) accepts zero-delay events.
+            // `sithCogFunction_SetTimerEx` (0x5063f0) floors milliseconds and rejects negatives.
             "settimerex" => {
-                let value = args.first().map(|v| v.num()).unwrap_or(0.0) as f32;
-                let id = args.get(1).map(|v| v.num() as i64).unwrap_or(0);
-                let params = [
-                    args.get(2).map(|v| v.num()).unwrap_or(0.0),
-                    args.get(3).map(|v| v.num()).unwrap_or(0.0),
-                ];
-                if value >= 0.0 {
-                    self.timers.push((self.now + value, id, params));
+                let delay = (args.first().map_or(0.0, Value::flex) * 1000.0).floor();
+                if (0.0..2_147_483_648.0).contains(&delay) && let Some(world) = rt.as_deref_mut() {
+                    let id = args.get(1).map_or(0, Value::int);
+                    let params = [
+                        f64::from(args.get(2).map_or(0.0, Value::flex)),
+                        f64::from(args.get(3).map_or(0.0, Value::flex)),
+                    ];
+                    world.queue_cog_timer(delay as u32, self.cog_index, id, params);
                 }
                 return Value::Nil;
             }
@@ -1857,23 +1829,6 @@ mod tests {
         set_random_seed(0x1234_5678);
     }
 
-    /// `kyle.cog` arms two timers in one frame — the 1.5 s respawn-invulnerability clear (id 1) and
-    /// the bubbles check (id 2) — and with a single slot the startup's write erased the clear, which
-    /// left the player `SetActorFlags(player, 0x8)` frozen for the whole level.
-    #[test]
-    fn two_timers_armed_in_one_frame_both_fire_in_due_order() {
-        let mut vm = Vm::new();
-        vm.timers.push((2.0, 2, [0.0, 0.0]));
-        vm.timers.push((1.5, 1, [7.0, 0.0]));
-        assert!(vm.take_due_timers().is_empty(), "a timer fired before it was due");
-        vm.now = 1.6;
-        assert_eq!(vm.take_due_timers(), vec![(1, [7.0, 0.0])]);
-        assert_eq!(vm.timers.len(), 1, "the later timer was dropped");
-        vm.now = 2.0;
-        assert_eq!(vm.take_due_timers(), vec![(2, [0.0, 0.0])]);
-        assert!(vm.timers.is_empty());
-    }
-
     /// `SetTimer` (`FUN_00506340`) arms the cog's one slot, not a list entry: a later call overwrites
     /// it, and `sithCog_ProcessCog` (`0x4e0300`) sends `timer` with no sender id. Level 1's two
     /// `nwoman1` actors arm `SetTimer(1.0, 1, 0, 0)` from `created:`; the engine's handler reads id 0
@@ -1883,16 +1838,16 @@ mod tests {
         let mut vm = Vm::new();
         vm.call_verb_inner("SetTimer", vec![Value::Num(2.0)], &mut None, &mut Vec::new());
         vm.call_verb_inner("SetTimer", vec![Value::Num(1.0)], &mut None, &mut Vec::new());
-        assert!(vm.take_due_timers().is_empty(), "a timer fired before it was due");
+        assert!(vm.take_due_timers().is_none(), "a timer fired before it was due");
         vm.now = 1.5;
-        assert_eq!(vm.take_due_timers(), vec![(0, [0.0, 0.0])]);
+        assert_eq!(vm.take_due_timers(), Some((0, [0.0, 0.0])));
         assert!(vm.timer.is_none(), "the fired timer was not cleared");
         // A cancel and an overwrite both leave at most one slot.
         vm.call_verb_inner("SetTimer", vec![Value::Num(2.0)], &mut None, &mut Vec::new());
         vm.call_verb_inner("SetTimer", vec![Value::Num(0.0)], &mut None, &mut Vec::new());
         assert!(vm.timer.is_none(), "a negative time did not cancel the timer");
         vm.now = 10.0;
-        assert!(vm.take_due_timers().is_empty());
+        assert!(vm.take_due_timers().is_none());
     }
 
     /// `sithCog_SendMessageEx` (`0x4dedc0`) fills the slots the sender verbs read (bodies in `JK.EXE`):

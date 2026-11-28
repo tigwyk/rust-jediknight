@@ -6432,10 +6432,25 @@ fn main() {
             sim_world.borrow_mut().last_params = vec![0.0, 0.0];
             let _ = vm.run_label(script, "created");
         }
+        for _ in 0..4 {
+            sim_world.borrow_mut().advance_game_clock(0.5);
+        }
+        loop {
+            let event = { sim_world.borrow_mut().take_cog_timer() };
+            let Some(event) = event else { break };
+            let Some((_, name, vm)) = scripts.get_mut(event.cog as usize) else { continue };
+            let Some(script) = world.cogs.get(name) else { continue };
+            vm.sender = event.id;
+            vm.sender_ref = i64::from(event.cog);
+            vm.sender_type = 9;
+            vm.source = 0;
+            sim_world.borrow_mut().last_params = event.params.to_vec();
+            let _ = vm.run_label(script, "timer");
+        }
         for (_, name, vm) in &mut scripts {
             let Some(script) = world.cogs.get(name) else { continue };
             vm.now += 2.0;
-            for (id, params) in vm.take_due_timers() {
+            if let Some((id, params)) = vm.take_due_timers() {
                 vm.sender = id;
                 sim_world.borrow_mut().last_params = params.to_vec();
                 let _ = vm.run_label(script, "timer");
@@ -23351,7 +23366,7 @@ fn resume_sleeping_labels(
     let mut resumed = 0usize;
     for index in 0..sim.instances.len() {
         let (script_name, vm) = &sim.instances[index];
-        // The cog clock advances **once** per frame, in `run_pulses_and_timers`; this system only
+        // The cog clock advances **once** per frame, in `sith_update`; this system only
         // asks whether a sleep has come due. Both used to add `dt`, so a coroutine's clock ran at
         // twice real time — level 1's music fade (0.05 every 0.1 s) reached full volume in 1 s
         // instead of 2 (#13).
@@ -23385,6 +23400,33 @@ fn resume_sleeping_labels(
     }
 }
 
+/// Dispatch due `SetTimerEx` events in `sithEvent_Process` order (0x4f28b0, 0x4e0640).
+fn run_cog_timer_events(cogs: &HashMap<String, cog::Cog>, sim: &mut Sim) -> usize {
+    let mut fired = 0;
+    loop {
+        let event = { sim.world.borrow_mut().take_cog_timer() };
+        let Some(event) = event else { break };
+        let Some(index) = sim.instances.iter().position(|(_, vm)| vm.cog_index == event.cog) else {
+            continue;
+        };
+        let Some(script) = cogs.get(&sim.instances[index].0) else { continue };
+        if script.label("timer").is_none() {
+            continue;
+        }
+        // `SetTimerEx` sends its id as the sender and its two words as the handler's parameters;
+        // `SetTimer`'s single slot sends 0/0/0 (`sithCog_ProcessCog`), the branch `actor_fn.cog` takes.
+        let vm = &mut sim.instances[index].1;
+        vm.sender = event.id;
+        vm.sender_ref = i64::from(event.cog);
+        vm.sender_type = 9;
+        vm.source = 0;
+        sim.world.borrow_mut().last_params = event.params.to_vec();
+        let _ = run_cog(cogs, sim, index, "timer");
+        fired += 1;
+    }
+    fired
+}
+
 /// Pulses and timers: the engine's `sithCog_ProcessCog`.
 ///
 /// Each cog owns a pulse interval (`SetPulse(seconds)`) and a one-shot timer (`SetTimer`). When a
@@ -23408,7 +23450,6 @@ fn run_pulses_and_timers(capture: Option<Res<CaptureDt>>,
     // may reach this same runtime through its verbs.
     let handle = sim.world.clone();
     for index in 0..sim.instances.len() {
-        sim.instances[index].1.now += dt;
         let Some(script) = world.cogs.get(&sim.instances[index].0) else { continue };
         // The pulse fires every interval while armed; the timer fires once.
         if let Some((interval, next)) = sim.instances[index].1.pulse
@@ -23423,14 +23464,11 @@ fn run_pulses_and_timers(capture: Option<Res<CaptureDt>>,
                 fired += 1;
             }
         }
-        // Every timer that is due fires, earliest first: a cog may hold more than one (`kyle.cog`
-        // arms its 1.5 s invulnerability clear and its bubbles timer in the same frame).
-        for (id, params) in sim.instances[index].1.take_due_timers() {
+        // A due `SetTimer` fires once. `kyle.cog`'s two extended timers use the event queue above.
+        if let Some((id, params)) = sim.instances[index].1.take_due_timers() {
             {
                 if script.label("timer").is_some() {
-                    // `SetTimerEx` sends its own id as the sender and its two words as the handler's
-                    // parameters; `SetTimer`'s single slot sends 0/0/0 (`sithCog_ProcessCog`), which
-                    // is the branch `actor_fn.cog` takes. The actor scripts read `GetSenderId()`.
+                    // The single slot sends 0/0/0, which `actor_fn.cog` reads through `GetSenderId()`.
                     sim.instances[index].1.sender = id;
                     handle.borrow_mut().last_params = params.to_vec();
                     let result = run_cog(&world.cogs, sim, index, "timer");
@@ -25043,8 +25081,8 @@ fn live_check(
     let armed = sim
         .instances
         .iter()
-        .filter(|(_, vm)| vm.pulse.is_some() || vm.timer.is_some() || !vm.timers.is_empty())
-        .count();
+        .filter(|(_, vm)| vm.pulse.is_some() || vm.timer.is_some())
+        .count() + rt.cog_timer_events.len();
     let pulses = pulses.as_ref().map(|p| p.0).unwrap_or(0);
     say(
         armed == 0 || pulses > 0,
@@ -25501,6 +25539,7 @@ fn load_item_cogs(
             continue;
         };
         let mut vm = cog::Vm::with_world(sim.world.clone());
+        vm.now = sim.elapsed;
         script.bind(&mut vm, &[]);
         let index = sim.instances.iter().position(|(_, vm)| vm.cog_index & 0x8000 != 0).unwrap_or(sim.instances.len());
         vm.cog_index = index as i32;
@@ -29899,6 +29938,7 @@ fn sith_update(
     mut player: Option<ResMut<Player>>,
     control: Option<ResMut<ControlFrame>>,
     disabled: Option<Res<AiDisabled>>,
+    mut pulses: Option<ResMut<PulseCount>>,
     mut encounter: Local<EncounterTrace>,
     mut drawn: Query<&mut Transform>,
 ) {
@@ -29908,6 +29948,17 @@ fn sith_update(
     let dt = sim_dt(&time, capture.as_deref());
     // 1. `sithTime_Advance` (`0x4dd640`).
     sim.world.borrow_mut().advance_game_clock(dt);
+    for (_, vm) in &mut sim.instances {
+        vm.now += dt;
+    }
+    // 2. The sound mixer and the events.
+    sim.world.borrow_mut().sith_update_head(dt);
+    if let Some(world) = world.as_deref() {
+        let fired = run_cog_timer_events(&world.cogs, &mut sim);
+        if let Some(count) = pulses.as_mut() {
+            count.0 += fired;
+        }
+    }
     // A door or lift follows its frame path, and the engine collides a body against the thing where
     // it is now. The cylinders were built from the level file's own placements, so a leaf that had
     // already slid aside still blocked: `18Ascend` spawns the player between two elevator leaves and
@@ -29918,8 +29969,6 @@ fn sith_update(
         let world = sim.world.borrow();
         solids.0.set_things(shapes.place(&world.things, &world.templates));
     }
-    // 2. The sound mixer and the events.
-    sim.world.borrow_mut().sith_update_head(dt);
     // 4. `sithAI_Process`. The route capture's `--no-ai`: retail runs the same route under
     // `disableai`, so the AI tick (and its encounter sampling) is skipped and the scripted
     // movement is measured alone.
@@ -31682,10 +31731,13 @@ mod registration_tests {
         }
     }
 
+    /// `kyle.cog` arms two timers in one frame — the 1.5 s respawn-invulnerability clear (id 1) and
+    /// the bubbles check (id 2) — and with a single slot the startup's write erased the clear, which
+    /// left the player `SetActorFlags(player, 0x8)` frozen for the whole level.
     #[test]
     fn static_cogs_load_before_level_and_use_encoded_identity() {
-        let static_code = "symbols\nmessage loading\nmessage startup\nmessage shutdown\nmessage user0\nmessage user1\nmessage timer\nint value=7\nint persist local\nend\ncode\nloading:\nSetInv(0, 121, GetInv(0, 121) * 10 + 1);\nreturn;\nstartup:\nPrint(GetSelfCog());\nPrint(value);\nSetInv(0, 121, GetInv(0, 121) * 10 + 3);\nreturn;\nshutdown:\npersist = persist + 1;\nSetInv(0, 122, GetInv(0, 122) * 10 + 1);\nreturn;\nuser0:\nPrint(42);\nCreateThing(\"item\", 0);\nPrint(GetInv(0, 123));\nreturn;\nuser1:\nSetTimerEx(0, 9, 0, 0);\nreturn;\ntimer:\nSetInv(0, 124, GetSenderId());\nreturn;\nend\n";
-        let level_code = "symbols\nmessage loading\nmessage startup\nmessage shutdown\nend\ncode\nloading:\nSetInv(0, 121, GetInv(0, 121) * 10 + 2);\nreturn;\nstartup:\nSetInv(0, 121, GetInv(0, 121) * 10 + 4);\nSendMessage(32768, user0);\nreturn;\nshutdown:\nSetInv(0, 122, GetInv(0, 122) * 10 + 2);\nreturn;\nend\n";
+        let static_code = "symbols\nmessage loading\nmessage startup\nmessage shutdown\nmessage user0\nmessage user1\nmessage user2\nmessage timer\nint value=7\nint persist local\nend\ncode\nloading:\nSetInv(0, 121, GetInv(0, 121) * 10 + 1);\nreturn;\nstartup:\nPrint(GetSelfCog());\nPrint(value);\nSetInv(0, 121, GetInv(0, 121) * 10 + 3);\nreturn;\nshutdown:\npersist = persist + 1;\nSetInv(0, 122, GetInv(0, 122) * 10 + 1);\nreturn;\nuser0:\nPrint(42);\nCreateThing(\"item\", 0);\nPrint(GetInv(0, 123));\nreturn;\nuser1:\nSetTimerEx(0, 9, 0, 0);\nreturn;\nuser2:\nSetTimerEx(0.125, 1, 7.5, 8);\nSetTimerEx(0.25, 3, 7.5, 8);\nreturn;\ntimer:\nif (GetSenderId() == 1) SetTimer(0.125);\nSetInv(0, 124, GetSenderId());\nSetInv(0, 125, GetInv(0, 125) * 10 + GetSenderId());\nSetInv(0, 126, GetSenderRef());\nSetInv(0, 127, GetSenderType());\nSetInv(0, 128, GetParam(0));\nreturn;\nend\n";
+        let level_code = "symbols\nmessage loading\nmessage startup\nmessage shutdown\nmessage user2\nmessage timer\nend\ncode\nloading:\nSetInv(0, 121, GetInv(0, 121) * 10 + 2);\nreturn;\nstartup:\nSetInv(0, 121, GetInv(0, 121) * 10 + 4);\nSendMessage(32768, user0);\nreturn;\nshutdown:\nSetInv(0, 122, GetInv(0, 122) * 10 + 2);\nreturn;\nuser2:\nSetTimerEx(0.125, 2, 0, 0);\nreturn;\ntimer:\nSetInv(0, 125, GetInv(0, 125) * 10 + GetSenderId());\nreturn;\nend\n";
         let static_script = cog::parse(static_code).unwrap();
         let level_script = cog::parse(level_code).unwrap();
         let mut world = bare_world(HashMap::from([("static.cog".into(), static_script), ("level.cog".into(), level_script)]));
@@ -31726,13 +31778,33 @@ mod registration_tests {
         assert_eq!(sim.world.borrow().inv.get(&121), Some(&1234.0));
         let vm = &sim.instances.iter().find(|(_, vm)| vm.cog_index == 0x8000).unwrap().1;
         assert_eq!(vm.trace.prints, vec!["32768", "7", "42", "7"]);
+        app.insert_resource(Time::<()>::default()).insert_resource(CaptureDt(Some(0.125)));
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            for id in [0x8000, 0] {
+                let index = sim.instances.iter().position(|(_, vm)| vm.cog_index == id).unwrap();
+                run_cog(&world.resource::<World>().cogs, &mut sim, index, "user2").unwrap();
+            }
+        });
+        let update = app.world_mut().register_system(sith_update);
+        let timer_update = app.world_mut().register_system(run_pulses_and_timers);
+        app.world_mut().run_system(update).unwrap();
+        app.world_mut().run_system(timer_update).unwrap();
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&125).copied().unwrap_or(0.0), 0.0);
+        app.world_mut().run_system(update).unwrap();
+        app.world_mut().run_system(timer_update).unwrap();
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&125), Some(&12.0));
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&126), Some(&32768.0));
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&127), Some(&9.0));
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&128), Some(&7.5));
+        app.world_mut().run_system(update).unwrap();
+        app.world_mut().run_system(timer_update).unwrap();
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&125), Some(&1230.0));
         app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
             let index = sim.instances.iter().position(|(_, vm)| vm.cog_index == 0x8000).unwrap();
             run_cog(&world.resource::<World>().cogs, &mut sim, index, "user1").unwrap();
         });
         app.insert_resource(Time::<()>::default()).insert_resource(CaptureDt(Some(0.01)));
-        let timers = app.world_mut().register_system(run_pulses_and_timers);
-        app.world_mut().run_system(timers).unwrap();
+        app.world_mut().run_system(update).unwrap();
         assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&124), Some(&9.0));
         app.world_mut().resource_mut::<World>().cogs.insert(
             "item.cog".into(),
