@@ -8431,6 +8431,9 @@ materialized in the static world can therefore be reused by the level world. The
 and filename are still unproven: Ghidra has no reference to the loader, and a scan of the
 executable's code found no direct relative call to its entry. Static-world Cogs receive `loading`
 before current-world Cogs in `sithCog_Open` (`0x4de5d0`).
+A complete Ghidra search of initialized loaded memory also found no absolute little-endian pointer
+to `0x4ddb00` (Evidence `ev_9e5e7e2970b1748b05fad76f7aa0311fba576acd3ff035ac3ba8757612b5b763`).
+This does not exclude an indirect or computed call.
 The port now shares template-owned Cog instances with inherited templates and script-created things.
 Explicit template and placement `cog=` declarations retain distinct instances. Script-created things
 send `created` synchronously, including nested cross-Cog creation, before `creatething=` children and
