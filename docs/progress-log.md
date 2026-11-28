@@ -8507,3 +8507,9 @@ complete cutover must release the world borrow at the constructor's message poin
 child creation synchronously, then resume each native caller's remaining work. AI, player fire,
 impact and expiration paths need this seam; deferring their messages to the end of a tick is not
 equivalent. No runtime behavior changed in this investigation.
+
+A temporary gameplay regression called `FireProjectile` from an `activated` handler and checked
+that the projectile's `created` handler updated inventory before the call returned. The bolt was
+created, but the caller printed `0` instead of `7`; the failing test was removed. The user approved
+gameplay entry points for the permanent regressions: scripted fire, AI fire, impact and expiration.
+No runtime fix was made.
