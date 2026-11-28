@@ -2773,7 +2773,7 @@ impl Runtime {
             .iter()
             .map(|t| t.flags & TF_NOT_MEDIUM != 0)
             .collect();
-        Self {
+        let mut runtime = Self {
             things: level
                 .things
                 .iter()
@@ -3345,7 +3345,15 @@ impl Runtime {
             player_radius: 0.065,
             adjoins_changes: 0,
             things_moved: 0,
+        };
+        for (index, thing) in level.things.iter().enumerate() {
+            if runtime.things[index].destroyed || runtime.types[index] != 6 {
+                continue;
+            }
+            let flags = runtime.template_typeflags.get(&thing.template.to_ascii_lowercase()).copied().unwrap_or(0);
+            runtime.initialize_explosion(index, flags);
         }
+        runtime
     }
 
     pub fn handle(level: &Level) -> World {
@@ -3554,6 +3562,7 @@ impl Runtime {
             self.mass.insert(index, mass);
         }
         self.arm_life(index);
+        self.initialize_explosion(index, self.things[index].type_flags);
         self.register_collision_thing(index);
         self.stage_created(index, pos, sector, angles);
         index
@@ -10059,6 +10068,7 @@ impl Runtime {
             self.encounter_shot_time.insert(index, (self.time, target));
         }
         self.arm_life(index);
+        self.initialize_explosion(index, self.things[index].type_flags);
         if let Some(dispatch) = dispatch {
             self.stage_created(index, pos, sector, [0.0, yaw, 0.0]);
             let events = std::mem::take(&mut self.sync_created);
@@ -11054,6 +11064,20 @@ impl Runtime {
         }
     }
 
+    /// `sithExplosion_CreateThing` (`0x4fb790`) rotates before sending `created`.
+    fn initialize_explosion(&mut self, index: usize, flags: u32) {
+        if self.types[index] != 6 || flags & 0x20 == 0 {
+            return;
+        }
+        let random = crate::cog::pseudo_random() * 32768.0;
+        let angle = (random * f64::from(f32::from_bits(0x3800_0100)) * 360.0) as f32;
+        let thing = &mut self.things[index];
+        let angles = crate::path_rotation::pivot_pose(
+            [thing.pitch, thing.yaw, thing.roll], [0.0; 3], [0.0, 0.0, angle], false,
+        ).1;
+        [thing.pitch, thing.yaw, thing.roll] = angles;
+    }
+
     /// The cel a sprite thing draws, out of `cels`.
     ///
     /// `sithExplosion_CreateThing` animates an explosion's sprite only when its template's
@@ -11141,8 +11165,9 @@ impl Runtime {
         let index = self.things.len() - 1;
         self.templates.push(explode.clone());
         self.types.push(kind);
-        self.register_collision_thing(index);
         self.arm_life(index);
+        self.initialize_explosion(index, self.things[index].type_flags);
+        self.register_collision_thing(index);
         if let Some(dispatch) = dispatch {
             self.stage_created(index, at, sector, [0.0; 3]);
             let events = std::mem::take(&mut self.sync_created);

@@ -297,6 +297,8 @@ is the player-facing version of this.
   projectile fire, impact explosions, and weapon expiry dispatch those events before their callers
   continue; Cog handlers reborrow the live runtime rather than reacquiring its mutex. Standalone
   runtime probes without a Cog host cannot execute these handlers.
+  Explosions with type flag `0x20` consume the shared RNG and post-rotate before `created`
+  (`sithExplosion_CreateThing`, `0x4fb790`), including placed things before their overrides.
 - **Force powers run the shipped scripts, and six of them are gated.** Jump, speed, healing, seeing,
   pull and grip execute the install's own `force_*.cog` and are checked (`--force*`, `--pull`, `--mana`);
   the remaining powers have their scripts and verbs but no check that they change anything.

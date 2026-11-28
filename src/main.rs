@@ -31630,6 +31630,47 @@ mod registration_tests {
     }
 
     #[test]
+    fn placed_explosion_rotates_before_created_and_placement_overrides() {
+        let script = cog::parse("symbols\nmessage created\nend\ncode\ncreated:\nPrint(Rand());\nreturn;\nend\n").expect("Cog parses");
+        let mut world = bare_world(HashMap::from([("blast.cog".into(), script)]));
+        world.level.templates.push(jkl::Template {
+            name: "blast".into(), base: None, model3d: None, sprite: None,
+            params: vec![("type".into(), "explosion".into()), ("cog".into(), "blast.cog".into()), ("typeflags".into(), "0x20".into())],
+        });
+        world.level.things.push(jkl::Thing {
+            template: "blast".into(), pos: [0.0; 3], pitch: 0.0, yaw: 0.0, roll: 0.0,
+            sector: 0, flags: 0, type_flags: Some(0), explosion_type_flags: 0,
+            frames: Vec::new(), vel: [0.0; 3], aiclass: None, cogs: Vec::new(),
+        });
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(LevelShader(false))
+            .insert_resource(FadeTest(false))
+            .insert_resource(Overview { overview: false, capture: false })
+            .insert_resource(Near(None))
+            .insert_resource(Stand(None))
+            .insert_resource(Look(0.0))
+            .insert_resource(Deliver(false))
+            .insert_resource(AiDisabled(false))
+            .insert_resource(Ambience::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<level_mat::LevelMaterial>::default())
+            .insert_resource(Assets::<Image>::default())
+            .insert_resource(Assets::<AudioSource>::default())
+            .add_systems(Startup, setup);
+        app.edit_schedule(Startup, |schedule| { schedule.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new()); });
+        cog::set_random_seed(0);
+        app.update();
+        let sim = app.world().resource::<Sim>();
+        let rt = sim.world.borrow();
+        let instance = rt.thing_class_cog[&0] as usize;
+        assert_eq!(rt.things[0].type_flags & 0x20, 0, "placement flags override the template after initialization");
+        assert!((rt.things[0].roll - 0.4174932).abs() < 0.02, "roll {}, template flags {:?}, rng {}, prints {:?}", rt.things[0].roll, rt.template_typeflags.get("blast"), cog::random_state(), sim.instances[instance].1.trace.prints);
+        assert_eq!(sim.instances[instance].1.trace.prints, vec!["0.235565185546875"]);
+    }
+
+    #[test]
     fn loading_precedes_all_startup_handlers_with_cog_identity() {
         let script = cog::parse(
             "symbols\nmessage loading\nmessage startup\nthing linked\nint water local\nend\ncode\nloading:\nwater = LoadTemplate(\"+superenerg\");\nPrint(GetSelfCog());\nPrint(GetThingFlags(0) & 0x400);\nSetInv(0, 123, GetInv(0, 123) + 1);\nreturn;\nstartup:\nPrint(GetInv(0, 123));\nPrint(GetSelfCog());\nCaptureThing(0);\nreturn;\nend\n",
@@ -31845,13 +31886,13 @@ mod registration_tests {
     #[test]
     fn projectile_and_explosion_created_precede_caller_continuation() {
         let driver = cog::parse(
-            "symbols\nmessage activated\nmessage user0\nend\ncode\nactivated:\nFireProjectile(0, \"bolt\", -1, -1, '0 0 0', '0 0 0', 1, 0, 0, 0); Print(GetInv(0, 123));\nreturn;\nuser0:\nFireProjectile(0, \"childbolt\", -1, -1, '0 0 0', '0 0 0', 1, 0, 0, 0); Print(GetInv(0, 123));\nreturn;\nend\n",
+            "symbols\nmessage activated\nmessage user0\nmessage user1\nend\ncode\nactivated:\nFireProjectile(0, \"bolt\", -1, -1, '0 0 0', '0 0 0', 1, 0, 0, 0); Print(GetInv(0, 123));\nreturn;\nuser0:\nFireProjectile(0, \"childbolt\", -1, -1, '0 0 0', '0 0 0', 1, 0, 0, 0); Print(GetInv(0, 123));\nreturn;\nuser1:\nCreateThing(\"blast\", 0); Print(GetInv(0, 125));\nreturn;\nend\n",
         ).expect("Cog parses");
         let bolt = cog::parse(
             "symbols\nmessage created\nend\ncode\ncreated:\nPrint(VectorY(GetThingPos(GetSenderRef()))); SetThingPos(GetSenderRef(), '0 5 0'); SetInv(0, 123, 7);\nreturn;\nend\n",
         ).expect("Cog parses");
         let blast = cog::parse(
-            "symbols\nmessage created\nend\ncode\ncreated:\nPrint(GetThingFlags(2) & 2); Print(GetThingHealth(1)); SetThingPos(GetSenderRef(), '0 9 0'); SetInv(0, 124, 8);\nreturn;\nend\n",
+            "symbols\nmessage created\nend\ncode\ncreated:\nPrint(GetThingFlags(2) & 2); Print(GetThingHealth(1)); SetThingPos(GetSenderRef(), '0 9 0'); SetInv(0, 124, 8); SetInv(0, 125, Rand());\nreturn;\nend\n",
         ).expect("Cog parses");
         let mut world = bare_world(HashMap::from([("driver.cog".into(), driver), ("bolt.cog".into(), bolt), ("blast.cog".into(), blast)]));
         for (name, kind, script) in [("driver", "actor", "driver.cog"), ("bolt", "weapon", "bolt.cog"), ("blast", "explosion", "blast.cog")] {
@@ -31922,7 +31963,11 @@ mod registration_tests {
         assert_eq!(rt.things[2].pos[1], 6.0, "AI must continue the muzzle move after created");
 
         rt.template_explode.insert("bolt".into(), "blast".into());
+        rt.template_typeflags.insert("blast".into(), 0x20);
+        cog::set_random_seed(0);
         let blast = rt.explode_with_dispatch(2, Some(&mut dispatch)).expect("impact explosion");
+        assert_eq!(rt.call("GetInv", &[cog::Value::Num(0.0), cog::Value::Num(125.0)]), cog::Value::Num(0.235565185546875), "explosion rotation must consume its random number before created");
+        assert!((rt.things[blast].roll - 0.4174932).abs() < 0.02, "explosion orientation must include the engine's random roll");
         assert_eq!(rt.things[blast].pos[1], 9.0, "impact must see the created handler's movement");
         assert!(rt.explode_hits(blast).is_empty(), "impact damage must use the moved blast");
         rt.things[2].type_flags |= 0x100;
@@ -31965,6 +32010,10 @@ mod registration_tests {
         let world = app.world().resource::<World>();
         assert_eq!(pump_cog_messages(&world.cogs, &mut sim), 1);
         assert_eq!(sim.instances[owner].1.trace.prints.last().map(String::as_str), Some("7"), "child created must complete before the parent fire returns");
+        cog::set_random_seed(0);
+        sim.world.borrow_mut().messages.push(("user1".into(), Some(0), Some(owner as i32), [0.0; 2]));
+        assert_eq!(pump_cog_messages(&world.cogs, &mut sim), 1);
+        assert_eq!(sim.instances[owner].1.trace.prints.last().map(String::as_str), Some("0.235565185546875"));
     }
 
     #[test]
