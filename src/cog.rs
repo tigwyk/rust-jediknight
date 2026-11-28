@@ -1695,6 +1695,7 @@ impl Vm {
                 self.timer = (value > 0.0).then(|| self.now + value);
                 return Value::Nil;
             }
+            // `sithCogFunction_SetTimerEx` (0x5063f0) accepts zero-delay events.
             "settimerex" => {
                 let value = args.first().map(|v| v.num()).unwrap_or(0.0) as f32;
                 let id = args.get(1).map(|v| v.num() as i64).unwrap_or(0);
@@ -1702,7 +1703,7 @@ impl Vm {
                     args.get(2).map(|v| v.num()).unwrap_or(0.0),
                     args.get(3).map(|v| v.num()).unwrap_or(0.0),
                 ];
-                if value > 0.0 {
+                if value >= 0.0 {
                     self.timers.push((self.now + value, id, params));
                 }
                 return Value::Nil;

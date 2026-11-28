@@ -31684,7 +31684,7 @@ mod registration_tests {
 
     #[test]
     fn static_cogs_load_before_level_and_use_encoded_identity() {
-        let static_code = "symbols\nmessage loading\nmessage startup\nmessage shutdown\nmessage user0\nint value=7\nint persist local\nend\ncode\nloading:\nSetInv(0, 121, GetInv(0, 121) * 10 + 1);\nreturn;\nstartup:\nPrint(GetSelfCog());\nPrint(value);\nSetInv(0, 121, GetInv(0, 121) * 10 + 3);\nreturn;\nshutdown:\npersist = persist + 1;\nSetInv(0, 122, GetInv(0, 122) * 10 + 1);\nreturn;\nuser0:\nPrint(42);\nCreateThing(\"item\", 0);\nPrint(GetInv(0, 123));\nreturn;\nend\n";
+        let static_code = "symbols\nmessage loading\nmessage startup\nmessage shutdown\nmessage user0\nmessage user1\nmessage timer\nint value=7\nint persist local\nend\ncode\nloading:\nSetInv(0, 121, GetInv(0, 121) * 10 + 1);\nreturn;\nstartup:\nPrint(GetSelfCog());\nPrint(value);\nSetInv(0, 121, GetInv(0, 121) * 10 + 3);\nreturn;\nshutdown:\npersist = persist + 1;\nSetInv(0, 122, GetInv(0, 122) * 10 + 1);\nreturn;\nuser0:\nPrint(42);\nCreateThing(\"item\", 0);\nPrint(GetInv(0, 123));\nreturn;\nuser1:\nSetTimerEx(0, 9, 0, 0);\nreturn;\ntimer:\nSetInv(0, 124, GetSenderId());\nreturn;\nend\n";
         let level_code = "symbols\nmessage loading\nmessage startup\nmessage shutdown\nend\ncode\nloading:\nSetInv(0, 121, GetInv(0, 121) * 10 + 2);\nreturn;\nstartup:\nSetInv(0, 121, GetInv(0, 121) * 10 + 4);\nSendMessage(32768, user0);\nreturn;\nshutdown:\nSetInv(0, 122, GetInv(0, 122) * 10 + 2);\nreturn;\nend\n";
         let static_script = cog::parse(static_code).unwrap();
         let level_script = cog::parse(level_code).unwrap();
@@ -31726,6 +31726,14 @@ mod registration_tests {
         assert_eq!(sim.world.borrow().inv.get(&121), Some(&1234.0));
         let vm = &sim.instances.iter().find(|(_, vm)| vm.cog_index == 0x8000).unwrap().1;
         assert_eq!(vm.trace.prints, vec!["32768", "7", "42", "7"]);
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(_, vm)| vm.cog_index == 0x8000).unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user1").unwrap();
+        });
+        app.insert_resource(Time::<()>::default()).insert_resource(CaptureDt(Some(0.01)));
+        let timers = app.world_mut().register_system(run_pulses_and_timers);
+        app.world_mut().run_system(timers).unwrap();
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&124), Some(&9.0));
         app.world_mut().resource_mut::<World>().cogs.insert(
             "item.cog".into(),
             cog::parse("symbols\nmessage startup\nend\ncode\nstartup:\nPrint(GetSelfCog());\nreturn;\nend\n").unwrap(),
