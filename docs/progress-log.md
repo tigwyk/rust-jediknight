@@ -8414,9 +8414,21 @@ creates one VM per thing. A temporary setup regression showed inherited things r
 indices; it was removed after the diagnosis. Commit `9e6db68dda` also corrected the #154 regression
 to use distinct explicit template declarations instead of assuming per-thing Cog ownership.
 
-`sithThing_CreateThingAtPos` (`0x4cd9e0`) sends `created` during creation, while
-`sithOpenPostProcess` (`0x4c4880`) also sends it to every placed class Cog. The available decomp
-does not establish whether the level's Things loader invokes that constructor or suppresses the
-first message. Which path loads placed things, and do their Cogs receive `created` once or twice?
-The static template table's population and its ordering relative to level Cogs also remain unproven.
+Ghidra analysis of `JK.EXE` SHA-256
+`59ce8a1b8134f2ae843e5cd641a1038e9766384540e4d8c42d603ef6e38941c3`
+resolved the placed-thing question. `sithWorld_Startup` registers the Things section callback at
+`0x4ce710`, which Ghidra had not identified as a function. The callback copies each template with
+`sithThing_SetThingBasedOn`, places and initializes the thing, and parses its overrides. It does not
+call `sithThing_CreateThingAtPos` or send the constructor's `created` message. The first explicit
+class-Cog `created` dispatch for placed things is therefore the post-startup loop in
+`sithOpenPostProcess` (`0x4c4880`), subject to the usual message eligibility checks.
+
+The Templates section callback at `0x4dd9b0` eagerly parses its rows. The separate raw template
+loader at `0x4ddb00` reads a caller-supplied configuration file into a name-indexed table;
+`sithTemplate_GetTemplate` (`0x4dde50`) checks a global materialized-template table first, then
+recursively materializes missing parents and rows into the world being loaded. A template already
+materialized in the static world can therefore be reused by the level world. The raw loader's caller
+and filename are still unproven: Ghidra has no reference to the loader, and a scan of the
+executable's code found no direct relative call to its entry. Static-world Cogs receive `loading`
+before current-world Cogs in `sithCog_Open` (`0x4de5d0`).
 No runtime change or retail capture was made for #155.
