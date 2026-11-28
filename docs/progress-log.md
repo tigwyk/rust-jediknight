@@ -8601,3 +8601,10 @@ mismatches. Its prerequisites were skipped. No retail executable was launched.
 
 The snapshot extension is port-specific, not the native Cog-state record. Static templates and
 static asset lifetime remain unported; the raw template loader's caller remains unproven.
+
+## #155: autosave and deferred Cog restore regression
+
+The Cog save regression now also writes through `AutosaveGame`, replaces the simulation,
+waits for the pending level transition, and restores static, sleeping level, and item Cogs.
+The focused regression passed. This exercises the deferred restore system with a replacement
+simulation; it does not load another JKL or run retail.

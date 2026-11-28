@@ -31923,6 +31923,44 @@ mod registration_tests {
         app.world_mut().run_system(update).unwrap();
         app.world_mut().run_system(resume).unwrap();
         assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&121), Some(&13.0));
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            sim.world.borrow_mut().inv.insert(121, 0.0);
+            let _ = run_cog(&world.resource::<World>().cogs, &mut sim, 0, "user0");
+            sim.world.borrow_mut().autosave = true;
+        });
+        let auto = app.world_mut().register_system(autosave);
+        app.world_mut().run_system(auto).unwrap();
+        let (_, snapshot) = read_save(&dir.join("autosave.jks")).unwrap();
+        let world = app.world().resource::<World>();
+        let runtime = runtime::Runtime::handle(&world.level);
+        let mut instances = Vec::new();
+        for (name, id) in [("level.cog", 0), ("static.cog", 0x8000)] {
+            let mut vm = cog::Vm::with_world(runtime.clone());
+            world.cogs[name].bind(&mut vm, &[]);
+            vm.cog_index = id;
+            vm.script_name = name.into();
+            instances.push((name.into(), vm));
+        }
+        app.insert_resource(Sim { world: runtime, instances, entities: HashMap::new(), elapsed: 0.0, reported: 0.0, escaped: Default::default() });
+        app.world_mut().resource_mut::<PendingRestore>().0 = Some(snapshot);
+        app.world_mut().resource_mut::<PendingLevel>().0 = Some("next.jkl".into());
+        let pending = app.world_mut().register_system(restore_pending);
+        app.world_mut().run_system(pending).unwrap();
+        assert!(app.world().resource::<PendingRestore>().0.is_some());
+        app.world_mut().resource_mut::<PendingLevel>().0 = None;
+        app.world_mut().run_system(pending).unwrap();
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            run_cog(&world.resource::<World>().cogs, &mut sim, 3, "user2").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, 1, "user0").unwrap();
+        });
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&120), Some(&42.0));
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&122), Some(&55.0));
+        app.world_mut().run_system(update).unwrap();
+        app.world_mut().run_system(resume).unwrap();
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&121), Some(&0.0));
+        app.world_mut().run_system(update).unwrap();
+        app.world_mut().run_system(resume).unwrap();
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&121), Some(&13.0));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
