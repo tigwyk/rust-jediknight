@@ -8490,3 +8490,20 @@ calls `sithTrackThing_Stop` (`0x4fb5f0`). Ghidra byte evidence
 `JK.EXE` SHA-256 `12e8c8c3c078e7538733175f93dafa62e309973e814d8ecb975f04c3a57efe44`.
 The old build's unchanged player velocity is therefore not evidence that the new stop behavior is
 wrong. The cause of the windowed/headless scenario difference remains unproven.
+
+## #155: native constructor ordering
+
+`sithWeapon_WeaponFireProjectile` (`0x4d45a0`) creates a projectile at the shooter's position by
+calling `sithThing_CreateThingAtPos` (`0x4cd9e0`). The constructor sends the template Cog `created`
+and creates its `creatething` child before returning. Only then does the weapon function scale
+velocity and damage and sweep the projectile to the muzzle. The port's `fire_toward` computes the
+muzzle sweep before it allocates the projectile, and bypasses the shared constructor and its Cog.
+Moving only the message after this sweep would still expose the wrong position and ordering.
+
+The shared engine constructor initializes an explosion with `sithExplosion_CreateThing` (`0x4fb790`)
+before sending its class Cog `created`; type-specific initialization cannot be postponed past the
+message. The current port's separate `explode` constructor bypasses that shared lifecycle. A
+complete cutover must release the world borrow at the constructor's message point, run the Cog and
+child creation synchronously, then resume each native caller's remaining work. AI, player fire,
+impact and expiration paths need this seam; deferring their messages to the end of a tick is not
+equivalent. No runtime behavior changed in this investigation.
