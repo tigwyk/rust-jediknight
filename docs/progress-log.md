@@ -8608,3 +8608,11 @@ The Cog save regression now also writes through `AutosaveGame`, replaces the sim
 waits for the pending level transition, and restores static, sleeping level, and item Cogs.
 The focused regression passed. This exercises the deferred restore system with a replacement
 simulation; it does not load another JKL or run retail.
+
+## #155: retain parsed static world
+
+The parsed static JKL now survives level transitions instead of being reopened for each level.
+The gameplay transition regression removes the static JKL after startup and verifies that the
+static Cog survives the swap. It failed before this change and passes afterward. This retains
+the parsed template and asset declarations; it does not yet materialize static templates or
+retain their loaded assets. No retail executable was launched.

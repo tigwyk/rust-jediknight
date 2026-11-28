@@ -62,7 +62,7 @@ use std::path::PathBuf;
 #[derive(Resource)]
 struct World {
     level: jkl::Level,
-    static_cogs: Vec<jkl::CogInstance>,
+    static_level: std::sync::Arc<jkl::Level>,
     /// The install's palette, which every `.mat` bitmap is decoded through. Kept so a model the
     /// level never placed — a weapon's first-person mesh, which a cog names at run time — can be
     /// textured on demand.
@@ -2640,7 +2640,7 @@ fn main() {
         std::process::exit(if boot_gate(&gobs, &menus) { 0 } else { 1 });
     }
 
-    let mut world = match load(&gobs, &level_name) {
+    let mut world = match load(&gobs, &level_name, None) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("fatal: {e}");
@@ -13438,7 +13438,7 @@ fn swap_level(world: &mut bevy::prelude::World) {
     // follows that category's own rows.
     let (next, episode) = {
         let gobs = &world.resource::<Archives>().0;
-        match load(gobs, &name) {
+        match load(gobs, &name, Some(std::sync::Arc::clone(&world.resource::<World>().static_level))) {
             Ok(next) => {
                 let episode = episodes_of(gobs)
                     .into_iter()
@@ -19888,14 +19888,19 @@ fn collision_faces(model: &tdo::Model) -> Vec<Vec<collide::Face>> {
     out
 }
 
-fn load(gobs: &gob::GobSet, level_name: &str) -> Result<World, String> {
+fn load(gobs: &gob::GobSet, level_name: &str, static_level: Option<std::sync::Arc<jkl::Level>>) -> Result<World, String> {
     let raw = gobs
         .read(level_name)
         .ok_or_else(|| format!("level `{level_name}` not found in any archive"))?;
     let text = String::from_utf8_lossy(&raw);
-    let static_raw = gobs.read("jkl\\static.jkl")
-        .ok_or_else(|| "level `jkl\\static.jkl` not found in any archive".to_string())?;
-    let static_cogs = jkl::parse(&String::from_utf8_lossy(&static_raw)).cogs;
+    let static_level = match static_level {
+        Some(level) => level,
+        None => {
+            let raw = gobs.read("jkl\\static.jkl")
+                .ok_or_else(|| "level `jkl\\static.jkl` not found in any archive".to_string())?;
+            std::sync::Arc::new(jkl::parse(&String::from_utf8_lossy(&raw)))
+        }
+    };
     let level = jkl::parse(&text);
 
     // The level's colormaps select the 256-colour palette the world textures are
@@ -20217,7 +20222,7 @@ fn load(gobs: &gob::GobSet, level_name: &str) -> Result<World, String> {
     // The level's own scripts, parsed once here so the app can bind them without
     // touching the archives again.
     let mut cogs: HashMap<String, cog::Cog> = HashMap::new();
-    for inst in static_cogs.iter().chain(&level.cogs) {
+    for inst in static_level.cogs.iter().chain(&level.cogs) {
         if cogs.contains_key(&inst.script) {
             continue;
         }
@@ -20350,7 +20355,7 @@ fn load(gobs: &gob::GobSet, level_name: &str) -> Result<World, String> {
     Ok(World {
         palette: <[[u8; 3]; 256]>::try_from(palette.0).unwrap_or([[0u8; 3]; 256]),
         level,
-        static_cogs,
+        static_level,
         images,
         item_cogs: gobs
             .read("misc\\items.dat")
@@ -28373,7 +28378,7 @@ fn setup(
         }
     }
     let static_start = sim.instances.len();
-    for (row, inst) in world.static_cogs.iter().enumerate() {
+    for (row, inst) in world.static_level.cogs.iter().enumerate() {
         let Some(script) = world.cogs.get(&inst.script) else { continue };
         let id = 0x8000 | row as i32;
         let mut vm = if let Some(index) = static_vms.iter().position(|(_, vm)| vm.cog_index == id) {
@@ -31790,7 +31795,7 @@ mod registration_tests {
     pub(super) fn bare_world(cogs: HashMap<String, cog::Cog>) -> World {
         World {
             level: jkl::Level::default(),
-            static_cogs: Vec::new(),
+            static_level: std::sync::Arc::new(jkl::Level::default()),
             palette: [[0; 3]; 256],
             images: HashMap::new(),
             material_cels: HashMap::new(),
@@ -31974,7 +31979,7 @@ mod registration_tests {
         let static_script = cog::parse(static_code).unwrap();
         let level_script = cog::parse(level_code).unwrap();
         let mut world = bare_world(HashMap::from([("static.cog".into(), static_script), ("level.cog".into(), level_script)]));
-        world.static_cogs.push(jkl::CogInstance { script: "static.cog".into(), values: vec!["9".into()] });
+        std::sync::Arc::get_mut(&mut world.static_level).unwrap().cogs.push(jkl::CogInstance { script: "static.cog".into(), values: vec!["9".into()] });
         world.level.cogs.push(jkl::CogInstance { script: "level.cog".into(), values: Vec::new() });
         world.cogs.insert("class.cog".into(), cog::parse("symbols\nmessage created\nend\ncode\ncreated:\nSetInv(0, 123, 7);\nreturn;\nend\n").unwrap());
         world.level.templates.push(jkl::Template {
@@ -32080,6 +32085,7 @@ mod registration_tests {
         std::fs::write(root.join("level.cog"), level_code).unwrap();
         app.insert_resource(Archives(gob::GobSet::open(&root).unwrap()))
             .insert_resource(PendingLevel(Some("next.jkl".into())));
+        std::fs::remove_file(root.join("jkl/static.jkl")).unwrap();
         swap_level(app.world_mut());
         let sim = app.world().resource::<Sim>();
         assert_eq!(sim.world.borrow().inv.get(&122), Some(&12.0));
