@@ -3555,6 +3555,11 @@ impl Runtime {
         }
         self.arm_life(index);
         self.register_collision_thing(index);
+        self.stage_created(index, pos, sector, angles);
+        index
+    }
+
+    fn stage_created(&mut self, index: usize, pos: [f32; 3], sector: i32, angles: [f32; 3]) {
         if let Some(&cog) = self.template_class_cog.get(&self.templates[index]) {
             self.thing_class_cog.insert(index, cog as i32);
             self.thing_links.push((cog, 0, index));
@@ -3563,7 +3568,6 @@ impl Runtime {
         if let Some(template) = self.template_child.get(&self.templates[index]).cloned() {
             self.sync_created.push(SpawnEvent::Child { parent: index, template, pos, sector, angles });
         }
-        index
     }
 
     pub(crate) fn fill_backpack(&mut self, thing: usize) {
@@ -3728,7 +3732,7 @@ impl Runtime {
         self.sith_surface_tick(dt);
         let mut pass = self.thing_update_begin(geometry, dt);
         for index in 0..self.things.len() {
-            if self.sith_thing_update_one(&mut pass, geometry, index) {
+            if self.sith_thing_update_one(&mut pass, geometry, index, &mut None) {
                 Self::thing_motion_with(&mut ContactRuntime::Tick(self), &mut pass, geometry, index);
                 self.sith_puppet_thing_key(&mut pass, index);
                 if let Some(solids) = geometry.or(pass.stored.as_deref()) {
@@ -3815,7 +3819,17 @@ impl Runtime {
         world: &World,
         geometry: Option<&crate::collide::Solids>,
         dt: f32,
+        callback: impl FnMut(bool),
+    ) -> ThingMotion {
+        Self::sith_thing_update_with_dispatch(world, geometry, dt, callback, None)
+    }
+
+    pub(crate) fn sith_thing_update_with_dispatch(
+        world: &World,
+        geometry: Option<&crate::collide::Solids>,
+        dt: f32,
         mut callback: impl FnMut(bool),
+        mut spawn_dispatch: Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
     ) -> ThingMotion {
         let active = {
             let mut rt = world.borrow_mut();
@@ -3828,7 +3842,7 @@ impl Runtime {
             (pass, count)
         };
         for index in 0..count {
-            let active = world.borrow_mut().sith_thing_update_one(&mut pass, geometry, index);
+            let active = world.borrow_mut().sith_thing_update_one(&mut pass, geometry, index, &mut spawn_dispatch);
             if active {
                 let mut dispatch = || callback(false);
                 let mut contact = ContactRuntime::Mover { world, index, dispatch: &mut dispatch };
@@ -3946,6 +3960,7 @@ impl Runtime {
         pass: &mut ThingPass,
         geometry: Option<&crate::collide::Solids>,
         i: usize,
+        dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
     ) -> bool {
         let dt = pass.dt;
         let Some(flags) = self.things.get(i).map(|t| t.flags) else { return false };
@@ -3963,7 +3978,7 @@ impl Runtime {
             if *left <= 0.0 {
                 self.life_left.remove(&i);
                 self.life_total.remove(&i);
-                self.sith_thing_destroy_by_type(i);
+                self.sith_thing_destroy_by_type(i, dispatch);
             }
         }
         // `sithThing_Update` gates the remaining arms after processing lifetime.
@@ -4112,13 +4127,13 @@ impl Runtime {
     }
 
     /// The lifetime arm's switch (`0x4cc1e0:30-55`): the type's own destroy function.
-    fn sith_thing_destroy_by_type(&mut self, i: usize) {
+    fn sith_thing_destroy_by_type(&mut self, i: usize, dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>) {
         match self.types.get(i).copied() {
             Some(2) => self.sith_actor_destroy_actor(i),
             Some(3) => {
                 // A projectile whose `timer=` ran out never landed: a miss in the chronology.
                 self.note_shot_lost(i);
-                self.sith_weapon_destroy_weapon(i);
+                self.sith_weapon_destroy_weapon(i, dispatch);
             }
             // `sithItem_DestroyItem` (`0x4fbf30`), `sithActor_DestroyCorpse` (`0x4ed7b0`) and
             // `sithParticle_DestroyParticle` (`0x4f2010`) end in `DestroyThing`.
@@ -4159,9 +4174,17 @@ impl Runtime {
     /// `explode=` thing where it is; when the weapon's parent is the local player the explosion
     /// raises an awareness event (kind 0, strength 2.0, `0x40000000`) with the player as source,
     /// and a weapon carrying thing flag `0x100` passes it on. Then `DestroyThing`.
-    fn sith_weapon_destroy_weapon(&mut self, i: usize) {
+    fn sith_weapon_destroy_weapon(&mut self, i: usize, dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>) {
         let typeflags = self.things.get(i).map_or(0, |t| t.type_flags);
-        if typeflags & 0x100 != 0 && let Some(blast) = self.explode(i) {
+        let blast = if typeflags & 0x100 != 0 {
+            match dispatch {
+                Some(dispatch) => self.explode_with_dispatch(i, Some(&mut **dispatch)),
+                None => self.explode(i),
+            }
+        } else {
+            None
+        };
+        if let Some(blast) = blast {
             let parent = self.thing_parent(i);
             if Some(parent) == self.local_player() {
                 let (sector, at) = (self.things[blast].sector, self.things[blast].pos);
@@ -5958,7 +5981,7 @@ impl Runtime {
     /// `0x1000` one-shot latch `sithAI_Create` seeds — are checked by the caller inside the tick's
     /// actor loop; what remains here is the pass deadline (`ai + 0x190 <= now`), which holds the
     /// whole slot until the earliest armed instinct of the modes the word accepts comes due.
-    fn ai_process(&mut self, index: usize, player: usize, ctx: &AiCtx) {
+    fn ai_process(&mut self, index: usize, player: usize, ctx: &AiCtx, dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>) {
         if self
             .ai_next_due
             .get(&index)
@@ -5966,7 +5989,7 @@ impl Runtime {
         {
             return;
         }
-        self.ai_instinct_update(index, player, ctx);
+        self.ai_instinct_update(index, player, ctx, dispatch);
     }
 
     /// `sithAI_InstinctUpdate` (`0x4e9e90`): one pass over the actor's instincts in class-file
@@ -5977,7 +6000,7 @@ impl Runtime {
     /// after the mode word changed raises the `0x100` mode-change cascade and **restarts the scan
     /// from the first instinct**. The pass writes the slot's next deadline (`ai + 0x190`) as the
     /// earliest armed clock of the accepted instincts, `now + 5000` at the most.
-    fn ai_instinct_update(&mut self, index: usize, player: usize, ctx: &AiCtx) {
+    fn ai_instinct_update(&mut self, index: usize, player: usize, ctx: &AiCtx, dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>) {
         let Some(count) = self.ai.get(&index).map(|class| class.instincts.len()) else {
             return;
         };
@@ -5998,7 +6021,7 @@ impl Runtime {
                     // Arm before the call, exactly as the engine does.
                     self.ai_inst.get_mut(&index).unwrap()[i] = self.time + 1.0;
                     let instinct = class.instincts[i].clone();
-                    let acted = self.ai_instinct_handler(index, i, &instinct, player, ctx);
+                    let acted = self.ai_instinct_handler(index, i, &instinct, player, ctx, dispatch);
                     if acted
                         && self.ai_flags.get(&index).copied().unwrap_or(0) != flags_at_scan
                     {
@@ -6027,6 +6050,7 @@ impl Runtime {
         instinct: &crate::ai::Instinct,
         player: usize,
         ctx: &AiCtx,
+        dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
     ) -> bool {
         // Thin wrapper so the arms read `rearm(self, t)`; the body is `ai_rearm`'s.
         let rearm = |rt: &mut Self, next: f32| rt.ai_rearm(index, slot, next);
@@ -6135,7 +6159,7 @@ impl Runtime {
             "hitandrun" => self.sith_ai_cmd_hit_and_run(index, slot, instinct, player),
             // `lobfire` (`0x509cd0`, accept 2): see `sithAICmd_LobFire` — the scheduler branch
             // fires the lobbed shot itself.
-            "lobfire" => self.sith_ai_cmd_lobfire(index, slot, instinct, player, ctx),
+            "lobfire" => self.sith_ai_cmd_lobfire(index, slot, instinct, player, ctx, dispatch),
             // `retreat` (`0x50bc60`, accept 2 reject 0x800): when health falls under
             // `fltArg[0] x max` and a `fltArg[1]` roll passes, set the alert bit and hand the
             // player to `withdraw`'s target slot.
@@ -6931,6 +6955,7 @@ impl Runtime {
         instinct: &crate::ai::Instinct,
         player: usize,
         ctx: &AiCtx,
+        dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
     ) -> bool {
         let flags = self.ai_flags.get(&index).copied().unwrap_or(0);
         let player_gone = !self
@@ -6961,6 +6986,7 @@ impl Runtime {
                     mode,
                     2,
                     accuracy,
+                    dispatch,
                 ),
                 FireOutcome::Refused
             )
@@ -7531,6 +7557,10 @@ impl Runtime {
     /// fields whose meaning is not in doubt — `sightdist=`, `fov=`, and `PrimaryFire`'s own shot
     /// delay — and no scheduler. Returns how many shots were fired.
     pub fn ai_tick(&mut self, player: usize, dt: f32) -> usize {
+        self.ai_tick_with_dispatch(player, dt, None)
+    }
+
+    pub(crate) fn ai_tick_with_dispatch(&mut self, player: usize, dt: f32, mut dispatch: Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>) -> usize {
         let Some(target) = self.things.get(player).map(|t| t.pos) else { return 0 };
         // `BK_AI_ROSTER=1`: what stands near the body and which of them the port has given an AI
         // class. An actor outside `self.ai` is never ticked at all, so this is the first thing to
@@ -7709,7 +7739,7 @@ impl Runtime {
                 template: ai_template.clone(),
             };
             if ai.is_some() {
-                self.ai_process(index, player, &ctx);
+                self.ai_process(index, player, &ctx, &mut dispatch);
             }
             // `forcepowers` (`0x40ff40`): the handler's own clock is `fltArg[0]`; while the target is
             // visible (`ai + 0x1f4 == 0`) and the ability cooldown (`ai + 0x288`) has passed, it
@@ -7942,7 +7972,7 @@ impl Runtime {
             {
                 let accuracy = ai.as_ref().map(|c| c.accuracy);
                 if !matches!(
-                    self.sith_ai_fire_weapon(index, dtarget, dpos, 0.0, f32::MAX, -1.0, err, mode, fl, accuracy),
+                    self.sith_ai_fire_weapon(index, dtarget, dpos, 0.0, f32::MAX, -1.0, err, mode, fl, accuracy, &mut dispatch),
                     FireOutcome::Refused
                 ) {
                     self.last_shot.insert(index, self.time);
@@ -8136,6 +8166,7 @@ impl Runtime {
                 mode,
                 fl,
                 accuracy,
+                &mut dispatch,
             );
             let committed = !matches!(outcome, FireOutcome::Refused);
             if committed {
@@ -9568,7 +9599,7 @@ impl Runtime {
     /// that fraction — `((rand/32768) - 0.5) * error` on each component, then normalized. A missed
     /// shot is a shot that flies wide, which is what makes a firefight survivable.
     pub fn fire_spread(&mut self, shooter: i64, template: &str, error: f32) -> Option<usize> {
-        self.fire_with_spread(shooter, template, error, None)
+        self.fire_with_spread(shooter, template, error, None, None)
     }
 
     /// Fire `template` from the shooter: spawn it just in front of the shooter's eye and give it the
@@ -9578,7 +9609,7 @@ impl Runtime {
     /// template, launched along the barrel; the speed in the shipped templates is `vel=(0/4/0)` for
     /// `+bryarbolt`, i.e. 4 units per second down the model's +Y.
     pub fn fire(&mut self, shooter: i64, template: &str) -> Option<usize> {
-        self.fire_with_spread(shooter, template, 0.0, None)
+        self.fire_with_spread(shooter, template, 0.0, None, None)
     }
 
     /// `sithAI_RandomFireVector` (0x4eb920): add `((rand/32768) - 0.5) * error` to each component of
@@ -9646,6 +9677,7 @@ impl Runtime {
         mode: u32,
         fl: u32,
         accuracy: Option<f32>,
+        dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
     ) -> FireOutcome {
         let Some(t) = self.things.get(index) else { return FireOutcome::Refused };
         // `sithAI_FireWeapon`'s puppet branch tests the **actor word** (`thing + 0x130`,
@@ -9782,10 +9814,48 @@ impl Runtime {
             }
         }
         let aim = AiAim { dir, speed_scale, origin: eye };
-        match self.fire_toward(index as i64, &weapon, 0.0, None, Some(target), Some(aim)) {
+        let shot = match dispatch {
+            Some(dispatch) => self.fire_toward(index as i64, &weapon, 0.0, None, Some(target), Some(aim), Some(&mut **dispatch)),
+            None => self.fire_toward(index as i64, &weapon, 0.0, None, Some(target), Some(aim), None),
+        };
+        match shot {
             Some(shot) => FireOutcome::Shot(shot),
             None => FireOutcome::Refused,
         }
+    }
+
+    pub(crate) fn fire_projectile(
+        &mut self, args: &[Value],
+        dispatch: Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
+    ) -> Value {
+        let Some(index) = usize::try_from(args.first().map_or(0, |v| v.num() as i64)).ok() else {
+            return Value::Num(-1.0);
+        };
+        let named = match args.get(1) {
+            // A named projectile is valid when the level carries that template: `template_damage`
+            // only has entries that declare `damage=` themselves, so a bolt inheriting it from
+            // `_weapon` was refused and the shot silently never happened.
+            Some(Value::Str(name))
+                if self.template_damage.contains_key(&name.to_ascii_lowercase())
+                    || self.templates.iter().any(|t| t.eq_ignore_ascii_case(name)) =>
+            {
+                Some(name.clone())
+            }
+            _ => None,
+        };
+        let weapon = named.or_else(|| {
+            self.templates.get(index).and_then(|name| self.template_weapon.get(name).cloned())
+        });
+        let Some(weapon) = weapon else { return Value::Num(-1.0) };
+        let error = args.get(5).map(vec3).map(|v| v[2]).unwrap_or(0.0);
+        // `FireProjectile(sender, template, sound, mode, offset, …)`: the sound is played
+        // only when the script names one (`weap_bryar.cog` passes `pistol-1.wav`).
+        let sound = match args.get(2) {
+            Some(Value::Str(name)) if !name.is_empty() => Some(name.as_str()),
+            _ => None,
+        };
+        let shot = self.fire_with_spread(index as i64, &weapon, error, sound, dispatch);
+        Value::Num(shot.map(|i| i as f64).unwrap_or(-1.0))
     }
 
     fn fire_with_spread(
@@ -9794,8 +9864,9 @@ impl Runtime {
         template: &str,
         error: f32,
         sound: Option<&str>,
+        dispatch: Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
     ) -> Option<usize> {
-        self.fire_toward(shooter, template, error, sound, None, None)
+        self.fire_toward(shooter, template, error, sound, None, None, dispatch)
     }
 
     /// [`Self::fire_with_spread`] with the thing the shooter has as a target (the AI's own target,
@@ -9810,6 +9881,7 @@ impl Runtime {
         sound: Option<&str>,
         target: Option<usize>,
         aim: Option<AiAim>,
+        dispatch: Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
     ) -> Option<usize> {
         // Every shot the runtime spawns, counted where it is actually spawned. A check that samples
         // live things misses a bolt that dies between two frames, and at 10 fps that is most of them.
@@ -9929,23 +10001,8 @@ impl Runtime {
                 ],
             }
         };
-        // `sithWeapon_WeaponFireProjectile` (`0x4d45a0`) creates the projectile at the shooter's own
-        // position and then **sweeps** it to the muzzle point: `MoveThing(dir = muzzle - pos,
-        // len = |muzzle - pos|)` collides on the way, so a wall between the body and the muzzle stops
-        // the bolt on the shooter's side instead of placing it beyond the wall. The port jumped
-        // straight to the muzzle, which let a bolt begin inside a wall (round 308 measured ten of the
-        // door capture's shots dying 0.07 units out on `HAS_COLLISION` faces).
-        let mut spawn = muzzle;
-        if let Some(solids) = self.solids.as_ref()
-            && let Some((_, at)) = solids.segment_blocked_at(pos, muzzle)
-        {
-            spawn = at;
-            if std::env::var_os("BK_AI_TRACE").is_some() {
-                eprintln!("ai: the muzzle of `{template}` is behind a wall; the shot starts at {at:?}");
-            }
-        }
         self.things.push(ThingState {
-            pos: spawn,
+            pos,
             next_touch_ms: 0,
             insert: [0.0; 3],
             owner: usize::try_from(shooter).ok(),
@@ -9993,28 +10050,57 @@ impl Runtime {
             min_damage: self.template_min_damage.get(&key).copied().unwrap_or(damage),
             decay: self.template_rate.get(&key).copied().unwrap_or(0.0),
         });
-        // The projectile's typeflags decide whether the engine runs its player pre-sweep; read before
-        // the template String moves into `self.templates`.
-        let pre_sweep = self.things.last().is_some_and(|t| t.type_flags & 0x200000 != 0);
         self.templates.push(template);
         self.types.push(kind);
         let index = self.things.len() - 1;
-        self.register_collision_thing(index);
         if self.encounter_events_enabled {
             // The projectile's own index now exists; the hit or miss that ends it reports this
             // launch time and target.
             self.encounter_shot_time.insert(index, (self.time, target));
         }
         self.arm_life(index);
+        if let Some(dispatch) = dispatch {
+            self.stage_created(index, pos, sector, [0.0, yaw, 0.0]);
+            let events = std::mem::take(&mut self.sync_created);
+            if !events.is_empty() {
+                self.register_collision_thing(index);
+                if !dispatch(self, events) {
+                    return None;
+                }
+            }
+        }
+        // `sithWeapon_WeaponFireProjectile` (`0x4d45a0`) creates the projectile at the shooter's own
+        // position and then **sweeps** it to the muzzle point: `MoveThing(dir = muzzle - pos,
+        // len = |muzzle - pos|)` collides on the way, so a wall between the body and the muzzle stops
+        // the bolt on the shooter's side instead of placing it beyond the wall. The port jumped
+        // straight to the muzzle, which let a bolt begin inside a wall (round 308 measured ten of the
+        // door capture's shots dying 0.07 units out on `HAS_COLLISION` faces).
+        let start = self.things[index].pos;
+        let shooter_pos = self.thing(shooter).map_or(pos, |thing| thing.pos);
+        let destination = [0, 1, 2].map(|axis| start[axis] + muzzle[axis] - shooter_pos[axis]);
+        let mut spawn = destination;
+        if let Some(solids) = self.solids.as_ref()
+            && let Some((_, at)) = solids.segment_blocked_at(start, destination)
+        {
+            spawn = at;
+            if std::env::var_os("BK_AI_TRACE").is_some() {
+                eprintln!("ai: the muzzle of `{key}` is behind a wall; the shot starts at {at:?}");
+            }
+        }
+        self.things[index].pos = spawn;
+        self.register_collision_thing(index);
         // `sithWeapon_WeaponFireProjectile`'s **player-only pre-sweep**: when the shooter is the local
         // player and the projectile's `typeflags` (the `SITH_WF_*` word, `thing + 0x130`, which
         // `sithWeapon_Update` also reads) carry `0x200000` (`+bryarbolt` ships
         // `typeflags=0x20440d`), the engine sweeps the shot's first five units and raises AI event
         // `0x1000` with the projectile on the actor it found — `dodge`'s shot-passing path. The sweep
         // runs once the projectile exists, exactly as the engine's does.
+        // The projectile's typeflags decide whether the engine runs its player pre-sweep; read the
+        // spawned thing after `created`, once the template String has moved into `self.templates`.
+        let pre_sweep = self.things[index].type_flags & 0x200000 != 0;
         if pre_sweep
             && usize::try_from(shooter).ok() == Some(self.player_thing())
-            && let Some(actor) = self.first_actor_on_path(muzzle, forward, 5.0)
+            && let Some(actor) = self.first_actor_on_path(spawn, self.things[index].vel, 5.0)
         {
             self.emit_ai_event(actor, 0x1000, Some(index));
         }
@@ -10168,6 +10254,10 @@ impl Runtime {
     /// A shot from the player, refused while `SetFireWait`'s cooldown is running. The engine arms
     /// `nextFire` on the shot rather than measuring from the click, so the wait starts when it fires.
     pub fn player_fire(&mut self, index: usize, weapon: &str) -> Option<usize> {
+        self.player_fire_with_dispatch(index, weapon, None)
+    }
+
+    pub(crate) fn player_fire_with_dispatch(&mut self, index: usize, weapon: &str, dispatch: Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>) -> Option<usize> {
         // `sithWeapon_secMountWait`: the weapon has to finish mounting before it fires
         // (`sithWeapon_ProcessWeaponControls` returns before the fire path while the mount is pending).
         // Every shipped caller passes 0 (`SetMountWait(player, 0)` in each level's `endlevel.cog`
@@ -10175,7 +10265,7 @@ impl Runtime {
         if self.time < self.mount_wait_until || self.time < self.next_fire {
             return None;
         }
-        let shot = self.fire(index as i64, weapon)?;
+        let shot = self.fire_with_spread(index as i64, weapon, 0.0, None, dispatch)?;
         self.next_fire = self.time + self.fire_wait.max(0.0);
         Some(shot)
     }
@@ -10990,6 +11080,10 @@ impl Runtime {
     /// plus `size=` decide who is hurt, which is why an explosion is a thing and not a special
     /// case. Returns the new thing's index. A weapon with no `explode=` leaves nothing.
     pub fn explode(&mut self, projectile: usize) -> Option<usize> {
+        self.explode_with_dispatch(projectile, None)
+    }
+
+    pub(crate) fn explode_with_dispatch(&mut self, projectile: usize, dispatch: Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>) -> Option<usize> {
         let template = self.templates.get(projectile)?.clone().to_ascii_lowercase();
         let explode = self.template_explode.get(&template)?.clone();
         let at = self.things.get(projectile)?.pos;
@@ -11049,10 +11143,17 @@ impl Runtime {
         self.types.push(kind);
         self.register_collision_thing(index);
         self.arm_life(index);
+        if let Some(dispatch) = dispatch {
+            self.stage_created(index, at, sector, [0.0; 3]);
+            let events = std::mem::take(&mut self.sync_created);
+            if !events.is_empty() && !dispatch(self, events) {
+                return None;
+            }
+        }
         // `sithExplosion_MakeBlast` (`0x4fb920`) raises kind **1** at strength **3.0** (`0x40400000`)
         // at the blast, with the blast thing as the source — a grenade is heard from further than a
         // rifle shot.
-        self.transmit_awareness(sector, 1, at, AI_AWARE_BLAST, Some(index));
+        self.transmit_awareness(self.things[index].sector, 1, self.things[index].pos, AI_AWARE_BLAST, Some(index));
         Some(index)
     }
 
@@ -12638,39 +12739,7 @@ impl Runtime {
             // autoaimFov, autoaimMaxDist)`: the **template** is the projectile a script names
             // (`projectile=+bryarbolt` in a weapon cog's own symbols), and `aimError` is the spread
             // vector. A script that fires is naming what to fire, not asking for the shooter's default.
-            "fireprojectile" => {
-                let Some(index) = usize::try_from(idx(0)).ok() else { return Value::Num(-1.0) };
-                let named = match args.get(1) {
-                    // A named projectile is valid when the level carries that template: `template_damage`
-                    // only has entries that declare `damage=` themselves, so a bolt inheriting it from
-                    // `_weapon` was refused and the shot silently never happened.
-                    Some(Value::Str(name))
-                        if self.template_damage.contains_key(&name.to_ascii_lowercase())
-                            || self
-                                .templates
-                                .iter()
-                                .any(|t| t.eq_ignore_ascii_case(name)) =>
-                    {
-                        Some(name.clone())
-                    }
-                    _ => None,
-                };
-                let weapon = named.or_else(|| {
-                    self.templates
-                        .get(index)
-                        .and_then(|name| self.template_weapon.get(name).cloned())
-                });
-                let Some(weapon) = weapon else { return Value::Num(-1.0) };
-                let error = args.get(5).map(vec3).map(|v| v[2]).unwrap_or(0.0);
-                // `FireProjectile(sender, template, sound, mode, offset, …)`: the sound is played
-                // only when the script names one (`weap_bryar.cog` passes `pistol-1.wav`).
-                let sound = match args.get(2) {
-                    Some(Value::Str(name)) if !name.is_empty() => Some(name.as_str()),
-                    _ => None,
-                };
-                let shot = self.fire_with_spread(index as i64, &weapon, error as f32, sound);
-                Value::Num(shot.map(|i| i as f64).unwrap_or(-1.0))
-            }
+            "fireprojectile" => self.fire_projectile(args, None),
             // `SyncThingPos`/`SyncSurface` and their siblings: multiplayer state pushes. A single-player
             // build has nobody to push to, so they are answered and do nothing — the engine's own arm is
             // empty without `COG_SHOULD_SYNC`.
@@ -16454,7 +16523,7 @@ mod tests {
         rt.encounter_events_enabled = true;
 
         rt.time = 4.0;
-        let landed = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None).expect("projectile");
+        let landed = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None, None).expect("projectile");
         rt.note_shot_landed(landed);
         match rt.encounter_events.last() {
             Some(EncounterEvent::ShotLanded { t, target, .. }) => {
@@ -16465,7 +16534,7 @@ mod tests {
         }
 
         rt.time = 5.0;
-        let missed = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None).expect("projectile");
+        let missed = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None, None).expect("projectile");
         rt.note_shot_lost(missed);
         match rt.encounter_events.last() {
             Some(EncounterEvent::Miss { t, target, .. }) => {
@@ -16488,7 +16557,7 @@ mod tests {
         rt.template_damage.insert(bolt.clone(), 12.0);
         rt.encounter_events_enabled = true;
         rt.time = 4.0;
-        let shot = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None).expect("projectile");
+        let shot = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None, None).expect("projectile");
         rt.life_left.insert(shot, 0.01);
         rt.step(None, 1.0 / 60.0);
         let miss = rt.encounter_events.iter().any(|event| {
@@ -22337,7 +22406,7 @@ mod tests {
         // lead reads.
         rt.ai.insert(0, crate::ai::parse(""));
         rt.things[0].vel = [2.0, 0.0, 0.0];
-        let outcome = rt.sith_ai_fire_weapon(1, 0, [0.0, 2.0, 0.0], 0.0, 9.0, 0.0, 0.0, 0, 1, Some(1.0));
+        let outcome = rt.sith_ai_fire_weapon(1, 0, [0.0, 2.0, 0.0], 0.0, 9.0, 0.0, 0.0, 0, 1, Some(1.0), &mut None);
         assert!(matches!(outcome, FireOutcome::Shot(_)), "refused: {outcome:?}");
         assert_eq!(rt.shots_fired, 1);
         let shot = rt.things.len() - 1;
@@ -22359,7 +22428,7 @@ mod tests {
              LobFire 2500.0, 0.8, 0.5, 4.0, 0.20, 0\n",
         );
         rt.gravity = 4.0;
-        match rt.sith_ai_fire_weapon(1, 0, [0.0, 3.0, 0.0], 0.5, 4.0, 0.8, 0.0, 0, 2, Some(1.0)) {
+        match rt.sith_ai_fire_weapon(1, 0, [0.0, 3.0, 0.0], 0.5, 4.0, 0.8, 0.0, 0, 2, Some(1.0), &mut None) {
             FireOutcome::Shot(shot) => {
                 // dist = 3 - 0.065 = 2.935; lift = (2.935/4) * 0.5 * 4 = 1.4675.
                 let lift = (2.935_f32 / 4.0) * 0.5 * 4.0;
@@ -22383,7 +22452,7 @@ mod tests {
         );
         rt.template_fire_offset.insert("reeyeesgun".into(), [0.0, 2.0, 0.5]);
         rt.things[1].pitch = 30.0;
-        match rt.sith_ai_fire_weapon(1, 0, [0.0, 3.0, 1.0], 0.0, 9.0, 0.0, 0.0, 0, 0, Some(1.0)) {
+        match rt.sith_ai_fire_weapon(1, 0, [0.0, 3.0, 1.0], 0.0, 9.0, 0.0, 0.0, 0, 0, Some(1.0), &mut None) {
             FireOutcome::Shot(shot) => {
                 // The full basis at yaw 0: `lvec = (0, cp, sp)`, `rvec = (1, 0, 0)` and
                 // `uvec = (0, -sp, cp)` — the up vector's y tilts back with the pitch, which is

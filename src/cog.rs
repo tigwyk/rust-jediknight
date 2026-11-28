@@ -1018,7 +1018,7 @@ pub static STMTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 pub const WAITING: &str = "waiting on an engine event";
 
 pub trait CogDispatch {
-    fn created(&mut self, rt: &mut crate::runtime::Runtime, active: &mut Vm, cog: &Cog, target: usize, thing: usize);
+    fn created(&mut self, rt: &mut crate::runtime::Runtime, active: Option<&mut Vm>, target: usize, thing: usize);
 }
 
 /// A COG running against a verb table.
@@ -1578,51 +1578,69 @@ impl Vm {
     /// debug output, so a script that runs to the point of printing has executed
     /// real game logic. The rest are either implemented (pure math, no world) or
     /// recorded and answered with 0.
-    fn call_verb(&mut self, cog: &Cog, name: &str, args: Vec<Value>, rt: &mut Option<&mut crate::runtime::Runtime>, host: &mut Option<&mut dyn CogDispatch>) -> Result<Value, String> {
+    fn call_verb(&mut self, _cog: &Cog, name: &str, args: Vec<Value>, rt: &mut Option<&mut crate::runtime::Runtime>, host: &mut Option<&mut dyn CogDispatch>) -> Result<Value, String> {
+        if name.eq_ignore_ascii_case("fireprojectile") && let Some(runtime) = rt.as_deref_mut() {
+            *self.trace.calls.entry(name.to_string()).or_default() += 1;
+            runtime.caller_cog = self.cog_index;
+            runtime.caller_script.clone_from(&self.script_name);
+            let mut error = None;
+            let mut dispatch = |runtime: &mut crate::runtime::Runtime, events| {
+                match Self::dispatch_spawn_events(Some(self), runtime, host, events) {
+                    Ok(()) => true,
+                    Err(err) => { error = Some(err); false }
+                }
+            };
+            let value = runtime.fire_projectile(&args, Some(&mut dispatch));
+            return match error { Some(err) => Err(err), None => Ok(value) };
+        }
         let mut events = Vec::new();
         let value = self.call_verb_inner(name, args, rt, &mut events);
         if !events.is_empty() {
-            self.dispatch_spawn_events(cog, rt, host, events)?;
+            if let Some(runtime) = rt.as_deref_mut() {
+                Self::dispatch_spawn_events(Some(self), runtime, host, events)?;
+            }
         }
         Ok(value)
     }
 
-    fn dispatch_spawn_events(&mut self, cog: &Cog, rt: &mut Option<&mut crate::runtime::Runtime>, host: &mut Option<&mut dyn CogDispatch>, events: Vec<crate::runtime::SpawnEvent>) -> Result<(), String> {
-        if rt.is_none() { return Ok(()) }
+    pub fn dispatch_spawn_events(mut active: Option<&mut Vm>, rt: &mut crate::runtime::Runtime, host: &mut Option<&mut dyn CogDispatch>, events: Vec<crate::runtime::SpawnEvent>) -> Result<(), String> {
         if host.is_none() && events.iter().any(|event| matches!(event, crate::runtime::SpawnEvent::Created { .. })) {
             return Err("synchronous created message requires a CogDispatch host".into());
         }
         for event in events {
             match event {
                 crate::runtime::SpawnEvent::Created { cog: target, thing } => {
-                    let ret = self.ret.take();
-                    let resume = self.resume.take();
-                    let sleep_until = self.sleep_until;
-                    let suspended = self.suspended;
-                    let sleep_skip = self.sleep_skip;
-                    host.as_deref_mut().expect("host checked above").created(rt.as_deref_mut().expect("runtime checked above"), self, cog, target, thing);
-                    self.ret = ret;
-                    if resume.is_some() {
-                        self.resume = resume;
+                    let host = host.as_deref_mut().expect("host checked above");
+                    if let Some(active) = active.as_deref_mut() {
+                        let ret = active.ret.take();
+                        let resume = active.resume.take();
+                        let sleep_until = active.sleep_until;
+                        let suspended = active.suspended;
+                        let sleep_skip = active.sleep_skip;
+                        host.created(rt, Some(active), target, thing);
+                        active.ret = ret;
+                        if resume.is_some() {
+                            active.resume = resume;
+                        }
+                        active.sleep_until = sleep_until;
+                        active.suspended = suspended;
+                        active.sleep_skip = sleep_skip;
+                    } else {
+                        host.created(rt, None, target, thing);
                     }
-                    self.sleep_until = sleep_until;
-                    self.suspended = suspended;
-                    self.sleep_skip = sleep_skip;
                 }
                 crate::runtime::SpawnEvent::Child { parent, template, pos, sector, angles } => {
-                    let runtime = rt.as_deref_mut().expect("runtime checked above");
-                    let child = runtime.spawn_at(template, pos, sector, angles);
-                    let events = std::mem::take(&mut runtime.sync_created);
+                    let child = rt.spawn_at(template, pos, sector, angles);
+                    let events = std::mem::take(&mut rt.sync_created);
                     if !events.is_empty() {
-                        self.dispatch_spawn_events(cog, rt, host, events)?;
+                        Self::dispatch_spawn_events(active.as_deref_mut(), rt, host, events)?;
                     }
-                    let runtime = rt.as_deref_mut().expect("runtime checked above");
-                    if runtime.things[parent].flags & 0x100 != 0 {
-                        runtime.things[child].flags |= 0x100;
+                    if rt.things[parent].flags & 0x100 != 0 {
+                        rt.things[child].flags |= 0x100;
                     }
                 }
                 crate::runtime::SpawnEvent::Backpack { thing } => {
-                    rt.as_deref_mut().expect("runtime checked above").fill_backpack(thing);
+                    rt.fill_backpack(thing);
                 }
             }
         }

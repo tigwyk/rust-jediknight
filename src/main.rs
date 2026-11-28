@@ -23032,11 +23032,17 @@ impl CogHost<'_> {
 
 impl cog::CogDispatch for CogHost<'_> {
     fn created(
-        &mut self, rt: &mut runtime::Runtime, active: &mut cog::Vm, _cog: &cog::Cog,
+        &mut self, rt: &mut runtime::Runtime, mut active: Option<&mut cog::Vm>,
         target: usize, thing: usize,
     ) {
-        let Ok(index) = usize::try_from(active.cog_index) else { return };
-        if index >= self.instances.len() || target >= self.instances.len() {
+        let index = match active.as_deref() {
+            Some(vm) => match usize::try_from(vm.cog_index) {
+                Ok(index) if index < self.instances.len() => Some(index),
+                _ => return,
+            },
+            None => None,
+        };
+        if target >= self.instances.len() {
             return;
         }
         let Some(script) = self.cogs.get(&self.instances[target].0) else { return };
@@ -23044,7 +23050,9 @@ impl cog::CogDispatch for CogHost<'_> {
             return;
         }
         // Park the interrupted VM so a nested message can reenter any ancestor.
-        std::mem::swap(active, &mut self.instances[index].1);
+        if let (Some(active), Some(index)) = (active.as_deref_mut(), index) {
+            std::mem::swap(active, &mut self.instances[index].1);
+        }
         let identity = runtime::SourceSender {
             source_type: runtime::THING_SOURCE, source: thing as i32, sender_type: 0, sender: 0,
         };
@@ -23053,7 +23061,9 @@ impl cog::CogDispatch for CogHost<'_> {
         let result = self.run_borrowed(target, "created", rt);
         rt.last_params = params;
         self.instances[target].1.restore_message_sender(own);
-        std::mem::swap(active, &mut self.instances[index].1);
+        if let (Some(active), Some(index)) = (active, index) {
+            std::mem::swap(active, &mut self.instances[index].1);
+        }
         if let Err(error) = result && error != cog::SLEEPING && !error.starts_with("no label `") {
             println!("trigger: spawned thing {thing}'s `created` failed: {error}");
         }
@@ -25309,7 +25319,7 @@ fn fire_player(
     mut frame: Local<u32>,
     player: Option<Res<Player>>,
     gun: Option<Res<Gun>>,
-    sim: Option<Res<Sim>>,
+    sim: Option<ResMut<Sim>>,
     world: Option<Res<World>>,
     ammo_bin: Option<Res<AmmoBin>>,
 ) {
@@ -25325,8 +25335,9 @@ fn fire_player(
     if (!buttons.just_pressed(MouseButton::Left) || capture) && !demo_shot && !routed {
         return;
     }
-    let (Some(player), Some(gun), Some(sim)) = (player, gun, sim) else { return };
-    let mut rt = sim.world.borrow_mut();
+    let (Some(player), Some(gun), Some(mut sim)) = (player, gun, sim) else { return };
+    let handle = sim.world.clone();
+    let mut rt = handle.borrow_mut();
     let Some(index) = rt.templates.iter().position(|t| t.eq_ignore_ascii_case("walkplayer")) else {
         return;
     };
@@ -25381,7 +25392,18 @@ fn fire_player(
         println!("fired {weapon}: out of ammo (bin {bin} is empty)");
         return;
     }
-    if let Some(shot) = rt.player_fire(index, &weapon) {
+    let shot = if let Some(world) = world.as_deref() {
+        let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
+        let mut dispatch = |rt: &mut runtime::Runtime, events| {
+            cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut host), events)
+                .expect("player creation has a Cog host");
+            true
+        };
+        rt.player_fire_with_dispatch(index, &weapon, Some(&mut dispatch))
+    } else {
+        rt.player_fire(index, &weapon)
+    };
+    if let Some(shot) = shot {
         println!("fired {weapon} (thing {shot})");
     }
 }
@@ -26768,15 +26790,16 @@ fn draw_created(
 /// inside half a unit of an actor of type 2 (actor) or 10 (player), apply the weapon's
 /// damage and remove the projectile.
 fn projectile_hits(
-    sim: Option<Res<Sim>>,
+    sim: Option<ResMut<Sim>>,
     world: Option<Res<World>>,
     time: Res<Time>,
     capture: Option<Res<CaptureDt>>,
     mut created: Option<ResMut<Created>>,
     mut commands: Commands,
 ) {
-    let (Some(sim), Some(world), Some(created)) = (sim, world, created.as_mut()) else { return };
-    let mut rt = sim.world.borrow_mut();
+    let (Some(mut sim), Some(world), Some(created)) = (sim, world, created.as_mut()) else { return };
+    let handle = sim.world.clone();
+    let mut rt = handle.borrow_mut();
     // A capture pins the step everywhere else (`sim_dt`); the bolt sweep read the wall clock, so a
     // hit landed at a different frame from run to run and a replay trace's health was not repeatable.
     // With no capture the wall delta is what it always was: gameplay is unchanged.
@@ -26826,9 +26849,17 @@ fn projectile_hits(
     // Blasts: a landed projectile that names `explode=` leaves that thing behind, and the blast
     // hurts everything inside its own body. Both happen before the bolt is removed.
     let mut blasts: Vec<usize> = Vec::new();
-    for (shot, _, _) in &impacts {
-        if let Some(explosion) = rt.explode(*shot) {
-            blasts.push(explosion);
+    {
+        let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
+        let mut dispatch = |rt: &mut runtime::Runtime, events| {
+            cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut host), events)
+                .expect("impact creation has a Cog host");
+            true
+        };
+        for (shot, _, _) in &impacts {
+            if let Some(explosion) = rt.explode_with_dispatch(*shot, Some(&mut dispatch)) {
+                blasts.push(explosion);
+            }
         }
     }
     let player_index_blasts = rt
@@ -29841,13 +29872,24 @@ fn sith_update(
     // `disableai`, so the AI tick (and its encounter sampling) is skipped and the scripted
     // movement is measured alone.
     if !ai_disabled {
-        let mut rt = sim.world.borrow_mut();
+        let handle = sim.world.clone();
+        let mut rt = handle.borrow_mut();
         if let Some(index) = rt.templates.iter().position(|t| t.eq_ignore_ascii_case("walkplayer")) {
             // `step_player` publishes the body onto the player thing; the AI reads that published
             // eye point and never writes the pose itself — one body, one writer.
             encounter.arm(&mut rt, index);
             encounter.sample(&rt, index);
-            let fired = rt.ai_tick(index, dt);
+            let fired = if let Some(world) = world.as_deref() {
+                let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
+                let mut dispatch = |rt: &mut runtime::Runtime, events| {
+                    cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut host), events)
+                        .expect("AI creation has a Cog host");
+                    true
+                };
+                rt.ai_tick_with_dispatch(index, dt, Some(&mut dispatch))
+            } else {
+                rt.ai_tick(index, dt)
+            };
             if fired > 0 {
                 println!("ai: {fired} shot(s) at the player");
             }
@@ -29867,10 +29909,19 @@ fn sith_update(
     if let Some(player) = player.as_deref() {
         handle.borrow_mut().set_player_collision(player.body.eye, player.rules.radius);
     }
-    let motion = runtime::Runtime::sith_thing_update(&handle, geometry, dt, |player_slot| {
+    let sim_cell = std::cell::RefCell::new(&mut *sim);
+    let mut spawn_dispatch = |rt: &mut runtime::Runtime, events| {
+        let world = world.as_deref().expect("expired weapon creation needs a Cog host");
+        let mut sim = sim_cell.borrow_mut();
+        let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
+        cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut host), events)
+            .expect("expired weapon creation has a Cog host");
+        true
+    };
+    let motion = runtime::Runtime::sith_thing_update_with_dispatch(&handle, geometry, dt, |player_slot| {
         if !player_slot {
             if let Some(world) = world.as_deref() {
-                fired += pump_movement_messages(&world.cogs, &mut sim);
+                fired += pump_movement_messages(&world.cogs, &mut sim_cell.borrow_mut());
             }
             return;
         }
@@ -29883,10 +29934,11 @@ fn sith_update(
         crossed = runtime::Runtime::step_player(
             &handle, &mut player.body, &solids.0, input, &rules, step,
             || {
-                fired += pump_movement_messages(&world.cogs, &mut sim);
+                fired += pump_movement_messages(&world.cogs, &mut sim_cell.borrow_mut());
             },
         );
-    });
+    }, Some(&mut spawn_dispatch));
+    drop(sim_cell);
     if let Some(player) = player.as_deref_mut() {
         runtime::Runtime::sync_player_body(&handle, &mut player.body);
     }
@@ -31788,6 +31840,131 @@ mod registration_tests {
         }
         assert_eq!(pump_thing_messages(&world.cogs, &mut sim), 1);
         assert_eq!(sim.world.borrow().things[2].health, 95.0);
+    }
+
+    #[test]
+    fn projectile_and_explosion_created_precede_caller_continuation() {
+        let driver = cog::parse(
+            "symbols\nmessage activated\nmessage user0\nend\ncode\nactivated:\nFireProjectile(0, \"bolt\", -1, -1, '0 0 0', '0 0 0', 1, 0, 0, 0); Print(GetInv(0, 123));\nreturn;\nuser0:\nFireProjectile(0, \"childbolt\", -1, -1, '0 0 0', '0 0 0', 1, 0, 0, 0); Print(GetInv(0, 123));\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let bolt = cog::parse(
+            "symbols\nmessage created\nend\ncode\ncreated:\nPrint(VectorY(GetThingPos(GetSenderRef()))); SetThingPos(GetSenderRef(), '0 5 0'); SetInv(0, 123, 7);\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let blast = cog::parse(
+            "symbols\nmessage created\nend\ncode\ncreated:\nPrint(GetThingFlags(2) & 2); Print(GetThingHealth(1)); SetThingPos(GetSenderRef(), '0 9 0'); SetInv(0, 124, 8);\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let mut world = bare_world(HashMap::from([("driver.cog".into(), driver), ("bolt.cog".into(), bolt), ("blast.cog".into(), blast)]));
+        for (name, kind, script) in [("driver", "actor", "driver.cog"), ("bolt", "weapon", "bolt.cog"), ("blast", "explosion", "blast.cog")] {
+            world.level.templates.push(jkl::Template {
+                name: name.into(), base: None,
+                params: vec![("type".into(), kind.into()), ("cog".into(), script.into()), ("damage".into(), "1".into())],
+                model3d: None, sprite: None,
+            });
+        }
+        world.level.templates.push(jkl::Template {
+            name: "childbolt".into(), base: None,
+            params: vec![("type".into(), "weapon".into()), ("creatething".into(), "bolt".into())],
+            model3d: None, sprite: None,
+        });
+        world.level.things.push(jkl::Thing {
+            template: "driver".into(), pos: [0.0; 3], pitch: 0.0, yaw: 0.0, roll: 0.0,
+            sector: 0, flags: 0, type_flags: None, explosion_type_flags: 0,
+            frames: Vec::new(), vel: [0.0; 3], aiclass: None, cogs: Vec::new(),
+        });
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(LevelShader(false))
+            .insert_resource(FadeTest(false))
+            .insert_resource(Overview { overview: false, capture: false })
+            .insert_resource(Near(None))
+            .insert_resource(Stand(None))
+            .insert_resource(Look(0.0))
+            .insert_resource(Deliver(false))
+            .insert_resource(AiDisabled(false))
+            .insert_resource(Ambience::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<level_mat::LevelMaterial>::default())
+            .insert_resource(Assets::<Image>::default())
+            .insert_resource(Assets::<AudioSource>::default())
+            .add_systems(Startup, setup);
+        app.update();
+        let mut sim = app.world_mut().remove_resource::<Sim>().expect("simulation");
+        sim.world.borrow_mut().template_fire_offset.insert("driver".into(), [0.0, 1.0, 0.0]);
+        let owner = sim.world.borrow().thing_class_cog[&0] as usize;
+        sim.world.borrow_mut().messages.push(("activated".into(), Some(0), Some(owner as i32), [0.0; 2]));
+        let world = app.world().resource::<World>();
+        assert_eq!(pump_cog_messages(&world.cogs, &mut sim), 1);
+        assert_eq!(sim.world.borrow().things.len(), 2);
+        assert_eq!(sim.instances[owner].1.trace.prints, vec!["7"]);
+        let bolt = sim.world.borrow().thing_class_cog[&1] as usize;
+        assert_eq!(sim.instances[bolt].1.trace.prints, vec!["0"]);
+        assert_eq!(sim.world.borrow().things[1].pos[1], 6.0);
+
+        {
+            let mut rt = sim.world.borrow_mut();
+            rt.things[1].pos = [0.0, 2.0, 0.0];
+            rt.types[1] = 10;
+            rt.template_weapon.insert("driver".into(), "bolt".into());
+            rt.template_vel.insert("bolt".into(), [0.0, 4.0, 0.0]);
+            rt.ai.insert(0, ai::parse("alignment=-1.0, rank=0.5, fov=360, sightdist=9.0, accuracy=1.0\n\nPrimaryFire 750.0, 0.8, 9.0, 0.0, 0.0, 500.0, 0.0, 0.0, 0.0, 0.0\n"));
+            rt.ai_detected.insert(0);
+            rt.time = 1.0;
+        }
+        let handle = sim.world.clone();
+        let mut rt = handle.borrow_mut();
+        let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
+        let mut dispatch = |rt: &mut runtime::Runtime, events| {
+            cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut host), events).expect("Cog host");
+            true
+        };
+        assert_eq!(rt.ai_tick_with_dispatch(1, 1.0 / 30.0, Some(&mut dispatch)), 1);
+        assert_eq!(rt.things[2].pos[1], 6.0, "AI must continue the muzzle move after created");
+
+        rt.template_explode.insert("bolt".into(), "blast".into());
+        let blast = rt.explode_with_dispatch(2, Some(&mut dispatch)).expect("impact explosion");
+        assert_eq!(rt.things[blast].pos[1], 9.0, "impact must see the created handler's movement");
+        assert!(rt.explode_hits(blast).is_empty(), "impact damage must use the moved blast");
+        rt.things[2].type_flags |= 0x100;
+        rt.call("SetLifeLeft", &[cog::Value::Num(2.0), cog::Value::Num(0.1)]);
+        drop(rt);
+        runtime::Runtime::sith_thing_update_with_dispatch(&handle, None, 0.2, |_| {}, Some(&mut dispatch));
+        let rt = handle.borrow();
+        let expiry_blast = rt.things.len() - 1;
+        assert_eq!(rt.things[expiry_blast].pos[1], 9.0);
+        assert!(rt.things[2].destroyed, "expiry must finish destroying the projectile");
+        let blast_cog = rt.thing_class_cog[&expiry_blast] as usize;
+        drop(rt);
+        let mut rt = handle.borrow_mut();
+        rt.types[1] = 2;
+        rt.things[1].health = 100.0;
+        let impact_shot = rt.player_fire_with_dispatch(0, "bolt", Some(&mut dispatch)).expect("player shot");
+        rt.things[impact_shot].pos = rt.things[1].pos;
+        rt.things[impact_shot].vel = [0.0; 3];
+        assert!(rt.impacts(1, 0.1).iter().any(|(shot, target, _)| *shot == impact_shot && *target == 1));
+        drop(rt);
+        drop(dispatch);
+        assert_eq!(host.instances[blast_cog].1.trace.prints[0], "0");
+        assert_eq!(host.instances[blast_cog].1.trace.prints[2], "0", "expiry created must precede projectile destruction");
+        drop(host);
+        app.insert_resource(sim)
+            .insert_resource(Time::<()>::default())
+            .insert_resource(CaptureDt(Some(0.1)))
+            .insert_resource(Created::default())
+            .add_systems(Update, projectile_hits);
+        app.update();
+        let sim = app.world().resource::<Sim>();
+        let rt = sim.world.borrow();
+        assert!(rt.things[impact_shot].destroyed, "impact must remove the projectile");
+        assert_eq!(rt.things[1].health, 99.0, "blast movement must precede impact damage");
+        assert_eq!(sim.instances[blast_cog].1.trace.prints.last().map(String::as_str), Some("100"));
+        drop(rt);
+        let mut sim = app.world_mut().remove_resource::<Sim>().expect("simulation");
+        sim.world.borrow_mut().call("SetInv", &[cog::Value::Num(0.0), cog::Value::Num(123.0), cog::Value::Num(0.0)]);
+        sim.world.borrow_mut().messages.push(("user0".into(), Some(0), Some(owner as i32), [0.0; 2]));
+        let world = app.world().resource::<World>();
+        assert_eq!(pump_cog_messages(&world.cogs, &mut sim), 1);
+        assert_eq!(sim.instances[owner].1.trace.prints.last().map(String::as_str), Some("7"), "child created must complete before the parent fire returns");
     }
 
     #[test]

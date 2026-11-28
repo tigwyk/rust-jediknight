@@ -292,6 +292,11 @@ is the player-facing version of this.
   uses and lands 25 of a bolt's 30 carried damage on a placed actor, then takes 9 off the player from
   the actor's own `+elaser`; the status bar shows the runtime's health. (Ammo and explosions landed
   later too; the force-power rows above are what is still partial.)
+- **Dynamic class Cogs run inside construction.** `sithThing_CreateThingAtPos` (`0x4cd9e0`) sends
+  `created` and creates a template's `creatething` child before returning. Scripted and native
+  projectile fire, impact explosions, and weapon expiry dispatch those events before their callers
+  continue; Cog handlers reborrow the live runtime rather than reacquiring its mutex. Standalone
+  runtime probes without a Cog host cannot execute these handlers.
 - **Force powers run the shipped scripts, and six of them are gated.** Jump, speed, healing, seeing,
   pull and grip execute the install's own `force_*.cog` and are checked (`--force*`, `--pull`, `--mana`);
   the remaining powers have their scripts and verbs but no check that they change anything.
