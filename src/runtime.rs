@@ -1678,6 +1678,12 @@ pub(crate) fn integrate_walk(vel: &mut [f32; 2], target: [f32; 2], drag: f32, dt
     steps
 }
 
+pub(crate) enum SpawnEvent {
+    Created { cog: usize, thing: usize },
+    Child { parent: usize, template: String, pos: [f32; 3], sector: i32, angles: [f32; 3] },
+    Backpack { thing: usize },
+}
+
 pub struct Runtime {
     pub things: Vec<ThingState>,
     /// Template name per thing, for `GetThingTemplate`.
@@ -2036,8 +2042,12 @@ pub struct Runtime {
     pub cur_weapon_thing: Option<usize>,
     /// `GetThingClassCog`: the cog a thing's class names.
     pub thing_class_cog: BTreeMap<usize, i32>,
+    /// Lowercase template name to its shared class COG instance.
+    pub template_class_cog: std::collections::HashMap<String, usize>,
+    template_child: std::collections::HashMap<String, String>,
     /// Spawned items awaiting their template COG instance before movement can touch them.
-    pub item_cog_spawns: Vec<usize>,
+    /// Created messages to dispatch synchronously after releasing the world lock.
+    pub(crate) sync_created: Vec<SpawnEvent>,
     /// `CaptureThing`'s cog: the engine stores the calling cog at `thing + 0x2a0`, and the thing's
     /// `damaged`/`killed` messages go there (`FUN_00502e40`). One cog per thing; a later capture
     /// replaces it.
@@ -2916,7 +2926,13 @@ impl Runtime {
                 .map(|t| t.name.to_ascii_lowercase()).collect(),
             cur_weapon_thing: None,
             thing_class_cog: BTreeMap::new(),
-            item_cog_spawns: Vec::new(),
+            template_class_cog: std::collections::HashMap::new(),
+            template_child: level.templates.iter().filter_map(|template| {
+                let child = level.template_param(&template.name, "creatething")?;
+                level.templates.iter().any(|candidate| candidate.name.eq_ignore_ascii_case(child))
+                    .then(|| (template.name.to_ascii_lowercase(), child.to_ascii_lowercase()))
+            }).collect(),
+            sync_created: Vec::new(),
             thing_capture_cog: BTreeMap::new(),
             class_skill: BTreeMap::new(),
             saber_enabled: true,
@@ -3468,7 +3484,8 @@ impl Runtime {
 
     /// Create a thing from a template at a pose: the one constructor `CreateThing` (marker-relative)
     /// and `CreateThingAtPos` (absolute) share, so the two cannot drift apart.
-    fn spawn_at(&mut self, template: String, pos: [f32; 3], sector: i32, angles: [f32; 3]) -> usize {
+    /// `sithThing_CreateThingAtPos` (0x4cd9e0) sends `created` before creating its child.
+    pub(crate) fn spawn_at(&mut self, template: String, pos: [f32; 3], sector: i32, angles: [f32; 3]) -> usize {
         let insert = template_insert(&template);
         let health = self.template_health.get(&template).copied().unwrap_or(1.0);
         let kind = self.template_types.get(&template).copied().unwrap_or(0);
@@ -3482,7 +3499,7 @@ impl Runtime {
             roll: angles[2],
             head_pitch: 0.0,
             sector,
-            flags: 0,
+            flags: self.template_thingflags.get(&template).copied().unwrap_or(0),
             type_flags: self.template_typeflags.get(&template).copied().unwrap_or(0),
             health,
             frame: 0.0,
@@ -3527,9 +3544,6 @@ impl Runtime {
         self.templates.push(template);
         self.types.push(kind);
         let index = self.things.len() - 1;
-        if kind == 5 {
-            self.item_cog_spawns.push(index);
-        }
         // A created thing inherits its template's mass, exactly like `physflags` (`sithThing_CreateThing`
         // copies both), and the gravity arm is gated on it.
         let mass = self
@@ -3541,7 +3555,21 @@ impl Runtime {
         }
         self.arm_life(index);
         self.register_collision_thing(index);
+        if let Some(&cog) = self.template_class_cog.get(&self.templates[index]) {
+            self.thing_class_cog.insert(index, cog as i32);
+            self.thing_links.push((cog, 0, index));
+            self.sync_created.push(SpawnEvent::Created { cog, thing: index });
+        }
+        if let Some(template) = self.template_child.get(&self.templates[index]).cloned() {
+            self.sync_created.push(SpawnEvent::Child { parent: index, template, pos, sector, angles });
+        }
         index
+    }
+
+    pub(crate) fn fill_backpack(&mut self, thing: usize) {
+        let items = self.inv.iter().filter(|(_, amount)| **amount > 0.0)
+            .take(16).map(|(bin, amount)| (*bin, *amount)).collect();
+        self.backpack.insert(thing, items);
     }
 
     /// `SetThingLight`/`ThingLight`/`ThingLightAnim`: set or ramp a thing's own light, which
@@ -10589,8 +10617,18 @@ impl Runtime {
             _ => self.surface_links.clone(),
         };
         let mut sent = 0;
+        let class = (source_type == THING_SOURCE)
+            .then(|| self.thing_class_cog.get(&source).copied())
+            .flatten();
+        let mut class_sent = false;
         for (instance, link, linked) in links {
-            if linked != source || !self.link_hears(source_type, instance, link, source, sender) {
+            if linked != source {
+                continue;
+            }
+            let is_class = !class_sent && link == 0 && class == Some(instance as i32);
+            if is_class {
+                class_sent = true;
+            } else if !self.link_hears(source_type, instance, link, source, sender) {
                 continue;
             }
             self.pending_messages
@@ -10634,7 +10672,7 @@ impl Runtime {
             if symbol.local || symbol.kind == crate::cog::SymKind::Message {
                 continue;
             }
-            let Some(raw) = values.next() else { break };
+            let Some(raw) = values.next().or(symbol.init.as_ref()) else { continue };
             let Ok(target) = raw.trim().parse::<usize>() else { continue };
             if symbol.nolink {
                 continue;
@@ -10747,6 +10785,7 @@ impl Runtime {
             }
         }
         for (_, _, target) in self.thing_links.clone() {
+            if target == body { continue; }
             // The engine's activate **skips a weapon (type 3) and an item (type 5)** hit: those are
             // fired or picked up, not used.
             if matches!(self.types.get(target).copied(), Some(3) | Some(5)) {
@@ -11402,12 +11441,13 @@ impl Runtime {
         // The params are the engine's: the amount and the damage-type word, which is what a handler's
         // `GetParam(0)`/`GetParam(1)` read (`force_absorb.cog`, `force_protection.cog`).
         let params = [amount as f64, kind as f64];
+        let identity = SourceSender::new(THING_SOURCE, index as i32, usize::try_from(source).ok().filter(|_| source > 0));
         for instance in self.thing_instances(index) {
             self.pending_messages
-                .push((instance, "damaged", params, Some(source), None));
+                .push((instance, "damaged", params, Some(source), Some(identity)));
             if died {
                 self.pending_messages
-                    .push((instance, "killed", params, Some(source), None));
+                    .push((instance, "killed", params, Some(source), Some(identity)));
             }
         }
         // What a handler's answer has to amend: the engine applies the amount the `damaged` handler
@@ -13992,14 +14032,11 @@ impl Runtime {
                 let Some(p) = self.thing(player) else { return Value::Num(0.0) };
                 let (pos, sector) = (p.pos, p.sector);
                 let thing = self.spawn_at("+backpack".into(), pos, sector, [0.0, 0.0, 0.0]);
-                let items: Vec<(i32, f32)> = self
-                    .inv
-                    .iter()
-                    .filter(|(_, amount)| **amount > 0.0)
-                    .take(16)
-                    .map(|(bin, amount)| (*bin, *amount))
-                    .collect();
-                self.backpack.insert(thing, items);
+                if self.sync_created.is_empty() {
+                    self.fill_backpack(thing);
+                } else {
+                    self.sync_created.push(SpawnEvent::Backpack { thing });
+                }
                 Value::Num(thing as f64)
             }
             // `DamageThing(thing, damage)`: the health bookkeeping only. Death, the
@@ -14780,6 +14817,7 @@ mod tests {
             frames: Vec::new(),
             vel: [0.0; 3],
             aiclass: None,
+            cogs: Vec::new(),
         };
         level.things.push(placed([0.0; 3], 0));
         level.things.push(placed([2.0, 0.0, 0.0], TF_NOT_MEDIUM));
@@ -14873,6 +14911,7 @@ mod tests {
             frames: Vec::new(),
             vel: [0.0; 3],
             aiclass: None,
+            cogs: Vec::new(),
         };
         // No placement word: the template's 0x100 is the effective word.
         level.things.push(at(0));
@@ -14920,6 +14959,7 @@ mod tests {
         let placement = |type_flags| crate::jkl::Thing {
             template: "child".into(), pos: [0.0; 3], pitch: 0.0, yaw: 0.0, roll: 0.0,
             sector: 0, flags: 0, type_flags, explosion_type_flags: 0, frames: vec![], vel: [0.0; 3], aiclass: None,
+            cogs: Vec::new(),
         };
         level.things.extend([placement(None), placement(Some(0))]);
         let rt = Runtime::new(&level);
@@ -14945,6 +14985,7 @@ mod tests {
             level.things.push(crate::jkl::Thing {
                 template: name.into(), pos: [0.0; 3], pitch: 0.0, yaw: 0.0, roll: 0.0,
                 sector: 0, flags: 0, type_flags: None, explosion_type_flags: 0, frames: vec![], vel: [0.0; 3], aiclass: None,
+                cogs: Vec::new(),
             });
         }
         let mut rt = Runtime::new(&level);
@@ -19360,6 +19401,7 @@ mod tests {
             frames: Vec::new(),
             vel: [0.0; 3],
             aiclass: None,
+            cogs: Vec::new(),
         });
         let mut rt = Runtime::new(&level);
         assert_eq!(rt.things[0].rot_vel, [0.0, 90.0, 0.0], "the template's angvel did not seed rot_vel");
@@ -19392,6 +19434,7 @@ mod tests {
             frames: Vec::new(),
             vel: [0.0; 3],
             aiclass: None,
+            cogs: Vec::new(),
         });
         let mut rt = Runtime::new(&level);
         let motion = rt.step(None, 1.0);
@@ -19590,6 +19633,7 @@ mod tests {
             frames: Vec::new(),
             vel: [0.0; 3],
             aiclass: None,
+            cogs: Vec::new(),
         });
         Runtime::new(&level)
     }
@@ -20726,6 +20770,8 @@ mod tests {
         rt.things = vec![base.clone(), bolt, door];
         rt.templates = vec!["walkplayer".into(), "+bryarbolt".into(), "door".into()];
         rt.types = vec![10, 3, 0];
+        rt.things[0].flags |= TF_CAPTURED;
+        rt.thing_links.push((1, 0, 0));
         rt.thing_links.push((0, 1, 1));
         rt.thing_links.push((0, 2, 2));
         let used = rt.sith_player_actions_activate(0, [0.0; 3], [-1.0, 0.0, 0.0], 0.16, 7);

@@ -20116,8 +20116,13 @@ fn load(gobs: &gob::GobSet, level_name: &str) -> Result<World, String> {
     let mut template_cogs: Vec<String> = level
         .templates
         .iter()
-        .filter_map(|t| level.template_param(&t.name, "cog"))
-        .map(|n| n.to_ascii_lowercase())
+        .flat_map(|template| template.params.iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("cog"))
+            .map(|(_, name)| name.to_ascii_lowercase()))
+        .chain(level.things.iter().flat_map(|thing| thing.cogs.iter().filter_map(|arg| match arg {
+            jkl::ThingArg::Cog(name) => Some(name.clone()),
+            jkl::ThingArg::Flags(_) => None,
+        })))
         .collect();
     template_cogs.sort();
     template_cogs.dedup();
@@ -22994,6 +22999,62 @@ fn use_key(
 }
 
 
+/// Spawned items do not come from the placed class-COG loop. Give them the same instance
+/// before a movement sweep can address their template's script.
+struct CogHost<'a> {
+    cogs: &'a HashMap<String, cog::Cog>,
+    instances: &'a mut Vec<(String, cog::Vm)>,
+    world: runtime::World,
+}
+
+impl CogHost<'_> {
+    fn run(&mut self, index: usize, label: &str) -> Result<cog::Value, String> {
+        let Some((name, vm)) = self.instances.get_mut(index) else {
+            return Err(format!("missing Cog instance {index}"));
+        };
+        let Some(script) = self.cogs.get(name) else {
+            return Err(format!("missing Cog script `{name}`"));
+        };
+        let mut active = std::mem::replace(vm, cog::Vm::parked());
+        let result = active.run_label_with(script, label, self);
+        self.instances[index].1 = active;
+        result
+    }
+}
+
+impl cog::CogDispatch for CogHost<'_> {
+    fn created(&mut self, active: &mut cog::Vm, _cog: &cog::Cog, target: usize, thing: usize) {
+        let Ok(index) = usize::try_from(active.cog_index) else { return };
+        if index >= self.instances.len() || target >= self.instances.len() {
+            return;
+        }
+        let Some(script) = self.cogs.get(&self.instances[target].0) else { return };
+        if !script.messages().any(|message| message.name == "created") || script.label("created").is_none() {
+            return;
+        }
+        // Park the interrupted VM so a nested message can reenter any ancestor.
+        std::mem::swap(active, &mut self.instances[index].1);
+        let identity = runtime::SourceSender {
+            source_type: runtime::THING_SOURCE, source: thing as i32, sender_type: 0, sender: 0,
+        };
+        let own = self.instances[target].1.set_message_sender(Some(0), Some(&identity));
+        let params = std::mem::replace(&mut self.world.borrow_mut().last_params, vec![0.0, 0.0]);
+        let result = self.run(target, "created");
+        self.world.borrow_mut().last_params = params;
+        self.instances[target].1.restore_message_sender(own);
+        std::mem::swap(active, &mut self.instances[index].1);
+        if let Err(error) = result && error != cog::SLEEPING && !error.starts_with("no label `") {
+            println!("trigger: spawned thing {thing}'s `created` failed: {error}");
+        }
+    }
+}
+
+fn run_cog(
+    cogs: &HashMap<String, cog::Cog>, sim: &mut Sim, index: usize, label: &str,
+) -> Result<cog::Value, String> {
+    CogHost { cogs, instances: &mut sim.instances, world: sim.world.clone() }.run(index, label)
+}
+
 /// Deliver what the runtime queued: `damaged` and `killed` on the cogs linked to a thing.
 ///
 /// The runtime holds no VM, so `Runtime::damage` records `(cog instance, label, params)` and this runs
@@ -23025,8 +23086,8 @@ fn pump_thing_messages(cogs: &HashMap<String, cog::Cog>, sim: &mut Sim) -> usize
     // is applied after the last handler on that thing has had its say.
     let mut answers: Vec<(usize, Option<f32>)> = Vec::new();
     for (instance, label, params, source, identity) in pending {
-        let Some((script_name, vm)) = sim.instances.get_mut(instance) else { continue };
-        let Some(script) = cogs.get(script_name) else { continue };
+        let Some((name, _)) = sim.instances.get(instance) else { continue };
+        let Some(script) = cogs.get(name) else { continue };
         // A **message name** resolves through the message-id table (`activate` is `activated`, id 1):
         // `script.label(label)` alone dropped the use action for every door/switch script, which
         // declares `message activated` + `activated:` and no literal `activate` label (round 201).
@@ -23037,33 +23098,33 @@ fn pump_thing_messages(cogs: &HashMap<String, cog::Cog>, sim: &mut Sim) -> usize
         // attacker (`sithActor_DamageActor` sends it), and the actor scripts read it back through
         // `GetSourceRef()` to tell the player's kills from the world's. The VM's own source — the
         // thing the instance is placed on — is put back afterwards, because the answer below reads it.
-        let own_source = vm.source;
+        let own_source = sim.instances[instance].1.source;
         if let Some(source) = source {
-            vm.source = source;
+            sim.instances[instance].1.source = source;
         }
         // The queued `SourceSender` is the engine's identity (`sithCog_SendMessageEx`, `0x4dedc0`):
         // `GetSenderId()` is the link id, `GetSenderRef()`/`GetSenderType()` the object the link names,
         // and `GetSourceRef()` the body that caused it (-1 for the world). This is the live
         // `activate`/`sighted` pump.
-        let own_sender = vm.set_message_sender(source, identity.as_ref());
+        let own_sender = sim.instances[instance].1.set_message_sender(source, identity.as_ref());
         if std::env::var_os("BK_TRIGGER_TRACE").is_some() {
-            println!("pending: `{script_name}` runs `{resolved}` (message `{label}`) sender {source:?}");
+            println!("pending: `{}` runs `{resolved}` (message `{label}`) sender {source:?}", sim.instances[instance].0);
         }
-        let ran = vm.run_label(script, &resolved);
-        vm.restore_message_sender(own_sender);
-        vm.source = own_source;
+        let ran = run_cog(cogs, sim, instance, &resolved);
+        sim.instances[instance].1.restore_message_sender(own_sender);
+        sim.instances[instance].1.source = own_source;
         // `::sleeping` is the sleep unwind, not a failure: the handler is suspended and resumes later.
-        if let Err(error) = ran
+        if let Err(error) = &ran
             && error != cog::SLEEPING
         {
-            println!("trigger: `{script_name}`'s `{resolved}` failed: {error}");
+            println!("trigger: `{}`'s `{resolved}` failed: {error}", sim.instances[instance].0);
             continue;
         }
         fired += 1;
         if label == "damaged" {
-            let thing = vm.source.max(0) as usize;
-            let allowed = match vm.ret.take() {
-                Some(cog::Value::Num(n)) => Some(n as f32),
+            let thing = identity.map_or(own_source.max(0) as usize, |identity| identity.source.max(0) as usize);
+            let allowed = match ran {
+                Ok(cog::Value::Num(n)) => Some(n as f32),
                 _ => None,
             };
             answers.push((thing, allowed));
@@ -23134,8 +23195,8 @@ fn pump_cog_messages(cogs: &HashMap<String, cog::Cog>, sim: &mut Sim) -> usize {
     // and the `last_params` write inside it would borrow again on the same thread.
     let pending = std::mem::take(&mut handle.borrow_mut().pending_messages);
     for (instance, label, params, source, identity) in pending {
-        let Some((script_name, vm)) = sim.instances.get_mut(instance) else { continue };
-        let Some(script) = cogs.get(script_name) else { continue };
+        let Some((name, _)) = sim.instances.get(instance) else { continue };
+        let Some(script) = cogs.get(name) else { continue };
         // A **message name** resolves through the message-id table (`activate` is `activated`, id 1):
         // `script.label(label)` alone dropped the use action for every door/switch script (round 201).
         let Some(resolved) = script.label_for_name(label) else { continue };
@@ -23145,12 +23206,12 @@ fn pump_cog_messages(cogs: &HashMap<String, cog::Cog>, sim: &mut Sim) -> usize {
         // so every `activate` arrived with sender 0 and the door stayed shut (round 201). The queued
         // `SourceSender` is the engine's identity — `GetSenderRef()`/`GetSenderType()` the object the
         // link names, `GetSourceRef()` the body that caused it — and it is restored after the handler.
-        let own_sender = vm.set_message_sender(source, identity.as_ref());
-        match vm.run_label(script, &resolved) {
+        let own_sender = sim.instances[instance].1.set_message_sender(source, identity.as_ref());
+        match run_cog(cogs, sim, instance, &resolved) {
             Ok(_) => {
                 fired += 1;
                 if std::env::var_os("BK_TRIGGER_TRACE").is_some() {
-                    println!("sighted: `{script_name}` ran `{label}`");
+                    println!("sighted: `{}` ran `{label}`", sim.instances[instance].0);
                 }
             }
                 // `::sleeping` is the sleep unwind, not a failure: the handler is suspended and
@@ -23158,9 +23219,9 @@ fn pump_cog_messages(cogs: &HashMap<String, cog::Cog>, sim: &mut Sim) -> usize {
                 Err(error) if error == cog::SLEEPING => {
                     fired += 1;
                 }
-                Err(error) => println!("sighted: `{script_name}`'s `{label}` failed: {error}"),
+                Err(error) => println!("sighted: `{}`'s `{label}` failed: {error}", sim.instances[instance].0),
         }
-        vm.restore_message_sender(own_sender);
+        sim.instances[instance].1.restore_message_sender(own_sender);
     }
     // A script may answer with another message, so drain until quiet. Bounded, because two scripts
     // that greet each other forever must not wedge a frame.
@@ -23170,25 +23231,25 @@ fn pump_cog_messages(cogs: &HashMap<String, cog::Cog>, sim: &mut Sim) -> usize {
             break;
         }
         for (name, sender, cog, params) in queued {
-            for (script_name, vm) in &mut sim.instances {
+            for instance in 0..sim.instances.len() {
                 if let Some(target) = cog
-                    && vm.cog_index != target
+                    && sim.instances[instance].1.cog_index != target
                 {
                     continue;
                 }
-                let Some(script) = cogs.get(script_name) else { continue };
+                let Some(script) = cogs.get(&sim.instances[instance].0) else { continue };
                 // `#N` is a message number: the engine hands the id to the receiver, whose own
                 // `message:` list decides the label, so both sides agree on `SITH_MESSAGE_*` values.
                 let Some(label) = script.label_for_name(&name) else { continue };
-                vm.sender = sender.map_or(0, |s| s as i64);
+                sim.instances[instance].1.sender = sender.map_or(0, |s| s as i64);
                 // **Source as well as sender.** `GetSourceRef()` is what a message handler reads to
                 // find the thing that caused it — `cog_weap_bryar.cog`'s `fire:` does
                 // `player = GetSourceRef(); if (GetThingHealth(player) <= 0) Return;` — and this loop
                 // set only the sender, so every weapon's `fire:` saw source 0 and returned at once.
-                vm.source = sender.map_or(0, |s| s as i64);
+                sim.instances[instance].1.source = sender.map_or(0, |s| s as i64);
                 // `SendMessageEx`'s parameters, the same two words a `damaged` handler gets.
                 handle.borrow_mut().last_params = params.to_vec();
-                if vm.run_label(script, &label).is_ok() {
+                if run_cog(cogs, sim, instance, &label).is_ok() {
                     fired += 1;
                 }
             }
@@ -23242,7 +23303,8 @@ fn resume_sleeping_labels(
 ) {
     let (Some(world), Some(sim)) = (world, sim.as_mut()) else { return };
     let mut resumed = 0usize;
-    for (script_name, vm) in &mut sim.instances {
+    for index in 0..sim.instances.len() {
+        let (script_name, vm) = &sim.instances[index];
         // The cog clock advances **once** per frame, in `run_pulses_and_timers`; this system only
         // asks whether a sleep has come due. Both used to add `dt`, so a coroutine's clock ran at
         // twice real time — level 1's music fade (0.05 every 0.1 s) reached full volume in 1 s
@@ -23261,11 +23323,11 @@ fn resume_sleeping_labels(
         if std::env::var_os("BK_PULSE_TRACE").is_some() {
             println!("pulse: `{script_name}` resumes `{label}` (now {:.2})", vm.now);
         }
-        let result = vm.run_label(script, &label);
+        let result = run_cog(&world.cogs, sim, index, &label);
         if std::env::var_os("BK_PULSE_TRACE").is_some()
             && let Err(error) = &result
         {
-            println!("pulse: `{script_name}` `{label}` stopped: {error}");
+            println!("pulse: `{}` `{label}` stopped: {error}", sim.instances[index].0);
         }
         resumed += 1;
     }
@@ -23299,35 +23361,35 @@ fn run_pulses_and_timers(capture: Option<Res<CaptureDt>>,
     // The handle, not the field: `instances` is borrowed mutably for the loop and a timer's handler
     // may reach this same runtime through its verbs.
     let handle = sim.world.clone();
-    for (script_name, vm) in &mut sim.instances {
-        vm.now += dt;
-        let Some(script) = world.cogs.get(script_name) else { continue };
+    for index in 0..sim.instances.len() {
+        sim.instances[index].1.now += dt;
+        let Some(script) = world.cogs.get(&sim.instances[index].0) else { continue };
         // The pulse fires every interval while armed; the timer fires once.
-        if let Some((interval, next)) = vm.pulse
-            && vm.now >= next
+        if let Some((interval, next)) = sim.instances[index].1.pulse
+            && sim.instances[index].1.now >= next
         {
-            vm.pulse = Some((interval, vm.now + interval));
+            sim.instances[index].1.pulse = Some((interval, sim.instances[index].1.now + interval));
             if script.label("pulse").is_some() {
-                let _ = vm.run_label(script, "pulse");
+                let _ = run_cog(&world.cogs, sim, index, "pulse");
                 if std::env::var_os("BK_PULSE_TRACE").is_some() {
-                    println!("pulse: {script_name} interval {interval:.2}");
+                    println!("pulse: {} interval {interval:.2}", sim.instances[index].0);
                 }
                 fired += 1;
             }
         }
         // Every timer that is due fires, earliest first: a cog may hold more than one (`kyle.cog`
         // arms its 1.5 s invulnerability clear and its bubbles timer in the same frame).
-        for (id, params) in vm.take_due_timers() {
+        for (id, params) in sim.instances[index].1.take_due_timers() {
             {
                 if script.label("timer").is_some() {
                     // `SetTimerEx` sends its own id as the sender and its two words as the handler's
                     // parameters; `SetTimer`'s single slot sends 0/0/0 (`sithCog_ProcessCog`), which
                     // is the branch `actor_fn.cog` takes. The actor scripts read `GetSenderId()`.
-                    vm.sender = id;
+                    sim.instances[index].1.sender = id;
                     handle.borrow_mut().last_params = params.to_vec();
-                    let result = vm.run_label(script, "timer");
+                    let result = run_cog(&world.cogs, sim, index, "timer");
                     if std::env::var_os("BK_PULSE_TRACE").is_some() {
-                        println!("timer: {script_name} id {id} -> {result:?}");
+                        println!("timer: {} id {id} -> {result:?}", sim.instances[index].0);
                     }
                     fired += 1;
                 }
@@ -25382,9 +25444,12 @@ fn load_item_cogs(
         };
         let mut vm = cog::Vm::with_world(sim.world.clone());
         script.bind(&mut vm, &[]);
-        vm.cog_index = sim.instances.len() as i32;
+        let index = sim.instances.len();
+        vm.cog_index = index as i32;
+        vm.script_name = name.clone();
+        sim.instances.push((key.clone(), vm));
         let started = if script.label("startup").is_some() {
-            vm.run_label(script, "startup").is_ok()
+            run_cog(&world.cogs, sim, index, "startup").is_ok()
         } else {
             false
         };
@@ -25412,11 +25477,12 @@ fn load_item_cogs(
         // here, because only a weapon is "drawn" by having been acquired.
         let mut armed = false;
         if is_weapon && script.label("activated").is_some() {
-            if let Ok(player) = i64::try_from(sim.world.borrow().player_thing()) {
-                vm.sender = player;
-                vm.sender_ref = player;
+            let player = i64::try_from(sim.world.borrow().player_thing());
+            if let Ok(player) = player {
+                sim.instances[index].1.sender = player;
+                sim.instances[index].1.sender_ref = player;
             }
-            armed = vm.run_label(script, "activated").is_ok();
+            armed = run_cog(&world.cogs, sim, index, "activated").is_ok();
         }
         // The level's own start selects the weapon (`kyle.cog` startup is
         // `SelectWeapon(player, 1); SelectWeapon(player, AutoSelectWeapon(player, 1));`) **before**
@@ -25427,15 +25493,16 @@ fn load_item_cogs(
         let is_current = bins.contains(&sim.world.borrow().cur_bin);
         let mut held = false;
         if is_current && script.label("selected").is_some() {
-            if let Ok(player) = i64::try_from(sim.world.borrow().player_thing()) {
-                vm.sender = player;
-                vm.sender_ref = player;
+            let player = i64::try_from(sim.world.borrow().player_thing());
+            if let Ok(player) = player {
+                sim.instances[index].1.sender = player;
+                sim.instances[index].1.sender_ref = player;
             }
-            held = vm.run_label(script, "selected").is_ok();
+            held = run_cog(&world.cogs, sim, index, "selected").is_ok();
         }
         println!(
             "items: started `{name}` for the player (cog {}, startup {}, activated {}, selected {})",
-            vm.cog_index,
+            sim.instances[index].1.cog_index,
             if started { "ran" } else { "has none" },
             if armed {
                 "ran"
@@ -25451,13 +25518,11 @@ fn load_item_cogs(
             // does (`sithInventory_ActivateBin` targets the bin's cog, not a broadcast).
             let mut rt = sim.world.borrow_mut();
             for bin in bins {
-                rt.bin_cog_index.insert(bin, vm.cog_index);
+                rt.bin_cog_index.insert(bin, sim.instances[index].1.cog_index);
             }
             rt.spawned_cogs.insert(key);
-            rt.cog_names.insert(vm.cog_index, name.clone());
+            rt.cog_names.insert(sim.instances[index].1.cog_index, name.clone());
         }
-        vm.script_name = name.clone();
-        sim.instances.push((name.clone(), vm));
     }
 }
 
@@ -28000,35 +28065,16 @@ fn setup(
         placed_cogs.push((sim.instances.len(), inst));
         sim.instances.push((inst.script.clone(), vm));
     }
+    // Historical context for the per-thing implementation replaced below:
     // The player's class script comes from its **template**, not from a `cogs` row: every shipped
     // level's `walkplayer` carries `cog=kyle.cog`, and that script's `init_kyle` is what grants the
     // start inventory (shields 100 in bin 60, battery 100 in 13, power boost 1.0 in 63, field light
     // 42, fists and bryar). The placement table has no row for the player, so without this the body
     // starts with only what the templates give and retail's level-start bins do not appear.
-    {
-        let player = sim.world.borrow().player_thing();
-        let template = level.things.get(player).map(|t| t.template.clone()).unwrap_or_default();
-        let class_cog = level.template_param(&template, "cog").map(|s| s.to_string());
-        if let Some(name) = class_cog {
-            if let Some(script) = world.cogs.get(&name) {
-                let mut vm = cog::Vm::with_world(sim.world.clone());
-                script.bind(&mut vm, &[]);
-                vm.cog_index = sim.instances.len() as i32;
-                vm.script_name = name.clone();
-                sim.world.borrow_mut().cog_names.insert(vm.cog_index, name.clone());
-                sim.instances.push((name.clone(), vm));
-                // Link it to the **thing** like every other class instance: the engine's message bus
-                // addresses a thing's own cog (`sithThing_GetCog`), and `kyle.cog`'s `created:` is
-                // where its startup's `SetActorFlags(player, 0x8)` (the intro's freeze) is cleared.
-                // Without the link the player stayed invulnerable for the whole level.
-                let instance = sim.instances.len() - 1;
-                let mut rt = sim.world.borrow_mut();
-                rt.thing_class_cog.insert(player, instance as i32);
-                rt.class_skill.insert(instance as i32, script.skill_answers());
-                println!("scripts: started the player's class script `{name}` (from template `{template}`)");
-            }
-        }
-    }
+    // Link it to the **thing** like every other class instance: the engine's message bus
+    // addresses a thing's own cog (`sithThing_GetCog`), and `kyle.cog`'s `created:` is
+    // where its startup's `SetActorFlags(player, 0x8)` (the intro's freeze) is cleared.
+    // Without the link the player stayed invulnerable for the whole level.
     // Every *other* thing whose template names a class script gets one VM of its own, the way the
     // engine starts a class cog per thing: the actor scripts hang their wake-up (`created:`), damage
     // answering (`damaged:`) and death (`killed:`) labels off it, and the tally's ratio bins 72/73
@@ -28037,47 +28083,98 @@ fn setup(
     // `killed` messages had nowhere to go (`thing_instances` reads the link table this fills).
     //
     // Collect class links separately from the per-instance placed Cog links.
-    let mut class_links: Vec<(usize, usize)> = Vec::new();
-    {
-        let player = sim.world.borrow().player_thing();
-        let mut started = 0usize;
-        for (index, thing) in level.things.iter().enumerate() {
-            if index == player {
-                continue; // the player's class script is the block above
-            }
-            // The level's **other** player starts are multiplayer spawn markers, which single-player
-            // retail neither draws nor places -- and whose class script is `kyle.cog` again: level 1
-            // carries ten of them, and eleven `kyle.cog` startups each ran `SetActorFlags(player, 0x8)`,
-            // leaving the local player invulnerable for the whole level (the door capture's every bolt
-            // was swallowed).
-            if is_local_player(&thing.template) {
+    // The level's **other** player starts are multiplayer spawn markers, which single-player
+    // retail neither draws nor places -- and whose class script is `kyle.cog` again: level 1
+    // carries ten of them, and eleven `kyle.cog` startups each ran `SetActorFlags(player, 0x8)`,
+    // leaving the local player invulnerable for the whole level (the door capture's every bolt
+    // was swallowed).
+    // The instance speaks for its own thing: `GetSenderRef`/`GetSelf` inside the class
+    // script are the thing, and the damage bus addresses the instance.
+    // `created:` is queued after placed Cog linking, below: the engine sends it at level load
+    // (`sithOpenPostProcess`), not when a sector is first drawn.
+    // `sithThing_ParseThingArg` (0x4cecb0) creates one Cog per explicit template
+    // declaration; `sithThing_SetThingBasedOn` (0x4cd8a0) shares it with descendants.
+    let mut template_cogs = HashMap::new();
+    let mut template_flags = HashMap::new();
+    for template in &level.templates {
+        let mut instance = template.base.as_ref().and_then(|base: &String| {
+            template_cogs.get(&base.to_ascii_lowercase()).copied()
+        });
+        let mut flags = template.base.as_ref()
+            .and_then(|base| template_flags.get(&base.to_ascii_lowercase()).copied())
+            .unwrap_or(0);
+        for (key, name) in &template.params {
+            if key.eq_ignore_ascii_case("thingflags") {
+                let raw = name.trim().trim_start_matches("0x").trim_start_matches("0X");
+                if let Ok(value) = u32::from_str_radix(raw, 16) {
+                    flags = value;
+                }
                 continue;
             }
-            let Some(name) = level.template_param(&thing.template, "cog").map(|s| s.to_string()) else {
-                continue;
-            };
-            let Some(script) = world.cogs.get(&name) else { continue };
-            let mut vm = cog::Vm::with_world(sim.world.clone());
-            script.bind(&mut vm, &[]);
-            // The instance speaks for its own thing: `GetSenderRef`/`GetSelf` inside the class
-            // script are the thing, and the damage bus addresses the instance.
-            vm.sender_ref = index as i64;
-            vm.source = index as i64;
-            vm.cog_index = sim.instances.len() as i32;
-            vm.script_name = name.clone();
-            sim.world.borrow_mut().cog_names.insert(vm.cog_index, name.clone());
-            sim.instances.push((name.clone(), vm));
-            let instance = sim.instances.len() - 1;
-            let mut rt = sim.world.borrow_mut();
-            rt.thing_class_cog.insert(index, instance as i32);
-            rt.class_skill.insert(instance as i32, script.skill_answers());
-            class_links.push((instance, index));
-            // `created:` is queued after placed Cog linking, below: the engine sends it at level load
-            // (`sithOpenPostProcess`), not when a sector is first drawn.
-            started += 1;
+            if !key.eq_ignore_ascii_case("cog") { continue; }
+            let name = name.to_ascii_lowercase();
+            instance = world.cogs.get(&name).map(|script| {
+                let mut vm = cog::Vm::with_world(sim.world.clone());
+                script.bind(&mut vm, &[]);
+                let index = sim.instances.len();
+                vm.cog_index = index as i32;
+                vm.script_name = name.clone();
+                let mut rt = sim.world.borrow_mut();
+                rt.cog_names.insert(vm.cog_index, name.clone());
+                rt.class_skill.insert(vm.cog_index, script.skill_answers());
+                drop(rt);
+                sim.instances.push((name, vm));
+                index
+            });
+            if instance.is_some() { flags |= runtime::TF_CAPTURED; }
         }
-        if started > 0 {
-            println!("scripts: started {started} thing class script(s) from their templates");
+        if let Some(instance) = instance {
+            template_cogs.insert(template.name.to_ascii_lowercase(), instance);
+        }
+        template_flags.insert(template.name.to_ascii_lowercase(), flags);
+    }
+    let mut class_links: Vec<(usize, usize)> = Vec::new();
+    for (index, thing) in level.things.iter().enumerate() {
+        if sim.world.borrow().things[index].destroyed { continue; }
+        let mut flags = if thing.flags != 0 && !thing.cogs.iter().any(|arg| matches!(arg, jkl::ThingArg::Flags(_))) {
+            thing.flags
+        } else {
+            template_flags.get(&thing.template.to_ascii_lowercase()).copied().unwrap_or(0)
+        };
+        let mut instance = template_cogs.get(&thing.template.to_ascii_lowercase()).copied();
+        for arg in &thing.cogs {
+            let name = match arg {
+                jkl::ThingArg::Flags(value) => { flags = *value; continue; }
+                jkl::ThingArg::Cog(name) => name,
+            };
+            instance = world.cogs.get(name).map(|script| {
+                let mut vm = cog::Vm::with_world(sim.world.clone());
+                script.bind(&mut vm, &[]);
+                let index = sim.instances.len();
+                vm.cog_index = index as i32;
+                vm.script_name = name.clone();
+                let mut rt = sim.world.borrow_mut();
+                rt.cog_names.insert(vm.cog_index, name.clone());
+                rt.class_skill.insert(vm.cog_index, script.skill_answers());
+                drop(rt);
+                sim.instances.push((name.clone(), vm));
+                index
+            });
+            if instance.is_some() { flags |= runtime::TF_CAPTURED; }
+        }
+        sim.world.borrow_mut().things[index].flags = flags;
+        let Some(instance) = instance else { continue };
+        sim.world.borrow_mut().thing_class_cog.insert(index, instance as i32);
+        class_links.push((instance, index));
+    }
+    sim.world.borrow_mut().template_class_cog = template_cogs;
+    sim.world.borrow_mut().template_thingflags.extend(template_flags);
+    {
+        let mut rt = sim.world.borrow_mut();
+        // Previously:
+        // Add the class scripts' own thing links after the placed links.
+        for (instance, thing) in class_links.drain(..) {
+            rt.thing_links.push((instance, 0, thing));
         }
     }
     // `sithCog_Open` (0x4de5d0) links each placed Cog, then sends `loading` (16).
@@ -28085,25 +28182,27 @@ fn setup(
         let script = &world.cogs[&inst.script];
         sim.world.borrow_mut().wire_cog(index, inst, script);
         if script.messages().any(|message| message.name == "loading") && script.label("loading").is_some() {
-            let _ = sim.instances[index].1.run_label(script, "loading");
+            let _ = run_cog(&world.cogs, &mut sim, index, "loading");
         }
     }
-    for (name, vm) in sim.instances.iter_mut().skip(placed_cogs.len()) {
-        let script = &world.cogs[name];
+    let defaults = jkl::CogInstance { script: String::new(), values: Vec::new() };
+    for index in placed_cogs.len()..sim.instances.len() {
+        let script = &world.cogs[&sim.instances[index].0];
+        sim.world.borrow_mut().wire_cog(index, &defaults, script);
         if script.messages().any(|message| message.name == "loading") && script.label("loading").is_some() {
-            let _ = vm.run_label(script, "loading");
+            let _ = run_cog(&world.cogs, &mut sim, index, "loading");
         }
     }
     // `sithOpenPostProcess` (0x4c4880) broadcasts `startup` (3) after all loading messages.
-    for (index, (name, vm)) in sim.instances.iter_mut().enumerate() {
-        let script = &world.cogs[name];
+    for index in 0..sim.instances.len() {
+        let script = &world.cogs[&sim.instances[index].0];
         if script.messages().any(|message| message.name == "startup") && script.label("startup").is_some() {
-            let _ = vm.run_label(script, "startup");
+            let _ = run_cog(&world.cogs, &mut sim, index, "startup");
         }
         if deliver.0 && index < placed_cogs.len() {
             for message in script.messages().filter(|m| m.name != "startup" && m.name != "loading") {
                 if script.label(&message.name).is_some() {
-                    let _ = vm.run_label(script, &message.name);
+                    let _ = run_cog(&world.cogs, &mut sim, index, &message.name);
                 }
             }
         }
@@ -28188,7 +28287,7 @@ fn setup(
     {
         // `sithCog_Open` has already linked placed instances before their loading messages.
         {
-            let mut rt = sim.world.borrow_mut();
+            let rt = sim.world.borrow();
             if !rt.sector_links.is_empty() {
                 println!(
                     "triggers: {} sector link(s) from the level's scripts",
@@ -28213,10 +28312,6 @@ fn setup(
                 rt.surface_links.len(),
                 rt.sector_links.len()
             );
-            // Add the class scripts' own thing links after the placed links.
-            for (instance, thing) in class_links.drain(..) {
-                rt.thing_links.push((instance, 0, thing));
-            }
         }
     }
     // `sithOpenPostProcess` (`0x4c4880`) sends `created` (message 15) to every thing's
@@ -28228,22 +28323,22 @@ fn setup(
     for thing in 0..level.things.len() {
         let instance = sim.world.borrow().thing_class_cog.get(&thing).copied();
         let Some(instance) = instance else { continue };
-        let (name, vm) = &mut sim.instances[instance as usize];
-        let script = &world.cogs[name];
+        let index = instance as usize;
+        let script = &world.cogs[&sim.instances[index].0];
         if script.messages().any(|message| message.name == "created") && script.label("created").is_some() {
             let identity = runtime::SourceSender {
                 source_type: runtime::THING_SOURCE, source: thing as i32, sender_type: 0, sender: 0,
             };
-            let own_sender = vm.set_message_sender(Some(0), Some(&identity));
+            let own_sender = sim.instances[index].1.set_message_sender(Some(0), Some(&identity));
             {
                 let mut rt = sim.world.borrow_mut();
                 rt.last_params.clear();
                 rt.last_params.extend_from_slice(&[0.0, 0.0]);
             }
-            let result = vm.run_label(script, "created");
-            vm.restore_message_sender(own_sender);
+            let result = run_cog(&world.cogs, &mut sim, index, "created");
+            sim.instances[index].1.restore_message_sender(own_sender);
             if let Err(error) = result && error != cog::SLEEPING {
-                println!("trigger: `{name}`'s `created` failed: {error}");
+                println!("trigger: `{}`'s `created` failed: {error}", sim.instances[index].0);
             }
         }
     }
@@ -29719,9 +29814,6 @@ fn sith_update(
     let dt = sim_dt(&time, capture.as_deref());
     // 1. `sithTime_Advance` (`0x4dd640`).
     sim.world.borrow_mut().advance_game_clock(dt);
-    if let Some(world) = world.as_deref() {
-        bind_spawned_item_cogs(world, &mut sim);
-    }
     // A door or lift follows its frame path, and the engine collides a body against the thing where
     // it is now. The cylinders were built from the level file's own placements, so a leaf that had
     // already slid aside still blocked: `18Ascend` spawns the player between two elevator leaves and
@@ -30152,37 +30244,6 @@ struct ControlFrame {
     crossed: bool,
 }
 
-/// Spawned items do not come from the placed class-COG loop. Give them the same instance
-/// before a movement sweep can address their template's script.
-fn bind_spawned_item_cogs(world: &World, sim: &mut Sim) {
-    let spawned = std::mem::take(&mut sim.world.borrow_mut().item_cog_spawns);
-    for item in spawned {
-        let name = {
-            let rt = sim.world.borrow();
-            if rt.things[item].destroyed {
-                continue;
-            }
-            world.level.template_param(&rt.templates[item], "cog").map(str::to_ascii_lowercase)
-        };
-        let Some(name) = name else { continue };
-        let Some(script) = world.cogs.get(&name) else { continue };
-        let mut vm = cog::Vm::with_world(sim.world.clone());
-        script.bind(&mut vm, &[]);
-        vm.sender_ref = item as i64;
-        vm.source = item as i64;
-        let instance = sim.instances.len();
-        vm.cog_index = instance as i32;
-        vm.script_name = name.clone();
-        if script.label("startup").is_some() {
-            let _ = vm.run_label(script, "startup");
-        }
-        sim.instances.push((name, vm));
-        let mut rt = sim.world.borrow_mut();
-        rt.thing_class_cog.insert(item, instance as i32);
-        rt.thing_links.push((instance, 0, item));
-        rt.pending_messages.push((instance, "created", [0.0; 2], Some(item as i64), None));
-    }
-}
 
 /// `sithControl_Update` (`0x4d6c70`): read the keys, the mouse look and the replay row into the
 /// player's movement intent. Arrow keys look, `WASD` moves, `Shift` runs, `Space` jumps. The body
@@ -31390,6 +31451,7 @@ mod registration_tests {
                 frames: Vec::new(),
                 vel: [0.0; 3],
                 aiclass: None,
+                cogs: Vec::new(),
             };
             // Player at the origin, actor 1.5 units out on +X: inside the 2-unit detection floor,
             // so a clear line is the only thing that decides whether the actor acquires.
@@ -31540,6 +31602,7 @@ mod registration_tests {
             pos: [0.0; 3],
             pitch: 0.0, yaw: 0.0, roll: 0.0, sector: 0, flags: 0, type_flags: None,
             explosion_type_flags: 0, frames: Vec::new(), vel: [0.0; 3], aiclass: None,
+            cogs: Vec::new(),
         });
         let mut app = App::new();
         app.insert_resource(world)
@@ -31576,7 +31639,7 @@ mod registration_tests {
             "symbols\nmessage startup\nmessage created\nend\ncode\nstartup:\nSetInv(0, 124, GetInv(0, 124) + 1);\nreturn;\ncreated:\nPrint(GetInv(0, 124));\nPrint(GetInv(0, 123));\nPrint(GetSenderId());\nPrint(GetSenderRef());\nPrint(GetSenderType());\nPrint(GetSourceRef());\nSetInv(0, 123, GetInv(0, 123) + 1);\nreturn;\nend\n",
         ).expect("Cog parses");
         let undeclared = cog::parse(
-            "symbols\nend\ncode\ncreated:\nPrint(999);\nreturn;\nend\n",
+            "symbols\nmessage loading\nend\ncode\nloading:\nPrint(100);\nreturn;\ncreated:\nPrint(999);\nreturn;\nend\n",
         ).expect("Cog parses");
         let mut world = bare_world(HashMap::from([
             ("class.cog".to_string(), script),
@@ -31589,14 +31652,22 @@ mod registration_tests {
                 model3d: None, sprite: None,
             });
         }
-        for template in ["actor0", "walkplayer", "actor2", "silent"] {
+        world.level.templates.push(jkl::Template {
+            name: "sharedactor".into(), base: Some("actor0".into()),
+            params: Vec::new(), model3d: None, sprite: None,
+        });
+        for template in ["actor0", "walkplayer", "actor2", "silent", "sharedactor", "sharedactor"] {
             world.level.things.push(jkl::Thing {
                 template: template.into(),
                 pos: [0.0; 3], pitch: 0.0, yaw: 0.0, roll: 0.0, sector: 0,
                 flags: 0, type_flags: None, explosion_type_flags: 0,
                 frames: Vec::new(), vel: [0.0; 3], aiclass: None,
+                cogs: Vec::new(),
             });
         }
+        world.level.things[5] = jkl::parse(
+            "WORLD THINGS 1\n0: sharedactor actor 0 0 0 0 0 0 0 cog=silent.cog cog=class.cog thingflags=0x0\n",
+        ).things.pop().expect("placement parses");
         let mut app = App::new();
         app.insert_resource(world)
             .insert_resource(LevelShader(false))
@@ -31616,17 +31687,225 @@ mod registration_tests {
             .add_systems(Startup, setup);
         app.update();
         let sim = app.world().resource::<Sim>();
-        for thing in 0..3 {
+        let shared = sim.world.borrow().thing_class_cog[&4] as usize;
+        let owner = sim.world.borrow().thing_class_cog[&0] as usize;
+        assert_eq!(shared, owner, "inherited things must share their template's class Cog");
+        assert_eq!(
+            sim.instances[owner].1.trace.prints,
+            vec!["4", "0", "0", "0", "3", "0", "4", "3", "0", "4", "3", "0"],
+            "shared class Cog must receive created once for each thing",
+        );
+        for thing in 1..3 {
             let instance = sim.world.borrow().thing_class_cog[&thing] as usize;
             assert_eq!(
                 sim.instances[instance].1.trace.prints,
-                vec!["3".to_string(), thing.to_string(), "0".to_string(), thing.to_string(),
+                vec!["4".to_string(), thing.to_string(), "0".to_string(), thing.to_string(),
                      "3".to_string(), "0".to_string()],
                 "created sender and order for thing {thing}",
             );
         }
+        let overridden = sim.world.borrow().thing_class_cog[&5] as usize;
+        assert_ne!(overridden, owner, "a placement cog override owns a new instance");
+        assert_eq!(sim.world.borrow().things[5].flags & runtime::TF_CAPTURED, 0);
+        assert_eq!(sim.instances[overridden].1.trace.prints, vec!["4", "4", "0", "5", "3", "0"]);
         let silent = sim.world.borrow().thing_class_cog[&3] as usize;
-        assert!(sim.instances[silent].1.trace.prints.is_empty(), "undeclared created must not run");
+        assert_eq!(sim.instances[silent].1.trace.prints, vec!["100"], "undeclared created must not run");
+        assert_eq!(
+            sim.instances.iter().filter(|(name, vm)| name == "silent.cog" && vm.trace.prints == ["100"]).count(),
+            2,
+            "each placement cog declaration must receive loading",
+        );
+    }
+
+    #[test]
+    fn spawned_thing_created_reenters_shared_class_cog_before_create_returns() {
+        let script = cog::parse(
+            "symbols\nsound voice=gonktalk1.wav\nthing other=0 linkid=4\nmessage created\nmessage activated\nmessage damaged\nmessage touched\nend\ncode\ncreated:\nif (GetSenderRef() == 0) { Print(1); CreateThing(\"item\", 0); Print(3); } else { Print(2); }\nreturn;\nactivated:\nPrint(4); CreateThing(\"item\", 0); Print(6);\nreturn;\ndamaged:\nReturnEx(5);\nreturn;\ntouched:\nPrint(77);\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let mut world = bare_world(HashMap::from([("class.cog".to_string(), script)]));
+        world.level.templates.push(jkl::Template {
+            name: "item".into(), base: None,
+            params: vec![("type".into(), "item".into()), ("cog".into(), "class.cog".into())],
+            model3d: None, sprite: None,
+        });
+        world.level.things.push(jkl::Thing {
+            template: "item".into(), pos: [0.0; 3], pitch: 0.0, yaw: 0.0, roll: 0.0,
+            sector: 0, flags: 0, type_flags: None, explosion_type_flags: 0,
+            frames: Vec::new(), vel: [0.0; 3], aiclass: None, cogs: Vec::new(),
+        });
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(LevelShader(false))
+            .insert_resource(FadeTest(false))
+            .insert_resource(Overview { overview: false, capture: false })
+            .insert_resource(Near(None))
+            .insert_resource(Stand(None))
+            .insert_resource(Look(0.0))
+            .insert_resource(Deliver(false))
+            .insert_resource(AiDisabled(false))
+            .insert_resource(Ambience::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<level_mat::LevelMaterial>::default())
+            .insert_resource(Assets::<Image>::default())
+            .insert_resource(Assets::<AudioSource>::default())
+            .add_systems(Startup, setup);
+        app.update();
+        let sim = app.world().resource::<Sim>();
+        let owner = sim.world.borrow().thing_class_cog[&0] as usize;
+        assert_eq!(sim.world.borrow().things.len(), 2, "CreateThing must spawn the item");
+        assert_eq!(sim.instances[owner].1.trace.prints, vec!["1", "2", "3"]);
+        assert_eq!(sim.instances[owner].1.var("voice"), cog::Value::Str("gonktalk1.wav".into()));
+        assert_eq!(sim.world.borrow().things[0].flags & 0x400, 0x400);
+        assert_eq!(sim.world.borrow().things[1].flags & 0x400, 0x400);
+        assert_eq!(sim.world.borrow().thing_class_cog[&1] as usize, owner);
+        assert!(sim.world.borrow().thing_links.contains(&(owner, 4, 0)));
+        let mut sim = app.world_mut().remove_resource::<Sim>().expect("simulation");
+        sim.instances[owner].1.trace.prints.clear();
+        sim.world.borrow_mut().messages.push(("activated".into(), Some(0), Some(owner as i32), [0.0; 2]));
+        let world = app.world().resource::<World>();
+        assert_eq!(pump_cog_messages(&world.cogs, &mut sim), 1);
+        assert_eq!(sim.instances[owner].1.trace.prints, vec!["4", "2", "6"]);
+        assert_eq!(sim.world.borrow().thing_class_cog[&2] as usize, owner);
+        assert_eq!(sim.world.borrow_mut().sith_cog_thing_send_message(2, Some(1), "touched"), 1);
+        assert_eq!(pump_thing_messages(&world.cogs, &mut sim), 1);
+        assert_eq!(sim.instances[owner].1.trace.prints.last().map(String::as_str), Some("77"));
+        {
+            let mut rt = sim.world.borrow_mut();
+            rt.things[2].health = 100.0;
+            rt.damage_typed_from(2, 10.0, 0, 0);
+        }
+        assert_eq!(pump_thing_messages(&world.cogs, &mut sim), 1);
+        assert_eq!(sim.world.borrow().things[2].health, 95.0);
+    }
+
+    #[test]
+    fn spawned_created_can_reenter_an_ancestor_cog() {
+        let a = cog::parse(
+            "symbols\nmessage created\nend\ncode\ncreated:\nif (GetSenderRef() == 0) { CreateThing(\"itemb\", 0); Print(GetInv(0, 124)); Print(GetSenderRef()); } else { SetInv(0, 123, 7); Print(GetSenderRef()); }\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let b = cog::parse(
+            "symbols\nmessage created\nend\ncode\ncreated:\nCreateThing(\"itema\", 0); Print(GetInv(0, 123)); SetInv(0, 124, 8);\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let mut world = bare_world(HashMap::from([("a.cog".into(), a), ("b.cog".into(), b)]));
+        for (name, cog) in [("itema", "a.cog"), ("itemb", "b.cog")] {
+            world.level.templates.push(jkl::Template {
+                name: name.into(), base: None,
+                params: vec![("type".into(), "item".into()), ("cog".into(), cog.into())],
+                model3d: None, sprite: None,
+            });
+        }
+        world.level.things.push(jkl::Thing {
+            template: "itema".into(), pos: [0.0; 3], pitch: 0.0, yaw: 0.0, roll: 0.0,
+            sector: 0, flags: 0, type_flags: None, explosion_type_flags: 0,
+            frames: Vec::new(), vel: [0.0; 3], aiclass: None, cogs: Vec::new(),
+        });
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(LevelShader(false))
+            .insert_resource(FadeTest(false))
+            .insert_resource(Overview { overview: false, capture: false })
+            .insert_resource(Near(None))
+            .insert_resource(Stand(None))
+            .insert_resource(Look(0.0))
+            .insert_resource(Deliver(false))
+            .insert_resource(AiDisabled(false))
+            .insert_resource(Ambience::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<level_mat::LevelMaterial>::default())
+            .insert_resource(Assets::<Image>::default())
+            .insert_resource(Assets::<AudioSource>::default())
+            .add_systems(Startup, setup);
+        app.update();
+        let sim = app.world().resource::<Sim>();
+        let rt = sim.world.borrow();
+        assert_eq!(rt.things.len(), 3);
+        let a = rt.thing_class_cog[&0] as usize;
+        let b = rt.thing_class_cog[&1] as usize;
+        assert_eq!(rt.thing_class_cog[&2] as usize, a);
+        assert_eq!(sim.instances[a].1.trace.prints, vec!["2", "8", "0"]);
+        assert_eq!(sim.instances[b].1.trace.prints, vec!["7"]);
+    }
+
+    #[test]
+    fn spawned_child_created_follows_parent_created_before_create_returns() {
+        let driver = cog::parse(
+            "symbols\nmessage activated\nend\ncode\nactivated:\nCreateThing(\"emitter\", 0); CreateThing(\"unowned\", 0); Print(GetInv(0, 123)); CreateBackpack(0);\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let parent = cog::parse(
+            "symbols\nmessage created\nend\ncode\ncreated:\nSetInv(0, 123, 1);\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let child = cog::parse(
+            "symbols\nmessage created\nend\ncode\ncreated:\nSetInv(0, 123, GetInv(0, 123) + 10);\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let backpack = cog::parse(
+            "symbols\nmessage created\nend\ncode\ncreated:\nSetInv(0, 123, 99);\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let mut world = bare_world(HashMap::from([
+            ("driver.cog".into(), driver), ("parent.cog".into(), parent), ("child.cog".into(), child),
+            ("backpack.cog".into(), backpack),
+        ]));
+        for (name, cog, child) in [
+            ("driver", "driver.cog", None),
+            ("emitter", "parent.cog", Some("child")),
+            ("child", "child.cog", None),
+        ] {
+            let mut params = vec![("type".into(), "item".into()), ("cog".into(), cog.into())];
+            if let Some(child) = child {
+                params.push(("creatething".into(), child.into()));
+            }
+            if name == "emitter" {
+                params.push(("thingflags".into(), "0x100".into()));
+            }
+            world.level.templates.push(jkl::Template {
+                name: name.into(), base: None, params, model3d: None, sprite: None,
+            });
+        }
+        world.level.templates.push(jkl::Template {
+            name: "+backpack".into(), base: None,
+            params: vec![("type".into(), "item".into()), ("cog".into(), "backpack.cog".into())],
+            model3d: None, sprite: None,
+        });
+        world.level.templates.push(jkl::Template {
+            name: "unowned".into(), base: None,
+            params: vec![("type".into(), "item".into()), ("creatething".into(), "child".into())],
+            model3d: None, sprite: None,
+        });
+        world.level.things.push(jkl::Thing {
+            template: "driver".into(), pos: [0.0; 3], pitch: 0.0, yaw: 0.0, roll: 0.0,
+            sector: 0, flags: 0, type_flags: None, explosion_type_flags: 0,
+            frames: Vec::new(), vel: [0.0; 3], aiclass: None, cogs: Vec::new(),
+        });
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(LevelShader(false))
+            .insert_resource(FadeTest(false))
+            .insert_resource(Overview { overview: false, capture: false })
+            .insert_resource(Near(None))
+            .insert_resource(Stand(None))
+            .insert_resource(Look(0.0))
+            .insert_resource(Deliver(false))
+            .insert_resource(AiDisabled(false))
+            .insert_resource(Ambience::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<level_mat::LevelMaterial>::default())
+            .insert_resource(Assets::<Image>::default())
+            .insert_resource(Assets::<AudioSource>::default())
+            .add_systems(Startup, setup);
+        app.update();
+        let mut sim = app.world_mut().remove_resource::<Sim>().expect("simulation");
+        let driver = sim.world.borrow().thing_class_cog[&0] as usize;
+        sim.world.borrow_mut().messages.push(("activated".into(), Some(0), Some(driver as i32), [0.0; 2]));
+        let world = app.world().resource::<World>();
+        assert_eq!(pump_cog_messages(&world.cogs, &mut sim), 1);
+        let rt = sim.world.borrow();
+        assert_eq!(rt.things.len(), 6);
+        assert_eq!(rt.things[1].flags & 0x100, 0x100);
+        assert_eq!(rt.things[2].flags & 0x100, 0x100);
+        assert!(rt.backpack[&5].contains(&(123, 99.0)), "created runs before backpack inventory is copied");
+        assert_eq!(sim.instances[driver].1.trace.prints, vec!["21"]);
     }
 
     /// The live `activate`/`sighted` pump. `deliver_thing_messages` is the bus the use action and the
@@ -31714,6 +31993,7 @@ mod registration_tests {
         level.things.push(jkl::Thing {
             template: "walkplayer".into(), pos: [0.0; 3], sector: 0, flags: 0, type_flags: None, explosion_type_flags: 0,
             pitch: 0.0, yaw: 0.0, roll: 0.0, frames: Vec::new(), vel: [0.0; 3], aiclass: None,
+            cogs: Vec::new(),
         });
         let verts = vec![[-10.0, 0.0, -10.0], [10.0, 0.0, -10.0], [10.0, 0.0, 10.0], [-10.0, 0.0, 10.0]];
         let solids = collide::Solids {
@@ -31782,6 +32062,7 @@ mod registration_tests {
                     template: name.into(), pos, sector: 0, flags: 0, type_flags: None,
                     explosion_type_flags: 0, pitch: 0.0, yaw, roll: 0.0,
                     frames: Vec::new(), vel: [0.0; 3], aiclass: None,
+                    cogs: Vec::new(),
                 });
             }
             let plane = collide::Plane { normal: [1.0, 0.0, 0.0], point: [1.0, 0.0, 0.0], surface: 0 };
@@ -31843,6 +32124,7 @@ mod registration_tests {
                 template: name.into(), pos, sector: 0, flags: 0, type_flags: None,
                 explosion_type_flags: 0, pitch: 0.0, yaw, roll: 0.0,
                 frames: Vec::new(), vel: [0.0; 3], aiclass: None,
+                cogs: Vec::new(),
             });
         }
         let solids = collide::Solids {
@@ -31892,6 +32174,7 @@ mod registration_tests {
                 template: name.into(), pos, sector: 0, flags: 0, type_flags: None,
                 explosion_type_flags: 0, pitch: 0.0, yaw: 0.0, roll: 0.0,
                 frames: Vec::new(), vel: [0.0; 3], aiclass: None,
+                cogs: Vec::new(),
             });
         }
         let handle = runtime::Runtime::handle(&level);
@@ -31950,6 +32233,7 @@ mod registration_tests {
                 template: name.into(), pos, sector: 0, flags: 0, type_flags: None,
                 explosion_type_flags: 0, pitch: 0.0, yaw: 0.0, roll: 0.0,
                 frames: Vec::new(), vel: [0.0; 3], aiclass: None,
+                cogs: Vec::new(),
             });
         }
         let solids = collide::Solids {
@@ -32012,6 +32296,7 @@ mod registration_tests {
             level.things.push(jkl::Thing {
                 template: name.into(), pos, sector: 0, flags: 0, type_flags: None, explosion_type_flags: 0,
                 pitch: 0.0, yaw: 0.0, roll: 0.0, frames: Vec::new(), vel, aiclass: None,
+                cogs: Vec::new(),
             });
         }
         let verts = vec![[-10.0, 0.0, -10.0], [10.0, 0.0, -10.0], [10.0, 0.0, 10.0], [-10.0, 0.0, 10.0]];
@@ -32091,6 +32376,7 @@ mod registration_tests {
                 explosion_type_flags: 0, pitch: 0.0, yaw: 0.0, roll: 0.0,
                 frames: vec![[0.0; 6], [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
                 vel: [0.0; 3], aiclass: None,
+                cogs: Vec::new(),
             });
         }
         let solids = collide::test_room();
@@ -32165,6 +32451,7 @@ mod registration_tests {
             level.things.push(jkl::Thing {
                 template: name.into(), pos, sector: 0, flags, type_flags: None, explosion_type_flags: 0,
                 pitch: 0.0, yaw: 0.0, roll: 0.0, frames: Vec::new(), vel: [0.0; 3], aiclass: None,
+                cogs: Vec::new(),
             });
         }
         let solids = collide::Solids { sectors: vec![Vec::new()], ..Default::default() };
@@ -32231,6 +32518,7 @@ mod registration_tests {
             level.things.push(jkl::Thing {
                 template: name.into(), pos, sector: 0, flags: 0, type_flags: None, explosion_type_flags: 0,
                 pitch: 0.0, yaw: 0.0, roll: 0.0, frames: Vec::new(), vel: [0.0; 3], aiclass: None,
+                cogs: Vec::new(),
             });
         }
         let handle = runtime::Runtime::handle(&level);
@@ -32504,6 +32792,7 @@ mod walker_tests {
             frames: Vec::new(),
             vel: [0.0; 3],
             aiclass: None,
+            cogs: Vec::new(),
         });
         let shapes = SolidShapes::build(&world);
         // Slot 0 is the placement; slot 1 is a `CreateThingAtPos` barrel beyond the placements,
@@ -33117,6 +33406,7 @@ mod no_ai_tests {
                 frames: Vec::new(),
                 vel: [0.0; 3],
                 aiclass: None,
+                cogs: Vec::new(),
             });
             let handle = runtime::Runtime::handle(&level);
             {

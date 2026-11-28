@@ -168,6 +168,11 @@ pub struct Surface {
     pub normal: [f32; 3],
 }
 
+pub enum ThingArg {
+    Cog(String),
+    Flags(u32),
+}
+
 pub struct Thing {
     pub template: String,
     pub pos: [f32; 3],
@@ -195,6 +200,8 @@ pub struct Thing {
     /// `powerdroid` thing 331 with `aiclass=gonkroam.ai` over its template's `gonk.ai`, and the
     /// roaming variant is the one retail turns with (`RandomTurn`/`Roam`).
     pub aiclass: Option<String>,
+    /// Placement `cog=` and `thingflags=` declarations, in argument order.
+    pub cogs: Vec<ThingArg>,
 }
 
 impl Thing {
@@ -692,12 +699,14 @@ fn parse_thing(line: &str) -> Option<Thing> {
     let mut frames = Vec::new();
     let mut vel = [0.0; 3];
     let mut aiclass = None;
+    let mut cogs = Vec::new();
     for word in f[9..].iter() {
         if let Some((key, _)) = word.split_once('=') {
             explosion_type_flags |= explosion_argument_flags(key);
         }
         if let Some(v) = word.strip_prefix("thingflags=0x") {
             flags = u32::from_str_radix(v, 16).unwrap_or(0);
+            cogs.push(ThingArg::Flags(flags));
         } else if let Some(v) = word.strip_prefix("typeflags=") {
             let v = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")).unwrap_or(v);
             if let Ok(value) = u32::from_str_radix(v, 16) {
@@ -714,6 +723,8 @@ fn parse_thing(line: &str) -> Option<Thing> {
             if nums.len() == 3 {
                 vel = [nums[0], nums[1], nums[2]];
             }
+        } else if let Some(v) = word.strip_prefix("cog=") {
+            cogs.push(ThingArg::Cog(v.trim().to_ascii_lowercase()));
         } else if let Some(v) = word.strip_prefix("aiclass=") {
             let v = v.trim();
             if !v.is_empty() {
@@ -734,6 +745,7 @@ fn parse_thing(line: &str) -> Option<Thing> {
         frames,
         vel,
         aiclass,
+        cogs,
     })
 }
 

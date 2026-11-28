@@ -8409,8 +8409,8 @@ no fixture changed.
 
 `sithThing_ParseThingArg` (`0x4cecb0`) loads a class Cog when a template explicitly declares `cog=`.
 `sithThing_SetThingBasedOn` (`0x4cd8a0`) copies that pointer into derived templates and things.
-An explicit override creates a different Cog, even when it names the same script. The port currently
-creates one VM per thing. A temporary setup regression showed inherited things receive different Cog
+An explicit override creates a different Cog, even when it names the same script. The previous port
+created one VM per thing. A temporary setup regression showed inherited things received different Cog
 indices; it was removed after the diagnosis. Commit `9e6db68dda` also corrected the #154 regression
 to use distinct explicit template declarations instead of assuming per-thing Cog ownership.
 
@@ -8431,4 +8431,16 @@ materialized in the static world can therefore be reused by the level world. The
 and filename are still unproven: Ghidra has no reference to the loader, and a scan of the
 executable's code found no direct relative call to its entry. Static-world Cogs receive `loading`
 before current-world Cogs in `sithCog_Open` (`0x4de5d0`).
-No runtime change or retail capture was made for #155.
+The port now shares template-owned Cog instances with inherited templates and script-created things.
+Explicit template and placement `cog=` declarations retain distinct instances. Script-created things
+send `created` synchronously, including nested cross-Cog creation, before `creatething=` children and
+backpack inventory initialization. Projectile and explosion constructors still bypass this path; their
+AI, impact and lifetime callers need a synchronous dispatch boundary before #155 can close. Static-world
+template ownership and Cog ordering also remain unresolved.
+Class Cog symbol defaults are linked before `loading`, and class messages do not use subscriber masks.
+The use sweep excludes its own body; otherwise the player's new class link makes it target itself.
+
+Same-session release traces before and after this change were byte-identical for the level-1 route and
+seeded door encounter. The route gate failed against the committed port oracle both before and after
+the change, with 96 mismatched fields; both runs passed determinism and route-evidence checks. All 515
+Rust tests passed. No retail executable or capture was run, and frozen fixtures were not changed.
