@@ -8521,10 +8521,11 @@ the instinct scan as well as the actor loop. `sith_ai_tick` itself runs turning 
 `lobfire` event handler only changes armed mode and does not fire. Lifetime expiry calls `explode`
 inside `sith_thing_update_one` before its later per-thing arms.
 
-A correct staged implementation must suspend at each constructor, release the borrow, dispatch the
-class Cog and recursive child creation, and resume the specific caller before its later work. The
-current `CogHost::created` requires an active VM, so native entry points also need a dispatch path
-that does not assume one. This is a design constraint, not an implemented continuation.
+One option is to suspend each constructor, release the borrow, dispatch the class Cog and recursive
+child creation, and resume its caller. Alternatively, the interpreter can reborrow the runtime
+through synchronous dispatch, preserving the native call stack. Hosted Cog execution now takes
+one runtime borrow and passes it through nested `created` handlers; the five `spawned_` tests pass.
+Native constructors do not use this path yet, and `CogHost::created` still requires an active VM.
 
 ## #106: headless sighting divergence
 

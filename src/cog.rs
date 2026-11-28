@@ -1018,7 +1018,7 @@ pub static STMTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 pub const WAITING: &str = "waiting on an engine event";
 
 pub trait CogDispatch {
-    fn created(&mut self, active: &mut Vm, cog: &Cog, target: usize, thing: usize);
+    fn created(&mut self, rt: &mut crate::runtime::Runtime, active: &mut Vm, cog: &Cog, target: usize, thing: usize);
 }
 
 /// A COG running against a verb table.
@@ -1241,14 +1241,16 @@ impl Vm {
     }
 
     pub fn run_label(&mut self, cog: &Cog, label: &str) -> Result<Value, String> {
-        self.run_label_inner(cog, label, &mut None)
+        let world = self.world.clone();
+        let mut guard = world.as_ref().map(|world| world.borrow_mut());
+        self.run_label_inner(cog, label, &mut guard.as_deref_mut(), &mut None)
     }
 
-    pub fn run_label_with(&mut self, cog: &Cog, label: &str, host: &mut dyn CogDispatch) -> Result<Value, String> {
-        self.run_label_inner(cog, label, &mut Some(host))
+    pub fn run_label_rt(&mut self, cog: &Cog, label: &str, rt: &mut crate::runtime::Runtime, host: &mut dyn CogDispatch) -> Result<Value, String> {
+        self.run_label_inner(cog, label, &mut Some(rt), &mut Some(host))
     }
 
-    fn run_label_inner(&mut self, cog: &Cog, label: &str, host: &mut Option<&mut dyn CogDispatch>) -> Result<Value, String> {
+    fn run_label_inner(&mut self, cog: &Cog, label: &str, rt: &mut Option<&mut crate::runtime::Runtime>, host: &mut Option<&mut dyn CogDispatch>) -> Result<Value, String> {
         let Some(body) = cog.label(label) else {
             return Err(format!("no label `{label}`"));
         };
@@ -1301,8 +1303,8 @@ impl Vm {
         // caller's descent would prefix the callee's resume point and send it to the wrong statement.
         let outer = std::mem::take(&mut self.path);
         let run = match resume_path {
-            Some(path) => self.run_path(cog, body, &path, host),
-            None => self.run_from(cog, body, 0, host),
+            Some(path) => self.run_path(cog, body, &path, rt, host),
+            None => self.run_from(cog, body, 0, rt, host),
         };
         match run {
             Ok(Flow::Return(v)) => result = Ok(v),
@@ -1342,10 +1344,10 @@ impl Vm {
     /// wait inside an `if` continues with the statement after it, while recording only the enclosing
     /// top-level statement used to re-run everything before the wait. Statements that are not blocks
     /// (`if (x) Sleep(1);`) still resume at the enclosing statement — its condition has to run.
-    fn run_from(&mut self, cog: &Cog, body: &[Stmt], start: usize, host: &mut Option<&mut dyn CogDispatch>) -> Result<Flow, String> {
+    fn run_from(&mut self, cog: &Cog, body: &[Stmt], start: usize, rt: &mut Option<&mut crate::runtime::Runtime>, host: &mut Option<&mut dyn CogDispatch>) -> Result<Flow, String> {
         for i in start..body.len() {
             self.path.push((i as u32, 0));
-            let run = self.exec(cog, &body[i], host);
+            let run = self.exec(cog, &body[i], rt, host);
             // A sleeping statement keeps its place; every other outcome leaves the descent.
             if !matches!(&run, Err(e) if e == SLEEPING) {
                 self.path.pop();
@@ -1361,20 +1363,20 @@ impl Vm {
     /// Resume a label at the statement `path` names, descending through `if`/`else` bodies and plain
     /// blocks. A path that points into a loop restarts at the loop statement: the loop's own condition
     /// and step are part of the statement, so the walker cannot skip them.
-    fn run_path(&mut self, cog: &Cog, body: &[Stmt], path: &[(u32, u8)], host: &mut Option<&mut dyn CogDispatch>) -> Result<Flow, String> {
-        let Some(&(index, branch)) = path.first() else { return self.run_from(cog, body, 0, host) };
+    fn run_path(&mut self, cog: &Cog, body: &[Stmt], path: &[(u32, u8)], rt: &mut Option<&mut crate::runtime::Runtime>, host: &mut Option<&mut dyn CogDispatch>) -> Result<Flow, String> {
+        let Some(&(index, branch)) = path.first() else { return self.run_from(cog, body, 0, rt, host) };
         let index = index as usize;
         if index >= body.len() {
-            return self.run_from(cog, body, 0, host);
+            return self.run_from(cog, body, 0, rt, host);
         }
         if path.len() == 1 {
-            return self.run_from(cog, body, index, host);
+            return self.run_from(cog, body, index, rt, host);
         }
         let Some(inner) = descent(&body[index], branch) else {
-            return self.run_from(cog, body, index, host);
+            return self.run_from(cog, body, index, rt, host);
         };
         self.path.push((index as u32, branch));
-        let run = self.run_path(cog, inner, &path[1..], host);
+        let run = self.run_path(cog, inner, &path[1..], rt, host);
         if !matches!(&run, Err(e) if e == SLEEPING) {
             self.path.pop();
         }
@@ -1382,12 +1384,12 @@ impl Vm {
         // list: a `Sleep` as an arm's last statement used to end the label at the `if` itself, and
         // every statement after the enclosing `if` was skipped (#84).
         if matches!(run, Ok(Flow::Next)) {
-            return self.run_from(cog, body, index + 1, host);
+            return self.run_from(cog, body, index + 1, rt, host);
         }
         run
     }
 
-    fn exec(&mut self, cog: &Cog, stmt: &Stmt, host: &mut Option<&mut dyn CogDispatch>) -> Result<Flow, String> {
+    fn exec(&mut self, cog: &Cog, stmt: &Stmt, rt: &mut Option<&mut crate::runtime::Runtime>, host: &mut Option<&mut dyn CogDispatch>) -> Result<Flow, String> {
         if self.budget == 0 {
             return Err(WAITING.into());
         }
@@ -1399,14 +1401,14 @@ impl Vm {
             STMTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         match stmt {
-            Stmt::Block(body) => self.run_from(cog, body, 0, host),
+            Stmt::Block(body) => self.run_from(cog, body, 0, rt, host),
             Stmt::Assign(name, index, value) => {
-                let v = self.eval(cog, value, host)?;
+                let v = self.eval(cog, value, rt, host)?;
                 let v = match index {
                     // Indexed symbols select consecutive files; keep the index
                     // `door0[i] = …` writes the i-th linked symbol.
                     Some(idx) => {
-                        let i = self.eval(cog, idx, host)?.num() as i64;
+                        let i = self.eval(cog, idx, rt, host)?.num() as i64;
                         let target = cog
                             .indexed_name(name, i)
                             .unwrap_or_else(|| format!("{name}[{i}]"));
@@ -1419,35 +1421,35 @@ impl Vm {
                 Ok(Flow::Next)
             }
             Stmt::Call(name, args) => {
-                let vals = args.iter().map(|a| self.eval(cog, a, host)).collect::<Result<Vec<_>, _>>()?;
-                self.call_verb(cog, name, vals, host)?;
+                let vals = args.iter().map(|a| self.eval(cog, a, rt, host)).collect::<Result<Vec<_>, _>>()?;
+                self.call_verb(cog, name, vals, rt, host)?;
                 if std::mem::take(&mut self.suspended) {
                     return Err(SLEEPING.into());
                 }
                 Ok(Flow::Next)
             }
             Stmt::If(cond, then, els) => {
-                let c = self.eval(cog, cond, host)?;
+                let c = self.eval(cog, cond, rt, host)?;
                 if c.int() != 0 {
                     if let Some(last) = self.path.last_mut() {
                         last.1 = 1;
                     }
-                    self.run_from(cog, block_of(then), 0, host)
+                    self.run_from(cog, block_of(then), 0, rt, host)
                 } else if let Some(e) = els {
                     if let Some(last) = self.path.last_mut() {
                         last.1 = 2;
                     }
-                    self.run_from(cog, block_of(e), 0, host)
+                    self.run_from(cog, block_of(e), 0, rt, host)
                 } else {
                     Ok(Flow::Next)
                 }
             }
             Stmt::While(cond, body) => {
                 for _ in 0..LOOP_BUDGET {
-                    if self.eval(cog, cond, host)?.int() == 0 {
+                    if self.eval(cog, cond, rt, host)?.int() == 0 {
                         return Ok(Flow::Next);
                     }
-                    match self.exec(cog, body, host)? {
+                    match self.exec(cog, body, rt, host)? {
                         Flow::Next => {}
                         Flow::Break => return Ok(Flow::Next),
                         done => return Ok(done),
@@ -1456,28 +1458,28 @@ impl Vm {
                 Err(WAITING.into())
             }
             Stmt::For(init, cond, step, body) => {
-                self.exec(cog, init, host)?;
+                self.exec(cog, init, rt, host)?;
                 for _ in 0..LOOP_BUDGET {
-                    if self.eval(cog, cond, host)?.int() == 0 {
+                    if self.eval(cog, cond, rt, host)?.int() == 0 {
                         return Ok(Flow::Next);
                     }
-                    match self.exec(cog, body, host)? {
+                    match self.exec(cog, body, rt, host)? {
                         Flow::Next => {}
                         Flow::Break => return Ok(Flow::Next),
                         done => return Ok(done),
                     }
-                    self.exec(cog, step, host)?;
+                    self.exec(cog, step, rt, host)?;
                 }
                 Err(WAITING.into())
             }
             Stmt::DoWhile(body, cond) => {
                 for _ in 0..LOOP_BUDGET {
-                    match self.exec(cog, body, host)? {
+                    match self.exec(cog, body, rt, host)? {
                         Flow::Next => {}
                         Flow::Break => return Ok(Flow::Next),
                         done => return Ok(done),
                     }
-                    if self.eval(cog, cond, host)?.int() == 0 {
+                    if self.eval(cog, cond, rt, host)?.int() == 0 {
                         return Ok(Flow::Next);
                     }
                 }
@@ -1485,7 +1487,7 @@ impl Vm {
             }
             Stmt::Return(v) => {
                 let v = match v {
-                    Some(e) => self.eval(cog, e, host)?,
+                    Some(e) => self.eval(cog, e, rt, host)?,
                     None => Value::Nil,
                 };
                 Ok(Flow::Return(v))
@@ -1496,31 +1498,31 @@ impl Vm {
                 // below 4 (`param_1[0x24] < 4`), and is skipped otherwise. This VM's `depth` counts
                 // the running label too, so the engine's stack depth is `depth - 1`.
                 if self.depth <= 4 {
-                    self.run_label_inner(cog, label, host)?;
+                    self.run_label_inner(cog, label, rt, host)?;
                 }
                 Ok(Flow::Next)
             }
         }
     }
 
-    fn eval(&mut self, cog: &Cog, expr: &Expr, host: &mut Option<&mut dyn CogDispatch>) -> Result<Value, String> {
+    fn eval(&mut self, cog: &Cog, expr: &Expr, rt: &mut Option<&mut crate::runtime::Runtime>, host: &mut Option<&mut dyn CogDispatch>) -> Result<Value, String> {
         Ok(match expr {
             Expr::Num(n) => Value::Num(*n),
             Expr::Str(s) => Value::Str(s.clone()),
             Expr::Var(name) => self.var(name),
             Expr::Index(name, idx) => {
-                let i = self.eval(cog, idx, host)?.num() as i64;
+                let i = self.eval(cog, idx, rt, host)?.num() as i64;
                 match cog.indexed_name(name, i) {
                     Some(target) => self.var(&target),
                     None => Value::Nil,
                 }
             }
             Expr::Call(name, args) => {
-                let vals = args.iter().map(|a| self.eval(cog, a, host)).collect::<Result<Vec<_>, _>>()?;
-                self.call_verb(cog, name, vals, host)?
+                let vals = args.iter().map(|a| self.eval(cog, a, rt, host)).collect::<Result<Vec<_>, _>>()?;
+                self.call_verb(cog, name, vals, rt, host)?
             }
             Expr::Un(op, e) => {
-                let v = self.eval(cog, e, host)?;
+                let v = self.eval(cog, e, rt, host)?;
                 match op {
                     // `0x4e1f60` opcode 0xe: `-PopFlex`, a flex.
                     UnOp::Neg => Value::Num(f64::from(-v.flex())),
@@ -1531,14 +1533,14 @@ impl Vm {
                 }
             }
             Expr::Assign(name, value) => {
-                let v = self.eval(cog, value, host)?;
+                let v = self.eval(cog, value, rt, host)?;
                 self.set_var(name, v.clone());
                 v
             }
             Expr::Bin(op, a, b) => {
                 // Both operands are evaluated: the engine pushes both and the operator pops them.
-                let x = self.eval(cog, a, host)?;
-                let y = self.eval(cog, b, host)?;
+                let x = self.eval(cog, a, rt, host)?;
+                let y = self.eval(cog, b, rt, host)?;
                 let int = |v: bool| Value::Num(f64::from(u8::from(v)));
                 // `sithCogExec_IntererOps` (`0x4e3630`, opcodes 0x14-0x19): rounded integer operands.
                 let (i, j) = (x.int(), y.int());
@@ -1576,17 +1578,17 @@ impl Vm {
     /// debug output, so a script that runs to the point of printing has executed
     /// real game logic. The rest are either implemented (pure math, no world) or
     /// recorded and answered with 0.
-    fn call_verb(&mut self, cog: &Cog, name: &str, args: Vec<Value>, host: &mut Option<&mut dyn CogDispatch>) -> Result<Value, String> {
+    fn call_verb(&mut self, cog: &Cog, name: &str, args: Vec<Value>, rt: &mut Option<&mut crate::runtime::Runtime>, host: &mut Option<&mut dyn CogDispatch>) -> Result<Value, String> {
         let mut events = Vec::new();
-        let value = self.call_verb_inner(name, args, &mut events);
+        let value = self.call_verb_inner(name, args, rt, &mut events);
         if !events.is_empty() {
-            self.dispatch_spawn_events(cog, host, events)?;
+            self.dispatch_spawn_events(cog, rt, host, events)?;
         }
         Ok(value)
     }
 
-    fn dispatch_spawn_events(&mut self, cog: &Cog, host: &mut Option<&mut dyn CogDispatch>, events: Vec<crate::runtime::SpawnEvent>) -> Result<(), String> {
-        let Some(world) = self.world.clone() else { return Ok(()) };
+    fn dispatch_spawn_events(&mut self, cog: &Cog, rt: &mut Option<&mut crate::runtime::Runtime>, host: &mut Option<&mut dyn CogDispatch>, events: Vec<crate::runtime::SpawnEvent>) -> Result<(), String> {
+        if rt.is_none() { return Ok(()) }
         if host.is_none() && events.iter().any(|event| matches!(event, crate::runtime::SpawnEvent::Created { .. })) {
             return Err("synchronous created message requires a CogDispatch host".into());
         }
@@ -1598,7 +1600,7 @@ impl Vm {
                     let sleep_until = self.sleep_until;
                     let suspended = self.suspended;
                     let sleep_skip = self.sleep_skip;
-                    host.as_deref_mut().expect("host checked above").created(self, cog, target, thing);
+                    host.as_deref_mut().expect("host checked above").created(rt.as_deref_mut().expect("runtime checked above"), self, cog, target, thing);
                     self.ret = ret;
                     if resume.is_some() {
                         self.resume = resume;
@@ -1608,28 +1610,26 @@ impl Vm {
                     self.sleep_skip = sleep_skip;
                 }
                 crate::runtime::SpawnEvent::Child { parent, template, pos, sector, angles } => {
-                    let (child, events) = {
-                        let mut rt = world.borrow_mut();
-                        let child = rt.spawn_at(template, pos, sector, angles);
-                        (child, std::mem::take(&mut rt.sync_created))
-                    };
+                    let runtime = rt.as_deref_mut().expect("runtime checked above");
+                    let child = runtime.spawn_at(template, pos, sector, angles);
+                    let events = std::mem::take(&mut runtime.sync_created);
                     if !events.is_empty() {
-                        self.dispatch_spawn_events(cog, host, events)?;
+                        self.dispatch_spawn_events(cog, rt, host, events)?;
                     }
-                    let mut rt = world.borrow_mut();
-                    if rt.things[parent].flags & 0x100 != 0 {
-                        rt.things[child].flags |= 0x100;
+                    let runtime = rt.as_deref_mut().expect("runtime checked above");
+                    if runtime.things[parent].flags & 0x100 != 0 {
+                        runtime.things[child].flags |= 0x100;
                     }
                 }
                 crate::runtime::SpawnEvent::Backpack { thing } => {
-                    world.borrow_mut().fill_backpack(thing);
+                    rt.as_deref_mut().expect("runtime checked above").fill_backpack(thing);
                 }
             }
         }
         Ok(())
     }
 
-    fn call_verb_inner(&mut self, name: &str, args: Vec<Value>, events: &mut Vec<crate::runtime::SpawnEvent>) -> Value {
+    fn call_verb_inner(&mut self, name: &str, args: Vec<Value>, rt: &mut Option<&mut crate::runtime::Runtime>, events: &mut Vec<crate::runtime::SpawnEvent>) -> Value {
         *self.trace.calls.entry(name.to_string()).or_default() += 1;
         // World-facing verbs go to the runtime first: it knows the things, sectors
         // and inventory the script is talking about. The pure builtins below run
@@ -1687,9 +1687,8 @@ impl Vm {
             }
             _ => {}
         }
-        if let Some(world) = &self.world {
+        if let Some(world) = rt.as_deref_mut() {
             if crate::runtime::Runtime::handles(name) {
-                let mut world = world.borrow_mut();
                 // Engine verbs can see which cog is calling them (`pCog`): `SendMessage` records that
                 // index as the sender, and the receiver reads it back through `GetSenderID`.
                 world.caller_cog = self.cog_index;
@@ -1708,8 +1707,8 @@ impl Vm {
             // also what a level-wide script has. Message senders default to 0 too, so a
             // script comparing the two still matches for engine-triggered events.
             "getsourceref" => Value::Num(self.source as f64),
-            "jkgetlocalplayer" => match &self.world {
-                Some(world) => world.borrow_mut().call("getlocalplayerthing", &[]),
+            "jkgetlocalplayer" => match rt.as_deref_mut() {
+                Some(world) => world.call("getlocalplayerthing", &[]),
                 None => Value::Num(0.0),
             },
             "getsenderid" => Value::Num(self.sender as f64),
@@ -1859,15 +1858,15 @@ mod tests {
     #[test]
     fn set_timer_is_one_slot_and_fires_without_a_sender_id() {
         let mut vm = Vm::new();
-        vm.call_verb_inner("SetTimer", vec![Value::Num(2.0)], &mut Vec::new());
-        vm.call_verb_inner("SetTimer", vec![Value::Num(1.0)], &mut Vec::new());
+        vm.call_verb_inner("SetTimer", vec![Value::Num(2.0)], &mut None, &mut Vec::new());
+        vm.call_verb_inner("SetTimer", vec![Value::Num(1.0)], &mut None, &mut Vec::new());
         assert!(vm.take_due_timers().is_empty(), "a timer fired before it was due");
         vm.now = 1.5;
         assert_eq!(vm.take_due_timers(), vec![(0, [0.0, 0.0])]);
         assert!(vm.timer.is_none(), "the fired timer was not cleared");
         // A cancel and an overwrite both leave at most one slot.
-        vm.call_verb_inner("SetTimer", vec![Value::Num(2.0)], &mut Vec::new());
-        vm.call_verb_inner("SetTimer", vec![Value::Num(0.0)], &mut Vec::new());
+        vm.call_verb_inner("SetTimer", vec![Value::Num(2.0)], &mut None, &mut Vec::new());
+        vm.call_verb_inner("SetTimer", vec![Value::Num(0.0)], &mut None, &mut Vec::new());
         assert!(vm.timer.is_none(), "a negative time did not cancel the timer");
         vm.now = 10.0;
         assert!(vm.take_due_timers().is_empty());
@@ -2084,7 +2083,7 @@ end
         vm.run_label(&cog, "startup").expect("runs");
         assert_eq!(vm.trace.prints, vec!["7".to_string()]);
         // A VM nobody indexed answers -1, which is the engine's "no cog" index.
-        assert_eq!(Vm::new().call_verb_inner("GetSelfCog", Vec::new(), &mut Vec::new()), Value::Num(-1.0));
+        assert_eq!(Vm::new().call_verb_inner("GetSelfCog", Vec::new(), &mut None, &mut Vec::new()), Value::Num(-1.0));
     }
 
     /// The retail keyword table (`sithCog_Startup`) gives each message name a `SITH_MESSAGE_*` id, the

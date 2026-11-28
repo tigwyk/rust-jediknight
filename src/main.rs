@@ -23009,6 +23009,14 @@ struct CogHost<'a> {
 
 impl CogHost<'_> {
     fn run(&mut self, index: usize, label: &str) -> Result<cog::Value, String> {
+        let world = self.world.clone();
+        let mut rt = world.borrow_mut();
+        self.run_borrowed(index, label, &mut rt)
+    }
+
+    fn run_borrowed(
+        &mut self, index: usize, label: &str, rt: &mut runtime::Runtime,
+    ) -> Result<cog::Value, String> {
         let Some((name, vm)) = self.instances.get_mut(index) else {
             return Err(format!("missing Cog instance {index}"));
         };
@@ -23016,14 +23024,17 @@ impl CogHost<'_> {
             return Err(format!("missing Cog script `{name}`"));
         };
         let mut active = std::mem::replace(vm, cog::Vm::parked());
-        let result = active.run_label_with(script, label, self);
+        let result = active.run_label_rt(script, label, rt, self);
         self.instances[index].1 = active;
         result
     }
 }
 
 impl cog::CogDispatch for CogHost<'_> {
-    fn created(&mut self, active: &mut cog::Vm, _cog: &cog::Cog, target: usize, thing: usize) {
+    fn created(
+        &mut self, rt: &mut runtime::Runtime, active: &mut cog::Vm, _cog: &cog::Cog,
+        target: usize, thing: usize,
+    ) {
         let Ok(index) = usize::try_from(active.cog_index) else { return };
         if index >= self.instances.len() || target >= self.instances.len() {
             return;
@@ -23038,9 +23049,9 @@ impl cog::CogDispatch for CogHost<'_> {
             source_type: runtime::THING_SOURCE, source: thing as i32, sender_type: 0, sender: 0,
         };
         let own = self.instances[target].1.set_message_sender(Some(0), Some(&identity));
-        let params = std::mem::replace(&mut self.world.borrow_mut().last_params, vec![0.0, 0.0]);
-        let result = self.run(target, "created");
-        self.world.borrow_mut().last_params = params;
+        let params = std::mem::replace(&mut rt.last_params, vec![0.0, 0.0]);
+        let result = self.run_borrowed(target, "created", rt);
+        rt.last_params = params;
         self.instances[target].1.restore_message_sender(own);
         std::mem::swap(active, &mut self.instances[index].1);
         if let Err(error) = result && error != cog::SLEEPING && !error.starts_with("no label `") {
