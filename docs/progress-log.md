@@ -8706,3 +8706,11 @@ them. The gameplay regression removes their files, swaps levels, renders the ret
 and reads the retained AI mode.
 
 `cargo check --tests` and all 522 tests passed. Other static asset sections remain unverified.
+
+## #155: retain static model table entries
+
+Ghidra's model section callback at 0x4e96a0 loads explicit rows into the loading-world model
+cache. Preserve static rows and their materials even when no static template names the model.
+The gameplay regression deletes both files, swaps levels, and renders the textured model.
+
+`cargo check --tests` and all 522 tests passed. Other static asset sections remain unverified.
