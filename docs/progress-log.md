@@ -8616,3 +8616,18 @@ The gameplay transition regression removes the static JKL after startup and veri
 static Cog survives the swap. It failed before this change and passes afterward. This retains
 the parsed template and asset declarations; it does not yet materialize static templates or
 retain their loaded assets. No retail executable was launched.
+
+## #155: static template Cogs
+
+Static template declarations now precede level templates, including duplicate-name precedence.
+Static template Cogs use the static-world allocation order and encoded identities; descendants
+share the class Cog. Dynamic item Cog insertion updates class links without changing those
+identities. Static Cog scripts and VM state survive level transitions.
+
+The gameplay regression covers inherited static class Cogs, duplicate template names, dynamic
+item insertion, and a real level swap after deleting the static script files. `cargo check
+--tests` and all 522 tests passed. A later focused static test also passed. The level-1 route
+is deterministic and matches the earlier port trace; the gate still reports 96 frozen-fixture
+mismatches, with prerequisites skipped. Static models, materials, animations, and other assets
+still need their original ownership and lifetime; raw template loader provenance remains unproven.
+No retail executable was launched.

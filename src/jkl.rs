@@ -15,6 +15,7 @@
 use crate::rows::{fields, floats_in, read_names, read_rows};
 
 /// A named template: `<name> <class> key=value ...`
+#[derive(Clone)]
 pub struct Template {
     pub name: String,
     /// The template this one is `Based On:`, if any: `walkplayer` derives from `_actor`,
@@ -82,6 +83,12 @@ pub struct Asset {
     pub name: String,
 }
 
+/// Cog allocations occur while each world section is read, not in a separate pass.
+pub(crate) enum CogAllocation {
+    Row(usize),
+    Template(usize),
+}
+
 #[derive(Default)]
 pub struct Level {
     pub vertices: Vec<[f32; 3]>,
@@ -98,6 +105,7 @@ pub struct Level {
     pub assets: Vec<Asset>,
     /// Placed script instances: which `.cog` and the symbol values bound to it.
     pub cogs: Vec<CogInstance>,
+    pub(crate) cog_allocations: Vec<CogAllocation>,
     pub gravity: f32,
     pub sky_z: f32,
     /// `Horizon Sky Offset`: the horizon sky plane's starting texel offset.
@@ -444,6 +452,7 @@ pub fn parse(text: &str) -> Level {
                 let index = head.trim().parse::<usize>().unwrap_or(0);
                 let mut it = rest.split_whitespace();
                 let Some(script) = it.next() else { continue };
+                level.cog_allocations.push(CogAllocation::Row(index));
                 rows_found.push((
                     index,
                     CogInstance {
@@ -503,6 +512,7 @@ pub fn parse(text: &str) -> Level {
                         }
                     }
                 }
+                level.cog_allocations.push(CogAllocation::Template(level.templates.len()));
                 level.templates.push(Template {
                     name: name.to_string(),
                     base,

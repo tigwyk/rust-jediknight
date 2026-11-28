@@ -63,6 +63,8 @@ use std::path::PathBuf;
 struct World {
     level: jkl::Level,
     static_level: std::sync::Arc<jkl::Level>,
+    static_cogs: std::sync::Arc<HashMap<String, cog::Cog>>,
+    static_template_count: usize,
     /// The install's palette, which every `.mat` bitmap is decoded through. Kept so a model the
     /// level never placed — a weapon's first-person mesh, which a cog names at run time — can be
     /// textured on demand.
@@ -275,7 +277,7 @@ const GATES: &[&str] = &[
 fn print_symbol_table(script: &cog::Cog, vm: &cog::Vm) {
     let mut symbol_index = 0;
     let mut message_ordinal = 0usize;
-    for symbol in &script.symbols {
+    for symbol in script.symbols.iter() {
         if symbol.kind == cog::SymKind::Message {
             // Retail prints message symbols too: their value is the message id
             // (`crossed = 8`, `arrived = 11`, `timer = 4` in the level-1 fixture).
@@ -4057,7 +4059,7 @@ fn main() {
             let Some(raw) = gobs.read(&name) else { continue };
             let Ok(parsed) = cog::parse(&String::from_utf8_lossy(&raw)) else { continue };
             let mut found: Vec<String> = Vec::new();
-            for (_, body) in &parsed.labels {
+            for (_, body) in parsed.labels.iter() {
                 collect_song_args(body, &mut found);
             }
             for song in found {
@@ -8698,7 +8700,7 @@ fn main() {
         // what `maxSecrets`' `>= 0` test counts.
         let mut vm = cog::Vm::new();
         vm.cog_index = index as i32;
-        for symbol in &script.symbols {
+        for symbol in script.symbols.iter() {
             if symbol.kind != cog::SymKind::Sector {
                 continue;
             }
@@ -8991,7 +8993,7 @@ fn main() {
         for inst in &world.level.cogs {
             let Some(script) = world.cogs.get(&inst.script) else { continue };
             let mut calls = 0usize;
-            for (_, body) in &script.labels {
+            for (_, body) in script.labels.iter() {
                 calls += count_wait_calls(body);
             }
             if calls > 0 {
@@ -13438,7 +13440,8 @@ fn swap_level(world: &mut bevy::prelude::World) {
     // follows that category's own rows.
     let (next, episode) = {
         let gobs = &world.resource::<Archives>().0;
-        match load(gobs, &name, Some(std::sync::Arc::clone(&world.resource::<World>().static_level))) {
+        let current = world.resource::<World>();
+        match load(gobs, &name, Some((current.static_level.clone(), current.static_cogs.clone()))) {
             Ok(next) => {
                 let episode = episodes_of(gobs)
                     .into_iter()
@@ -19888,20 +19891,40 @@ fn collision_faces(model: &tdo::Model) -> Vec<Vec<collide::Face>> {
     out
 }
 
-fn load(gobs: &gob::GobSet, level_name: &str, static_level: Option<std::sync::Arc<jkl::Level>>) -> Result<World, String> {
+fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::Arc<jkl::Level>, std::sync::Arc<HashMap<String, cog::Cog>>)>) -> Result<World, String> {
     let raw = gobs
         .read(level_name)
         .ok_or_else(|| format!("level `{level_name}` not found in any archive"))?;
     let text = String::from_utf8_lossy(&raw);
-    let static_level = match static_level {
-        Some(level) => level,
+    let (static_level, static_cogs) = match static_world {
+        Some(world) => world,
         None => {
             let raw = gobs.read("jkl\\static.jkl")
                 .ok_or_else(|| "level `jkl\\static.jkl` not found in any archive".to_string())?;
-            std::sync::Arc::new(jkl::parse(&String::from_utf8_lossy(&raw)))
+            let level = jkl::parse(&String::from_utf8_lossy(&raw));
+            let names = level.cogs.iter().map(|inst| inst.script.to_ascii_lowercase())
+                .chain(level.templates.iter().flat_map(|template| template.params.iter()
+                    .filter(|(key, _)| key.eq_ignore_ascii_case("cog"))
+                    .map(|(_, name)| name.to_ascii_lowercase())));
+            let mut cogs = HashMap::new();
+            for name in names {
+                if cogs.contains_key(&name) { continue; }
+                let Some(raw) = gobs.read(&name) else { continue };
+                if let Ok(script) = cog::parse(&String::from_utf8_lossy(&raw)) {
+                    cogs.insert(name, script);
+                }
+            }
+            (std::sync::Arc::new(level), std::sync::Arc::new(cogs))
         }
     };
-    let level = jkl::parse(&text);
+    let mut level = jkl::parse(&text);
+    let mut static_names = std::collections::HashSet::new();
+    let static_templates: Vec<_> = static_level.templates.iter()
+        .filter(|template| static_names.insert(template.name.to_ascii_lowercase()))
+        .cloned().collect();
+    level.templates.retain(|template| !static_names.contains(&template.name.to_ascii_lowercase()));
+    let static_template_count = static_templates.len();
+    level.templates.splice(0..0, static_templates);
 
     // The level's colormaps select the 256-colour palette the world textures are
     // indexed against.
@@ -20221,8 +20244,8 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_level: Option<std::sync::Ar
 
     // The level's own scripts, parsed once here so the app can bind them without
     // touching the archives again.
-    let mut cogs: HashMap<String, cog::Cog> = HashMap::new();
-    for inst in static_level.cogs.iter().chain(&level.cogs) {
+    let mut cogs: HashMap<String, cog::Cog> = (*static_cogs).clone();
+    for inst in &level.cogs {
         if cogs.contains_key(&inst.script) {
             continue;
         }
@@ -20356,6 +20379,8 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_level: Option<std::sync::Ar
         palette: <[[u8; 3]; 256]>::try_from(palette.0).unwrap_or([[0u8; 3]; 256]),
         level,
         static_level,
+        static_cogs,
+        static_template_count,
         images,
         item_cogs: gobs
             .read("misc\\items.dat")
@@ -23045,7 +23070,7 @@ fn ammo_bin_for(world: &World) -> Option<i32> {
         .iter()
         .find(|i| i.script.eq_ignore_ascii_case(&cog_name))?;
     let mut next = instance.values.iter();
-    for symbol in &script.symbols {
+    for symbol in script.symbols.iter() {
         if symbol.local || symbol.kind == cog::SymKind::Message {
             continue;
         }
@@ -25633,6 +25658,32 @@ fn load_item_cogs(
         let index = sim.instances.iter().position(|(_, vm)| vm.cog_index & 0x8000 != 0).unwrap_or(sim.instances.len());
         vm.cog_index = index as i32;
         vm.script_name = name.clone();
+        {
+            let mut rt = sim.world.borrow_mut();
+            if rt.static_cog_start == Some(index) {
+                rt.static_cog_start = Some(index + 1);
+                for slot in rt.thing_class_cog.values_mut() {
+                    if *slot >= index as i32 { *slot += 1; }
+                }
+                for slot in rt.thing_capture_cog.values_mut() {
+                    if *slot >= index as i32 { *slot += 1; }
+                }
+                for slot in rt.template_class_cog.values_mut() {
+                    if *slot >= index { *slot += 1; }
+                }
+                for (slot, _, _) in &mut rt.thing_links {
+                    if *slot >= index { *slot += 1; }
+                }
+                for (slot, _, _, _, _) in &mut rt.pending_messages {
+                    if *slot >= index { *slot += 1; }
+                }
+                for event in &mut rt.sync_created {
+                    if let runtime::SpawnEvent::Created { cog, .. } = event && *cog >= index { *cog += 1; }
+                }
+                let shifted = rt.class_skill.split_off(&(index as i32));
+                rt.class_skill.extend(shifted.into_iter().map(|(slot, answers)| (slot + 1, answers)));
+            }
+        }
         sim.instances.insert(index, (key.clone(), vm));
         let started = if script.label("startup").is_some() {
             run_cog(&world.cogs, sim, index, "startup").is_ok()
@@ -28296,13 +28347,64 @@ fn setup(
     // declaration; `sithThing_SetThingBasedOn` (0x4cd8a0) shares it with descendants.
     let mut template_cogs = HashMap::new();
     let mut template_flags = HashMap::new();
-    for template in &level.templates {
+    let mut static_entries = Vec::new();
+    let mut static_flags = HashMap::new();
+    let mut static_templates = HashMap::new();
+    let mut seen_static = std::collections::HashSet::new();
+    for allocation in &world.static_level.cog_allocations {
+        match *allocation {
+            jkl::CogAllocation::Row(row) => {
+                let Some(inst) = world.static_level.cogs.get(row) else { continue };
+                let name = inst.script.to_ascii_lowercase();
+                if world.cogs.contains_key(&name) { static_entries.push(name); }
+            }
+            jkl::CogAllocation::Template(index) => {
+                let Some(template) = world.static_level.templates.get(index) else { continue };
+                let key = template.name.to_ascii_lowercase();
+                if !seen_static.insert(key.clone()) { continue; }
+                let mut instance = template.base.as_ref().and_then(|base| static_templates.get(&base.to_ascii_lowercase()).copied());
+                let mut flags = template.base.as_ref()
+                    .and_then(|base| static_flags.get(&base.to_ascii_lowercase()).copied())
+                    .unwrap_or(0);
+                for (arg, name) in &template.params {
+                    if arg.eq_ignore_ascii_case("thingflags") {
+                        let raw = name.trim().trim_start_matches("0x").trim_start_matches("0X");
+                        if let Ok(value) = u32::from_str_radix(raw, 16) { flags = value; }
+                        continue;
+                    }
+                    if !arg.eq_ignore_ascii_case("cog") { continue; }
+                    let name = name.to_ascii_lowercase();
+                    instance = world.cogs.contains_key(&name).then(|| {
+                        let id = 0x8000 | static_entries.len();
+                        static_entries.push(name);
+                        id
+                    });
+                    if instance.is_some() { flags |= runtime::TF_CAPTURED; }
+                }
+                if let Some(instance) = instance { static_templates.insert(key.clone(), instance); }
+                static_flags.insert(key, flags);
+            }
+        }
+    }
+    if world.static_level.cog_allocations.is_empty() {
+        static_entries.extend(world.static_level.cogs.iter().map(|inst| inst.script.to_ascii_lowercase()).filter(|name| world.cogs.contains_key(name)));
+    }
+    for (template_index, template) in level.templates.iter().enumerate() {
         let mut instance = template.base.as_ref().and_then(|base: &String| {
             template_cogs.get(&base.to_ascii_lowercase()).copied()
         });
         let mut flags = template.base.as_ref()
             .and_then(|base| template_flags.get(&base.to_ascii_lowercase()).copied())
             .unwrap_or(0);
+        if template_index < world.static_template_count {
+            instance = static_templates.get(&template.name.to_ascii_lowercase()).copied();
+            flags = static_flags.get(&template.name.to_ascii_lowercase()).copied().unwrap_or(0);
+            if let Some(instance) = instance {
+                template_cogs.insert(template.name.to_ascii_lowercase(), instance);
+            }
+            template_flags.insert(template.name.to_ascii_lowercase(), flags);
+            continue;
+        }
         for (key, name) in &template.params {
             if key.eq_ignore_ascii_case("thingflags") {
                 let raw = name.trim().trim_start_matches("0x").trim_start_matches("0X");
@@ -28364,8 +28466,17 @@ fn setup(
         }
         sim.world.borrow_mut().things[index].flags = flags;
         let Some(instance) = instance else { continue };
-        sim.world.borrow_mut().thing_class_cog.insert(index, instance as i32);
+        // Static identities are resolved to vector slots after all level Cogs are allocated.
         class_links.push((instance, index));
+    }
+    let static_start = sim.instances.len();
+    sim.world.borrow_mut().static_cog_start = Some(static_start);
+    for instance in template_cogs.values_mut() {
+        if *instance & 0x8000 != 0 { *instance = static_start + (*instance & 0x7fff); }
+    }
+    for (instance, thing) in &mut class_links {
+        if *instance & 0x8000 != 0 { *instance = static_start + (*instance & 0x7fff); }
+        sim.world.borrow_mut().thing_class_cog.insert(*thing, *instance as i32);
     }
     sim.world.borrow_mut().template_class_cog = template_cogs;
     sim.world.borrow_mut().template_thingflags.extend(template_flags);
@@ -28377,21 +28488,24 @@ fn setup(
             rt.thing_links.push((instance, 0, thing));
         }
     }
-    let static_start = sim.instances.len();
-    for (row, inst) in world.static_level.cogs.iter().enumerate() {
-        let Some(script) = world.cogs.get(&inst.script) else { continue };
+    for (row, name) in static_entries.into_iter().enumerate() {
+        let script = &world.cogs[&name];
         let id = 0x8000 | row as i32;
         let mut vm = if let Some(index) = static_vms.iter().position(|(_, vm)| vm.cog_index == id) {
             static_vms.remove(index).1
         } else {
-            cog::Vm::with_world(sim.world.clone())
+            let mut vm = cog::Vm::with_world(sim.world.clone());
+            script.bind(&mut vm, &[]);
+            vm
         };
         vm.rebind_world(sim.world.clone());
-        script.bind(&mut vm, &[]);
         vm.cog_index = id;
-        vm.script_name = inst.script.clone();
-        sim.world.borrow_mut().cog_names.insert(vm.cog_index, inst.script.clone());
-        sim.instances.push((inst.script.clone(), vm));
+        vm.script_name = name.clone();
+        let mut rt = sim.world.borrow_mut();
+        rt.cog_names.insert(vm.cog_index, name.clone());
+        rt.class_skill.insert((static_start + row) as i32, script.skill_answers());
+        drop(rt);
+        sim.instances.push((name, vm));
     }
     for index in static_start..sim.instances.len() {
         let script = &world.cogs[&sim.instances[index].0];
@@ -31796,6 +31910,8 @@ mod registration_tests {
         World {
             level: jkl::Level::default(),
             static_level: std::sync::Arc::new(jkl::Level::default()),
+            static_cogs: std::sync::Arc::new(HashMap::new()),
+            static_template_count: 0,
             palette: [[0; 3]; 256],
             images: HashMap::new(),
             material_cels: HashMap::new(),
@@ -31969,6 +32085,59 @@ mod registration_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn static_template_class_cog_is_shared_across_level_things() {
+        let root = std::env::temp_dir().join(format!("bk-static-template-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("jkl")).unwrap();
+        std::fs::write(root.join("jkl/static.jkl"), "World cogs 1\n0: notice.cog\nend\nWorld templates 1\n_base none type=actor cog=class.cog\nend\n").unwrap();
+        std::fs::write(root.join("level.jkl"), "World templates 2\n_base none type=actor cog=shadow.cog\nderived _base\nend\nWorld things 2\n0: derived one 0 0 0 0 0 0 0\n1: derived two 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::write(root.join("notice.cog"), "symbols\nmessage startup\nend\ncode\nstartup:\nreturn;\nend\n").unwrap();
+        std::fs::write(root.join("class.cog"), "symbols\nmessage created\nmessage user0\nint count=0 local\nend\ncode\ncreated:\ncount = count + 1;\nSetInv(0, 120, count);\nSetInv(0, 121, GetSelfCog());\nSetInv(0, 122, GetThingClassCog(0));\nreturn;\nuser0:\nSetInv(0, 123, GetThingClassCog(0));\nreturn;\nend\n").unwrap();
+        let gobs = gob::GobSet::open(&root).unwrap();
+        let world = load(&gobs, "level.jkl", None).unwrap();
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(LevelShader(false))
+            .insert_resource(FadeTest(false))
+            .insert_resource(Overview { overview: false, capture: false })
+            .insert_resource(Near(None))
+            .insert_resource(Stand(None))
+            .insert_resource(Look(0.0))
+            .insert_resource(Deliver(false))
+            .insert_resource(AiDisabled(false))
+            .insert_resource(Ambience::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<level_mat::LevelMaterial>::default())
+            .insert_resource(Assets::<Image>::default())
+            .insert_resource(Assets::<AudioSource>::default())
+            .add_systems(Startup, setup);
+        app.update();
+        let sim = app.world().resource::<Sim>();
+        assert_eq!(sim.world.borrow().inv.get(&120), Some(&2.0));
+        assert_eq!(sim.world.borrow().inv.get(&121), Some(&32769.0));
+        assert_eq!(sim.world.borrow().inv.get(&122), Some(&32769.0));
+        app.world_mut().resource_mut::<World>().cogs.insert("item.cog".into(), cog::parse("symbols\nmessage startup\nend\ncode\nstartup:\nreturn;\nend\n").unwrap());
+        app.world().resource::<Sim>().world.borrow_mut().pending_cogs.push("item.cog".into());
+        app.add_systems(Update, load_item_cogs);
+        app.update();
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.world.borrow().thing_class_cog[&0] as usize;
+            let scripts = &world.resource::<World>().cogs;
+            run_cog(scripts, &mut sim, index, "user0").unwrap();
+        });
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&123), Some(&32769.0));
+        std::fs::remove_file(root.join("class.cog")).unwrap();
+        std::fs::remove_file(root.join("notice.cog")).unwrap();
+        app.world_mut().insert_resource(Archives(gobs));
+        app.world_mut().insert_resource(PendingLevel(Some("level.jkl".into())));
+        swap_level(app.world_mut());
+        let sim = app.world().resource::<Sim>();
+        assert_eq!(sim.world.borrow().inv.get(&120), Some(&4.0));
+        assert_eq!(sim.world.borrow().inv.get(&121), Some(&32769.0));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// `kyle.cog` arms two timers in one frame — the 1.5 s respawn-invulnerability clear (id 1) and
     /// the bubbles check (id 2) — and with a single slot the startup's write erased the clear, which
     /// left the player `SetActorFlags(player, 0x8)` frozen for the whole level.
@@ -31980,6 +32149,7 @@ mod registration_tests {
         let level_script = cog::parse(level_code).unwrap();
         let mut world = bare_world(HashMap::from([("static.cog".into(), static_script), ("level.cog".into(), level_script)]));
         std::sync::Arc::get_mut(&mut world.static_level).unwrap().cogs.push(jkl::CogInstance { script: "static.cog".into(), values: vec!["9".into()] });
+        std::sync::Arc::get_mut(&mut world.static_cogs).unwrap().insert("static.cog".into(), world.cogs["static.cog"].clone());
         world.level.cogs.push(jkl::CogInstance { script: "level.cog".into(), values: Vec::new() });
         world.cogs.insert("class.cog".into(), cog::parse("symbols\nmessage created\nend\ncode\ncreated:\nSetInv(0, 123, 7);\nreturn;\nend\n").unwrap());
         world.level.templates.push(jkl::Template {

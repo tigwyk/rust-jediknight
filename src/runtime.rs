@@ -2201,6 +2201,7 @@ pub struct Runtime {
     pub thing_class_cog: BTreeMap<usize, i32>,
     /// Lowercase template name to its shared class COG instance.
     pub template_class_cog: std::collections::HashMap<String, usize>,
+    pub(crate) static_cog_start: Option<usize>,
     template_child: std::collections::HashMap<String, String>,
     /// Spawned items awaiting their template COG instance before movement can touch them.
     /// Created messages to dispatch synchronously after releasing the world lock.
@@ -3085,6 +3086,7 @@ impl Runtime {
             cur_weapon_thing: None,
             thing_class_cog: BTreeMap::new(),
             template_class_cog: std::collections::HashMap::new(),
+            static_cog_start: None,
             template_child: level.templates.iter().filter_map(|template| {
                 let child = level.template_param(&template.name, "creatething")?;
                 level.templates.iter().any(|candidate| candidate.name.eq_ignore_ascii_case(child))
@@ -10943,7 +10945,7 @@ impl Runtime {
     /// `sithCog_Open` (`0x4de5d0`) links each instance before its `loading` message.
     pub fn wire_cog(&mut self, index: usize, inst: &crate::jkl::CogInstance, script: &crate::cog::Cog) {
         let mut values = inst.values.iter();
-        for symbol in &script.symbols {
+        for symbol in script.symbols.iter() {
             if symbol.local || symbol.kind == crate::cog::SymKind::Message {
                 continue;
             }
@@ -14048,7 +14050,12 @@ impl Runtime {
             }
             "getcurrentcamera" => Value::Num(self.current_camera as f64),
             // The cog a thing's class names; -1 when it names none.
-            "getthingclasscog" => Value::Num(self.thing_class_cog.get(&ti(0)).copied().unwrap_or(-1) as f64),
+            "getthingclasscog" => Value::Num(self.thing_class_cog.get(&ti(0)).copied().map(|slot| {
+                match self.static_cog_start {
+                    Some(start) if slot >= start as i32 => 0x8000 | (slot - start as i32),
+                    _ => slot,
+                }
+            }).unwrap_or(-1) as f64),
             // A random unit vector: the engine's `randvec` picks angles, not components, so the
             // result is on the unit sphere.
             "randvec" => {
@@ -14150,7 +14157,12 @@ impl Runtime {
                     && self.caller_cog >= 0
                     && self.things.get(thing).is_some()
                 {
-                    self.thing_capture_cog.insert(thing, self.caller_cog);
+                    let slot = if self.caller_cog & 0x8000 != 0 {
+                        self.static_cog_start.map(|start| start as i32 + (self.caller_cog & 0x7fff)).unwrap_or(self.caller_cog)
+                    } else {
+                        self.caller_cog
+                    };
+                    self.thing_capture_cog.insert(thing, slot);
                 }
                 Value::Nil
             }

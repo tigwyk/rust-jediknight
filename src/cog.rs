@@ -239,11 +239,11 @@ pub enum Stmt {
     Block(Vec<Stmt>),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Cog {
-    pub symbols: Vec<Symbol>,
+    pub symbols: std::sync::Arc<Vec<Symbol>>,
     /// Entry points and subroutines, in file order.
-    pub labels: Vec<(String, Vec<Stmt>)>,
+    pub labels: std::sync::Arc<Vec<(String, Vec<Stmt>)>>,
 }
 
 impl Cog {
@@ -344,7 +344,7 @@ impl Cog {
     /// unbound.
     pub fn bind(&self, vm: &mut Vm, values: &[String]) {
         let mut next = values.iter();
-        for sym in &self.symbols {
+        for sym in self.symbols.iter() {
             // Locals keep their own state; messages are entry points, not data.
             if sym.local || sym.kind == SymKind::Message {
                 continue;
@@ -369,7 +369,7 @@ impl Cog {
         // `sound locked0=i00ky73t.wav local` is a filename, and a vector literal is
         // single-quoted (`'0.0 1.0 0.0'`). Parsing them as numbers silently turned
         // every sound name into 0.
-        for sym in &self.symbols {
+        for sym in self.symbols.iter() {
             if !sym.local {
                 continue;
             }
@@ -468,7 +468,7 @@ pub fn parse(text: &str) -> Result<Cog, String> {
     while i < tokens.len() {
         if let (Some(Tok::Word(name)), Some(Tok::Punct(':'))) = (tokens.get(i), tokens.get(i + 1)) {
             if let Some((n, body)) = current.take() {
-                cog.labels.push((n, body));
+                std::sync::Arc::make_mut(&mut cog.labels).push((n, body));
             }
             // COG is case-insensitive, and the shipped scripts are inconsistent about
             // it (`Startup:` vs `startup:`), so labels are held lowercase.
@@ -480,7 +480,7 @@ pub fn parse(text: &str) -> Result<Cog, String> {
         body.1.push(parse_stmt(&tokens, &mut i)?);
     }
     if let Some((n, body)) = current.take() {
-        cog.labels.push((n, body));
+        std::sync::Arc::make_mut(&mut cog.labels).push((n, body));
     }
     if cog.labels.is_empty() {
         return Err("no code labels".into());
@@ -519,7 +519,7 @@ fn parse_symbol_line(line: &str, cog: &mut Cog) -> Result<(), String> {
     let linkid = flag("linkid=").and_then(|v| v.parse().ok());
     let nolink = ext.iter().any(|p| p.eq_ignore_ascii_case("nolink"));
     let mask = flag("mask=").and_then(scanf_hex).unwrap_or(0x401);
-    cog.symbols.push(Symbol { kind, name: name.to_ascii_lowercase(), init, local, linkid, mask, nolink });
+    std::sync::Arc::make_mut(&mut cog.symbols).push(Symbol { kind, name: name.to_ascii_lowercase(), init, local, linkid, mask, nolink });
     Ok(())
 }
 
