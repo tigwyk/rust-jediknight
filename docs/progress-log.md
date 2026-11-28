@@ -8513,3 +8513,12 @@ that the projectile's `created` handler updated inventory before the call return
 created, but the caller printed `0` instead of `7`; the failing test was removed. The user approved
 gameplay entry points for the permanent regressions: scripted fire, AI fire, impact and expiration.
 No runtime fix was made.
+
+The native call chains need more than an outer event drain. Both the per-thing `sith_ai_tick` path
+and aggregate `ai_tick` can fire under the world borrow, and both perform additional AI work after
+the shot. Lifetime expiry also calls `explode` inside `sith_thing_update_one` before its later
+per-thing arms. A correct staged implementation must suspend at each constructor, release the
+borrow, dispatch the class Cog and recursive child creation, and resume the specific caller before
+it runs those later arms. The current `CogHost::created` requires an active VM, so native entry
+points also need a dispatch path that does not assume one. This is a design constraint, not an
+implemented continuation.
