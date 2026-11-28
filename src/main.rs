@@ -20275,10 +20275,13 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
     let mut wav_bytes = static_assets.wav_bytes.clone();
     let mut sound_rows = static_assets.sound_rows.clone();
     let mut sound_classes = static_assets.sound_classes.clone();
-    // `sithSoundClass_Load` (0x4e66e0) resolves static template classes before level classes.
-    let static_names = level.templates.iter().take(static_template_count)
-        .filter_map(|template| level.template_param(&template.name, "soundclass"))
-        .map(|name| (name.to_ascii_lowercase(), true));
+    // The sound class section callback (0x4e64c0) also loads explicit static rows.
+    let static_names = static_level.assets.iter()
+        .filter(|asset| asset.kind == jkl::AssetKind::SoundClass)
+        .map(|asset| (asset.name.to_ascii_lowercase(), true))
+        .chain(level.templates.iter().take(static_template_count)
+            .filter_map(|template| level.template_param(&template.name, "soundclass"))
+            .map(|name| (name.to_ascii_lowercase(), true)));
     let archive_names = gobs.names().into_iter()
         .filter(|name| name.to_ascii_lowercase().ends_with(".snd"))
         .map(|name| (name, false));
@@ -32234,10 +32237,10 @@ mod registration_tests {
         std::fs::create_dir_all(root.join("ai")).unwrap();
         std::fs::create_dir_all(root.join("misc/snd")).unwrap();
         std::fs::create_dir_all(root.join("sound")).unwrap();
-        std::fs::write(root.join("jkl/static.jkl"), "World models 1\n0: table.3do\nend\nWorld sprites 1\n0: table.spr\nend\nWorld keyframes 1\n0: orphan.key\nend\nWorld puppets 1\n0: table.pup\nend\nWorld aiclasses 1\n0: table.ai\nend\nWorld cogs 1\n0: notice.cog\nend\nWorld templates 5\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\n_animated none type=actor model3d=static.3do puppet=static.pup aiclass=static.ai soundclass=static.snd\n_generated none type=particle material=generated.mat count=1 elementsize=0.1 range=1\nend\n").unwrap();
+        std::fs::write(root.join("jkl/static.jkl"), "World models 1\n0: table.3do\nend\nWorld sprites 1\n0: table.spr\nend\nWorld keyframes 1\n0: orphan.key\nend\nWorld puppets 1\n0: table.pup\nend\nWorld aiclasses 1\n0: table.ai\nend\nWorld soundclasses 1\n0: table.snd\nend\nWorld cogs 1\n0: notice.cog\nend\nWorld templates 5\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\n_animated none type=actor model3d=static.3do puppet=static.pup aiclass=static.ai soundclass=static.snd\n_generated none type=particle material=generated.mat count=1 elementsize=0.1 range=1\nend\n").unwrap();
         std::fs::write(root.join("level.jkl"), "World templates 5\n_base none type=actor cog=shadow.cog\nderived _base\nspark _spark\ncloud _cloud\ngenerated _generated\nend\nWorld things 2\n0: derived one 0 0 0 0 0 0 0\n1: derived two 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("next.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 1\nanimated _animated\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
-        std::fs::write(root.join("next2.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 2\nanimated _animated model3d=table.3do puppet=table.pup aiclass=table.ai\ntablefx none type=actor sprite=table.spr\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::write(root.join("next2.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 2\nanimated _animated model3d=table.3do puppet=table.pup aiclass=table.ai soundclass=table.snd health=100\ntablefx none type=actor sprite=table.spr\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("ai/table.ai"), "alignment=-1, rank=0.5\nLookForTarget 500, 40000\n").unwrap();
         std::fs::write(root.join("table.pup"), "mode=0\nstand table.key 0x00 0 0\nend\n").unwrap();
         std::fs::write(root.join("table.key"), "FRAMES 2\nFPS 1\nJOINTS 1\nNODES 1\nNODE 0\nMESH NAME first\nENTRIES 2\n0: 0 0x0 2 0 0 0 0 0\n1: 1 0x0 2 0 0 0 0 0\n").unwrap();
@@ -32246,6 +32249,8 @@ mod registration_tests {
         std::fs::write(root.join("orphan.key"), "FRAMES 17\nFPS 1\n").unwrap();
         std::fs::write(root.join("misc/snd/static.snd"), "create static.wav 0x0 0.1 1.5 0.8\n").unwrap();
         std::fs::write(root.join("sound/static.wav"), b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00").unwrap();
+        std::fs::write(root.join("misc/snd/table.snd"), "hurtimpact table.wav 0x4000 0.1 1.5 0.8\n").unwrap();
+        std::fs::copy(root.join("sound/static.wav"), root.join("sound/table.wav")).unwrap();
         std::fs::write(root.join("static.pup"), "mode=0\nstand static.key 0x00 0 0\nend\n").unwrap();
         std::fs::write(root.join("static.key"), "FRAMES 2\nFPS 1\nJOINTS 1\nNODES 1\nNODE 0\nMESH NAME first\nENTRIES 2\n0: 0 0x0 1 0 0 0 0 0\n1: 1 0x0 1 0 0 0 0 0\n").unwrap();
         std::fs::write(root.join("notice.cog"), "symbols\nmessage startup\nend\ncode\nstartup:\nreturn;\nend\n").unwrap();
@@ -32346,6 +32351,8 @@ mod registration_tests {
         std::fs::remove_file(root.join("ai/static.ai")).unwrap();
         std::fs::remove_file(root.join("misc/snd/static.snd")).unwrap();
         std::fs::remove_file(root.join("sound/static.wav")).unwrap();
+        std::fs::remove_file(root.join("misc/snd/table.snd")).unwrap();
+        std::fs::remove_file(root.join("sound/table.wav")).unwrap();
         app.world_mut().insert_resource(Archives(gobs));
         app.world_mut().insert_resource(PendingLevel(Some("level.jkl".into())));
         swap_level(app.world_mut());
@@ -32435,6 +32442,11 @@ mod registration_tests {
         app.update();
         let material = app.world_mut().query_filtered::<&MeshMaterial3d<StandardMaterial>, With<Sprite3d>>().single(app.world()).unwrap().0.clone();
         assert!(app.world().resource::<Assets<StandardMaterial>>().get(&material).unwrap().base_color_texture.is_some(), "static sprite table material must remain textured");
+        app.insert_resource(AudioLog::default());
+        app.world().resource::<Sim>().world.borrow_mut().things[0].health = 100.0;
+        app.world().resource::<Sim>().world.borrow_mut().damage_typed_from(0, 20.0, runtime::DAMAGE_IMPACT, -1);
+        app.world_mut().run_system(play).unwrap();
+        assert!(app.world().resource::<AudioLog>().played.iter().any(|sound| sound.wav == "table.wav"), "static sound class must play after its files are removed");
         std::fs::remove_dir_all(root).unwrap();
     }
 

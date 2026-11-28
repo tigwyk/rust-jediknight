@@ -47,6 +47,7 @@ pub enum AssetKind {
     Keyframe,
     Puppet,
     AiClass,
+    SoundClass,
     Cog,
     Sound,
 }
@@ -60,6 +61,7 @@ impl AssetKind {
             AssetKind::Keyframe => "key",
             AssetKind::Puppet => "pup",
             AssetKind::AiClass => "ai",
+            AssetKind::SoundClass => "snd",
             AssetKind::Cog => "cog",
             AssetKind::Sound => "wav",
         }
@@ -72,6 +74,7 @@ impl AssetKind {
             AssetKind::Keyframe => "keyframe",
             AssetKind::Puppet => "puppet",
             AssetKind::AiClass => "aiclass",
+            AssetKind::SoundClass => "soundclass",
             AssetKind::Cog => "cog",
             AssetKind::Sound => "sound",
         }
@@ -611,6 +614,7 @@ fn asset_kind(lower: &str) -> Option<AssetKind> {
         "keyframes" => AssetKind::Keyframe,
         "puppets" => AssetKind::Puppet,
         "aiclasses" => AssetKind::AiClass,
+        "soundclasses" => AssetKind::SoundClass,
         "scripts" | "cogs" => AssetKind::Cog,
         "sounds" => AssetKind::Sound,
         _ => return None,

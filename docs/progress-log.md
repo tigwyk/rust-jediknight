@@ -8722,3 +8722,11 @@ Retain these sprites and their materials independently of templates. The gamepla
 deletes both files and creates a textured sprite after level swaps.
 
 `cargo check --tests` and all 522 tests passed. Other static asset sections remain unverified.
+
+## #155: retain static sound class table entries
+
+Parse explicit sound class rows and retain the classes and their referenced sounds when the
+static world loads, as in the section callback at 0x4e64c0. The gameplay regression removes the
+source files, swaps levels, damages an actor, and verifies the requested hurt sound.
+
+`cargo check --tests` and all 522 tests passed. Playback on an audio device was not checked.
