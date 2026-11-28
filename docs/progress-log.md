@@ -8585,3 +8585,19 @@ created after the save.
 
 `cargo check --tests` and all 519 tests passed. The event format is the port's own snapshot
 extension, not a retail record. Cog VM state remains unported. No retail executable was launched.
+
+## #155: save Cog execution state
+
+Port snapshots now include current and static Cog identities, symbol values, message context,
+pulse and timer fields, suspended execution paths, and pending item-Cog loads. Restore rebuilds
+item-Cog instances without replaying startup and rejects inconsistent Cog identities before
+changing the live simulation. Older snapshots without the extension remain readable.
+
+The gameplay regression exercises quicksave and restore of a static Cog, a sleeping level Cog,
+an item Cog, and a pending item load. A serialization regression covers long strings, vectors,
+and truncated extensions. `cargo check --tests` and all 521 tests passed. The level-1 route
+trace matched the earlier same-session port trace; the gate still reports 96 committed-fixture
+mismatches. Its prerequisites were skipped. No retail executable was launched.
+
+The snapshot extension is port-specific, not the native Cog-state record. Static templates and
+static asset lifetime remain unported; the raw template loader's caller remains unproven.

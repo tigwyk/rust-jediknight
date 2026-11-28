@@ -1021,6 +1021,23 @@ pub trait CogDispatch {
     fn created(&mut self, rt: &mut crate::runtime::Runtime, active: Option<&mut Vm>, target: usize, thing: usize);
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct VmState {
+    pub name: String,
+    pub id: i32,
+    pub item: bool,
+    pub vars: HashMap<String, Value>,
+    pub sender: i64,
+    pub sender_ref: i64,
+    pub sender_type: i64,
+    pub source: i64,
+    pub pulse: Option<(f32, f32)>,
+    pub timer: Option<f32>,
+    pub now: f32,
+    pub sleep_until: f32,
+    pub resume: Option<(String, Vec<(u32, u8)>, f32)>,
+}
+
 /// A COG running against a verb table.
 pub struct Vm {
     vars: HashMap<String, Value>,
@@ -1104,9 +1121,34 @@ fn block_of(stmt: &Stmt) -> &[Stmt] {
     }
 }
 
-
-
 impl Vm {
+    pub(crate) fn snapshot(&self, item: bool) -> VmState {
+        VmState {
+            name: self.script_name.clone(), id: self.cog_index, item, vars: self.vars.clone(),
+            sender: self.sender, sender_ref: self.sender_ref, sender_type: self.sender_type,
+            source: self.source, pulse: self.pulse, timer: self.timer, now: self.now,
+            sleep_until: self.sleep_until, resume: self.resume.clone(),
+        }
+    }
+
+    pub(crate) fn restore(&mut self, state: &VmState) {
+        self.script_name.clone_from(&state.name);
+        self.cog_index = state.id;
+        self.vars.clone_from(&state.vars);
+        self.sender = state.sender;
+        self.sender_ref = state.sender_ref;
+        self.sender_type = state.sender_type;
+        self.source = state.source;
+        self.pulse = state.pulse;
+        self.timer = state.timer;
+        self.now = state.now;
+        self.sleep_until = state.sleep_until;
+        self.resume.clone_from(&state.resume);
+        self.path.clear();
+        self.suspended = false;
+        self.sleep_skip = false;
+    }
+
     pub fn new() -> Self {
         // `sithCog_Startup` registers every message name as a **keyword** with its id, so a script can
         // say `SendMessage(cog, user0)` without declaring anything: `user0` is 27 before any `.cog` text

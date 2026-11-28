@@ -4619,7 +4619,7 @@ fn main() {
             live.call("AutosaveGame", &[]);
             assert!(live.autosave, "`AutosaveGame` did not raise the checkpoint flag");
             let path = std::env::temp_dir().join("bevi-knight-autosave.jks");
-            let bytes = write_snapshot(&path, &level_name, &live).expect("write the autosave");
+            let bytes = write_snapshot(&path, &level_name, &live, None).expect("write the autosave");
             live.autosave = false;
             let saved = jks::Save::read(&std::fs::read(&path).expect("re-read"))
                 .expect("the autosave did not parse");
@@ -5776,7 +5776,7 @@ fn main() {
         rt.call("SetInv", &[cog::Value::Num(player as f64), cog::Value::Num(2.0), cog::Value::Num(4.0)]);
         rt.things[player].health = 55.0;
         rt.time = 90.25;
-        let bytes = write_snapshot(&path, &level_name, &rt).expect("write the quicksave");
+        let bytes = write_snapshot(&path, &level_name, &rt, None).expect("write the quicksave");
         // Change everything the save holds, then load it back.
         rt.call("SetInv", &[cog::Value::Num(player as f64), cog::Value::Num(2.0), cog::Value::Num(0.0)]);
         rt.things[player].health = 5.0;
@@ -5817,9 +5817,9 @@ fn main() {
             // The outer `rt` guard is still alive, so the writes use it and it is dropped before the
             // probe below takes a borrow — a second borrow of a held world is a deadlock.
             rt.things[player].health = 77.0;
-            write_snapshot(&a, &level_name, &rt).expect("save slot 0");
+            write_snapshot(&a, &level_name, &rt, None).expect("save slot 0");
             rt.things[player].health = 22.0;
-            write_snapshot(&b, &level_name, &rt).expect("save slot 3");
+            write_snapshot(&b, &level_name, &rt, None).expect("save slot 3");
             drop(rt);
             let (_, one) = read_save(&a).expect("read slot 0");
             let (_, three) = read_save(&b).expect("read slot 3");
@@ -12796,7 +12796,7 @@ fn main() {
                     things_follow_geomode,
                     autosave,
                     restore_pending.after(swap_level).after(quick_save).before(sith_update),
-                    load_item_cogs,
+                    load_item_cogs.after(restore_pending),
                     saber_blade,
                     draw_viewmodel,
                     draw_player_body,
@@ -13693,7 +13693,7 @@ fn carry_out_probe(
         rt.calc_alignment();
     }
     let level = plan.as_ref().map(|p| p.level.clone()).unwrap_or_default();
-    match write_snapshot(path, &level, &rt) {
+    match write_snapshot(path, &level, &rt, Some(&sim.instances)) {
         Ok(bytes) => println!(
             "carry-out: wrote {bytes} bytes to `{}` with {} bin(s)",
             path.display(),
@@ -13790,7 +13790,7 @@ fn save_slots_probe(
     let mut written: Vec<(std::path::PathBuf, usize)> = Vec::new();
     for (slot, level) in [(0usize, "jkl\\01narshadda.jkl"), (SLOTS - 1, "jkl\\03katarn.jkl")] {
         let path = slot_path(&dir, slot);
-        match write_snapshot(&path, level, &rt) {
+        match write_snapshot(&path, level, &rt, Some(&sim.instances)) {
             Ok(bytes) => {
                 println!("save-slots: slot {slot} <- `{level}`, {bytes} bytes");
                 written.push((path, bytes));
@@ -13832,15 +13832,82 @@ fn save_slots_probe(
     exit.write(AppExit::Success);
 }
 
+fn restore_sim(sim: &mut Sim, world: &World, snapshot: &runtime::Snapshot) -> Result<(), String> {
+    if let Some(states) = &snapshot.cog_states {
+        let current_items: std::collections::HashSet<i32> = sim.world.borrow().bin_cog_index.values().copied().collect();
+        let current: HashMap<i32, &str> = sim.instances.iter().map(|(name, vm)| (vm.cog_index, name.as_str())).collect();
+        let mut level_index = 0;
+        let mut static_seen = false;
+        for state in states {
+            let name = state.name.to_ascii_lowercase();
+            if !world.cogs.contains_key(&name) {
+                return Err(format!("Cog `{name}` is not loaded"));
+            }
+            if state.id & 0x8000 == 0 {
+                if static_seen { return Err("invalid Cog order".into()); }
+                if state.id != level_index { return Err("invalid Cog order".into()); }
+                level_index += 1;
+            } else {
+                static_seen = true;
+                if state.item { return Err("item Cog has a static identity".into()); }
+            }
+            if let Some(existing) = current.get(&state.id) {
+                if state.item && !current_items.contains(&state.id) {
+                    return Err(format!("Cog {} is not an item Cog", state.id));
+                }
+                if !existing.eq_ignore_ascii_case(&name) && !(state.item && current_items.contains(&state.id)) {
+                    return Err(format!("Cog {} no longer identifies `{name}`", state.id));
+                }
+            } else if !state.item {
+                return Err(format!("Cog {} is missing from the level", state.id));
+            }
+        }
+        if current.iter().any(|(id, _)| !current_items.contains(id) && !states.iter().any(|state| state.id == *id)) {
+            return Err("save is missing a level or static Cog".into());
+        }
+        let mut existing: HashMap<_, _> = std::mem::take(&mut sim.instances).into_iter()
+            .map(|(name, vm)| (vm.cog_index, (name, vm))).collect();
+        let mut restored = Vec::with_capacity(states.len());
+        for state in states {
+            let name = state.name.to_ascii_lowercase();
+            let mut vm = if let Some((_, vm)) = existing.remove(&state.id).filter(|(old, _)| old.eq_ignore_ascii_case(&name)) {
+                vm
+            } else {
+                cog::Vm::with_world(sim.world.clone())
+            };
+            vm.restore(state);
+            restored.push((name, vm));
+        }
+        sim.instances = restored;
+        let mut rt = sim.world.borrow_mut();
+        for id in current_items { rt.cog_names.remove(&id); }
+        rt.bin_cog_index.clear();
+        rt.spawned_cogs.clear();
+        rt.pending_cogs.clone_from(&snapshot.pending_cogs);
+        for state in states.iter().filter(|state| state.item) {
+            let name = state.name.to_ascii_lowercase();
+            rt.spawned_cogs.insert(name.clone());
+            rt.cog_names.insert(state.id, name.clone());
+            for (bin, script) in &world.item_cogs {
+                if script.eq_ignore_ascii_case(&name) { rt.bin_cog_index.insert(*bin, state.id); }
+            }
+        }
+    }
+    sim.world.borrow_mut().restore(snapshot);
+    sim.elapsed = snapshot.time;
+    Ok(())
+}
+
 /// `F5` writes a quicksave, `F9` loads one.
 ///
 /// The save carries the level it belongs to. Loading the *same* level restores in place; loading
 /// another one asks for that level first and hands the snapshot to [`restore_pending`].
 fn quick_save(
     keys: Res<ButtonInput<KeyCode>>,
-    sim: Option<Res<Sim>>,
+    sim: Option<ResMut<Sim>>,
     dir: Option<Res<SaveDir>>,
     plan: Option<Res<FlowPlan>>,
+    world: Option<Res<World>>,
     mut pending_level: ResMut<PendingLevel>,
     mut pending: ResMut<PendingRestore>,
     // The pause menu's Save and Load rows arrive the same way the keys do: `activate` inserts the
@@ -13848,7 +13915,7 @@ fn quick_save(
     mut menu: ResMut<SaveLoad>,
     slot_res: Option<ResMut<SaveSlot>>,
 ) {
-    let (Some(sim), Some(dir)) = (sim, dir) else { return };
+    let (Some(mut sim), Some(dir)) = (sim, dir) else { return };
     // Save slots: `quicksave.jks` was the only place a game could go, so a second save overwrote the
     // first and retail's slot list had nothing to show. `,`/`.` move the slot (`[`/`]` are the
     // weapon keys, as retail binds them), and the current one is named in the message.
@@ -13874,7 +13941,7 @@ fn quick_save(
     if save {
         let rt = sim.world.borrow();
         let level = plan.as_ref().map(|p| p.level.clone()).unwrap_or_default();
-        match write_snapshot(&path, &level, &rt) {
+        match write_snapshot(&path, &level, &rt, Some(&sim.instances)) {
             Ok(bytes) => println!("quicksave: wrote {bytes} bytes to `{}`", path.display()),
             Err(e) => println!("quicksave: could not write `{}`: {e}", path.display()),
         }
@@ -13890,7 +13957,11 @@ fn quick_save(
         // names, not the raw strings, or a same-level save is mistaken for a level change.
         let file_name = |s: &str| s.rsplit(['/', '\\']).next().unwrap_or(s).to_ascii_lowercase();
         if file_name(&level) == file_name(&here) || level.is_empty() {
-            sim.world.borrow_mut().restore(&snapshot);
+            let Some(world) = world.as_deref() else { return };
+            if let Err(error) = restore_sim(&mut sim, world, &snapshot) {
+                println!("quicksave: could not restore `{}`: {error}", path.display());
+                return;
+            }
             println!("quicksave: loaded `{}` in place ({} things)", path.display(), snapshot.things.len());
         } else {
             pending.0 = Some(snapshot);
@@ -14070,13 +14141,16 @@ fn grant_level_powers(
 fn restore_pending(
     mut pending: ResMut<PendingRestore>,
     pending_level: Res<PendingLevel>,
-    sim: Option<Res<Sim>>,
+    sim: Option<ResMut<Sim>>,
     world: Option<Res<World>>,
 ) {
     if pending_level.0.is_some() { return; }
-    let (Some(sim), Some(world)) = (sim, world) else { return };
+    let (Some(mut sim), Some(world)) = (sim, world) else { return };
     let Some(snapshot) = pending.0.take() else { return };
-    sim.world.borrow_mut().restore(&snapshot);
+    if let Err(error) = restore_sim(&mut sim, &world, &snapshot) {
+        println!("quicksave: could not restore the loaded level: {error}");
+        return;
+    }
     println!(
         "quicksave: restored {} thing(s) onto the loaded level ({} things)",
         snapshot.things.len(),
@@ -25483,13 +25557,19 @@ fn write_snapshot(
     path: &std::path::Path,
     level_name: &str,
     rt: &runtime::Runtime,
+    instances: Option<&[(String, cog::Vm)]>,
 ) -> std::io::Result<usize> {
     let mut save = jks::Save::new(level_name);
     // The engine's own carry: one fixed record per bin in the player's table, so the file a level
     // writes and the next level's reader see the same bins retail's autosave carries.
     save.sections
         .extend(jks::inventory_sections(&rt.inv, rt.player_thing() as u16));
-    save.sections.push(jks::Section::new(runtime::SAVE_SECTION, rt.snapshot().to_bytes()));
+    let mut snapshot = rt.snapshot();
+    snapshot.cog_states = instances.map(|instances| instances.iter().map(|(_, vm)| {
+        vm.snapshot(rt.bin_cog_index.values().any(|id| *id == vm.cog_index))
+    }).collect());
+    if instances.is_some() { snapshot.pending_cogs.clone_from(&rt.pending_cogs); }
+    save.sections.push(jks::Section::new(runtime::SAVE_SECTION, snapshot.to_bytes()));
     let bytes = save.write();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -25641,7 +25721,7 @@ fn autosave(
     }
     rt.autosave = false;
     let level = plan.as_ref().map(|p| p.level.clone()).unwrap_or_default();
-    match write_snapshot(&path, &level, &rt) {
+    match write_snapshot(&path, &level, &rt, Some(&sim.instances)) {
         Ok(bytes) => println!("autosave: `AutosaveGame` wrote {bytes} bytes to `{}`", path.display()),
         Err(e) => println!("autosave: could not write `{}`: {e}", path.display()),
     }
@@ -31765,6 +31845,85 @@ mod registration_tests {
         app.world().resource::<Sim>().world.borrow_mut().time = 0.0;
         app.update();
         assert_eq!(app.world().resource::<Sim>().world.borrow().time, 42.0);
+    }
+
+    #[test]
+    fn quicksave_restores_static_cog_and_suspended_level_script() {
+        let static_script = cog::parse("symbols\nmessage user0\nmessage user1\nmessage user2\nint value local\nend\ncode\nuser0:\nvalue = 42;\nreturn;\nuser1:\nvalue = 99;\nreturn;\nuser2:\nSetInv(0, 120, value);\nreturn;\nend\n").unwrap();
+        let level_script = cog::parse("symbols\nmessage user0\nend\ncode\nuser0:\nSleep(0.1);\nSetInv(0, 121, 13);\nreturn;\nend\n").unwrap();
+        let item_script = cog::parse("symbols\nmessage user0\nint value=55 local\nend\ncode\nuser0:\nSetInv(0, 122, value);\nreturn;\nend\n").unwrap();
+        let mut world = bare_world(HashMap::from([("static.cog".into(), static_script), ("level.cog".into(), level_script), ("item.cog".into(), item_script), ("pending.cog".into(), cog::parse("symbols\nmessage startup\nend\ncode\nstartup:\nreturn;\nend\n").unwrap())]));
+        world.item_cogs.insert(10, "item.cog".into());
+        world.item_cogs.insert(11, "pending.cog".into());
+        let runtime = runtime::Runtime::handle(&world.level);
+        let mut instances = Vec::new();
+        for (name, id) in [("level.cog", 0), ("item.cog", 1), ("static.cog", 0x8000)] {
+            let mut vm = cog::Vm::with_world(runtime.clone());
+            world.cogs[name].bind(&mut vm, &[]);
+            vm.cog_index = id;
+            vm.script_name = name.into();
+            instances.push((name.into(), vm));
+        }
+        runtime.borrow_mut().bin_cog_index.insert(10, 1);
+        runtime.borrow_mut().item_cog.insert(11, "pending.cog".into());
+        runtime.borrow_mut().pending_cogs.push("pending.cog".into());
+        let sim = Sim { world: runtime, instances, entities: HashMap::new(), elapsed: 0.0, reported: 0.0, escaped: Default::default() };
+        let dir = std::env::temp_dir().join(format!("bk-cog-save-{}", std::process::id()));
+        let mut app = App::new();
+        app.insert_resource(world).insert_resource(sim)
+            .insert_resource(ButtonInput::<KeyCode>::default())
+            .insert_resource(SaveDir(dir.clone()))
+            .insert_resource(SaveSlot::default())
+            .insert_resource(SaveLoad::None)
+            .insert_resource(PendingLevel::default())
+            .insert_resource(PendingRestore::default())
+            .insert_resource(Time::<()>::default())
+            .insert_resource(CaptureDt(Some(0.05)));
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            run_cog(&world.resource::<World>().cogs, &mut sim, 2, "user0").unwrap();
+            let _ = run_cog(&world.resource::<World>().cogs, &mut sim, 0, "user0");
+        });
+        let save = app.world_mut().register_system(quick_save);
+        let update = app.world_mut().register_system(sith_update);
+        let resume = app.world_mut().register_system(resume_sleeping_labels);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F5);
+        app.world_mut().run_system(save).unwrap();
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            run_cog(&world.resource::<World>().cogs, &mut sim, 2, "user1").unwrap();
+        });
+        for _ in 0..3 {
+            app.world_mut().run_system(update).unwrap();
+            app.world_mut().run_system(resume).unwrap();
+        }
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&121), Some(&13.0));
+        {
+            let mut sim = app.world_mut().resource_mut::<Sim>();
+            sim.instances.remove(1);
+            sim.world.borrow_mut().bin_cog_index.clear();
+            sim.world.borrow_mut().pending_cogs.clear();
+        }
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.clear();
+        keys.press(KeyCode::F9);
+        app.world_mut().run_system(save).unwrap();
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            run_cog(&world.resource::<World>().cogs, &mut sim, 2, "user2").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, 1, "user0").unwrap();
+        });
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&120), Some(&42.0));
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&122), Some(&55.0));
+        assert_eq!(app.world().resource::<Sim>().world.borrow().bin_cog_index.get(&10), Some(&1));
+        assert_eq!(app.world().resource::<Sim>().world.borrow().pending_cogs, ["pending.cog"]);
+        let loader = app.world_mut().register_system(load_item_cogs);
+        app.world_mut().run_system(loader).unwrap();
+        assert_eq!(app.world().resource::<Sim>().world.borrow().bin_cog_index.get(&11), Some(&2));
+        app.world_mut().run_system(update).unwrap();
+        app.world_mut().run_system(resume).unwrap();
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&121).copied().unwrap_or(0.0), 0.0);
+        app.world_mut().run_system(update).unwrap();
+        app.world_mut().run_system(resume).unwrap();
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&121), Some(&13.0));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// `kyle.cog` arms two timers in one frame — the 1.5 s respawn-invulnerability clear (id 1) and

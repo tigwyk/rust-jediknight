@@ -833,8 +833,8 @@ pub struct AttachmentSave {
 ///
 /// `sithGamesave.c` writes a thing record per thing plus the player block and the per-sector and
 /// per-surface state; this is the same list, in this build's own layout (the container is still a
-/// `.jks`, so the engine's prefix is written and a retail file still parses). Cog VM state is **not**
-/// here: a save that restores the world but restarts every script is the ceiling this marks.
+/// `.jks`, so the engine's prefix is written and a retail file still parses). Cog state uses a
+/// port-specific extension, not the engine's binary format.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     pub time: f32,
@@ -847,6 +847,8 @@ pub struct Snapshot {
     pub sector_light: Vec<f32>,
     pub attachments: Option<Vec<AttachmentSave>>,
     pub(crate) cog_timer_events: Option<Vec<CogTimerEvent>>,
+    pub(crate) cog_states: Option<Vec<crate::cog::VmState>>,
+    pub(crate) pending_cogs: Vec<String>,
 }
 
 /// The snapshot's on-disk bytes. Little-endian, length-prefixed strings, one record per thing:
@@ -995,6 +997,57 @@ impl Snapshot {
                 out.extend_from_slice(&event.id.to_le_bytes());
                 for param in event.params { out.extend_from_slice(&param.to_le_bytes()); }
             }
+        }
+        if let Some(states) = &self.cog_states {
+            out.extend_from_slice(b"BKC1");
+            out.extend_from_slice(&(states.len() as u32).to_le_bytes());
+            let text = |out: &mut Vec<u8>, text: &str| {
+                out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+                out.extend_from_slice(text.as_bytes());
+            };
+            for state in states {
+                text(&mut out, &state.name);
+                out.extend_from_slice(&state.id.to_le_bytes());
+                out.push(u8::from(state.item));
+                for value in [state.sender, state.sender_ref, state.sender_type, state.source] {
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+                for value in [state.now, state.sleep_until] { out.extend_from_slice(&value.to_le_bytes()); }
+                out.push(u8::from(state.pulse.is_some()));
+                if let Some((interval, due)) = state.pulse {
+                    out.extend_from_slice(&interval.to_le_bytes());
+                    out.extend_from_slice(&due.to_le_bytes());
+                }
+                out.push(u8::from(state.timer.is_some()));
+                if let Some(due) = state.timer { out.extend_from_slice(&due.to_le_bytes()); }
+                out.push(u8::from(state.resume.is_some()));
+                if let Some((label, path, due)) = &state.resume {
+                    text(&mut out, label);
+                    out.extend_from_slice(&due.to_le_bytes());
+                    out.extend_from_slice(&(path.len() as u32).to_le_bytes());
+                    for (index, branch) in path {
+                        out.extend_from_slice(&index.to_le_bytes());
+                        out.push(*branch);
+                    }
+                }
+                out.extend_from_slice(&(state.vars.len() as u32).to_le_bytes());
+                let mut vars: Vec<_> = state.vars.iter().collect();
+                vars.sort_unstable_by_key(|(name, _)| *name);
+                for (name, value) in vars {
+                    text(&mut out, name);
+                    match value {
+                        crate::cog::Value::Nil => out.push(0),
+                        crate::cog::Value::Num(value) => { out.push(1); out.extend_from_slice(&value.to_le_bytes()); }
+                        crate::cog::Value::Str(value) => { out.push(2); text(&mut out, value); }
+                        crate::cog::Value::Vec(value) => {
+                            out.push(3);
+                            for component in value { out.extend_from_slice(&component.to_le_bytes()); }
+                        }
+                    }
+                }
+            }
+            out.extend_from_slice(&(self.pending_cogs.len() as u32).to_le_bytes());
+            for name in &self.pending_cogs { text(&mut out, name); }
         }
         out
     }
@@ -1168,8 +1221,8 @@ impl Snapshot {
                     }
                     save.attachments = Some(attachments);
                 }
-                if at.at < data.len() {
-                    if at.take(4)? != b"BKE1" { return None; }
+                if data[at.at..].starts_with(b"BKE1") {
+                    at.take(4)?;
                     let count = at.u32()? as usize;
                     if count > 256 { return None; }
                     let mut events = Vec::with_capacity(count);
@@ -1185,6 +1238,68 @@ impl Snapshot {
                         });
                     }
                     save.cog_timer_events = Some(events);
+                }
+                if at.at < data.len() {
+                    if at.take(4)? != b"BKC1" { return None; }
+                    let count = at.u32()? as usize;
+                    if count > data.len() / 16 { return None; }
+                    let mut states = Vec::with_capacity(count);
+                    let mut ids = std::collections::HashSet::with_capacity(count);
+                    for _ in 0..count {
+                        let name = at.text32()?;
+                        let id = at.i32()?;
+                        let item = match at.u8()? { 0 => false, 1 => true, _ => return None };
+                        let sender = i64::from_le_bytes(at.take(8)?.try_into().ok()?);
+                        let sender_ref = i64::from_le_bytes(at.take(8)?.try_into().ok()?);
+                        let sender_type = i64::from_le_bytes(at.take(8)?.try_into().ok()?);
+                        let source = i64::from_le_bytes(at.take(8)?.try_into().ok()?);
+                        let now = at.f32()?;
+                        let sleep_until = at.f32()?;
+                        let pulse = match at.u8()? { 0 => None, 1 => Some((at.f32()?, at.f32()?)), _ => return None };
+                        let timer = match at.u8()? { 0 => None, 1 => Some(at.f32()?), _ => return None };
+                        let resume = match at.u8()? {
+                            0 => None,
+                            1 => {
+                                let label = at.text32()?;
+                                let due = at.f32()?;
+                                let count = at.u32()? as usize;
+                                if count > (data.len() - at.at) / 5 { return None; }
+                                let mut path = Vec::with_capacity(count);
+                                for _ in 0..count {
+                                    let index = at.u32()?;
+                                    let branch = at.u8()?;
+                                    if branch > 2 { return None; }
+                                    path.push((index, branch));
+                                }
+                                Some((label, path, due))
+                            }
+                            _ => return None,
+                        };
+                        let count = at.u32()? as usize;
+                        if count > (data.len() - at.at) / 5 { return None; }
+                        let mut vars = std::collections::HashMap::with_capacity(count);
+                        for _ in 0..count {
+                            let key = at.text32()?;
+                            let number = |at: &mut Reader<'_>| Some(f64::from_le_bytes(at.take(8)?.try_into().ok()?));
+                            let value = match at.u8()? {
+                                0 => crate::cog::Value::Nil,
+                                1 => crate::cog::Value::Num(number(&mut at)?),
+                                2 => crate::cog::Value::Str(at.text32()?),
+                                3 => crate::cog::Value::Vec([number(&mut at)?, number(&mut at)?, number(&mut at)?]),
+                                _ => return None,
+                            };
+                            if vars.insert(key, value).is_some() { return None; }
+                        }
+                        if !ids.insert(id) { return None; }
+                        states.push(crate::cog::VmState {
+                            name, id, item, vars, sender, sender_ref, sender_type, source,
+                            pulse, timer, now, sleep_until, resume,
+                        });
+                    }
+                    let count = at.u32()? as usize;
+                    if count > (data.len() - at.at) / 4 { return None; }
+                    for _ in 0..count { save.pending_cogs.push(at.text32()?); }
+                    save.cog_states = Some(states);
                 }
                 if at.at != data.len() { return None; }
             }
@@ -1228,6 +1343,11 @@ impl<'a> Reader<'a> {
 
     fn text(&mut self) -> Option<String> {
         let len = self.u16()? as usize;
+        String::from_utf8(self.take(len)?.to_vec()).ok()
+    }
+
+    fn text32(&mut self) -> Option<String> {
+        let len = self.u32()? as usize;
         String::from_utf8(self.take(len)?.to_vec()).ok()
     }
 }
@@ -12008,6 +12128,8 @@ impl Runtime {
                 saved.deadline = saved.deadline.wrapping_sub(now_ms);
                 saved
             }).collect()),
+            cog_states: None,
+            pending_cogs: Vec::new(),
         }
     }
 
@@ -17308,6 +17430,29 @@ mod tests {
         let mut malformed = bytes.clone();
         malformed[path_start + 8] = 2;
         assert!(Snapshot::from_bytes(&malformed).is_none());
+    }
+
+    #[test]
+    fn cog_snapshot_round_trips_long_values_and_rejects_truncation() {
+        let mut vm = crate::cog::Vm::new();
+        vm.script_name = "item.cog".into();
+        vm.cog_index = 4;
+        let text = "x".repeat(70_000);
+        vm.set_var("text", Value::Str(text.clone()));
+        vm.set_var("vector", Value::Vec([1.0, 2.0, 3.0]));
+        let mut save = door_runtime().snapshot();
+        save.cog_states = Some(vec![vm.snapshot(true)]);
+        let bytes = save.to_bytes();
+        let start = bytes.windows(4).rposition(|window| window == b"BKC1").unwrap();
+        let decoded = Snapshot::from_bytes(&bytes).unwrap();
+        let state = &decoded.cog_states.unwrap()[0];
+        assert!(state.item);
+        assert_eq!(state.vars.get("text"), Some(&Value::Str(text)));
+        assert_eq!(state.vars.get("vector"), Some(&Value::Vec([1.0, 2.0, 3.0])));
+        assert!(Snapshot::from_bytes(&bytes[..start]).unwrap().cog_states.is_none());
+        for end in (start + 1..start + 8).chain([bytes.len() - 1]) {
+            assert!(Snapshot::from_bytes(&bytes[..end]).is_none());
+        }
     }
 
     #[test]
