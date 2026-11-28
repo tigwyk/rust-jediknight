@@ -62,6 +62,7 @@ use std::path::PathBuf;
 struct StaticAssets {
     models: HashMap<String, std::sync::Arc<tdo::Model>>,
     images: HashMap<String, std::sync::Arc<Image>>,
+    materials: HashMap<String, std::sync::Arc<[u8]>>,
     sprites: HashMap<String, std::sync::Arc<Vec<spr::Face>>>,
     particles: HashMap<String, (std::sync::Arc<par::Par>, u32)>,
     sprite_cels: HashMap<String, u32>,
@@ -20015,7 +20016,10 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
             if model_images.contains_key(mat) {
                 continue;
             }
-            if let Some(bitmap) = gobs.read(mat).as_deref().and_then(tex::parse_mat) {
+            let bitmap = retained_models.as_ref().and_then(|assets| assets.materials.get(mat))
+                .map(|bytes| tex::parse_mat(bytes))
+                .unwrap_or_else(|| gobs.read(mat).as_deref().and_then(tex::parse_mat));
+            if let Some(bitmap) = bitmap {
                 model_images.insert(mat.clone(), std::sync::Arc::new(to_image(&bitmap, &palette)));
             }
         }
@@ -20024,6 +20028,13 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
     let initial_static = retained_models.is_none();
     let mut static_assets = retained_models.unwrap_or_else(|| {
         let mut retained = StaticAssets::default();
+        // The material section callback (0x4f0d90) keeps static material data across worlds.
+        for name in &static_level.materials {
+            let name = name.to_ascii_lowercase();
+            if let Some(bytes) = gobs.read(&name).filter(|bytes| tex::material_header(bytes).is_some()) {
+                retained.materials.insert(name, bytes.into());
+            }
+        }
         for template in level.templates.iter().take(static_template_count) {
             let Some(name) = template_model.get(&template.name.to_ascii_lowercase()) else { continue };
             let Some(model) = models.get(name) else { continue };
@@ -20082,7 +20093,10 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
             // A sprite is keyed on the palette's entry 0: an effect bitmap is drawn on black and
             // the black is its transparency. Keying a *world* texture that way would punch holes in
             // it, so only sprite materials get the keyed conversion.
-            if let Some(bitmap) = gobs.read(&face.material).as_deref().and_then(tex::parse_mat) {
+            let bitmap = static_assets.materials.get(&face.material)
+                .map(|bytes| tex::parse_mat(bytes))
+                .unwrap_or_else(|| gobs.read(&face.material).as_deref().and_then(tex::parse_mat));
+            if let Some(bitmap) = bitmap {
                 let keyed = keyed_rgba(&bitmap, &palette);
                 // The material's cels arrive packed into one column, cel 0 at the top, so a quad
                 // can address frame `k` with `v = k / cels` (`sprite_quad`).
@@ -20149,7 +20163,7 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
             let Some(raw) = gobs.read(&format!("misc\\par\\{key}")).or_else(|| gobs.read(&key)) else { continue };
             let cloud = par::parse(&String::from_utf8_lossy(&raw));
             if !cloud.is_complete() { continue; }
-            let cels = effect_material_cels(gobs, &palette, &cloud.material, &mut model_images);
+            let cels = effect_material_cels(gobs, &palette, &cloud.material, static_assets.materials.get(&cloud.material).map(AsRef::as_ref), &mut model_images);
             (std::sync::Arc::new(cloud), cels)
         };
         if initial_static && template_index < static_template_count {
@@ -20191,7 +20205,7 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
             .unwrap_or(0);
         // `sithParticle_ParseArg` (0x4f1a60) loads this material while parsing the template.
         let cels = static_assets.sprite_cels.get(&material).copied()
-            .unwrap_or_else(|| effect_material_cels(gobs, &palette, &material, &mut model_images));
+            .unwrap_or_else(|| effect_material_cels(gobs, &palette, &material, static_assets.materials.get(&material).map(AsRef::as_ref), &mut model_images));
         if initial_static && template_index < static_template_count {
             let retained = std::sync::Arc::get_mut(&mut static_assets).unwrap();
             if let Some(image) = model_images.get(&material) {
@@ -20589,11 +20603,13 @@ fn effect_material_cels(
     gobs: &gob::GobSet,
     palette: &tex::Palette,
     material: &str,
+    static_material: Option<&[u8]>,
     model_images: &mut HashMap<String, std::sync::Arc<Image>>,
 ) -> u32 {
-    let Some(data) = gobs.read(material) else { return 1 };
-    let header_cels = tex::material_header(&data).map(|(_, cels, _)| cels).unwrap_or(1);
-    let Some(bitmap) = tex::parse_mat(&data) else { return header_cels };
+    let loaded = if static_material.is_none() { gobs.read(material) } else { None };
+    let Some(data) = static_material.or(loaded.as_deref()) else { return 1 };
+    let header_cels = tex::material_header(data).map(|(_, cels, _)| cels).unwrap_or(1);
+    let Some(bitmap) = tex::parse_mat(data) else { return header_cels };
     if !model_images.contains_key(material) {
         let keyed = keyed_rgba(&bitmap, palette);
         model_images.insert(material.to_string(), std::sync::Arc::new(image_from_rgba(bitmap.width, bitmap.height, keyed)));
@@ -32237,15 +32253,16 @@ mod registration_tests {
         std::fs::create_dir_all(root.join("ai")).unwrap();
         std::fs::create_dir_all(root.join("misc/snd")).unwrap();
         std::fs::create_dir_all(root.join("sound")).unwrap();
-        std::fs::write(root.join("jkl/static.jkl"), "World models 1\n0: table.3do\nend\nWorld sprites 1\n0: table.spr\nend\nWorld keyframes 1\n0: orphan.key\nend\nWorld puppets 1\n0: table.pup\nend\nWorld aiclasses 1\n0: table.ai\nend\nWorld soundclasses 1\n0: table.snd\nend\nWorld cogs 1\n0: notice.cog\nend\nWorld templates 5\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\n_animated none type=actor model3d=static.3do puppet=static.pup aiclass=static.ai soundclass=static.snd\n_generated none type=particle material=generated.mat count=1 elementsize=0.1 range=1\nend\n").unwrap();
+        std::fs::write(root.join("jkl/static.jkl"), "World materials 3\n0: free.mat 1.0 1.0\n1: free-sprite.mat 1.0 1.0\n2: free-particle.mat 1.0 1.0\nend\nWorld models 1\n0: table.3do\nend\nWorld sprites 1\n0: table.spr\nend\nWorld keyframes 1\n0: orphan.key\nend\nWorld puppets 1\n0: table.pup\nend\nWorld aiclasses 1\n0: table.ai\nend\nWorld soundclasses 1\n0: table.snd\nend\nWorld cogs 1\n0: notice.cog\nend\nWorld templates 5\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\n_animated none type=actor model3d=static.3do puppet=static.pup aiclass=static.ai soundclass=static.snd\n_generated none type=particle material=generated.mat count=1 elementsize=0.1 range=1\nend\n").unwrap();
         std::fs::write(root.join("level.jkl"), "World templates 5\n_base none type=actor cog=shadow.cog\nderived _base\nspark _spark\ncloud _cloud\ngenerated _generated\nend\nWorld things 2\n0: derived one 0 0 0 0 0 0 0\n1: derived two 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("next.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 1\nanimated _animated\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("next2.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 2\nanimated _animated model3d=table.3do puppet=table.pup aiclass=table.ai soundclass=table.snd health=100\ntablefx none type=actor sprite=table.spr\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::write(root.join("next3.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 3\nanimated _animated model3d=dynamic.3do\ntablefx none type=actor sprite=free.spr\ntableparticle none type=particle material=free-particle.mat count=1 elementsize=0.1 range=1\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("ai/table.ai"), "alignment=-1, rank=0.5\nLookForTarget 500, 40000\n").unwrap();
         std::fs::write(root.join("table.pup"), "mode=0\nstand table.key 0x00 0 0\nend\n").unwrap();
         std::fs::write(root.join("table.key"), "FRAMES 2\nFPS 1\nJOINTS 1\nNODES 1\nNODE 0\nMESH NAME first\nENTRIES 2\n0: 0 0x0 2 0 0 0 0 0\n1: 1 0x0 2 0 0 0 0 0\n").unwrap();
         std::fs::write(root.join("ai/static.ai"), "alignment=-1, rank=0.5\nLookForTarget 500, 40000\n").unwrap();
-        std::fs::write(root.join("probe.cog"), "symbols\nmessage user0\nmessage user1\nmessage user2\nmessage user3\nkeyframe clip=orphan.key local\nend\ncode\nuser0:\nSetInv(0, 130, AIGetMode(0));\nreturn;\nuser1:\nPlaySoundLocal(\"static.wav\", 1, 0, 0);\nreturn;\nuser2:\nSetInv(0, 131, GetKeyLen(clip));\nreturn;\nuser3:\nCreateThing(\"tablefx\", 0);\nreturn;\nend\n").unwrap();
+        std::fs::write(root.join("probe.cog"), "symbols\nmessage user0\nmessage user1\nmessage user2\nmessage user3\nmessage user4\nkeyframe clip=orphan.key local\nend\ncode\nuser0:\nSetInv(0, 130, AIGetMode(0));\nreturn;\nuser1:\nPlaySoundLocal(\"static.wav\", 1, 0, 0);\nreturn;\nuser2:\nSetInv(0, 131, GetKeyLen(clip));\nreturn;\nuser3:\nCreateThing(\"tablefx\", 0);\nreturn;\nuser4:\nCreateThing(\"tableparticle\", 0);\nreturn;\nend\n").unwrap();
         std::fs::write(root.join("orphan.key"), "FRAMES 17\nFPS 1\n").unwrap();
         std::fs::write(root.join("misc/snd/static.snd"), "create static.wav 0x0 0.1 1.5 0.8\n").unwrap();
         std::fs::write(root.join("sound/static.wav"), b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00").unwrap();
@@ -32258,6 +32275,8 @@ mod registration_tests {
         std::fs::write(root.join("static.3do"), "SECTION: MODELRESOURCE\nMATERIALS 1\n0: static.mat\nSECTION: GEOMETRYDEF\nGEOSETS 1\nGEOSET 0\nMESHES 1\nMESH 0\nNAME first\nVERTICES 3\n0: 0 0 0\n1: 1 0 0\n2: 0 1 0\nTEXTURE VERTICES 3\n0: 0 0\n1: 1 0\n2: 0 1\nFACES 1\n0: 0 0x0 4 3 1 0 3 0, 0 1, 1 2, 2\nSECTION: HIERARCHYDEF\nHIERARCHY NODES 1\n0: 0 0 0 -1 -1 -1 0 0 0 0 0 0 0 0 0 0 first\n").unwrap();
         let table_model = std::fs::read_to_string(root.join("static.3do")).unwrap().replace("static.mat", "table.mat");
         std::fs::write(root.join("table.3do"), table_model).unwrap();
+        let dynamic_model = std::fs::read_to_string(root.join("static.3do")).unwrap().replace("static.mat", "free.mat");
+        std::fs::write(root.join("dynamic.3do"), dynamic_model).unwrap();
         let mut mat = b"MAT ".to_vec();
         for value in [50u32, 2, 1, 1] { mat.extend_from_slice(&value.to_le_bytes()); }
         mat.resize(76, 0);
@@ -32272,8 +32291,24 @@ mod registration_tests {
         std::fs::write(root.join("misc/par/cloud.par"), "PAR 1.0\nSIZE 0.1\nMATERIAL cloud.mat\nRADIUS 1\nVERTICES 1\n0: 0 0 0 0\n").unwrap();
         std::fs::write(root.join("misc/spr/flash.spr"), "fx.mat 0 0.05 0.05 4 0 0 0 0 0 0\n").unwrap();
         std::fs::write(root.join("misc/spr/table.spr"), "sprite-table.mat 0 0.05 0.05 4 0 0 0 0 0 0\n").unwrap();
+        std::fs::write(root.join("misc/spr/free.spr"), "free-sprite.mat 0 0.05 0.05 4 0 0 0 0 0 0\n").unwrap();
+        let mut sprite_mat = b"MAT ".to_vec();
+        for value in [50u32, 2, 2, 2] { sprite_mat.extend_from_slice(&value.to_le_bytes()); }
+        sprite_mat.resize(76, 0);
+        for index in [0u32, 1] {
+            sprite_mat.extend_from_slice(&8u32.to_le_bytes());
+            sprite_mat.resize(sprite_mat.len() + 24 - 4 + 16 - 4, 0);
+            sprite_mat.extend_from_slice(&index.to_le_bytes());
+        }
+        for pixels in [[0u8, 1, 1, 1], [1u8; 4]] {
+            for value in [2u32, 2, 0, 0, 0, 1] { sprite_mat.extend_from_slice(&value.to_le_bytes()); }
+            sprite_mat.extend_from_slice(&pixels);
+        }
+        std::fs::write(root.join("free-sprite.mat"), &sprite_mat).unwrap();
+        std::fs::write(root.join("free-particle.mat"), &sprite_mat).unwrap();
         std::fs::write(root.join("sprite-table.mat"), &mat).unwrap();
         std::fs::write(root.join("table.mat"), &mat).unwrap();
+        std::fs::write(root.join("free.mat"), &mat).unwrap();
         std::fs::write(root.join("static.mat"), mat).unwrap();
         let gobs = gob::GobSet::open(&root).unwrap();
         let world = load(&gobs, "level.jkl", None).unwrap();
@@ -32339,6 +32374,9 @@ mod registration_tests {
         std::fs::remove_file(root.join("generated.mat")).unwrap();
         std::fs::remove_file(root.join("table.3do")).unwrap();
         std::fs::remove_file(root.join("table.mat")).unwrap();
+        std::fs::remove_file(root.join("free.mat")).unwrap();
+        std::fs::remove_file(root.join("free-sprite.mat")).unwrap();
+        std::fs::remove_file(root.join("free-particle.mat")).unwrap();
         std::fs::remove_file(root.join("misc/spr/table.spr")).unwrap();
         std::fs::remove_file(root.join("sprite-table.mat")).unwrap();
         std::fs::remove_file(root.join("misc/par/cloud.par")).unwrap();
@@ -32447,6 +32485,42 @@ mod registration_tests {
         app.world().resource::<Sim>().world.borrow_mut().damage_typed_from(0, 20.0, runtime::DAMAGE_IMPACT, -1);
         app.world_mut().run_system(play).unwrap();
         assert!(app.world().resource::<AudioLog>().played.iter().any(|sound| sound.wav == "table.wav"), "static sound class must play after its files are removed");
+        app.world_mut().insert_resource(PendingLevel(Some("next3.jkl".into())));
+        swap_level(app.world_mut());
+        let material = app.world_mut().query_filtered::<&MeshMaterial3d<StandardMaterial>, Without<Sprite3d>>().single(app.world()).unwrap().0.clone();
+        assert!(app.world().resource::<Assets<StandardMaterial>>().get(&material).unwrap().base_color_texture.is_some(), "static material table entry must texture a later model");
+        let old_sprites: Vec<_> = app.world_mut().query_filtered::<Entity, With<Sprite3d>>().iter(app.world()).collect();
+        for entity in old_sprites { app.world_mut().despawn(entity); }
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user3").unwrap();
+        });
+        app.update();
+        let (mesh, material) = app.world_mut().query_filtered::<(&Mesh3d, &MeshMaterial3d<StandardMaterial>), With<Sprite3d>>().single(app.world()).unwrap();
+        let mesh = mesh.0.clone();
+        let material = material.0.clone();
+        let texture = app.world().resource::<Assets<StandardMaterial>>().get(&material).unwrap().base_color_texture.as_ref().unwrap();
+        let image = app.world().resource::<Assets<Image>>().get(texture).unwrap();
+        assert_eq!(image.data.as_ref().unwrap()[3], 0, "sprite palette index zero must stay transparent");
+        let uv = app.world().resource::<Assets<Mesh>>().get(&mesh).unwrap().attribute(Mesh::ATTRIBUTE_UV_0).unwrap();
+        let bevy::mesh::VertexAttributeValues::Float32x2(uv) = uv else { panic!("expected sprite UVs") };
+        assert_eq!(uv[0][1], 0.5, "sprite must retain its two-cel texture layout");
+        let old_sprites: Vec<_> = app.world_mut().query_filtered::<Entity, With<Sprite3d>>().iter(app.world()).collect();
+        for entity in old_sprites { app.world_mut().despawn(entity); }
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user4").unwrap();
+        });
+        app.update();
+        let (mesh, material) = app.world_mut().query_filtered::<(&Mesh3d, &MeshMaterial3d<StandardMaterial>), With<Sprite3d>>().single(app.world()).unwrap();
+        let mesh = mesh.0.clone();
+        let material = material.0.clone();
+        let texture = app.world().resource::<Assets<StandardMaterial>>().get(&material).unwrap().base_color_texture.as_ref().unwrap();
+        let image = app.world().resource::<Assets<Image>>().get(texture).unwrap();
+        assert_eq!(image.data.as_ref().unwrap()[3], 0, "particle palette index zero must stay transparent");
+        let uv = app.world().resource::<Assets<Mesh>>().get(&mesh).unwrap().attribute(Mesh::ATTRIBUTE_UV_0).unwrap();
+        let bevy::mesh::VertexAttributeValues::Float32x2(uv) = uv else { panic!("expected particle UVs") };
+        assert_eq!((uv[0][1] - uv[2][1]).abs(), 0.5, "particle must retain its two-cel texture layout");
         std::fs::remove_dir_all(root).unwrap();
     }
 

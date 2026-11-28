@@ -8730,3 +8730,14 @@ static world loads, as in the section callback at 0x4e64c0. The gameplay regress
 source files, swaps levels, damages an actor, and verifies the requested hurt sound.
 
 `cargo check --tests` and all 522 tests passed. Playback on an audio device was not checked.
+
+## #155: retain static material table entries
+
+The material section callback at 0x4f0d90 loads explicit rows into the static world's
+cache. Retain their source data independently of templates and decode it for later model,
+sprite, and particle consumers. The gameplay regression removes the material files, swaps
+levels, and verifies textured models, sprites, and generated particles, including keyed alpha
+and sprite cel layout.
+
+`cargo check --tests` and all 522 tests passed. Static-versus-dynamic palette fidelity remains
+unverified.
