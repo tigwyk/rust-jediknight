@@ -23124,6 +23124,7 @@ fn play_menu_wav(name: &str, sim: &Option<Res<Sim>>, bank: &Option<Res<SoundBank
             name: name.to_ascii_lowercase(),
             volume: 1.0,
             pos: None,
+            radii: None,
             channel,
             pitch: 1.0,
             source: "GUI sound -> sithSoundMixer_PlaySound (0x4db4f0)",
@@ -27571,6 +27572,7 @@ fn play_requested_sounds(
         let Some((clip, min, max, volume)) = bank.clips.get(&wav) else {
             continue;
         };
+        let (min, max, volume) = request.radii.map(|(min, max)| (min, max, 1.0)).unwrap_or((*min, *max, *volume));
         let (distance, forward) = match request.pos {
             Some(pos) => {
                 let (dx, dy, dz) = (pos[0] - eye[0], pos[1] - eye[1], pos[2] - eye[2]);
@@ -27580,7 +27582,7 @@ fn play_requested_sounds(
             }
             None => (0.0, 1.0),
         };
-        let gain = snd::volume(volume * request.volume, distance, *min, *max, forward);
+        let gain = snd::volume(volume * request.volume, distance, min, max, forward);
         if gain <= 0.002 {
             continue;
         }
@@ -27626,9 +27628,9 @@ fn play_requested_sounds(
             forward,
             snd: row.map(|r| r.snd.clone()).unwrap_or_else(|| "-".to_string()),
             event: row.map(|r| r.event.clone()).unwrap_or_else(|| "-".to_string()),
-            min: *min,
-            max: *max,
-            max_volume: *volume,
+            min,
+            max,
+            max_volume: volume,
             source: request.source,
         };
         if let Some(out) = schedule.as_deref()
@@ -28248,7 +28250,6 @@ fn setup(
     for (wav, bytes) in &world.static_assets.wav_bytes {
         if !bank.clips.contains_key(wav) {
             let source = audio.add(AudioSource { bytes: bytes.clone() });
-            // shortcut: standalone positional sounds lack request radii, upgrade when one-shot requests retain them.
             bank.clips.insert(wav.clone(), (source, 0.0, 0.0, 1.0));
         }
     }
@@ -32279,7 +32280,7 @@ mod registration_tests {
         std::fs::write(root.join("table.pup"), "mode=0\nstand table.key 0x00 0 0\nend\n").unwrap();
         std::fs::write(root.join("table.key"), "FRAMES 2\nFPS 1\nJOINTS 1\nNODES 1\nNODE 0\nMESH NAME first\nENTRIES 2\n0: 0 0x0 2 0 0 0 0 0\n1: 1 0x0 2 0 0 0 0 0\n").unwrap();
         std::fs::write(root.join("ai/static.ai"), "alignment=-1, rank=0.5\nLookForTarget 500, 40000\n").unwrap();
-        std::fs::write(root.join("probe.cog"), "symbols\nmessage user0\nmessage user1\nmessage user2\nmessage user3\nmessage user4\nmessage user5\nkeyframe clip=orphan.key local\nend\ncode\nuser0:\nSetInv(0, 130, AIGetMode(0));\nreturn;\nuser1:\nPlaySoundLocal(\"static.wav\", 1, 0, 0);\nreturn;\nuser2:\nSetInv(0, 131, GetKeyLen(clip));\nreturn;\nuser3:\nCreateThing(\"tablefx\", 0);\nreturn;\nuser4:\nCreateThing(\"tableparticle\", 0);\nreturn;\nuser5:\nPlaySoundLocal(\"orphan.wav\", 1, 0, 0);\nreturn;\nend\n").unwrap();
+        std::fs::write(root.join("probe.cog"), "symbols\nmessage user0\nmessage user1\nmessage user2\nmessage user3\nmessage user4\nmessage user5\nmessage user6\nmessage user7\nkeyframe clip=orphan.key local\nend\ncode\nuser0:\nSetInv(0, 130, AIGetMode(0));\nreturn;\nuser1:\nPlaySoundLocal(\"static.wav\", 1, 0, 0);\nreturn;\nuser2:\nSetInv(0, 131, GetKeyLen(clip));\nreturn;\nuser3:\nCreateThing(\"tablefx\", 0);\nreturn;\nuser4:\nCreateThing(\"tableparticle\", 0);\nreturn;\nuser5:\nPlaySoundLocal(\"orphan.wav\", 1, 0, 0);\nreturn;\nuser6:\nPlaySoundThing(\"orphan.wav\", 0, 1, 1, 3, 0);\nreturn;\nuser7:\nPlaySoundThing(\"static.wav\", 0, 1, 1, 3, 0);\nreturn;\nend\n").unwrap();
         std::fs::write(root.join("orphan.key"), "FRAMES 17\nFPS 1\n").unwrap();
         std::fs::write(root.join("misc/snd/static.snd"), "create static.wav 0x0 0.1 1.5 0.8\n").unwrap();
         std::fs::write(root.join("sound/static.wav"), b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00").unwrap();
@@ -32477,6 +32478,28 @@ mod registration_tests {
         });
         app.world_mut().run_system(play).unwrap();
         assert!(app.world().resource::<AudioLog>().played.iter().any(|sound| sound.wav == "orphan.wav"), "static sound table must survive level swaps");
+        let pos = app.world().resource::<Sim>().world.borrow().things[0].pos;
+        {
+            let mut player = app.world_mut().resource_mut::<Player>();
+            player.body.pos = Vec3::from_array(pos) - Vec3::Y * 2.0;
+            player.body.yaw = 0.0;
+        }
+        app.insert_resource(AudioLog::default());
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user6").unwrap();
+        });
+        app.world_mut().run_system(play).unwrap();
+        let sound = &app.world().resource::<AudioLog>().played[0];
+        assert!((sound.gain - 0.375).abs() < 0.001, "positional sound must use its requested radii");
+        app.insert_resource(AudioLog::default());
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user7").unwrap();
+        });
+        app.world_mut().run_system(play).unwrap();
+        let sound = &app.world().resource::<AudioLog>().played[0];
+        assert!((sound.gain - 0.375).abs() < 0.001, "script radii and volume must override sound class metadata");
         app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
             let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
             run_cog(&world.resource::<World>().cogs, &mut sim, index, "user2").unwrap();

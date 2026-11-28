@@ -221,6 +221,7 @@ pub struct SoundRequest {
     pub volume: f32,
     /// World position the sound comes from, when the verb named one.
     pub pos: Option<[f32; 3]>,
+    pub radii: Option<(f32, f32)>,
     /// The channel `PlaySound*` answered with: what `ChangeSoundVol`/`ChangeSoundPitch` name
     /// (`sithSoundMixer_GetChannelHandle`).
     pub channel: usize,
@@ -5650,6 +5651,7 @@ impl Runtime {
             name: wav,
             volume,
             pos: Some(at),
+            radii: None,
             channel,
             pitch: 1.0,
             source,
@@ -10323,6 +10325,7 @@ impl Runtime {
             name: wav,
             volume: 1.0,
             pos: Some(at),
+            radii: None,
             channel,
             pitch: 1.0,
             source: "sithWeapon_WeaponFireProjectile (0x4d45a0) -> sithSoundMixer_PlaySoundThing (0x4dba60)",
@@ -14643,7 +14646,8 @@ impl Runtime {
                             });
                         }
                     } else {
-                        self.sounds.push(SoundRequest { name, volume, pos, channel, pitch: 1.0, source });
+                        let radii = pos.map(|_| (min_radius, max_radius));
+                        self.sounds.push(SoundRequest { name, volume, pos, radii, channel, pitch: 1.0, source });
                     }
                     Value::Num(channel as f64)
                 } else {

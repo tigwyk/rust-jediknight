@@ -8750,3 +8750,13 @@ The gameplay regression removes an unreferenced WAV and plays it locally after a
 
 `cargo check --tests` and all 522 tests passed. Audio device playback was not checked.
 Standalone positional one-shots do not yet retain their requested attenuation radii.
+
+## #155: preserve scripted positional sound radii
+
+`sithSoundMixer_PlaySoundThing` (0x4dba60) and `sithSoundMixer_PlaySoundPos` (0x4db880)
+retain the caller's attenuation radii. Carry scripted one-shot radii through the playback
+queue instead of replacing them with unrelated sound-class metadata. The level-swap
+regression checks a standalone static WAV and a WAV also named by a sound class.
+
+`cargo check --tests` and all 522 tests passed. The regression checks the playback queue,
+not audio-device output; `PlaySoundPos` vector argument handling was not independently checked.
