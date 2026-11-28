@@ -8539,3 +8539,15 @@ matrix moved the headless sighting and `StopThing` to the same time and player p
 windowed run. This establishes the projection as the cause of that scenario difference, not which
 mode matches retail. Current `cull_sectors` and `drawn_sectors` still use the camera's computed
 matrix, and `engine_fov` requires a window. No capture was changed and no runtime fix was made.
+
+## #155: static Cog rows and explosion rotation
+
+Commit `6f9c031f9c` applies the `sithExplosion_CreateThing` (`0x4fb790`) random post-rotation
+before `created`. Commit `1a9e21f50e` loads static Cog rows with encoded identities, dispatches
+their loading, startup and shutdown messages in engine order, and preserves their VM state across
+level swaps. A gameplay regression covers defaults, routing, nested creation, dynamic Cog identity
+and shutdown ordering. Static templates and Cog VM save/restore remain unported.
+
+`cargo check --tests` and all 519 tests passed. The same-session level-1 route and seeded door
+encounter traces matched baseline commit `6f9c031f9c` byte for byte. The route gate retained its
+96 committed-fixture mismatches; encounter passed. No retail executable was launched.
