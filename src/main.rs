@@ -65,6 +65,8 @@ struct StaticAssets {
     sprites: HashMap<String, std::sync::Arc<Vec<spr::Face>>>,
     particles: HashMap<String, (std::sync::Arc<par::Par>, u32)>,
     sprite_cels: HashMap<String, u32>,
+    puppets: HashMap<String, std::sync::Arc<pup::Pup>>,
+    keys: HashMap<String, std::sync::Arc<key::Key>>,
 }
 
 /// Everything loaded from disk, handed to Bevy as a resource.
@@ -122,9 +124,9 @@ struct World {
     /// The level's own COG scripts, parsed at load.
     cogs: HashMap<String, cog::Cog>,
     /// Lowercase `.pup` name -> parsed puppet, for the placed things that name one.
-    puppets: HashMap<String, pup::Pup>,
+    puppets: HashMap<String, std::sync::Arc<pup::Pup>>,
     /// Lowercase `.key` name -> parsed keyframe, for the states those puppets use.
-    keys: HashMap<String, key::Key>,
+    keys: HashMap<String, std::sync::Arc<key::Key>>,
     /// Lowercase `.ai` name -> the file's text, read only for the classes an actor names.
     ai_classes: HashMap<String, String>,
     /// Lowercase `.wav` name -> raw bytes, for the wavs the shipped `.snd` classes name.
@@ -11764,7 +11766,7 @@ fn main() {
             let states: std::collections::BTreeMap<(String, usize), &str> = puppet
                 .states
                 .iter()
-                .filter(|s| world.keys.get(&s.key.to_ascii_lowercase()).is_some_and(key::Key::is_drawable))
+                .filter(|s| world.keys.get(&s.key.to_ascii_lowercase()).is_some_and(|key| key.is_drawable()))
                 .map(|s| ((s.name.to_ascii_lowercase(), s.mode), s.key.as_str()))
                 .collect();
             let yaw = thing.yaw;
@@ -20258,30 +20260,36 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
         }
     }
 
-    // Puppets and the keyframes they play. Only the files the placed things actually
+    // Puppets and the keyframes they play. For level-owned files only those placed things
     // name are read: a level references a handful, not the whole 231-`.ai` install.
-    let mut puppets: HashMap<String, pup::Pup> = HashMap::new();
-    let mut keys: HashMap<String, key::Key> = HashMap::new();
-    let mut puppet_names: Vec<String> = level
-        .things
-        .iter()
+    // Static templates load their animation classes and keys while the static world is loaded
+    // (`sithThing_ParseThingArg` 0x4cecb0; `sithAnimClass_LoadPupEntry` 0x4e5180).
+    let mut puppets = static_assets.puppets.clone();
+    let mut keys = static_assets.keys.clone();
+    let static_names = level.templates.iter().take(static_template_count)
+        .filter_map(|t| level.template_param(&t.name, "puppet"))
+        .map(|n| (n.to_ascii_lowercase(), true));
+    let placed_names = level.things.iter()
         .filter_map(|t| level.template_param(&t.template, "puppet"))
-        .map(|n| n.to_ascii_lowercase())
-        .collect();
-    puppet_names.sort();
-    puppet_names.dedup();
-    for name in &puppet_names {
-        let Some(raw) = gobs.read(name) else { continue };
-        let parsed = pup::parse(&String::from_utf8_lossy(&raw));
+        .map(|n| (n.to_ascii_lowercase(), false));
+    for (name, is_static) in static_names.chain(placed_names) {
+        if puppets.contains_key(&name) { continue; }
+        let Some(raw) = gobs.read(&name) else { continue };
+        let parsed = std::sync::Arc::new(pup::parse(&String::from_utf8_lossy(&raw)));
         for state in &parsed.states {
             let key_name = state.key.to_ascii_lowercase();
-            if key_name.is_empty() || keys.contains_key(&key_name) {
-                continue;
-            }
+            if key_name.is_empty() || keys.contains_key(&key_name) { continue; }
             let Some(raw) = gobs.read(&key_name) else { continue };
-            keys.insert(key_name, key::parse(&String::from_utf8_lossy(&raw)));
+            let key = std::sync::Arc::new(key::parse(&String::from_utf8_lossy(&raw)));
+            if initial_static && is_static {
+                std::sync::Arc::get_mut(&mut static_assets).unwrap().keys.insert(key_name.clone(), key.clone());
+            }
+            keys.insert(key_name, key);
         }
-        puppets.insert(name.clone(), parsed);
+        if initial_static && is_static {
+            std::sync::Arc::get_mut(&mut static_assets).unwrap().puppets.insert(name.clone(), parsed.clone());
+        }
+        puppets.insert(name, parsed);
     }
     println!(
         "{} puppets and {} keyframes parsed for placed actors",
@@ -20383,7 +20391,7 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
             continue;
         }
         let Some(raw) = gobs.read(&key_name) else { continue };
-        keys.insert(key_name, key::parse(&String::from_utf8_lossy(&raw)));
+        keys.insert(key_name, std::sync::Arc::new(key::parse(&String::from_utf8_lossy(&raw))));
         script_keyfiles += 1;
     }
     if script_keyfiles > 0 {
@@ -21710,13 +21718,13 @@ fn spawn_models(
         let animate = puppet
             .and_then(|puppet| puppet.states.iter().find(|s| s.name.eq_ignore_ascii_case("stand")))
             .map(|state| state.key.to_ascii_lowercase())
-            .filter(|key| world.keys.get(key).is_some_and(key::Key::is_drawable));
+            .filter(|key| world.keys.get(key).is_some_and(|key| key.is_drawable()));
         // `death` is a state of its own in the shipped puppets (`kyftdeth.key`, 0x14 flags);
         // it plays once and holds its last frame.
         let death = puppet
             .and_then(|puppet| puppet.states.iter().find(|s| s.name.eq_ignore_ascii_case("death")))
             .map(|state| state.key.to_ascii_lowercase())
-            .filter(|key| world.keys.get(key).is_some_and(key::Key::is_drawable));
+            .filter(|key| world.keys.get(key).is_some_and(|key| key.is_drawable()));
         // Every animation the puppet can play, so a state name can become a keyfile when the
         // actor starts moving. Mode 0 is the unarmed set — a `stand` lookup above already takes
         // the first row, and mode 1 is the same animations with the weapon drawn.
@@ -21725,7 +21733,7 @@ fn spawn_models(
                 puppet
                     .states
                     .iter()
-                    .filter(|s| world.keys.get(&s.key.to_ascii_lowercase()).is_some_and(key::Key::is_drawable))
+                    .filter(|s| world.keys.get(&s.key.to_ascii_lowercase()).is_some_and(|key| key.is_drawable()))
                     .map(|s| {
                         ((s.name.to_ascii_lowercase(), s.mode), s.key.to_ascii_lowercase())
                     })
@@ -21814,14 +21822,14 @@ fn spawn_models(
             actors.push(Actor {
                 thing: thing_index,
                 model: model_name.clone(),
-                key: animate.unwrap_or_default(),
+                key: animate.clone().unwrap_or_default(),
                 death,
                 states,
                 state: "stand".to_string(),
                 phase: 0.0,
                 parts: std::mem::take(&mut actor_parts),
                 drawn: i32::MIN,
-                drawn_key: String::new(),
+                drawn_key: animate.unwrap_or_default(),
                 dying: false,
                 drawn_at: Vec3::from(thing.pos),
                 drawn_yaw: None,
@@ -28334,7 +28342,7 @@ fn setup(
         world.keys.iter().map(|(name, key)| (name.clone(), key.frames as f32)).collect();
     // A key that drives a *thing's* pose (a script camera) is sampled from the parsed file, so the
     // runtime needs them too — the loader is the only place with archive access.
-    sim.world.borrow_mut().keys = world.keys.iter().map(|(name, key)| (name.clone(), key.clone())).collect();
+    sim.world.borrow_mut().keys = world.keys.iter().map(|(name, key)| (name.clone(), key.as_ref().clone())).collect();
     sim.world.borrow_mut().surface_cels = level
         .surfaces
         .iter()
@@ -32140,11 +32148,14 @@ mod registration_tests {
         std::fs::create_dir_all(root.join("jkl")).unwrap();
         std::fs::create_dir_all(root.join("misc/spr")).unwrap();
         std::fs::create_dir_all(root.join("misc/par")).unwrap();
-        std::fs::write(root.join("jkl/static.jkl"), "World cogs 1\n0: notice.cog\nend\nWorld templates 3\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\nend\n").unwrap();
+        std::fs::write(root.join("jkl/static.jkl"), "World cogs 1\n0: notice.cog\nend\nWorld templates 4\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\n_animated none type=actor model3d=static.3do puppet=static.pup\nend\n").unwrap();
         std::fs::write(root.join("level.jkl"), "World templates 4\n_base none type=actor cog=shadow.cog\nderived _base\nspark _spark\ncloud _cloud\nend\nWorld things 2\n0: derived one 0 0 0 0 0 0 0\n1: derived two 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::write(root.join("next.jkl"), "World templates 1\nanimated _animated\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::write(root.join("static.pup"), "mode=0\nstand static.key 0x00 0 0\nend\n").unwrap();
+        std::fs::write(root.join("static.key"), "FRAMES 2\nFPS 1\nJOINTS 1\nNODES 1\nNODE 0\nMESH NAME first\nENTRIES 2\n0: 0 0x0 1 0 0 0 0 0\n1: 1 0x0 1 0 0 0 0 0\n").unwrap();
         std::fs::write(root.join("notice.cog"), "symbols\nmessage startup\nend\ncode\nstartup:\nreturn;\nend\n").unwrap();
         std::fs::write(root.join("class.cog"), "symbols\nmessage created\nmessage user0\nmessage user1\nmessage user2\nint count=0 local\nend\ncode\ncreated:\ncount = count + 1;\nSetInv(0, 120, count);\nSetInv(0, 121, GetSelfCog());\nSetInv(0, 122, GetThingClassCog(0));\nreturn;\nuser0:\nSetInv(0, 123, GetThingClassCog(0));\nreturn;\nuser1:\nCreateThing(\"spark\", 0);\nreturn;\nuser2:\nCreateThing(\"cloud\", 0);\nreturn;\nend\n").unwrap();
-        std::fs::write(root.join("static.3do"), "SECTION: MODELRESOURCE\nMATERIALS 1\n0: static.mat\nSECTION: GEOMETRYDEF\nGEOSETS 1\nGEOSET 0\nMESHES 1\nMESH 0\nVERTICES 3\n0: 0 0 0\n1: 1 0 0\n2: 0 1 0\nTEXTURE VERTICES 3\n0: 0 0\n1: 1 0\n2: 0 1\nFACES 1\n0: 0 0x0 4 3 1 0 3 0, 0 1, 1 2, 2\n").unwrap();
+        std::fs::write(root.join("static.3do"), "SECTION: MODELRESOURCE\nMATERIALS 1\n0: static.mat\nSECTION: GEOMETRYDEF\nGEOSETS 1\nGEOSET 0\nMESHES 1\nMESH 0\nNAME first\nVERTICES 3\n0: 0 0 0\n1: 1 0 0\n2: 0 1 0\nTEXTURE VERTICES 3\n0: 0 0\n1: 1 0\n2: 0 1\nFACES 1\n0: 0 0x0 4 3 1 0 3 0, 0 1, 1 2, 2\nSECTION: HIERARCHYDEF\nHIERARCHY NODES 1\n0: 0 0 0 -1 -1 -1 0 0 0 0 0 0 0 0 0 0 first\n").unwrap();
         let mut mat = b"MAT ".to_vec();
         for value in [50u32, 2, 1, 1] { mat.extend_from_slice(&value.to_le_bytes()); }
         mat.resize(76, 0);
@@ -32220,6 +32231,8 @@ mod registration_tests {
         std::fs::remove_file(root.join("misc/spr/flash.spr")).unwrap();
         std::fs::remove_file(root.join("cloud.mat")).unwrap();
         std::fs::remove_file(root.join("misc/par/cloud.par")).unwrap();
+        std::fs::remove_file(root.join("static.pup")).unwrap();
+        std::fs::remove_file(root.join("static.key")).unwrap();
         app.world_mut().insert_resource(Archives(gobs));
         app.world_mut().insert_resource(PendingLevel(Some("level.jkl".into())));
         swap_level(app.world_mut());
@@ -32249,6 +32262,15 @@ mod registration_tests {
         let materials = app.world().resource::<Assets<StandardMaterial>>();
         assert_eq!(handles.len(), 2);
         assert!(handles.iter().all(|handle| materials.get(handle).unwrap().base_color_texture.is_some()));
+        app.world_mut().insert_resource(PendingLevel(Some("next.jkl".into())));
+        swap_level(app.world_mut());
+        let mesh = app.world_mut().query_filtered::<&Mesh3d, Without<Sprite3d>>().single(app.world()).unwrap().0.clone();
+        app.insert_resource(Time::<()>::default()).insert_resource(CaptureDt(Some(0.0)));
+        let animate = app.world_mut().register_system(animate_actors);
+        app.world_mut().run_system(animate).unwrap();
+        let positions = app.world().resource::<Assets<Mesh>>().get(&mesh).unwrap().attribute(Mesh::ATTRIBUTE_POSITION).unwrap();
+        let bevy::mesh::VertexAttributeValues::Float32x3(positions) = positions else { panic!("expected 3D positions") };
+        assert!((positions[0][0] - model_scale()).abs() < 0.001, "actor must render its retained stand keyframe");
         std::fs::remove_dir_all(root).unwrap();
     }
 

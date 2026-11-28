@@ -8652,3 +8652,14 @@ then creates both descendants and verifies their textured quads.
 
 `cargo check --tests` and all 522 tests passed. Generated particle templates and static
 animation, sound, and other asset ownership still need investigation.
+
+## #155: retain static animation classes
+
+Static template puppets and their keyframes now remain loaded across level swaps, including
+templates not placed in the first level. Actor meshes also start with their stand key selected.
+The gameplay regression removes both animation files, performs two level swaps, and verifies the
+resulting actor's posed mesh.
+
+`cargo check --tests` and all 522 tests passed. The route and encounter gates were not rerun for
+this change. Static sound, AI, generated particles, other asset ownership, and the native save
+format remain open.
