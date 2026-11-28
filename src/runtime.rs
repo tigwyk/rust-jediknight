@@ -14581,11 +14581,13 @@ impl Runtime {
                 let lower = verb.to_ascii_lowercase();
                 let vol_at = if lower.contains("local") { 1 } else { 2 };
                 let volume = args.get(vol_at).map(|v| v.num() as f32).unwrap_or(1.0);
-                // The position: a thing index for `PlaySoundThing`, three numbers for
+                // The position: a thing index for `PlaySoundThing`, a vector for
                 // `PlaySoundPos`. `PlaySoundLocal` has none.
                 let pos = if lower.contains("pos") {
-                    let xyz: Vec<f32> = args.iter().skip(1).take(3).map(|v| v.num() as f32).collect();
-                    (xyz.len() == 3).then(|| [xyz[0], xyz[1], xyz[2]])
+                    match args.get(1) {
+                        Some(Value::Vec(xyz)) => Some([xyz[0] as f32, xyz[1] as f32, xyz[2] as f32]),
+                        _ => None,
+                    }
                 } else if lower.contains("thing") {
                     self.things.get(idx(1) as usize).map(|t| t.pos)
                 } else {
@@ -16458,7 +16460,7 @@ mod tests {
         assert_eq!(rt.sounds[0].name, "door.wav");
         // A sound from a thing carries that thing's position, which is what the mixer
         // attenuates over; `PlaySoundLocal` carries none.
-        assert!(rt.sounds[0].pos.is_none(), "PlaySoundLocal should have no position");
+        assert_eq!(rt.sounds[0].pos, Some([1.0, 2.0, 3.0]), "PlaySoundPos should retain its vector");
         let at = rt.call(
             "playsoundthing",
             &[crate::cog::Value::Str("shot.wav".into()), crate::cog::Value::Num(0.0)],

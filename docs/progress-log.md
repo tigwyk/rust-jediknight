@@ -8760,3 +8760,12 @@ regression checks a standalone static WAV and a WAV also named by a sound class.
 
 `cargo check --tests` and all 522 tests passed. The regression checks the playback queue,
 not audio-device output; `PlaySoundPos` vector argument handling was not independently checked.
+
+## #155: decode PlaySoundPos vectors
+
+`PlaySoundPos` now takes its position from the Cog vector argument rather than treating the
+vector and the following volume and radius arguments as three scalar coordinates. The
+level-swap regression plays a retained static sound at `GetThingPos(0)` and checks attenuation.
+
+The focused gameplay and runtime tests, `cargo check --tests`, and all 522 tests passed.
+Audio-device output and malformed Cog argument behavior were not checked.
