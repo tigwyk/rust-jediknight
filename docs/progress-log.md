@@ -8769,3 +8769,11 @@ level-swap regression plays a retained static sound at `GetThingPos(0)` and chec
 
 The focused gameplay and runtime tests, `cargo check --tests`, and all 522 tests passed.
 Audio-device output and malformed Cog argument behavior were not checked.
+
+## #155: file-backed particle material retention
+
+The level-swap gameplay regression now loads a `.par` that references a distinct static
+material row after its source `.mat` has been removed. It checks the keyed image and
+two-cel UV layout alongside the generated-particle path.
+
+The focused regression passed. Palette lifetime across transitions remains under investigation.

@@ -32271,16 +32271,17 @@ mod registration_tests {
         std::fs::create_dir_all(root.join("ai")).unwrap();
         std::fs::create_dir_all(root.join("misc/snd")).unwrap();
         std::fs::create_dir_all(root.join("sound")).unwrap();
-        std::fs::write(root.join("jkl/static.jkl"), "World materials 3\n0: free.mat 1.0 1.0\n1: free-sprite.mat 1.0 1.0\n2: free-particle.mat 1.0 1.0\nend\nWorld sounds 1\norphan.wav\nend\nWorld models 1\n0: table.3do\nend\nWorld sprites 1\n0: table.spr\nend\nWorld keyframes 1\n0: orphan.key\nend\nWorld puppets 1\n0: table.pup\nend\nWorld aiclasses 1\n0: table.ai\nend\nWorld soundclasses 1\n0: table.snd\nend\nWorld cogs 1\n0: notice.cog\nend\nWorld templates 5\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\n_animated none type=actor model3d=static.3do puppet=static.pup aiclass=static.ai soundclass=static.snd\n_generated none type=particle material=generated.mat count=1 elementsize=0.1 range=1\nend\n").unwrap();
+        std::fs::write(root.join("jkl/static.jkl"), "World materials 4\n0: free.mat 1.0 1.0\n1: free-sprite.mat 1.0 1.0\n2: free-particle.mat 1.0 1.0\n3: file-particle.mat 1.0 1.0\nend\nWorld sounds 1\norphan.wav\nend\nWorld models 1\n0: table.3do\nend\nWorld sprites 1\n0: table.spr\nend\nWorld keyframes 1\n0: orphan.key\nend\nWorld puppets 1\n0: table.pup\nend\nWorld aiclasses 1\n0: table.ai\nend\nWorld soundclasses 1\n0: table.snd\nend\nWorld cogs 1\n0: notice.cog\nend\nWorld templates 5\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\n_animated none type=actor model3d=static.3do puppet=static.pup aiclass=static.ai soundclass=static.snd\n_generated none type=particle material=generated.mat count=1 elementsize=0.1 range=1\nend\n").unwrap();
         std::fs::write(root.join("level.jkl"), "World templates 5\n_base none type=actor cog=shadow.cog\nderived _base\nspark _spark\ncloud _cloud\ngenerated _generated\nend\nWorld things 2\n0: derived one 0 0 0 0 0 0 0\n1: derived two 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("next.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 1\nanimated _animated\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("next2.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 2\nanimated _animated model3d=table.3do puppet=table.pup aiclass=table.ai soundclass=table.snd health=100\ntablefx none type=actor sprite=table.spr\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
-        std::fs::write(root.join("next3.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 3\nanimated _animated model3d=dynamic.3do\ntablefx none type=actor sprite=free.spr\ntableparticle none type=particle material=free-particle.mat count=1 elementsize=0.1 range=1\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::write(root.join("next3.jkl"), "World cogs 2\n0: probe.cog\n1: fileprobe.cog\nend\nWorld templates 4\nanimated _animated model3d=dynamic.3do\ntablefx none type=actor sprite=free.spr\ntableparticle none type=particle material=free-particle.mat count=1 elementsize=0.1 range=1\nfileparticle none type=actor particle=free.par\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("ai/table.ai"), "alignment=-1, rank=0.5\nLookForTarget 500, 40000\n").unwrap();
         std::fs::write(root.join("table.pup"), "mode=0\nstand table.key 0x00 0 0\nend\n").unwrap();
         std::fs::write(root.join("table.key"), "FRAMES 2\nFPS 1\nJOINTS 1\nNODES 1\nNODE 0\nMESH NAME first\nENTRIES 2\n0: 0 0x0 2 0 0 0 0 0\n1: 1 0x0 2 0 0 0 0 0\n").unwrap();
         std::fs::write(root.join("ai/static.ai"), "alignment=-1, rank=0.5\nLookForTarget 500, 40000\n").unwrap();
         std::fs::write(root.join("probe.cog"), "symbols\nmessage user0\nmessage user1\nmessage user2\nmessage user3\nmessage user4\nmessage user5\nmessage user6\nmessage user7\nmessage user8\nkeyframe clip=orphan.key local\nend\ncode\nuser0:\nSetInv(0, 130, AIGetMode(0));\nreturn;\nuser1:\nPlaySoundLocal(\"static.wav\", 1, 0, 0);\nreturn;\nuser2:\nSetInv(0, 131, GetKeyLen(clip));\nreturn;\nuser3:\nCreateThing(\"tablefx\", 0);\nreturn;\nuser4:\nCreateThing(\"tableparticle\", 0);\nreturn;\nuser5:\nPlaySoundLocal(\"orphan.wav\", 1, 0, 0);\nreturn;\nuser6:\nPlaySoundThing(\"orphan.wav\", 0, 1, 1, 3, 0);\nreturn;\nuser7:\nPlaySoundThing(\"static.wav\", 0, 1, 1, 3, 0);\nreturn;\nuser8:\nPlaySoundPos(\"orphan.wav\", GetThingPos(0), 1, 1, 3, 0);\nreturn;\nend\n").unwrap();
+        std::fs::write(root.join("fileprobe.cog"), "symbols\nmessage user0\nend\ncode\nuser0:\nCreateThing(\"fileparticle\", 0);\nreturn;\nend\n").unwrap();
         std::fs::write(root.join("orphan.key"), "FRAMES 17\nFPS 1\n").unwrap();
         std::fs::write(root.join("misc/snd/static.snd"), "create static.wav 0x0 0.1 1.5 0.8\n").unwrap();
         std::fs::write(root.join("sound/static.wav"), b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00").unwrap();
@@ -32308,6 +32309,7 @@ mod registration_tests {
         std::fs::write(root.join("cloud.mat"), &mat).unwrap();
         std::fs::write(root.join("generated.mat"), &mat).unwrap();
         std::fs::write(root.join("misc/par/cloud.par"), "PAR 1.0\nSIZE 0.1\nMATERIAL cloud.mat\nRADIUS 1\nVERTICES 1\n0: 0 0 0 0\n").unwrap();
+        std::fs::write(root.join("misc/par/free.par"), "PAR 1.0\nSIZE 0.1\nMATERIAL file-particle.mat\nRADIUS 1\nVERTICES 1\n0: 0 0 0 1\n").unwrap();
         std::fs::write(root.join("misc/spr/flash.spr"), "fx.mat 0 0.05 0.05 4 0 0 0 0 0 0\n").unwrap();
         std::fs::write(root.join("misc/spr/table.spr"), "sprite-table.mat 0 0.05 0.05 4 0 0 0 0 0 0\n").unwrap();
         std::fs::write(root.join("misc/spr/free.spr"), "free-sprite.mat 0 0.05 0.05 4 0 0 0 0 0 0\n").unwrap();
@@ -32325,6 +32327,7 @@ mod registration_tests {
         }
         std::fs::write(root.join("free-sprite.mat"), &sprite_mat).unwrap();
         std::fs::write(root.join("free-particle.mat"), &sprite_mat).unwrap();
+        std::fs::write(root.join("file-particle.mat"), &sprite_mat).unwrap();
         std::fs::write(root.join("sprite-table.mat"), &mat).unwrap();
         std::fs::write(root.join("table.mat"), &mat).unwrap();
         std::fs::write(root.join("free.mat"), &mat).unwrap();
@@ -32396,6 +32399,7 @@ mod registration_tests {
         std::fs::remove_file(root.join("free.mat")).unwrap();
         std::fs::remove_file(root.join("free-sprite.mat")).unwrap();
         std::fs::remove_file(root.join("free-particle.mat")).unwrap();
+        std::fs::remove_file(root.join("file-particle.mat")).unwrap();
         std::fs::remove_file(root.join("misc/spr/table.spr")).unwrap();
         std::fs::remove_file(root.join("sprite-table.mat")).unwrap();
         std::fs::remove_file(root.join("misc/par/cloud.par")).unwrap();
@@ -32577,6 +32581,22 @@ mod registration_tests {
         let uv = app.world().resource::<Assets<Mesh>>().get(&mesh).unwrap().attribute(Mesh::ATTRIBUTE_UV_0).unwrap();
         let bevy::mesh::VertexAttributeValues::Float32x2(uv) = uv else { panic!("expected particle UVs") };
         assert_eq!((uv[0][1] - uv[2][1]).abs(), 0.5, "particle must retain its two-cel texture layout");
+        let old_sprites: Vec<_> = app.world_mut().query_filtered::<Entity, With<Sprite3d>>().iter(app.world()).collect();
+        for entity in old_sprites { app.world_mut().despawn(entity); }
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "fileprobe.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user0").unwrap();
+        });
+        app.update();
+        let (mesh, material) = app.world_mut().query_filtered::<(&Mesh3d, &MeshMaterial3d<StandardMaterial>), With<Sprite3d>>().single(app.world()).unwrap();
+        let mesh = mesh.0.clone();
+        let material = material.0.clone();
+        let texture = app.world().resource::<Assets<StandardMaterial>>().get(&material).unwrap().base_color_texture.as_ref().unwrap();
+        let image = app.world().resource::<Assets<Image>>().get(texture).unwrap();
+        assert_eq!(image.data.as_ref().unwrap()[3], 0, "file particle must use the retained keyed material");
+        let uv = app.world().resource::<Assets<Mesh>>().get(&mesh).unwrap().attribute(Mesh::ATTRIBUTE_UV_0).unwrap();
+        let bevy::mesh::VertexAttributeValues::Float32x2(uv) = uv else { panic!("expected particle UVs") };
+        assert_eq!((uv[0][1] - uv[2][1]).abs(), 0.5, "file particle must retain the material's two-cel layout");
         std::fs::remove_dir_all(root).unwrap();
     }
 
