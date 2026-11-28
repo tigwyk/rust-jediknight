@@ -8688,3 +8688,12 @@ level's sound request reaches the audio playback queue.
 
 `cargo check --tests` and all 522 tests passed. No audio device or route and encounter gates
 were exercised.
+
+## #155: retain static keyframe table entries
+
+Ghidra recovered the keyframe section callback at 0x4e55b0: it loads named rows into the
+loading world's key cache and marks static-world IDs. Static keyframe table entries now
+survive level swaps even when no static puppet names them. The gameplay regression removes
+the source file and reads its frame count from a Cog in a later level.
+
+`cargo check --tests` and all 522 tests passed. Other static asset sections remain unverified.

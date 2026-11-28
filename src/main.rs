@@ -20308,6 +20308,17 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
     // (`sithThing_ParseThingArg` 0x4cecb0; `sithAnimClass_LoadPupEntry` 0x4e5180).
     let mut puppets = static_assets.puppets.clone();
     let mut keys = static_assets.keys.clone();
+    // The keyframe section callback (0x4e55b0) loads static rows into the shared key cache.
+    if initial_static {
+        for asset in static_level.assets.iter().filter(|asset| asset.kind == jkl::AssetKind::Keyframe) {
+            let name = asset.name.to_ascii_lowercase();
+            if keys.contains_key(&name) { continue; }
+            let Some(raw) = gobs.read(&name) else { continue };
+            let key = std::sync::Arc::new(key::parse(&String::from_utf8_lossy(&raw)));
+            std::sync::Arc::get_mut(&mut static_assets).unwrap().keys.insert(name.clone(), key.clone());
+            keys.insert(name, key);
+        }
+    }
     let static_names = level.templates.iter().take(static_template_count)
         .filter_map(|t| level.template_param(&t.name, "puppet"))
         .map(|n| (n.to_ascii_lowercase(), true));
@@ -32193,11 +32204,12 @@ mod registration_tests {
         std::fs::create_dir_all(root.join("ai")).unwrap();
         std::fs::create_dir_all(root.join("misc/snd")).unwrap();
         std::fs::create_dir_all(root.join("sound")).unwrap();
-        std::fs::write(root.join("jkl/static.jkl"), "World cogs 1\n0: notice.cog\nend\nWorld templates 5\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\n_animated none type=actor model3d=static.3do puppet=static.pup aiclass=static.ai soundclass=static.snd\n_generated none type=particle material=generated.mat count=1 elementsize=0.1 range=1\nend\n").unwrap();
+        std::fs::write(root.join("jkl/static.jkl"), "World keyframes 1\n0: orphan.key\nend\nWorld cogs 1\n0: notice.cog\nend\nWorld templates 5\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\n_animated none type=actor model3d=static.3do puppet=static.pup aiclass=static.ai soundclass=static.snd\n_generated none type=particle material=generated.mat count=1 elementsize=0.1 range=1\nend\n").unwrap();
         std::fs::write(root.join("level.jkl"), "World templates 5\n_base none type=actor cog=shadow.cog\nderived _base\nspark _spark\ncloud _cloud\ngenerated _generated\nend\nWorld things 2\n0: derived one 0 0 0 0 0 0 0\n1: derived two 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("next.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 1\nanimated _animated\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("ai/static.ai"), "alignment=-1, rank=0.5\nLookForTarget 500, 40000\n").unwrap();
-        std::fs::write(root.join("probe.cog"), "symbols\nmessage user0\nmessage user1\nend\ncode\nuser0:\nSetInv(0, 130, AIGetMode(0));\nreturn;\nuser1:\nPlaySoundLocal(\"static.wav\", 1, 0, 0);\nreturn;\nend\n").unwrap();
+        std::fs::write(root.join("probe.cog"), "symbols\nmessage user0\nmessage user1\nmessage user2\nkeyframe clip=orphan.key local\nend\ncode\nuser0:\nSetInv(0, 130, AIGetMode(0));\nreturn;\nuser1:\nPlaySoundLocal(\"static.wav\", 1, 0, 0);\nreturn;\nuser2:\nSetInv(0, 131, GetKeyLen(clip));\nreturn;\nend\n").unwrap();
+        std::fs::write(root.join("orphan.key"), "FRAMES 17\nFPS 1\n").unwrap();
         std::fs::write(root.join("misc/snd/static.snd"), "create static.wav 0x0 0.1 1.5 0.8\n").unwrap();
         std::fs::write(root.join("sound/static.wav"), b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00").unwrap();
         std::fs::write(root.join("static.pup"), "mode=0\nstand static.key 0x00 0 0\nend\n").unwrap();
@@ -32284,6 +32296,7 @@ mod registration_tests {
         std::fs::remove_file(root.join("misc/par/cloud.par")).unwrap();
         std::fs::remove_file(root.join("static.pup")).unwrap();
         std::fs::remove_file(root.join("static.key")).unwrap();
+        std::fs::remove_file(root.join("orphan.key")).unwrap();
         std::fs::remove_file(root.join("ai/static.ai")).unwrap();
         std::fs::remove_file(root.join("misc/snd/static.snd")).unwrap();
         std::fs::remove_file(root.join("sound/static.wav")).unwrap();
@@ -32348,6 +32361,11 @@ mod registration_tests {
         let played = &app.world().resource::<AudioLog>().played;
         assert_eq!(played.len(), 1);
         assert_eq!(played[0].wav, "static.wav");
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user2").unwrap();
+        });
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&131), Some(&17.0));
         std::fs::remove_dir_all(root).unwrap();
     }
 
