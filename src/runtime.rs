@@ -10566,22 +10566,8 @@ impl Runtime {
     /// `sithCog_ThingSendMessageEx` (`0x4dfaf0`) for the item's `touched`/`taken` paths:
     /// class COG, capture COG, then the links whose mask admits the player.
     fn sith_cog_item_send_message(&mut self, item: usize, player: usize, msg: &'static str) -> bool {
-        let identity = Some(SourceSender::new(THING_SOURCE, item as i32, Some(player)));
-        let class = self.thing_class_cog.get(&item).map(|&i| i as usize);
-        let capture = self.thing_capture_cog.get(&item).map(|&i| i as usize);
-        let before = self.pending_messages.len();
-        for instance in [class, capture].into_iter().flatten() {
-            self.pending_messages.push((instance, msg, [0.0; 2], Some(0), identity));
-        }
-        for &(instance, link, target) in &self.thing_links {
-            // Placed class instances are also registered as link 0 for the existing message bus.
-            if target == item && !(link == 0 && Some(instance) == class)
-                && self.link_hears(THING_SOURCE, instance, link, item, Some(player))
-            {
-                self.pending_messages.push((instance, msg, [0.0; 2], Some(link as i64), identity));
-            }
-        }
-        self.pending_messages.len() != before
+        // Placed class instances are also registered as link 0 for the existing message bus.
+        self.sith_cog_thing_send_message(item, Some(player), msg) != 0
     }
 
     /// `sithCog_SectorSendMessage` (`0x4dfd60`): `sithCog_SectorSendMessageEx(sector, sender, msg,
@@ -21164,6 +21150,13 @@ mod tests {
         assert_eq!(rt.sith_cog_thing_send_message(1, Some(0), "touched"), 3);
         let recipients: Vec<_> = rt.pending_messages.iter().map(|(cog, _, _, link, _)| (*cog, *link)).collect();
         assert_eq!(recipients, vec![(3, Some(0)), (4, Some(0)), (5, Some(6))]);
+
+        rt.pending_messages.clear();
+        rt.types[0] = 10;
+        rt.thing_links = vec![(3, 0, 1), (3, 0, 1)];
+        assert!(rt.sith_cog_item_send_message(1, 0, "touched"));
+        let recipients: Vec<_> = rt.pending_messages.iter().map(|(cog, _, _, _, _)| *cog).collect();
+        assert_eq!(recipients, vec![3, 4, 3]);
     }
 
     /// A surface crossing carries its own link id as the sender, which is what tells an

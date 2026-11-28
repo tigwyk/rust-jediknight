@@ -8444,6 +8444,8 @@ Class Cog symbol defaults are linked before `loading`, and class messages do not
 The use sweep excludes its own body; otherwise the player's new class link makes it target itself.
 `sithCog_ThingSendMessageEx` (`0x4dfaf0`) sends the class and capture Cogs before masked subscribers;
 the generic thing-message path now preserves that ordering and delivers to the capture Cog.
+Item `touched` and `taken` use that same path, including a separate matching subscription owned by the
+class Cog; the engine does not collapse that subscription into the direct class message.
 
 Same-session release traces before and after the scripted-creation cutover were byte-identical for the
 level-1 route and seeded door encounter. The route gate failed against the committed port oracle both
