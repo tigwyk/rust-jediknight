@@ -8671,3 +8671,11 @@ removes an unplaced template's AI file, loads its descendant in a later level, a
 `AIGetMode` through a Cog.
 
 `cargo check --tests` and all 522 tests passed. Route and encounter gates were not rerun.
+
+## #155: retain generated particle materials
+
+Generated particle templates retain their material image and cel count across level swaps.
+Their clouds remain generated from template parameters. The gameplay regression removes the
+material file, creates a descendant after a swap, and checks its textured particle quad.
+
+`cargo check --tests` and all 522 tests passed. Route and encounter gates were not rerun.
