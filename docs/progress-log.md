@@ -8522,3 +8522,16 @@ borrow, dispatch the class Cog and recursive child creation, and resume the spec
 it runs those later arms. The current `CogHost::created` requires an active VM, so native entry
 points also need a dispatch path that does not assume one. This is a design constraint, not an
 implemented continuation.
+
+## #106: headless sighting divergence
+
+At historical commit `6795c18`, the same route and executable sent `01_goal0.cog`'s `sighted`
+message at different positions: headless at time 20.416527, windowed at 16.26659. The handler sends
+`user0` to `01_endlevel.cog`, which calls `StopThing` on the player. The headless camera's
+`clip_from_view()` was identity; the windowed camera used a perspective projection.
+
+In an isolated historical build, replacing only the culling projection with the observed windowed
+matrix moved the headless sighting and `StopThing` to the same time and player position as the
+windowed run. This establishes the projection as the cause of that scenario difference, not which
+mode matches retail. Current `cull_sectors` and `drawn_sectors` still use the camera's computed
+matrix, and `engine_fov` requires a window. No capture was changed and no runtime fix was made.
