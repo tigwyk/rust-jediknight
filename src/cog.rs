@@ -1025,7 +1025,6 @@ pub trait CogDispatch {
 pub(crate) struct VmState {
     pub name: String,
     pub id: i32,
-    pub item: bool,
     pub vars: HashMap<String, Value>,
     pub sender: i64,
     pub sender_ref: i64,
@@ -1122,9 +1121,9 @@ fn block_of(stmt: &Stmt) -> &[Stmt] {
 }
 
 impl Vm {
-    pub(crate) fn snapshot(&self, item: bool) -> VmState {
+    pub(crate) fn snapshot(&self) -> VmState {
         VmState {
-            name: self.script_name.clone(), id: self.cog_index, item, vars: self.vars.clone(),
+            name: self.script_name.clone(), id: self.cog_index, vars: self.vars.clone(),
             sender: self.sender, sender_ref: self.sender_ref, sender_type: self.sender_type,
             source: self.source, pulse: self.pulse, timer: self.timer, now: self.now,
             sleep_until: self.sleep_until, resume: self.resume.clone(),

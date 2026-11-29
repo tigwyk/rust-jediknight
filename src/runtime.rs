@@ -1028,7 +1028,6 @@ pub struct Snapshot {
     pub attachments: Option<Vec<AttachmentSave>>,
     pub(crate) cog_timer_events: Option<Vec<CogTimerEvent>>,
     pub(crate) cog_states: Option<Vec<crate::cog::VmState>>,
-    pub(crate) pending_cogs: Vec<String>,
 }
 
 /// The snapshot's on-disk bytes. Little-endian, length-prefixed strings, one record per thing:
@@ -1179,7 +1178,8 @@ impl Snapshot {
             }
         }
         if let Some(states) = &self.cog_states {
-            out.extend_from_slice(b"BKC1");
+            // `BKC2`: the item scripts are static Cogs, so no item flag and no pending list.
+            out.extend_from_slice(b"BKC2");
             out.extend_from_slice(&(states.len() as u32).to_le_bytes());
             let text = |out: &mut Vec<u8>, text: &str| {
                 out.extend_from_slice(&(text.len() as u32).to_le_bytes());
@@ -1188,7 +1188,6 @@ impl Snapshot {
             for state in states {
                 text(&mut out, &state.name);
                 out.extend_from_slice(&state.id.to_le_bytes());
-                out.push(u8::from(state.item));
                 for value in [state.sender, state.sender_ref, state.sender_type, state.source] {
                     out.extend_from_slice(&value.to_le_bytes());
                 }
@@ -1226,8 +1225,6 @@ impl Snapshot {
                     }
                 }
             }
-            out.extend_from_slice(&(self.pending_cogs.len() as u32).to_le_bytes());
-            for name in &self.pending_cogs { text(&mut out, name); }
         }
         out
     }
@@ -1420,7 +1417,7 @@ impl Snapshot {
                     save.cog_timer_events = Some(events);
                 }
                 if at.at < data.len() {
-                    if at.take(4)? != b"BKC1" { return None; }
+                    if at.take(4)? != b"BKC2" { return None; }
                     let count = at.u32()? as usize;
                     if count > data.len() / 16 { return None; }
                     let mut states = Vec::with_capacity(count);
@@ -1428,7 +1425,6 @@ impl Snapshot {
                     for _ in 0..count {
                         let name = at.text32()?;
                         let id = at.i32()?;
-                        let item = match at.u8()? { 0 => false, 1 => true, _ => return None };
                         let sender = i64::from_le_bytes(at.take(8)?.try_into().ok()?);
                         let sender_ref = i64::from_le_bytes(at.take(8)?.try_into().ok()?);
                         let sender_type = i64::from_le_bytes(at.take(8)?.try_into().ok()?);
@@ -1472,13 +1468,10 @@ impl Snapshot {
                         }
                         if !ids.insert(id) { return None; }
                         states.push(crate::cog::VmState {
-                            name, id, item, vars, sender, sender_ref, sender_type, source,
+                            name, id, vars, sender, sender_ref, sender_type, source,
                             pulse, timer, now, sleep_until, resume,
                         });
                     }
-                    let count = at.u32()? as usize;
-                    if count > (data.len() - at.at) / 4 { return None; }
-                    for _ in 0..count { save.pending_cogs.push(at.text32()?); }
                     save.cog_states = Some(states);
                 }
                 if at.at != data.len() { return None; }
@@ -2407,9 +2400,6 @@ pub struct Runtime {
     /// `jkEnableSaber`/`jkDisableSaber`, and the saber camera the scripts switch to.
     pub saber_enabled: bool,
     pub saber_cam: i32,
-    /// `misc\items.dat`'s `cog=` column: inventory bin -> the script that bin runs. The loader fills
-    /// it once, because the runtime has no file access.
-    pub item_cog: BTreeMap<i32, String>,
     /// `misc\items.dat`'s `max` column: inventory bin -> the ceiling `GetInvMax` answers. The engine
     /// keeps it in the bin record (`sithInventory_GetInventoryMaximum`); the loader fills it here,
     /// because the runtime has no file access.
@@ -2420,15 +2410,10 @@ pub struct Runtime {
     /// The same table's flag word: bit `0x4` marks a weapon, which `sithWeapon_UpdateActorWeaponState`
     /// requires before it messages the bin's cog.
     pub item_flags: BTreeMap<i32, u32>,
-    /// Inventory bin -> the `cog_index` of the VM running that bin's script, filled by the loader when
-    /// it starts one. `UseBin` needs it: the engine sends the bin's message to *its own cog*, and the
-    /// runtime cannot see the app's instance list.
+    /// Inventory bin -> the instance running that bin's `items.dat` script. The loader starts every
+    /// one as a static Cog (`jkHudInv_ItemDatLoad`); `UseBin` and the weapon code send the bin's
+    /// message to *its own cog*, and the runtime cannot see the app's instance list.
     pub bin_cog_index: BTreeMap<i32, i32>,
-    /// Item scripts waiting to be instantiated: a bin went from empty to held, so its cog should
-    /// start. The app owns the VMs, so the runtime only names them.
-    pub pending_cogs: Vec<String>,
-    /// Item scripts already running, so a bin that goes to zero and back does not start a second.
-    pub spawned_cogs: std::collections::BTreeSet<String>,
     /// Script-to-script messages queued by `SendMessage`: `(label, sending cog, target cog)`.
     /// The engine's arm is `SendMessage(cogIdx, messageType)` — `sithCogFunction_SendMessage` —
     /// so the target is a **cog index**, not a thing, and the label is either a name or `#N`
@@ -3311,13 +3296,10 @@ impl Runtime {
             class_skill: BTreeMap::new(),
             saber_enabled: true,
             saber_cam: 0,
-            item_cog: BTreeMap::new(),
             item_max: BTreeMap::new(),
             item_min: BTreeMap::new(),
             item_flags: BTreeMap::new(),
             bin_cog_index: BTreeMap::new(),
-            pending_cogs: Vec::new(),
-            spawned_cogs: std::collections::BTreeSet::new(),
             messages: Vec::new(),
             caller_cog: -1,
             caller_script: String::new(),
@@ -5566,6 +5548,7 @@ impl Runtime {
                 | "sendmessage"
                 | "getinvmax"
                 | "setinvavailable"
+                | "isinvavailable"
                 | "adddynamictint"
                 | "addtint"
                 | "adddynamicadd"
@@ -10968,12 +10951,20 @@ impl Runtime {
     }
 
     /// `sithCog_SendMessage(cog, msg, 1, senderRef, 3, player, 0)` as the weapon code sends it: the
-    /// handler reads the mode from `GetSenderRef()` and the player from `GetSourceRef()`. The port's
-    /// item cogs run at instance index == cog index.
+    /// handler reads the mode from `GetSenderRef()` and the player from `GetSourceRef()`.
     fn sith_weapon_send(&mut self, cog: i32, msg: &'static str, sender_ref: i32, player: usize) {
-        let Ok(instance) = usize::try_from(cog) else { return };
+        let Some(instance) = self.cog_instance(cog) else { return };
         let identity = SourceSender { source_type: 1, source: sender_ref, sender_type: THING_SOURCE, sender: player as i32 };
         self.pending_messages.push((instance, msg, [0.0; 2], None, Some(identity)));
+    }
+
+    /// The instance a Cog id runs at: a level Cog's id is its index, a static Cog's (`0x8000 | row`)
+    /// is `static_cog_start + row`.
+    pub(crate) fn cog_instance(&self, cog: i32) -> Option<usize> {
+        if cog & 0x8000 != 0 {
+            return self.static_cog_start.map(|start| start + (cog & 0x7fff) as usize);
+        }
+        usize::try_from(cog).ok()
     }
 
     /// The fire-key arm of `sithWeapon_ProcessWeaponControls` (`0x4d5830`, the control callback
@@ -12916,7 +12907,6 @@ impl Runtime {
                 saved
             }).collect()),
             cog_states: None,
-            pending_cogs: Vec::new(),
         }
     }
 
@@ -13039,12 +13029,6 @@ impl Runtime {
         true
     }
 
-    /// Write an inventory bin and, when it goes from empty to held, ask for that bin's item script.
-    ///
-    /// `jkHudInv_ItemDatLoad` gives every weapon bin a `cog=`, and the engine starts that script when
-    /// the player acquires the item — the script then owns the weapon's own messages (`autoselect:`,
-    /// `selected:`, `activated:`). The runtime cannot build a VM, so it names the script and the app
-    /// starts it; `spawned_cogs` keeps a bin that drops to zero and comes back from starting twice.
     /// `sithInventory_SetInventory`'s clamp: the item's own `min`/`max` columns, when the bin has a
     /// row in `misc\items.dat`.
     fn clamp_bin(&self, bin: i32, amount: f32) -> f32 {
@@ -13053,18 +13037,19 @@ impl Runtime {
         amount.clamp(min, max)
     }
 
+    /// `sithInventory_IsInventoryAvailable` (`0x4d21a0`): the player's available bit for `bin`.
+    /// `sithInventory_ResetInventory` (`0x4d2560`) starts a new game with it set exactly on the bins
+    /// whose `items.dat` flags carry `0x20`; `SetInvAvailable` changes it afterwards.
+    pub fn inventory_available(&self, bin: i32) -> bool {
+        self.inv_available.get(&bin).copied()
+            .unwrap_or_else(|| self.item_flags.get(&bin).is_some_and(|flags| flags & 0x20 != 0))
+    }
+
     pub fn set_bin(&mut self, bin: i32, amount: f32) {
         // `sithInventory_SetInventory` (`0x4d2000`) clamps to the item's own `min`/`max` before it
         // reports the change; a bin the table does not list is left as the script set it.
         let amount = self.clamp_bin(bin, amount);
-        let was = self.inv.insert(bin, amount).unwrap_or(0.0);
-        if was <= 0.0
-            && amount > 0.0
-            && let Some(cog) = self.item_cog.get(&bin).cloned()
-            && !self.spawned_cogs.contains(&cog)
-        {
-            self.pending_cogs.push(cog);
-        }
+        self.inv.insert(bin, amount);
     }
 
     /// `jkMain_EndLevel`'s own grant: give the player the power their level's episode row names.
@@ -15517,9 +15502,21 @@ impl Runtime {
                 // engine's own bin records do carry maxima, but they are not recovered here.
                 None => 1.0e9,
             }),
+            // `SetInvAvailable(player, bin, value)` (`0x4e0b10`): a player's bin below 200 gets its
+            // available bit (`sithInventory_SetInventoryAvailable`).
             "setinvavailable" => {
-                self.inv_available.insert(idx(0) as i32, idx(1) != 0);
+                if self.types.get(ti(0)) == Some(&10) && (0..200).contains(&idx(1)) {
+                    self.inv_available.insert(idx(1) as i32, idx(2) != 0);
+                }
                 Value::Nil
+            }
+            // `IsInvAvailable(player, bin)` (`0x4e0be0`).
+            "isinvavailable" => {
+                if self.types.get(ti(0)) == Some(&10) && idx(1) < 200 {
+                    Value::Num(f64::from(u8::from(self.inventory_available(idx(1) as i32))))
+                } else {
+                    Value::Nil
+                }
             }
             // `AddDynamicTint(player, r, g, b)`: `sithPlayer_AddDynamicTint` **adds** to the player's
             // palette tint with the engine's clamps — a powerup flash and damage share the channels —
@@ -17461,7 +17458,7 @@ mod tests {
             "setinvactivated", "isinvactivated", "setbinwait", "getattachflags",
             "getphysicsflags", "setphysicsflags", "clearphysicsflags", "detachthing",
             "setpulse", "jkgetflags", "jksetflags", "jksetpersuasioninfo", "getsoundlen",
-            "sendmessage", "takeitem", "getinvmax", "setinvavailable", "adddynamictint", "adddynamicadd",
+            "sendmessage", "takeitem", "getinvmax", "setinvavailable", "isinvavailable", "adddynamictint", "adddynamicadd",
             "selectweapon", "setcurinvweapon", "getcurinvweapon", "assignweapon",
             "firstthinginview", "nextthinginview", "haslos", "thingviewdot", "applyforce",
             "setactorflags", "clearactorflags", "getactorflags", "getthingsignature", "bittest",
@@ -18489,12 +18486,12 @@ mod tests {
         vm.set_var("text", Value::Str(text.clone()));
         vm.set_var("vector", Value::Vec([1.0, 2.0, 3.0]));
         let mut save = door_runtime().snapshot();
-        save.cog_states = Some(vec![vm.snapshot(true)]);
+        save.cog_states = Some(vec![vm.snapshot()]);
         let bytes = save.to_bytes();
-        let start = bytes.windows(4).rposition(|window| window == b"BKC1").unwrap();
+        let start = bytes.windows(4).rposition(|window| window == b"BKC2").unwrap();
         let decoded = Snapshot::from_bytes(&bytes).unwrap();
         let state = &decoded.cog_states.unwrap()[0];
-        assert!(state.item);
+        assert_eq!(state.id, 4);
         assert_eq!(state.vars.get("text"), Some(&Value::Str(text)));
         assert_eq!(state.vars.get("vector"), Some(&Value::Vec([1.0, 2.0, 3.0])));
         assert!(Snapshot::from_bytes(&bytes[..start]).unwrap().cog_states.is_none());

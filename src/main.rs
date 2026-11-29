@@ -5573,8 +5573,9 @@ fn main() {
         };
         let sim_world = runtime::Runtime::handle(&world.level);
         let mut rt = sim_world.borrow_mut();
-        rt.item_cog.insert(40, "item_bacta.cog".to_string());
         rt.set_bin(40, 3.0);
+        // `kyle.cog`'s `init_kyle` makes a held bacta tank available.
+        rt.inv_available.insert(40, true);
         rt.things[player].health = 40.0;
         drop(rt);
         let Some(raw) = gobs.read("cog\\item_bacta.cog") else {
@@ -5617,7 +5618,7 @@ fn main() {
         let rt = sim_world.borrow();
         let health = rt.things[player].health;
         let left = rt.inv.get(&40).copied().unwrap_or(0.0);
-        let available = rt.inv_available.get(&40).copied().unwrap_or(true);
+        let available = rt.inventory_available(40);
         println!(
             "use-item: UseBin(40) queued {used}, the bacta script ran {ran} time(s): health 40 -> {health:.0}, bin 40 3 -> {left:.0}, available {available}"
         );
@@ -5689,33 +5690,15 @@ fn main() {
             .count();
         println!("items: {present} of those cogs are in the archives");
         assert!(defs.len() > 20, "the item table did not parse ({} bins)", defs.len());
-        // The bin -> script handoff: giving the player a weapon bin asks for its script, and the
-        // script is one the level's own script table can run.
+        // The status bar draws what the player holds.
         {
             let sim_world = runtime::Runtime::handle(&world.level);
             let mut rt = sim_world.borrow_mut();
-            rt.item_cog = defs
-                .iter()
-                .filter_map(|def| def.cog.clone().map(|cog| (def.id, cog)))
-                .collect();
             let player = rt.player_thing();
             rt.call(
                 "SetInv",
                 &[cog::Value::Num(player as f64), cog::Value::Num(2.0), cog::Value::Num(1.0)],
             );
-            let asked = rt.pending_cogs.clone();
-            println!(
-                "items: bin 2 going from empty to held asks for {:?} (it was already held: {})",
-                asked,
-                rt.spawned_cogs.len()
-            );
-            assert_eq!(asked, vec!["weap_bryar.cog".to_string()], "the bin did not name its script");
-            // And the same bin twice asks once.
-            rt.call(
-                "SetInv",
-                &[cog::Value::Num(player as f64), cog::Value::Num(2.0), cog::Value::Num(2.0)],
-            );
-            assert_eq!(rt.pending_cogs.len(), 1, "a held bin asked for its script twice");
             // The status bar draws what the player holds: `hud::carried` is that list, and the
             // panel stayed blank before because nothing fed it.
             let shown = hud::carried(&rt.inv, &defs);
@@ -12784,7 +12767,6 @@ fn main() {
                     things_follow_geomode,
                     autosave,
                     restore_pending.after(swap_level).after(quick_save).before(sith_update),
-                    load_item_cogs.after(restore_pending),
                     saber_blade,
                     draw_viewmodel,
                     draw_player_body,
@@ -13823,7 +13805,6 @@ fn save_slots_probe(
 
 fn restore_sim(sim: &mut Sim, world: &World, snapshot: &runtime::Snapshot) -> Result<(), String> {
     if let Some(states) = &snapshot.cog_states {
-        let current_items: std::collections::HashSet<i32> = sim.world.borrow().bin_cog_index.values().copied().collect();
         let current: HashMap<i32, &str> = sim.instances.iter().map(|(name, vm)| (vm.cog_index, name.as_str())).collect();
         let mut level_index = 0;
         let mut static_seen = false;
@@ -13838,20 +13819,14 @@ fn restore_sim(sim: &mut Sim, world: &World, snapshot: &runtime::Snapshot) -> Re
                 level_index += 1;
             } else {
                 static_seen = true;
-                if state.item { return Err("item Cog has a static identity".into()); }
             }
-            if let Some(existing) = current.get(&state.id) {
-                if state.item && !current_items.contains(&state.id) {
-                    return Err(format!("Cog {} is not an item Cog", state.id));
-                }
-                if !existing.eq_ignore_ascii_case(&name) && !(state.item && current_items.contains(&state.id)) {
-                    return Err(format!("Cog {} no longer identifies `{name}`", state.id));
-                }
-            } else if !state.item {
-                return Err(format!("Cog {} is missing from the level", state.id));
+            match current.get(&state.id) {
+                Some(existing) if existing.eq_ignore_ascii_case(&name) => {}
+                Some(_) => return Err(format!("Cog {} no longer identifies `{name}`", state.id)),
+                None => return Err(format!("Cog {} is missing from the level", state.id)),
             }
         }
-        if current.iter().any(|(id, _)| !current_items.contains(id) && !states.iter().any(|state| state.id == *id)) {
+        if current.keys().any(|id| !states.iter().any(|state| state.id == *id)) {
             return Err("save is missing a level or static Cog".into());
         }
         let mut existing: HashMap<_, _> = std::mem::take(&mut sim.instances).into_iter()
@@ -13859,28 +13834,11 @@ fn restore_sim(sim: &mut Sim, world: &World, snapshot: &runtime::Snapshot) -> Re
         let mut restored = Vec::with_capacity(states.len());
         for state in states {
             let name = state.name.to_ascii_lowercase();
-            let mut vm = if let Some((_, vm)) = existing.remove(&state.id).filter(|(old, _)| old.eq_ignore_ascii_case(&name)) {
-                vm
-            } else {
-                cog::Vm::with_world(sim.world.clone())
-            };
+            let mut vm = existing.remove(&state.id).map(|(_, vm)| vm).expect("every saved Cog was matched above");
             vm.restore(state);
             restored.push((name, vm));
         }
         sim.instances = restored;
-        let mut rt = sim.world.borrow_mut();
-        for id in current_items { rt.cog_names.remove(&id); }
-        rt.bin_cog_index.clear();
-        rt.spawned_cogs.clear();
-        rt.pending_cogs.clone_from(&snapshot.pending_cogs);
-        for state in states.iter().filter(|state| state.item) {
-            let name = state.name.to_ascii_lowercase();
-            rt.spawned_cogs.insert(name.clone());
-            rt.cog_names.insert(state.id, name.clone());
-            for (bin, script) in &world.item_cogs {
-                if script.eq_ignore_ascii_case(&name) { rt.bin_cog_index.insert(*bin, state.id); }
-            }
-        }
     }
     sim.world.borrow_mut().restore(snapshot);
     sim.elapsed = snapshot.time;
@@ -14782,7 +14740,7 @@ fn refresh_overlay(
                 let Some(sim) = sim.as_ref() else { return true };
                 let rt = sim.world.borrow();
                 rt.inv.get(&bin).copied().unwrap_or(0.0) > 0.0
-                    || rt.inv_available.get(&bin).copied().unwrap_or(false)
+                    || rt.inventory_available(bin)
             };
             let rows = overlay.rows(&screen, &found);
             let cursor = rows.get(overlay.selected % rows.len().max(1)).copied();
@@ -24639,8 +24597,9 @@ fn force_probe(
             {
                 let mut rt = sim.world.borrow_mut();
                 rt.inv.insert(21, 1.0);
+                // `force_well.cog` caps mana at `GetInv(player, 20) * 50` every second.
+                rt.inv.insert(20, 2.0);
                 rt.inv.insert(14, 100.0);
-                rt.pending_cogs.push("force_jump.cog".to_string());
             }
             state.4 = sim.world.borrow().inv.get(&14).copied().unwrap_or(0.0);
             state.1 = 1;
@@ -25760,10 +25719,7 @@ fn write_snapshot(
     save.sections
         .extend(jks::inventory_sections(&rt.inv, rt.player_thing() as u16));
     let mut snapshot = rt.snapshot();
-    snapshot.cog_states = instances.map(|instances| instances.iter().map(|(_, vm)| {
-        vm.snapshot(rt.bin_cog_index.values().any(|id| *id == vm.cog_index))
-    }).collect());
-    if instances.is_some() { snapshot.pending_cogs.clone_from(&rt.pending_cogs); }
+    snapshot.cog_states = instances.map(|instances| instances.iter().map(|(_, vm)| vm.snapshot()).collect());
     save.sections.push(jks::Section::new(runtime::SAVE_SECTION, snapshot.to_bytes()));
     let bytes = save.write();
     if let Some(dir) = path.parent() {
@@ -25775,131 +25731,6 @@ fn write_snapshot(
     std::fs::write(&tmp, &bytes)?;
     std::fs::rename(&tmp, path)?;
     Ok(bytes.len())
-}
-
-/// Start the item script a newly-held inventory bin names.
-///
-/// `misc\items.dat` gives every weapon bin a `cog=`; the engine starts it when the player acquires
-/// the item, and that script then owns the weapon's own messages. `Runtime::set_bin` names the
-/// scripts and this system builds the VMs — the runtime has no file access, and the VMs belong to
-/// `Sim`.
-fn load_item_cogs(
-    mut sim: Option<ResMut<Sim>>,
-    mut world: Option<ResMut<World>>,
-    gobs: Option<Res<Archives>>,
-) {
-    let (Some(sim), Some(world)) = (sim.as_mut(), world.as_mut()) else { return };
-    let pending: Vec<String> = std::mem::take(&mut sim.world.borrow_mut().pending_cogs);
-    if pending.is_empty() {
-        return;
-    }
-    for name in pending {
-        let key = name.to_ascii_lowercase();
-        // A bin whose script the level does not **place** — `force_jump.cog` and the rest of the force
-        // powers are started by acquiring the bin, never by being in the JKL — has to come from the
-        // archive. Without this every force power silently did nothing: `items.dat` names the cog, the
-        // level does not carry it, and the loader skipped it.
-        if !world.cogs.contains_key(&key)
-            && let Some(gobs) = gobs.as_deref()
-        {
-            match gobs.read(&format!("cog\\{name}")) {
-                Some(raw) => match cog::parse(&String::from_utf8_lossy(&raw)) {
-                    Ok(parsed) => {
-                        println!("items: `{name}` loaded from the archives (not placed by the level)");
-                        world.cogs.insert(key.clone(), parsed);
-                    }
-                    Err(_) => println!("items: `{name}` does not parse"),
-                },
-                None => println!("items: `{name}` is in `items.dat` and not in the archives"),
-            }
-        }
-        let Some(script) = world.cogs.get(&key) else {
-            println!("items: `{name}` is named by `items.dat` but was not loaded from the level");
-            continue;
-        };
-        let mut vm = cog::Vm::with_world(sim.world.clone());
-        vm.now = sim.elapsed;
-        script.bind(&mut vm, &[]);
-        let index = sim.instances.iter().position(|(_, vm)| vm.cog_index & 0x8000 != 0).unwrap_or(sim.instances.len());
-        vm.cog_index = index as i32;
-        vm.script_name = name.clone();
-        {
-            let mut rt = sim.world.borrow_mut();
-            if rt.static_cog_start == Some(index) {
-                rt.static_cog_start = Some(index + 1);
-                for slot in rt.thing_class_cog.values_mut() {
-                    if *slot >= index as i32 { *slot += 1; }
-                }
-                for slot in rt.thing_capture_cog.values_mut() {
-                    if *slot >= index as i32 { *slot += 1; }
-                }
-                for slot in rt.template_class_cog.values_mut() {
-                    if *slot >= index { *slot += 1; }
-                }
-                for (slot, _, _) in &mut rt.thing_links {
-                    if *slot >= index { *slot += 1; }
-                }
-                for (slot, _, _, _, _) in &mut rt.pending_messages {
-                    if *slot >= index { *slot += 1; }
-                }
-                for event in &mut rt.sync_created {
-                    if let runtime::SpawnEvent::Created { cog, .. } = event && *cog >= index { *cog += 1; }
-                }
-                let shifted = rt.class_skill.split_off(&(index as i32));
-                rt.class_skill.extend(shifted.into_iter().map(|(slot, answers)| (slot + 1, answers)));
-            }
-        }
-        sim.instances.insert(index, (key.clone(), vm));
-        let started = if script.label("startup").is_some() {
-            run_cog(&world.cogs, sim, index, "startup").is_ok()
-        } else {
-            false
-        };
-        // The bins this script belongs to, from `items.dat`.
-        let bins: Vec<i32> = sim
-            .world
-            .borrow()
-            .item_cog
-            .iter()
-            .filter(|(_, script_name)| script_name.eq_ignore_ascii_case(&name))
-            .map(|(bin, _)| *bin)
-            .collect();
-        // The level's own start selects the weapon (`kyle.cog` startup is
-        // `SelectWeapon(player, 1); SelectWeapon(player, AutoSelectWeapon(player, 1));`) **before**
-        // the item cogs exist, so both `selected:` messages went nowhere and the label never ran.
-        // `selected:` is where `weap_bryar.cog` calls `jkSetPOVModel(player, bryv.3do)` — which is why
-        // the first-person weapon was never drawn at all, only its HUD icon. Run it for the bin the
-        // player is holding now, which is what retail's "the starting weapon is drawn" means.
-        let is_current = bins.contains(&sim.world.borrow().cur_bin);
-        let mut held = false;
-        if is_current && script.label("selected").is_some() {
-            // `sithWeapon_UpdateActorWeaponState`'s `selected`: the sender ref is the selection's
-            // flag (0 here), the source the player.
-            let player = i64::try_from(sim.world.borrow().player_thing());
-            if let Ok(player) = player {
-                sim.instances[index].1.sender = player;
-                sim.instances[index].1.sender_ref = 0;
-                sim.instances[index].1.source = player;
-            }
-            held = run_cog(&world.cogs, sim, index, "selected").is_ok();
-        }
-        println!(
-            "items: started `{name}` for the player (cog {}, startup {}, selected {})",
-            sim.instances[index].1.cog_index,
-            if started { "ran" } else { "has none" },
-            if held { "ran" } else { "none" }
-        );
-        {
-            // The bin's own cog index, so `UseBin` can send `activated` to it the way the engine
-            // does (`sithInventory_ActivateBin` targets the bin's cog, not a broadcast).
-            let mut rt = sim.world.borrow_mut();
-            for bin in bins {
-                rt.bin_cog_index.insert(bin, sim.instances[index].1.cog_index);
-            }
-            rt.spawned_cogs.insert(key);
-            rt.cog_names.insert(sim.instances[index].1.cog_index, name.clone());
-        }
-    }
 }
 
 /// `AutosaveGame()`: the first system to see the flag writes the checkpoint and clears it.
@@ -28311,9 +28142,7 @@ fn setup(
     };
     sim.world.borrow_mut().ai_disabled_global = disabled.0;
     // How many cels each surface's material has, so `SurfaceAnim` knows where to wrap. The runtime
-    // has no file access, so the loader hands the counts over once. The inventory's own `cog=`
-    // column comes over the same way, so a pickup can name the script that bin runs.
-    sim.world.borrow_mut().item_cog = world.item_cogs.clone();
+    // has no file access, so the loader hands the counts over once.
     // `GetInvMax` needs the same table's `max` column, or a powerup's "is there room" guard compares
     // against nothing and `pow_shields.cog` keeps taking (its +20 landed every frame).
     sim.world.borrow_mut().item_max =
@@ -28353,9 +28182,10 @@ fn setup(
             carried.shields
         );
     }
-    // `GetKeyLen` answers a `.key`'s frame count, which the loader already parsed.
-    sim.world.borrow_mut().key_lengths =
-        world.keys.iter().map(|(name, key)| (name.clone(), key.frames as f32)).collect();
+    // `GetKeyLen` (`0x506950`) answers `numFrames / fps` in seconds, and 0 for a key with no rate.
+    sim.world.borrow_mut().key_lengths = world.keys.iter()
+        .map(|(name, key)| (name.clone(), if key.fps == 0.0 { 0.0 } else { key.frames as f32 / key.fps }))
+        .collect();
     // A key that drives a *thing's* pose (a script camera) is sampled from the parsed file, so the
     // runtime needs them too — the loader is the only place with archive access.
     sim.world.borrow_mut().keys = world.keys.iter().map(|(name, key)| (name.clone(), key.as_ref().clone())).collect();
@@ -28566,6 +28396,17 @@ fn setup(
             rt.thing_links.push((instance, 0, thing));
         }
     }
+    // `jkHudInv_ItemDatLoad` (`0x409230`) runs right after `static.jkl` is opened (`0x403a2a`) and
+    // loads one Cog per `items.dat` row that names one (`sithCog_Load` into the static world, flag
+    // `0x40`), so the item scripts are the static world's last Cogs and exist from the first frame.
+    let mut item_bins = std::collections::BTreeMap::new();
+    for def in &world.item_defs {
+        let Some(name) = def.cog.as_ref().map(|name| name.to_ascii_lowercase()) else { continue };
+        if !world.cogs.contains_key(&name) { continue; }
+        item_bins.insert(def.id, 0x8000 | static_entries.len() as i32);
+        static_entries.push(name);
+    }
+    sim.world.borrow_mut().bin_cog_index = item_bins;
     for (row, name) in static_entries.into_iter().enumerate() {
         let script = &world.cogs[&name];
         let id = 0x8000 | row as i32;
@@ -32052,21 +31893,20 @@ mod registration_tests {
         let static_script = cog::parse("symbols\nmessage user0\nmessage user1\nmessage user2\nint value local\nend\ncode\nuser0:\nvalue = 42;\nreturn;\nuser1:\nvalue = 99;\nreturn;\nuser2:\nSetInv(0, 120, value);\nreturn;\nend\n").unwrap();
         let level_script = cog::parse("symbols\nmessage user0\nend\ncode\nuser0:\nSleep(0.1);\nSetInv(0, 121, 13);\nreturn;\nend\n").unwrap();
         let item_script = cog::parse("symbols\nmessage user0\nint value=55 local\nend\ncode\nuser0:\nSetInv(0, 122, value);\nreturn;\nend\n").unwrap();
-        let mut world = bare_world(HashMap::from([("static.cog".into(), static_script), ("level.cog".into(), level_script), ("item.cog".into(), item_script), ("pending.cog".into(), cog::parse("symbols\nmessage startup\nend\ncode\nstartup:\nreturn;\nend\n").unwrap())]));
+        let mut world = bare_world(HashMap::from([("static.cog".into(), static_script), ("level.cog".into(), level_script), ("item.cog".into(), item_script)]));
         world.item_cogs.insert(10, "item.cog".into());
-        world.item_cogs.insert(11, "pending.cog".into());
         let runtime = runtime::Runtime::handle(&world.level);
         let mut instances = Vec::new();
-        for (name, id) in [("level.cog", 0), ("item.cog", 1), ("static.cog", 0x8000)] {
+        // The item script is the static world's second Cog, as `jkHudInv_ItemDatLoad` loads it.
+        for (name, id) in [("level.cog", 0), ("static.cog", 0x8000), ("item.cog", 0x8001)] {
             let mut vm = cog::Vm::with_world(runtime.clone());
             world.cogs[name].bind(&mut vm, &[]);
             vm.cog_index = id;
             vm.script_name = name.into();
             instances.push((name.into(), vm));
         }
-        runtime.borrow_mut().bin_cog_index.insert(10, 1);
-        runtime.borrow_mut().item_cog.insert(11, "pending.cog".into());
-        runtime.borrow_mut().pending_cogs.push("pending.cog".into());
+        runtime.borrow_mut().static_cog_start = Some(1);
+        runtime.borrow_mut().bin_cog_index.insert(10, 0x8001);
         let sim = Sim { world: runtime, instances, entities: HashMap::new(), elapsed: 0.0, reported: 0.0, escaped: Default::default() };
         let dir = std::env::temp_dir().join(format!("bk-cog-save-{}", std::process::id()));
         let mut app = App::new();
@@ -32080,7 +31920,7 @@ mod registration_tests {
             .insert_resource(Time::<()>::default())
             .insert_resource(CaptureDt(Some(0.05)));
         app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
-            run_cog(&world.resource::<World>().cogs, &mut sim, 2, "user0").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, 1, "user0").unwrap();
             let _ = run_cog(&world.resource::<World>().cogs, &mut sim, 0, "user0");
         });
         let save = app.world_mut().register_system(quick_save);
@@ -32089,34 +31929,23 @@ mod registration_tests {
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F5);
         app.world_mut().run_system(save).unwrap();
         app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
-            run_cog(&world.resource::<World>().cogs, &mut sim, 2, "user1").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, 1, "user1").unwrap();
         });
         for _ in 0..3 {
             app.world_mut().run_system(update).unwrap();
             app.world_mut().run_system(resume).unwrap();
         }
         assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&121), Some(&13.0));
-        {
-            let mut sim = app.world_mut().resource_mut::<Sim>();
-            sim.instances.remove(1);
-            sim.world.borrow_mut().bin_cog_index.clear();
-            sim.world.borrow_mut().pending_cogs.clear();
-        }
         let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
         keys.clear();
         keys.press(KeyCode::F9);
         app.world_mut().run_system(save).unwrap();
         app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
-            run_cog(&world.resource::<World>().cogs, &mut sim, 2, "user2").unwrap();
-            run_cog(&world.resource::<World>().cogs, &mut sim, 1, "user0").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, 1, "user2").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, 2, "user0").unwrap();
         });
         assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&120), Some(&42.0));
         assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&122), Some(&55.0));
-        assert_eq!(app.world().resource::<Sim>().world.borrow().bin_cog_index.get(&10), Some(&1));
-        assert_eq!(app.world().resource::<Sim>().world.borrow().pending_cogs, ["pending.cog"]);
-        let loader = app.world_mut().register_system(load_item_cogs);
-        app.world_mut().run_system(loader).unwrap();
-        assert_eq!(app.world().resource::<Sim>().world.borrow().bin_cog_index.get(&11), Some(&2));
         app.world_mut().run_system(update).unwrap();
         app.world_mut().run_system(resume).unwrap();
         assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&121).copied().unwrap_or(0.0), 0.0);
@@ -32134,7 +31963,7 @@ mod registration_tests {
         let world = app.world().resource::<World>();
         let runtime = runtime::Runtime::handle(&world.level);
         let mut instances = Vec::new();
-        for (name, id) in [("level.cog", 0), ("static.cog", 0x8000)] {
+        for (name, id) in [("level.cog", 0), ("static.cog", 0x8000), ("item.cog", 0x8001)] {
             let mut vm = cog::Vm::with_world(runtime.clone());
             world.cogs[name].bind(&mut vm, &[]);
             vm.cog_index = id;
@@ -32150,8 +31979,8 @@ mod registration_tests {
         app.world_mut().resource_mut::<PendingLevel>().0 = None;
         app.world_mut().run_system(pending).unwrap();
         app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
-            run_cog(&world.resource::<World>().cogs, &mut sim, 3, "user2").unwrap();
-            run_cog(&world.resource::<World>().cogs, &mut sim, 1, "user0").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, 1, "user2").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, 2, "user0").unwrap();
         });
         assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&120), Some(&42.0));
         assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&122), Some(&55.0));
@@ -32264,10 +32093,6 @@ mod registration_tests {
         assert_eq!(handles.len(), 2);
         let materials = app.world().resource::<Assets<StandardMaterial>>();
         assert!(handles.iter().all(|handle| materials.get(handle).unwrap().base_color_texture.is_some()));
-        app.world_mut().resource_mut::<World>().cogs.insert("item.cog".into(), cog::parse("symbols\nmessage startup\nend\ncode\nstartup:\nreturn;\nend\n").unwrap());
-        app.world().resource::<Sim>().world.borrow_mut().pending_cogs.push("item.cog".into());
-        app.add_systems(Update, load_item_cogs);
-        app.update();
         app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
             let index = sim.world.borrow().thing_class_cog[&0] as usize;
             let scripts = &world.resource::<World>().cogs;
@@ -32628,16 +32453,6 @@ mod registration_tests {
         assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&124), Some(&9.0));
         for _ in 0..13 { app.world_mut().run_system(update).unwrap(); }
         assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&125), Some(&123092.0));
-        app.world_mut().resource_mut::<World>().cogs.insert(
-            "item.cog".into(),
-            cog::parse("symbols\nmessage startup\nend\ncode\nstartup:\nPrint(GetSelfCog());\nreturn;\nend\n").unwrap(),
-        );
-        app.world().resource::<Sim>().world.borrow_mut().pending_cogs.push("item.cog".into());
-        let item_loader = app.world_mut().register_system(load_item_cogs);
-        app.world_mut().run_system(item_loader).unwrap();
-        let sim = app.world().resource::<Sim>();
-        assert_eq!(sim.instances[2].1.trace.prints, vec!["2"]);
-        assert_eq!(sim.instances[3].1.cog_index, 0x8000);
         {
             let mut sim = app.world_mut().resource_mut::<Sim>();
             let vm = &mut sim.instances.iter_mut().find(|(_, vm)| vm.cog_index == 0x8000).unwrap().1;

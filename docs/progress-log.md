@@ -9022,3 +9022,38 @@ All 531 tests pass, including `the_trigger_activates_fires_on_its_rate_and_deact
 level-1 `--live-play` check passes and fires the bryar. The route gate (96 of 1,204), the
 encounter gate (one health drift) and the audio gate (the tick-180 ambient difference) read as
 before.
+
+## Item Cogs are static Cogs; GetKeyLen answers seconds; SetInvAvailable keys by bin
+
+`jkHudInv_InitItems` (`0x409c10`) is called right after `sithOpenStatic("static.jkl")` (`0x403a2a`).
+Its `jkHudInv_ItemDatLoad` (`0x409230`) calls `sithCog_Load` once for each `items.dat` row that names
+a Cog, so the item scripts become the static world's last Cogs and exist from the first frame. The
+port used to start an item's Cog only when the player first held the bin (`pending_cogs`,
+`spawned_cogs`, the `load_item_cogs` system). It inserted the item Cog before the static Cogs, so
+every static slot had to shift. All of that is gone:
+
+- Level setup appends one static Cog per `items.dat` Cog row. `bin_cog_index` holds the Cog id
+  (`0x8000 | row`), and `Runtime::cog_instance` maps the id to an instance.
+- Static Cogs persist across levels, so the item Cogs persist with them.
+- The save chunk is now `BKC2`. It has no item flag and no pending list, and a `BKC1` save does not
+  load.
+- `load_item_cogs` ran `selected` for the bin the player held. That work-around is gone: the level's
+  own `SelectWeapon` reaches a live Cog.
+
+Two verbs were wrong, and static item Cogs exposed them:
+
+- `GetKeyLen` (`0x506950`) answers `numFrames / fps`. The port answered the frame count. The bryar's
+  `selected:` calls `SetMountWait(player, GetKeyLen(mountAnim))`, which became a 13-second mount
+  wait, and the trigger stayed locked. Every script that sleeps or waits on `GetKeyLen` now waits
+  for the key's real length.
+- `SetInvAvailable(player, bin, value)` (`0x4e0b10`) wrote the player's thing index as the bin. It
+  now sets the bin's available bit for a player thing, and `IsInvAvailable` (`0x4e0be0`) reads it.
+  When no script has set the bit, `Runtime::inventory_available` answers the `items.dat` flag
+  `0x20`, which is what `sithInventory_ResetInventory` (`0x4d2560`) sets at a new game.
+
+The `--force-live` probe now also gives jedi rank 2 (bin 20). `force_well.cog` is live from the
+start, and every second it caps mana at `GetInv(player, 20) * 50`.
+
+All 531 tests pass. The `--use-item`, `--items`, `--weapons`, `--save`, `--save-slots`,
+`--force-live` and `--live-play` checks pass. The route gate (96 of 1,204) and the audio gate (the
+tick-180 ambient difference) read as before. The encounter gate was not run.
