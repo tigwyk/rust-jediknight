@@ -9162,3 +9162,33 @@ The `--pickup` check had three blocks that tested removed behaviour:
 New test: `a_respawning_item_is_disabled_then_returns_home`. All 535 tests pass. The headless
 `--weapons`, `--items`, `--save`, `--use-item` and `--pickup` checks pass. The route gate (85 of
 1,204) and the audio gate read as after the previous change. The windowed checks were not run.
+
+## ActivateBin, DeactivateBin and sithInventory_SendFire
+
+The port's bin cadence was its own. `ActivateBin` pushed `(due, bin, caller, player, delay)` onto
+`bin_due` with the first fire one delay later, and `sith_update_head` sent `fire` to the calling Cog
+through the old message list. `DeactivateBin` answered the time since a separate `bin_active` entry.
+All three now follow the engine, over one per-bin block, `Runtime::bin_fire`. It holds the activation
+time, the delay and the next fire, each -1 when unset, as in `playerInfo + 0x88 + bin * 0x18`:
+
+- `ActivateBin(player, delay, bin)` (`FUN_004e1520` -> `0x4d1ce0`) needs a player, a delay of at
+  least 0 and a registered bin. It stores the delay and the time. A delay of 0 or less clears the
+  next fire. A next fire that is set and due sends the **calling** Cog `fire` (sender ref the bin)
+  and re-arms. The old code read the bin from the second argument when the third was 0; the engine
+  always pops the third.
+- `sithInventory_SendFire` (`0x4d3020`) now runs from `sithPlayer_Update`, right after
+  `UpdateActorWeaponState`, as at `0x4c89d0:79`. Every bin with a positive delay, a due next fire,
+  `items.dat` flag 8 and a Cog sends **its own** Cog `fire` and re-arms. A new activation's next fire
+  is -1, so the first `fire` comes on the next player update, not one delay later.
+- `DeactivateBin(player, bin)` (`0x4d1da0`) answers the seconds since activation, or 0 for a bin
+  that was not active. It resets the block. A thing that is not a player gets -1.
+
+The `--items` block that drove `bin_active`/`bin_due` by hand is gone. The new unit test covers the
+path instead. The `--force` harness now loads the `items.dat` flags, as level setup does, because
+the bin verbs act only on registered bins. Its hold now reads 0.50 s.
+
+New test: `an_activated_bin_fires_its_cog_on_its_delay_until_deactivated`. All 536 tests pass. The
+headless `--weapons`, `--items`, `--save`, `--use-item`, `--pickup` and `--force speed` checks pass.
+The route gate (85 of 1,204) and the audio gate read as before. `--force jump` fails with "the power
+spent no mana", and it failed the same way at the parent commit `638e5a2098`. `force_jump.cog` jumps
+only for an attached player, and the harness's player is not attached.

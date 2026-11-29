@@ -853,6 +853,21 @@ pub struct WeaponControls {
     pub prev: u32,
 }
 
+/// One bin's activation block on the player (`playerInfo + 0x88 + bin * 0x18`): `+0xc` when
+/// `ActivateBin` ran, `+0x10` its fire delay, `+0x14` the next fire, each -1 when unset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BinFire {
+    pub activated_at: f32,
+    pub delay: f32,
+    pub next_fire: f32,
+}
+
+impl Default for BinFire {
+    fn default() -> Self {
+        Self { activated_at: -1.0, delay: -1.0, next_fire: -1.0 }
+    }
+}
+
 /// `SITH_SURFACE_COG_LINKED` (2): `sithCog_LinkCog` (`0x4df610:67`) ORs it into a surface's
 /// surfflags when a cog links it; `sithThing_AttachThingToSurface` (`0x4cde80:50`) tests it
 /// before sending `entered`.
@@ -2523,16 +2538,11 @@ pub struct Runtime {
     /// `SetInvActivated`: a force power is switched on, and when it was switched on (the
     /// hold time between `ActivateBin` and `DeactivateBin` decides a force jump's height).
     pub inv_activated: BTreeMap<i32, bool>,
-    pub bin_active: BTreeMap<i32, f32>,
+    /// The player's per-bin activation block (`playerInfo + 0x88 + bin * 0x18`, `+0xc..+0x14`): when
+    /// `ActivateBin` activated it, its fire delay and its next fire, each -1 when unset. Absent is all
+    /// -1. `sithInventory_SendFire` sends the bin's Cog `fire` on that cadence.
+    pub bin_fire: BTreeMap<i32, BinFire>,
     pub bin_wait: BTreeMap<i32, f32>,
-    /// Bins waiting to send their own cog a `fire`: `(due, bin, cog, player)`.
-    ///
-    /// `sithInventory_ActivateBin` keeps the bin's `activationDelaySecs` and `sithInventory_SendFire`
-    /// re-sends `fire` to the bin's cog every delay while it stays active — that loop is how a held
-    /// force power keeps working (lightning's damage every 0.3 s). The port stored the activation
-    /// (for `DeactivateBin`'s hold time) and never sent the message, so an item script's own effect
-    /// never ran.
-    pub bin_due: Vec<(f32, i32, i32, usize, f32)>,
     /// Seconds this world has been stepped, which the hold timers read.
     pub time: f32,
     /// `sithUpdate`'s wrapping frame counter (`DAT_008ee640`).
@@ -3568,8 +3578,7 @@ impl Runtime {
             inv: BTreeMap::new(),
             inv_available: BTreeMap::new(),
             inv_activated: BTreeMap::new(),
-            bin_active: BTreeMap::new(),
-            bin_due: Vec::new(),
+            bin_fire: BTreeMap::new(),
             bin_wait: BTreeMap::new(),
             time: 0.0,
             update_frame: 0,
@@ -4162,34 +4171,13 @@ impl Runtime {
         result
     }
 
-    /// `sithUpdate`'s (`0x4c4c00:24-31`) slots before the AI: the time advance, the sound mixer
-    /// and the events. The port's event queue is the bin cadence and the item respawn countdown;
-    /// the camera's shake decay (`sithCamera_Update`, which the engine runs from the render path)
+    /// `sithUpdate`'s (`0x4c4c00:24-31`) slots before the AI: the time advance and the sound mixer.
+    /// The camera's shake decay (`sithCamera_Update`, which the engine runs from the render path)
     /// rides here too.
     pub fn sith_update_head(&mut self, dt: f32) {
         self.update_frame = self.update_frame.wrapping_add(1);
         self.time += dt;
         self.advance_sound_fades(dt);
-        // `sithInventory_SendFire`: an active bin with a delay sends its own cog a `fire` every delay,
-        // which is what makes a held force power keep doing its thing. Re-armed while the bin stays in
-        // `bin_active`, so `DeactivateBin` ends the loop.
-        if !self.bin_due.is_empty() {
-            let mut still: Vec<(f32, i32, i32, usize, f32)> = Vec::with_capacity(self.bin_due.len());
-            for (due, bin, cog, player, delay) in std::mem::take(&mut self.bin_due) {
-                if !self.bin_active.contains_key(&bin) {
-                    continue;
-                }
-                if self.time >= due {
-                    self.messages
-                        .push(("fire".to_string(), Some(player), Some(cog), [bin as f64, 0.0]));
-                    // `binWait = now + activationDelaySecs` in the engine: the cadence repeats.
-                    still.push((self.time + delay.max(0.01), bin, cog, player, delay));
-                } else {
-                    still.push((due, bin, cog, player, delay));
-                }
-            }
-            self.bin_due = still;
-        }
         self.decay_shake(dt);
     }
 
@@ -4459,9 +4447,7 @@ impl Runtime {
     /// and add-light decay, then `sithWeapon_UpdateActorWeaponState`, plus the port's force mana
     /// regeneration (which the engine runs from `jkPlayer`, not here).
     ///
-    /// shortcut: `sithInventory_SendFire` for the player is not called here (the port's bin
-    /// cadence runs in `sith_update_head`); the pit-fall arm runs in the body's move, where the
-    /// falling velocity is live.
+    /// shortcut: the pit-fall arm runs in the body's move, where the falling velocity is live.
     fn sith_player_update(&mut self, dt: f32) {
         self.decay_dynamic_tint(dt);
         // `ftol(dt * _DAT_00522e3c (256.0) - _DAT_00522e40 (-0.5))`: a rounded byte step.
@@ -4472,6 +4458,7 @@ impl Runtime {
             }
         }
         self.sith_weapon_update_actor_weapon_state();
+        self.sith_inventory_send_fire();
         // Force mana regenerates — but only for a Jedi that has a pool. `kyle.cog`'s class script
         // carries the rule (`Set Mana to full`: `SetInv(player, 14, GetInv(player, 20) * 50)`), so a
         // rank-0 player has no mana to regenerate; retail's level-2 save carries no bin 14 for exactly
@@ -4485,6 +4472,24 @@ impl Runtime {
             if let Some(mana) = self.inv.get_mut(&14) {
                 *mana = (*mana + self.mana_regen * dt).min(self.mana_max);
             }
+        }
+    }
+
+    /// `sithInventory_SendFire` (`0x4d3020`): every bin with a positive activation delay whose next
+    /// fire is due, whose `items.dat` flags carry `0x8` and which names a Cog sends that Cog `fire`
+    /// (sender ref the bin, source the player) and re-arms `delay` later. A newly activated bin's next
+    /// fire is -1, so it fires on the first player update after `ActivateBin`.
+    fn sith_inventory_send_fire(&mut self) {
+        let player = self.player_thing();
+        let due: Vec<(i32, i32)> = self.bin_fire.iter()
+            .filter(|(bin, state)| state.delay > 0.0 && state.next_fire <= self.time && self.bin_flag(**bin, 8))
+            .filter_map(|(bin, _)| self.bin_cog(*bin).map(|cog| (*bin, cog)))
+            .collect();
+        for (bin, cog) in due {
+            if let Some(state) = self.bin_fire.get_mut(&bin) {
+                state.next_fire = self.time + state.delay;
+            }
+            self.sith_weapon_send(cog, "fire", bin, player);
         }
     }
 
@@ -14166,35 +14171,45 @@ impl Runtime {
                 }
                 Value::Nil
             }
-            // `ActivateBin(player, 0, 21)`: the bin is the *third* argument in the shipped
-            // force scripts; reading the second stored the hold under bin 0, so
-            // `DeactivateBin(player, 21)` found nothing and the jump came out as 0.
+            // `ActivateBin(player, delay, bin)` (`FUN_004e1520`): a player with a delay of at least
+            // 0 reaches `sithInventory_ActivateBin` (`0x4d1ce0`) for a registered bin. That stores the
+            // delay and the activation time; a delay of 0 or less clears the next fire. A next fire
+            // that is set and due sends the **calling** Cog `fire` (sender ref the bin) and re-arms.
+            // Otherwise the first `fire` comes from `sithInventory_SendFire` on the next player update.
             "activatebin" => {
-                let bin = if num(2) > 0.0 { idx(2) } else { idx(1) };
-                let delay = num(1).max(0.0) as f32;
-                self.bin_active.insert(bin as i32, self.time);
-                // `sithInventory_ActivateBin`: with a delay the bin's own cog gets a `fire` when the
-                // delay is up, and `sithInventory_SendFire` keeps sending it while the bin is active.
-                // The cog is the caller, which is how the engine's `SendMessageEx(… SENDERTYPE_SYSTEM)`
-                // target works out.
-                if delay > 0.0 && self.caller_cog >= 0 {
-                    self.bin_due.push((
-                        self.time + delay,
-                        bin as i32,
-                        self.caller_cog,
-                        idx(0) as usize,
-                        delay,
-                    ));
+                let (bin, delay) = (idx(2) as i32, num(1) as f32);
+                let player = ti(0);
+                if self.types.get(player) == Some(&10) && delay >= 0.0 && self.item_flags.contains_key(&bin) {
+                    let now = self.time;
+                    let state = self.bin_fire.entry(bin).or_default();
+                    state.delay = delay;
+                    state.activated_at = now;
+                    if delay <= 0.0 {
+                        state.next_fire = -1.0;
+                    }
+                    if state.next_fire != -1.0 && state.next_fire <= now {
+                        state.next_fire = now + delay;
+                        let cog = self.caller_cog;
+                        self.sith_weapon_send(cog, "fire", bin, player);
+                    }
                 }
                 Value::Nil
             }
+            // `DeactivateBin(player, bin)` (`FUN_004e1590`, `sithInventory_DeactivateBin` `0x4d1da0`):
+            // the seconds since `ActivateBin`, or 0 when the bin was not active, and every field back
+            // to -1; -1 for a thing that is not a player.
             "deactivatebin" => {
-                let bin = idx(1) as i32;
-                // `DeactivateBin` ends the loop as well as reporting the hold.
-                self.bin_due.retain(|(_, b, _, _, _)| *b != bin);
-                let held = self.bin_active.remove(&bin).map(|at| self.time - at).unwrap_or(0.0);
+                let (bin, player) = (idx(1) as i32, ti(0));
+                if self.types.get(player) != Some(&10) {
+                    return Value::Num(-1.0);
+                }
+                if !self.item_flags.contains_key(&bin) {
+                    return Value::Num(0.0);
+                }
+                let state = self.bin_fire.insert(bin, BinFire::default()).unwrap_or_default();
+                let held = if state.activated_at == -1.0 { 0.0 } else { self.time - state.activated_at };
                 self.last_hold = held;
-                Value::Num(held as f64)
+                Value::Num(f64::from(held))
             }
             "setinvactivated" => {
                 self.inv_activated.insert(idx(1) as i32, idx(2) != 0);
@@ -18294,6 +18309,45 @@ mod tests {
         rt.update_frame = 43;
         rt.sith_thing_destroy_by_type(corpse, &mut None);
         assert_ne!(rt.things[corpse].flags & 2, 0, "an unseen corpse was kept");
+    }
+
+    /// `ActivateBin` (`0x4d1ce0`), `sithInventory_SendFire` (`0x4d3020`) and `DeactivateBin`
+    /// (`0x4d1da0`): activation stores the delay; the next player update sends the bin's Cog `fire`
+    /// (next fire starts at -1) and every delay after; deactivation answers the hold and stops it.
+    #[test]
+    fn an_activated_bin_fires_its_cog_on_its_delay_until_deactivated() {
+        let mut rt = door_runtime();
+        let player = rt.local_player().expect("door_runtime has a player");
+        rt.types[player] = 10;
+        rt.item_flags.insert(22, 0x8);
+        rt.bin_cog_index.insert(22, 7);
+        rt.caller_cog = 7;
+        let fired = |rt: &mut Runtime| -> Vec<(usize, &'static str, i32)> {
+            std::mem::take(&mut rt.pending_messages).into_iter()
+                .map(|(instance, message, _, _, identity)| (instance, message, identity.map_or(-1, |i| i.source)))
+                .collect()
+        };
+        rt.time = 10.0;
+        rt.call("ActivateBin", &[Value::Num(player as f64), Value::Num(0.25), Value::Num(22.0)]);
+        assert!(fired(&mut rt).is_empty(), "the activation itself fired");
+        rt.sith_inventory_send_fire();
+        assert_eq!(fired(&mut rt), [(7, "fire", 22)]);
+        rt.time = 10.125;
+        rt.sith_inventory_send_fire();
+        assert!(fired(&mut rt).is_empty(), "fired inside the delay");
+        rt.time = 10.25;
+        rt.sith_inventory_send_fire();
+        assert_eq!(fired(&mut rt), [(7, "fire", 22)]);
+        rt.time = 11.0;
+        let held = rt.call("DeactivateBin", &[Value::Num(player as f64), Value::Num(22.0)]);
+        assert_eq!(held, Value::Num(1.0));
+        rt.sith_inventory_send_fire();
+        assert!(fired(&mut rt).is_empty(), "the bin kept firing after DeactivateBin");
+        // A bin without `items.dat` flag 8 never fires.
+        rt.item_flags.insert(22, 0);
+        rt.call("ActivateBin", &[Value::Num(player as f64), Value::Num(0.25), Value::Num(22.0)]);
+        rt.sith_inventory_send_fire();
+        assert!(fired(&mut rt).is_empty());
     }
 
     /// `sithItem_SetItemTaken` (`0x4fbea0`) and `sithItem_DestroyItem` (`0x4fbf30`): an item with
