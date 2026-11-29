@@ -214,6 +214,16 @@ impl Drop for Borrow<'_> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct SoundClassRow {
+    pub wav: String,
+    pub class: String,
+    pub event: String,
+    pub min: f32,
+    pub max: f32,
+    pub volume: f32,
+}
+
 /// One sound a script asked for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoundRequest {
@@ -222,6 +232,7 @@ pub struct SoundRequest {
     /// World position the sound comes from, when the verb named one.
     pub pos: Option<[f32; 3]>,
     pub radii: Option<(f32, f32)>,
+    pub class_row: Option<std::sync::Arc<SoundClassRow>>,
     /// The channel `PlaySound*` answered with: what `ChangeSoundVol`/`ChangeSoundPitch` name
     /// (`sithSoundMixer_GetChannelHandle`).
     pub channel: usize,
@@ -1921,9 +1932,9 @@ pub struct Runtime {
     /// basename: the class `talk` picks its mood sounds from (`sithSoundClass_PlayModeRandom`).
     pub template_soundclass: BTreeMap<String, String>,
     /// Every shipped `.snd` class's rows, by the class's lowercase basename and then by the engine's
-    /// sound-mode **event name** (`create`, `happy`, `fear`, …), each a list of `(wav, maxVolume)`.
+    /// sound-mode **event name** (`create`, `happy`, `fear`, …), each a list of sound-class rows.
     /// The runtime has no file access, so `setup` hands this over after the loader parses them.
-    pub sound_classes: BTreeMap<String, BTreeMap<String, Vec<(String, f32)>>>,
+    pub sound_classes: BTreeMap<String, BTreeMap<String, Vec<std::sync::Arc<SoundClassRow>>>>,
     /// The stream the **AI's own shot sound** picks from. Every other sound-mode pick draws on
     /// `cog::pseudo_random`, as retail's `rand()` does, because those picks sit in the same stream
     /// as the AI's fire delays and every script's `Rand()`. A shot names no wav in retail, so this
@@ -5433,20 +5444,20 @@ impl Runtime {
     /// The draw is the engine's `rand()`, like the rest of a script's stream: talk, fear and hurt
     /// picks consume it in retail too, so keeping them here is what holds the AI's fire cadence.
     /// The AI's own shot sound is the one pick retail never makes — see [`Self::shot_fire_wav`].
-    fn chatter_wav(&mut self, index: usize, mode: &str) -> Option<String> {
+    fn chatter_wav(&mut self, index: usize, mode: &str) -> Option<std::sync::Arc<SoundClassRow>> {
         let template = self.templates.get(index)?.to_ascii_lowercase();
         let class = self.template_soundclass.get(&template)?.clone();
         let rows = self.sound_classes.get(&class)?.get(mode)?;
         let pick = (crate::cog::pseudo_random() * rows.len() as f64) as usize;
-        let wav = rows.get(pick.min(rows.len().saturating_sub(1)))?.0.clone();
-        self.last_sound.insert((index, mode.to_string()), wav.clone());
-        Some(wav)
+        let row = rows.get(pick.min(rows.len().saturating_sub(1)))?.clone();
+        self.last_sound.insert((index, mode.to_string()), row.wav.clone());
+        Some(row)
     }
 
     /// The `fire1` row an AI shot plays. Retail's AI shot names no wav, so the class row stands in;
     /// the pick must **not** come from `cog::pseudo_random` — retail never draws there, and a draw
     /// would shift the AI fire delays that share the stream (issue #13).
-    fn shot_fire_wav(&mut self, index: usize) -> Option<String> {
+    fn shot_fire_wav(&mut self, index: usize) -> Option<std::sync::Arc<SoundClassRow>> {
         let template = self.templates.get(index)?.to_ascii_lowercase();
         let class = self.template_soundclass.get(&template)?.clone();
         let rows = self.sound_classes.get(&class)?.get("fire1")?;
@@ -5455,7 +5466,7 @@ impl Runtime {
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
         let pick = ((self.sound_rng >> 33) as usize) % rows.len().max(1);
-        rows.get(pick.min(rows.len().saturating_sub(1))).map(|(wav, _)| wav.clone())
+        rows.get(pick.min(rows.len().saturating_sub(1))).cloned()
     }
 
     /// The row a hurt of `kind` would play for this actor, so a check can name it without queueing
@@ -5472,7 +5483,7 @@ impl Runtime {
             .get(mode)?
 
             .first()
-            .map(|(wav, _)| wav.clone())
+            .map(|row| row.wav.clone())
     }
 
     /// `sithAI_SetMoveThing` (`0x4eac90`): unless the jump lockout (`ai + 0x28c`) is still in the
@@ -5625,12 +5636,12 @@ impl Runtime {
             .and_then(|class| self.sound_classes.get(class))
             .and_then(|modes| modes.get(mode))
             .and_then(|rows| rows.first())
-            .map(|(wav, _)| wav.clone())
+            .cloned()
         else { return };
         self.queue_sound_class_entry(index, wav, at, volume, "sithSoundClass_PlayModeFirstEx (0x4e6af0)");
     }
 
-    fn queue_sound_class_entry(&mut self, index: usize, wav: String, at: [f32; 3], volume: f32, source: &'static str) {
+    fn queue_sound_class_entry(&mut self, index: usize, row: std::sync::Arc<SoundClassRow>, at: [f32; 3], volume: f32, source: &'static str) {
         // `sithSoundMixer_PlaySoundThing` (`0x4dba60`) ends with
         // `CreateTransmittingEvent(sector, pos, 0, volume * _DAT_00522f80, thing)`: a sound played on a
         // thing is a **kind-0** awareness event at `volume * 0.6` (the constant read out of the EXE's
@@ -5648,10 +5659,11 @@ impl Runtime {
         self.sound_volume.push(volume);
         self.sound_pitch.push(1.0);
         self.sounds.push(SoundRequest {
-            name: wav,
+            name: row.wav.clone(),
             volume,
             pos: Some(at),
             radii: None,
+            class_row: Some(row),
             channel,
             pitch: 1.0,
             source,
@@ -10310,12 +10322,12 @@ impl Runtime {
     /// shooter, at volume 1.0, so `play_requested_sounds` applies the class's own fade radius.
     fn queue_shot_sound(&mut self, shooter: i64, at: [f32; 3], sound: Option<&str>) {
         let named = sound.map(str::trim).filter(|name| !name.is_empty());
-        let wav = match named {
-            Some(name) => name.to_ascii_lowercase(),
+        let (wav, class_row) = match named {
+            Some(name) => (name.to_ascii_lowercase(), None),
             None => {
                 let Some(index) = usize::try_from(shooter).ok() else { return };
-                let Some(wav) = self.shot_fire_wav(index) else { return };
-                wav
+                let Some(row) = self.shot_fire_wav(index) else { return };
+                (row.wav.clone(), Some(row))
             }
         };
         let channel = self.sound_volume.len();
@@ -10326,6 +10338,7 @@ impl Runtime {
             volume: 1.0,
             pos: Some(at),
             radii: None,
+            class_row,
             channel,
             pitch: 1.0,
             source: "sithWeapon_WeaponFireProjectile (0x4d45a0) -> sithSoundMixer_PlaySoundThing (0x4dba60)",
@@ -14649,7 +14662,7 @@ impl Runtime {
                         }
                     } else {
                         let radii = pos.map(|_| (min_radius, max_radius));
-                        self.sounds.push(SoundRequest { name, volume, pos, radii, channel, pitch: 1.0, source });
+                        self.sounds.push(SoundRequest { name, volume, pos, radii, class_row: None, channel, pitch: 1.0, source });
                     }
                     Value::Num(channel as f64)
                 } else {
@@ -14995,6 +15008,12 @@ fn vector(args: &[Value], op: fn(f64, f64) -> f64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sound_row(wav: &str, volume: f32) -> std::sync::Arc<SoundClassRow> {
+        std::sync::Arc::new(SoundClassRow {
+            wav: wav.into(), class: String::new(), event: String::new(), min: 0.0, max: 0.0, volume,
+        })
+    }
 
     /// `sithThing_EnterSector` (`0x4cd2c0`) messages a sector only when the sector carries
     /// `SITH_SECTOR_COGLINKED` (0x04) and the thing's flags carry none of `0x80100`. Sending to every
@@ -15350,7 +15369,7 @@ mod tests {
             "pednarsh.snd".into(),
             std::collections::BTreeMap::from([(
                 "happy".to_string(),
-                vec![("happy1.wav".to_string(), 0.8)],
+                vec![sound_row("happy1.wav", 0.8)],
             )]),
         );
         rt.ai_flags.insert(1, 0x200);
@@ -15393,7 +15412,7 @@ mod tests {
             "pednarsh.snd".into(),
             std::collections::BTreeMap::from([(
                 "happy".to_string(),
-                vec![("happy1.wav".to_string(), 0.8)],
+                vec![sound_row("happy1.wav", 0.8)],
             )]),
         );
         rt.ai.insert(
@@ -18264,7 +18283,7 @@ mod tests {
             "gr.snd".into(),
             std::collections::BTreeMap::from([(
                 "fire1".to_string(),
-                vec![("pistol-1.wav".to_string(), 1.0)],
+                vec![sound_row("pistol-1.wav", 1.0)],
             )]),
         );
         rt.template_vel.insert("+ebolt".into(), [0.0, 6.0, 0.0]);
@@ -18722,7 +18741,7 @@ mod tests {
             "pednarsh.snd".into(),
             std::collections::BTreeMap::from([(
                 "happy".to_string(),
-                vec![("happy1.wav".to_string(), 0.8)],
+                vec![sound_row("happy1.wav", 0.8)],
             )]),
         );
         rt.ai_flags.insert(1, 0x200);
@@ -18780,7 +18799,7 @@ mod tests {
             "mouse.snd".into(),
             std::collections::BTreeMap::from([(
                 "fear".to_string(),
-                vec![("fear1.wav".to_string(), 1.0)],
+                vec![sound_row("fear1.wav", 1.0)],
             )]),
         );
         rt.ai_flags.insert(1, 0x4);
@@ -19316,7 +19335,7 @@ mod tests {
             "grunt.snd".into(),
             std::collections::BTreeMap::from([(
                 "surprise".to_string(),
-                vec![("surprise1.wav".to_string(), 1.0)],
+                vec![sound_row("surprise1.wav", 1.0)],
             )]),
         );
         rt.ai.insert(
@@ -19426,8 +19445,8 @@ mod tests {
         rt.sound_classes.insert(
             "grunt.snd".into(),
             std::collections::BTreeMap::from([
-                ("hurtenergy".to_string(), vec![("hurtenergy1.wav".to_string(), 1.0)]),
-                ("hurtimpact".to_string(), vec![("hurtimpact1.wav".to_string(), 1.0)]),
+                ("hurtenergy".to_string(), vec![sound_row("hurtenergy1.wav", 1.0)]),
+                ("hurtimpact".to_string(), vec![sound_row("hurtimpact1.wav", 1.0)]),
             ]),
         );
 
@@ -19531,7 +19550,7 @@ mod tests {
                 "grunt.snd".into(),
                 std::collections::BTreeMap::from([(
                     "surprise".to_string(),
-                    vec![("surprise1.wav".to_string(), 1.0)],
+                    vec![sound_row("surprise1.wav", 1.0)],
                 )]),
             );
             let lines = if sense_first {
@@ -22106,7 +22125,7 @@ mod tests {
         rt.template_soundclass.insert("tuskan".into(), "tusk.snd".into());
         rt.sound_classes.insert(
             "tusk.snd".into(),
-            [("breath".to_string(), vec![("breath.wav".to_string(), 1.0)]), ("gasp".to_string(), vec![("gasp.wav".to_string(), 1.0)])]
+            [("breath".to_string(), vec![sound_row("breath.wav", 1.0)]), ("gasp".to_string(), vec![sound_row("gasp.wav", 1.0)])]
                 .into_iter()
                 .collect(),
         );

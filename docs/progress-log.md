@@ -8787,3 +8787,14 @@ volume once for local and positional one-shots, and records the resulting gain.
 The level-swap gameplay regression checks both local and positional half-volume sounds,
 including their playback settings. `cargo check --tests` and all 522 tests passed.
 Audio-device output was not checked.
+
+## #155: sound-class row identity
+
+`sithSoundClass_PlayModeEntry` (0x4e6cd0) passes the selected row's volume and radii to the
+mixer. The port now retains that row through static-world loading and sound playback rather
+than choosing metadata from the first class that names the same WAV. The one-shot schedule
+also records the selected class and event.
+
+The level-swap gameplay regression exercises two classes that share a WAV but specify
+different volumes and radii. It failed before the change; the focused test, `cargo check
+--tests`, and all 522 tests pass. Audio-device output was not checked.

@@ -71,7 +71,7 @@ struct StaticAssets {
     ai_classes: HashMap<String, std::sync::Arc<str>>,
     wav_bytes: HashMap<String, std::sync::Arc<[u8]>>,
     sound_rows: HashMap<String, SoundRow>,
-    sound_classes: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<(String, f32)>>>,
+    sound_classes: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<std::sync::Arc<runtime::SoundClassRow>>>>,
 }
 
 /// Everything loaded from disk, handed to Bevy as a resource.
@@ -136,16 +136,15 @@ struct World {
     ai_classes: HashMap<String, std::sync::Arc<str>>,
     /// Lowercase `.wav` name -> raw bytes, for the wavs the shipped `.snd` classes name.
     wav_bytes: HashMap<String, std::sync::Arc<[u8]>>,
-    /// Lowercase `.wav` name -> the shipped `.snd` row the mixer uses for it (`minRadius`,
-    /// `maxRadius`, `maxVolume`) plus the class and event that row came from, which is the
-    /// one-shot schedule's data provenance.
+    /// Lowercase `.wav` name -> the first shipped `.snd` row naming it, used for legacy
+    /// sound requests that do not carry their own sound-class row.
     sound_rows: HashMap<String, SoundRow>,
-    /// `.snd` class (lowercase basename) -> sound-mode event name -> `(wav, maxVolume)`. This is what
+    /// `.snd` class (lowercase basename) -> sound-mode event name -> selected sound-class rows. This is what
     /// `talk` picks its mood sounds from (`sithSoundClass_PlayModeRandom`); the runtime has no file
     /// access, so `setup` hands it over.
     sound_classes: std::collections::BTreeMap<
         String,
-        std::collections::BTreeMap<String, Vec<(String, f32)>>,
+        std::collections::BTreeMap<String, Vec<std::sync::Arc<runtime::SoundClassRow>>>,
     >,
     gob_entries: usize,
 }
@@ -20332,7 +20331,14 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
                 .or_default()
                 .entry(entry.event.clone())
                 .or_default()
-                .push((wav.clone(), entry.max_volume));
+                .push(std::sync::Arc::new(runtime::SoundClassRow {
+                    wav: wav.clone(),
+                    class: class.clone(),
+                    event: entry.event.clone(),
+                    min: entry.min_radius,
+                    max: entry.max_radius,
+                    volume: entry.max_volume,
+                }));
             if initial_static && is_static {
                 let retained = std::sync::Arc::get_mut(&mut static_assets).unwrap();
                 retained.sound_rows.insert(wav.clone(), sound_rows[&wav].clone());
@@ -23125,6 +23131,7 @@ fn play_menu_wav(name: &str, sim: &Option<Res<Sim>>, bank: &Option<Res<SoundBank
             volume: 1.0,
             pos: None,
             radii: None,
+            class_row: None,
             channel,
             pitch: 1.0,
             source: "GUI sound -> sithSoundMixer_PlaySound (0x4db4f0)",
@@ -27536,8 +27543,8 @@ fn music_follows_scripts(
 
 /// Play the sounds the scripts asked for, attenuated by distance and facing.
 ///
-/// `PlaySoundThing` gives a thing's position and `PlaySoundPos` three numbers; the gain is
-/// `snd::volume` over the class's own `minRadius`/`maxRadius`, so a shot across a room is
+/// `PlaySoundThing` gives a thing's position and `PlaySoundPos` a vector; the gain is
+/// `snd::volume` over the selected radii, so a shot across a room is
 /// quiet and one at your feet is not. `PlaySoundLocal` has no position and is not attenuated.
 fn play_requested_sounds(
     mut commands: Commands,
@@ -27572,7 +27579,9 @@ fn play_requested_sounds(
         let Some((clip, min, max, volume)) = bank.clips.get(&wav) else {
             continue;
         };
-        let (min, max, volume) = if request.pos.is_none() {
+        let (min, max, volume) = if let Some(row) = &request.class_row {
+            (row.min, row.max, row.volume)
+        } else if request.pos.is_none() {
             (0.0, 0.0, 1.0)
         } else {
             request.radii.map(|(min, max)| (min, max, 1.0)).unwrap_or((*min, *max, *volume))
@@ -27623,8 +27632,8 @@ fn play_requested_sounds(
             volume: request.volume,
             distance,
             forward,
-            snd: row.map(|r| r.snd.clone()).unwrap_or_else(|| "-".to_string()),
-            event: row.map(|r| r.event.clone()).unwrap_or_else(|| "-".to_string()),
+            snd: request.class_row.as_ref().map(|r| r.class.clone()).or_else(|| row.map(|r| r.snd.clone())).unwrap_or_else(|| "-".to_string()),
+            event: request.class_row.as_ref().map(|r| r.event.clone()).or_else(|| row.map(|r| r.event.clone())).unwrap_or_else(|| "-".to_string()),
             min,
             max,
             max_volume: volume,
@@ -32281,7 +32290,7 @@ mod registration_tests {
         std::fs::write(root.join("fileprobe.cog"), "symbols\nmessage user0\nend\ncode\nuser0:\nCreateThing(\"fileparticle\", 0);\nreturn;\nend\n").unwrap();
         std::fs::write(root.join("localvolume.cog"), "symbols\nmessage user0\nmessage user1\nend\ncode\nuser0:\nPlaySoundLocal(\"static.wav\", 0.5, 0, 0);\nreturn;\nuser1:\nPlaySoundThing(\"static.wav\", 0, 0.5, 1, 3, 0);\nreturn;\nend\n").unwrap();
         std::fs::write(root.join("orphan.key"), "FRAMES 17\nFPS 1\n").unwrap();
-        std::fs::write(root.join("misc/snd/static.snd"), "create static.wav 0x0 0.1 1.5 0.8\n").unwrap();
+        std::fs::write(root.join("misc/snd/static.snd"), "create static.wav 0x0 0.1 1.5 0.8\nhurtimpact table.wav 0x0 1 3 0.5\n").unwrap();
         std::fs::write(root.join("sound/static.wav"), b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00").unwrap();
         std::fs::write(root.join("misc/snd/table.snd"), "hurtimpact table.wav 0x4000 0.1 1.5 0.8\n").unwrap();
         std::fs::copy(root.join("sound/static.wav"), root.join("sound/table.wav")).unwrap();
@@ -32534,6 +32543,13 @@ mod registration_tests {
         assert!(app.world_mut().query::<&PlaybackSettings>().iter(app.world()).any(|settings|
             matches!(settings.volume, Volume::Linear(volume) if (volume - expected_volume).abs() < 0.001)
         ), "positional playback must apply the requested volume once");
+        app.insert_resource(AudioLog::default());
+        app.world().resource::<Sim>().world.borrow_mut().things[0].health = 100.0;
+        app.world().resource::<Sim>().world.borrow_mut().damage_typed_from(0, 50.0, runtime::DAMAGE_IMPACT, -1);
+        app.world_mut().run_system(play).unwrap();
+        let sound = &app.world().resource::<AudioLog>().played[0];
+        assert_eq!(sound.wav, "table.wav");
+        assert!((sound.gain - 0.1875).abs() < 0.001, "damage sound must use the actor's own class row");
         app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
             let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
             run_cog(&world.resource::<World>().cogs, &mut sim, index, "user2").unwrap();
