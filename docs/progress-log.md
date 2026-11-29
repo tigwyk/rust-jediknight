@@ -8798,3 +8798,19 @@ also records the selected class and event.
 The level-swap gameplay regression exercises two classes that share a WAV but specify
 different volumes and radii. It failed before the change; the focused test, `cargo check
 --tests`, and all 522 tests pass. Audio-device output was not checked.
+
+## #155: Cog sound verb arguments
+
+Ghidra decompiles of the shipped verbs `PlaySoundThing` (0x4ff1b0), `PlaySoundPos`
+(0x4ff400) and `PlaySoundLocal` (0x4ff6a0) show their argument normalization: the volume is
+clamped to [0, 1.5]; a negative minimum radius becomes 0.5 and a negative maximum 2.5,
+otherwise each radius is scaled by `_DAT_0052321c` (0.1); and the maximum is raised to the
+minimum. The port now does the same for one-shots and loops. The level-swap regression uses
+script radii 10 and 30, which are silent at two units without the 0.1 scale.
+
+All 522 tests pass. The encounter gate holds 0 drifts and 0 failures; the route gate keeps
+its 96 of 1,204 mismatches; the audio replay is byte-identical to the previous build.
+The one-shot schedule oracle still differs: its rows predate class-row identity (`bo.snd`
+and `io.snd` where the template classes are `ky.snd` and `rystr.snd`), the `reeyee02`
+radii now read 0.5/2.5, and three trooper shots remain mistimed. The oracle was not
+re-recorded because the mistimed shots have no engine explanation yet.

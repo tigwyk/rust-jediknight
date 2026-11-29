@@ -14593,7 +14593,10 @@ impl Runtime {
                 // `PlaySoundLocal(sound, volume, pan, flags)` takes it second.
                 let lower = verb.to_ascii_lowercase();
                 let vol_at = if lower.contains("local") { 1 } else { 2 };
+                // Every `PlaySound*` verb clamps the volume to [0, 1.5] (`0x4ff1b0`, `0x4ff400`,
+                // `0x4ff6a0`: `_DAT_00523214` 0.0, `_DAT_00523224` 1.5).
                 let volume = args.get(vol_at).map(|v| v.num() as f32).unwrap_or(1.0);
+                let volume = if volume < 0.0 { 0.0 } else if volume > 1.5 { 1.5 } else { volume };
                 // The position: a thing index for `PlaySoundThing`, a vector for
                 // `PlaySoundPos`. `PlaySoundLocal` has none.
                 let pos = if lower.contains("pos") {
@@ -14619,12 +14622,18 @@ impl Runtime {
                         _ => 5,
                     };
                     let flags = if args.len() > flags_at { args[flags_at].num() as i32 } else { 0 };
+                    // `PlaySoundThing` (`0x4ff1b0`) and `PlaySoundPos` (`0x4ff400`) take the radii in
+                    // script units: a negative min is 0.5, a negative max 2.5, otherwise each is scaled
+                    // by `_DAT_0052321c` (0.1), and the max is raised to the min.
                     let (min_radius, max_radius) = match lower.as_str() {
                         "playsoundlocal" => (0.0, 0.0),
-                        _ => (
-                            args.get(3).map(|v| v.num() as f32).unwrap_or(0.0),
-                            args.get(4).map(|v| v.num() as f32).unwrap_or(0.0),
-                        ),
+                        _ => {
+                            let min = args.get(3).map(|v| v.num() as f32).unwrap_or(0.0);
+                            let max = args.get(4).map(|v| v.num() as f32).unwrap_or(0.0);
+                            let min = if min < 0.0 { 0.5 } else { min * 0.1 };
+                            let max = if max < 0.0 { 2.5 } else { max * 0.1 };
+                            (min, if max <= min { min } else { max })
+                        }
                     };
                     // `PlaySound*` answers the **channel**, which is what `ChangeSoundVol` and
                     // `ChangeSoundPitch` take — `sithSoundMixer_PlaySound` returns one and the shipped
