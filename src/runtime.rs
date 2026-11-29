@@ -14843,10 +14843,15 @@ impl Runtime {
                 // engine's tick is switched off by these bits; the port runs the AI regardless,
                 // which is why level 1's intro Ry fired at 0.13 s where retail's series shows no
                 // shot for its whole 7.4 s (round 307).
+                // The seed itself (`0x1004`) now precedes every Cog's `loading`/`startup`, so this
+                // clear lands on it and leaves the latch `0x1000`. What the set still adds: the
+                // script's later `AISetMode(joery, 0x4)` lets the engine's `lookfortarget` (accept
+                // `0x204`) run again, and the port's sight preamble and fire arm are not gated by
+                // the mode word, so the set keeps such an actor off until a `0x200` mode write.
                 if mode & 0x606 == 0x606 {
                     self.ai_cleared.insert(actor);
                     if std::env::var_os("BK_AI_TRACE").is_some() {
-                        eprintln!("ai: AIClearMode switched thing {actor} off (mask {mode:#x})");
+                        eprintln!("ai: AIClearMode switched thing {actor} off (mask {mode:#x}, flags {old:#x} -> {:#x})", old & !mode);
                     }
                 }
                 if old != (old & !mode) {

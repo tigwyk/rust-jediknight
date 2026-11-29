@@ -6151,10 +6151,16 @@ fn main() {
         // Force powers are scripts, not engine features: `force_jump.cog` sets the player's
         // velocity itself. Run its `startup`, then hold the key long enough to matter and
         // release it, and check the velocity and mana the script produced.
-        let script_name = format!("cog\\force_{}.cog", power.to_ascii_lowercase());
-        // The force scripts are not placed by a level, so they are not in the world's script
-        // table: read the archive directly.
-        let Some(raw) = gobs.read(&script_name) else {
+        // The script is the one `items.dat` binds to the power's bin (`f_healing` runs
+        // `force_heal.cog`). It is not placed by a level, so it is not in the world's script table
+        // and is read from the archive by its own name.
+        let script_name = world
+            .item_defs
+            .iter()
+            .find(|def| def.name.trim().eq_ignore_ascii_case(&format!("f_{}", power.trim())))
+            .and_then(|def| def.cog.as_deref().map(str::to_ascii_lowercase))
+            .unwrap_or_else(|| format!("cog\\force_{}", power.to_ascii_lowercase()));
+        let Some(raw) = gobs.read(&script_name).or_else(|| gobs.read(&format!("cog\\{script_name}"))) else {
             println!("{level_name}: no `{script_name}` in this install's archives");
             return;
         };
@@ -6221,6 +6227,11 @@ fn main() {
         // Hold for 0.5 s, then release: `duration` is the hold, and a hold past
         // `rank * 0.35` is clamped to it.
         sim_world.borrow_mut().step(None, 0.5);
+        // `force_jump.cog` jumps only from a surface (`GetAttachFlags(player) & 1`), and the
+        // harness never lands the body on one: stand it on its floor by hand before the release.
+        if let Some(player) = sim_world.borrow_mut().things.first_mut() {
+            player.attach_flags = 1;
+        }
         if let Err(e) = vm.run_label(&script, "deactivated") {
             println!("force {power}: deactivated -> {e}");
         }
@@ -6295,9 +6306,15 @@ fn main() {
             assert!(held > 0.4 && held < 0.6, "the hold time was not measured ({held:.2} s)");
             println!("  hold: {held:.2} s between ActivateBin and DeactivateBin");
         }
-        // Every power charges mana from bin 14 out of its own `cost=`.
-        assert!(mana < mana_before, "the power spent no mana ({mana_before} -> {mana})");
-        println!("  mana {mana_before} -> {mana} (cost {:.0})", mana_before - mana);
+        // Every power charges mana from bin 14 out of its own `cost=`. Force pull is the one
+        // exception by its own script: `deactivated` charges only with a `victim`, and the harness
+        // puts nothing in reach, so `stop_power` charges nothing.
+        if power.eq_ignore_ascii_case("pull") {
+            println!("  mana {mana_before} -> {mana}: no victim in reach, so `stop_power` charges nothing");
+        } else {
+            assert!(mana < mana_before, "the power spent no mana ({mana_before} -> {mana})");
+            println!("  mana {mana_before} -> {mana} (cost {:.0})", mana_before - mana);
+        }
         println!("--- force check passed ---");
         return;
     }
@@ -17550,10 +17567,20 @@ fn audio_schedule_verify_file(
             ));
             continue;
         };
+        // A Cog's own `PlaySound*` call carries the verb's radii and volume (`-1` reads 0.5 and
+        // 2.5, `sithCogFunctionSound_PlaySoundThing` `0x4ff1b0`); the shipped row only names the
+        // wav. A class call must match its row.
+        let cog_named = row.source.starts_with("cog PlaySound");
+        let (min_radius, max_radius, max_volume) = if cog_named {
+            (row.min_radius, row.max_radius, row.max_volume)
+        } else {
+            (f64::from(entry.min_radius), f64::from(entry.max_radius), f64::from(entry.max_volume))
+        };
         let close = |value: f64, shipped: f32| (value - f64::from(shipped)).abs() <= 1e-4;
-        if !close(row.min_radius, entry.min_radius)
-            || !close(row.max_radius, entry.max_radius)
-            || !close(row.max_volume, entry.max_volume)
+        if !cog_named
+            && (!close(row.min_radius, entry.min_radius)
+                || !close(row.max_radius, entry.max_radius)
+                || !close(row.max_volume, entry.max_volume))
         {
             failures.push(format!(
                 "{} at tick {}: the row carries radii {:.3}/{:.3} volume {:.3}, `{}` ships {:.3}/{:.3} volume {:.3}",
@@ -17573,13 +17600,13 @@ fn audio_schedule_verify_file(
         // calling `snd::volume`: `sithSoundMixer_UpdateSoundPos` (`0x4dcc00`) fades the base volume
         // linearly from `minRadius` to `maxRadius` (a zero-width span never fades), pulls a sound
         // behind the listener by `1 - |dot| * 0.3`, clamps to [0, 1] and writes `* 0.75`.
-        let span = f64::from(entry.max_radius - entry.min_radius);
+        let span = max_radius - min_radius;
         let fade = if span <= 0.0 {
             0.0
         } else {
-            ((row.distance - f64::from(entry.min_radius)) / span).clamp(0.0, 1.0)
+            ((row.distance - min_radius) / span).clamp(0.0, 1.0)
         };
-        let mut base = f64::from(entry.max_volume) * row.volume;
+        let mut base = max_volume * row.volume;
         if row.forward < 0.0 {
             base *= 1.0 + row.forward * f64::from(snd::REAR_PAN);
         }
@@ -28577,6 +28604,46 @@ fn setup(
         drop(rt);
         sim.instances.push((name, vm));
     }
+    // Actors' instinct classes: `aiclass=` resolves through the template chain, and the file arrives
+    // from the archives in `World::ai_classes`. This is the runtime the game runs, so this is the one
+    // the instincts belong to. `sithAI_Create` (`0x4e9cb0`) runs at thing load, before any Cog's
+    // `loading` or `startup`: a script's `AIClearMode` at startup acts on the seeded word
+    // (`01_initialry.cog` clears `0x606` from `0x1004`), so the seed has to be in place first.
+    {
+        let mut rt = sim.world.borrow_mut();
+        let mut attached = 0;
+        // The class table as well: `AISetClass` names a class the way the cog does (`picup.ai`), and
+        // the runtime cannot read the archives.
+        rt.ai_classes = world.ai_classes.clone().into_iter().collect();
+        for (index, thing) in level.things.iter().enumerate() {
+            // A placement's own `aiclass=` is what the engine loads (level 1's door powerdroid
+            // overrides its template); the template chain is only the fallback.
+            let class = thing
+                .aiclass
+                .as_deref()
+                .or_else(|| level.template_param(&thing.template, "aiclass"));
+            if let Some(class) = class
+                && let Some(raw) = world.ai_classes.get(&class.to_ascii_lowercase())
+            {
+                rt.ai.insert(index, ai::parse(raw));
+                // `sithAI_Create` (`0x4e9cb0`) writes `ai+8 = 0x1004` for every placed class actor:
+                // the awake bit `0x4` `sensedanger` requires, plus the one-shot latch `0x1000`.
+                // Retail's own `aistatus` at load prints the same `Flags=0x1004` for `gonkroam.ai`
+                // and `rydefault.ai` alike.
+                let prior = rt.ai_flags.get(&index).copied().unwrap_or(0);
+                rt.ai_flags.insert(index, prior | 0x1004);
+                // `returnhome` walks the actor back to its own anchor (`ai + 0x93`), which is the
+                // placed position: record it now, while the level's things are still where they spawned.
+                let (home, yaw) = (rt.things[index].pos, rt.things[index].yaw.to_radians());
+                rt.ai_home.insert(index, home);
+                rt.ai_home_look.insert(index, [-yaw.sin(), yaw.cos(), 0.0]);
+                attached += 1;
+            }
+        }
+        if attached > 0 {
+            println!("ai: {attached} actors with an instinct class");
+        }
+    }
     for index in static_start..sim.instances.len() {
         let script = &world.cogs[&sim.instances[index].0];
         if script.messages().any(|message| message.name == "loading") && script.label("loading").is_some() {
@@ -28647,44 +28714,6 @@ fn setup(
     if std::env::var_os("BK_LEVEL_TRACE").is_some() {
         for (index, (script, _)) in sim.instances.iter().enumerate() {
             println!("level trace: cog {index} = `{script}`");
-        }
-    }
-    // Actors' instinct classes: `aiclass=` resolves through the template chain, and the file arrives
-    // from the archives in `World::ai_classes`. This is the runtime the game runs, so this is the one
-    // the instincts belong to.
-    {
-        let mut rt = sim.world.borrow_mut();
-        let mut attached = 0;
-        // The class table as well: `AISetClass` names a class the way the cog does (`picup.ai`), and
-        // the runtime cannot read the archives.
-        rt.ai_classes = world.ai_classes.clone().into_iter().collect();
-        for (index, thing) in level.things.iter().enumerate() {
-            // A placement's own `aiclass=` is what the engine loads (level 1's door powerdroid
-            // overrides its template); the template chain is only the fallback.
-            let class = thing
-                .aiclass
-                .as_deref()
-                .or_else(|| level.template_param(&thing.template, "aiclass"));
-            if let Some(class) = class
-                && let Some(raw) = world.ai_classes.get(&class.to_ascii_lowercase())
-            {
-                rt.ai.insert(index, ai::parse(raw));
-                // `sithAI_Create` (`0x4e9cb0`) writes `ai+8 = 0x1004` for every placed class actor:
-                // the awake bit `0x4` `sensedanger` requires, plus the one-shot latch `0x1000`.
-                // Retail's own `aistatus` at load prints the same `Flags=0x1004` for `gonkroam.ai`
-                // and `rydefault.ai` alike.
-                let prior = rt.ai_flags.get(&index).copied().unwrap_or(0);
-                rt.ai_flags.insert(index, prior | 0x1004);
-                // `returnhome` walks the actor back to its own anchor (`ai + 0x93`), which is the
-                // placed position: record it now, while the level's things are still where they spawned.
-                let (home, yaw) = (rt.things[index].pos, rt.things[index].yaw.to_radians());
-                rt.ai_home.insert(index, home);
-                rt.ai_home_look.insert(index, [-yaw.sin(), yaw.cos(), 0.0]);
-                attached += 1;
-            }
-        }
-        if attached > 0 {
-            println!("ai: {attached} actors with an instinct class");
         }
     }
     // Sector links: a cog symbol of kind `sector` with a value ties the script to that sector, and
@@ -32269,7 +32298,7 @@ mod registration_tests {
         std::fs::write(root.join("table.pup"), "mode=0\nstand table.key 0x00 0 0\nend\n").unwrap();
         std::fs::write(root.join("table.key"), "FRAMES 2\nFPS 1\nJOINTS 1\nNODES 1\nNODE 0\nMESH NAME first\nENTRIES 2\n0: 0 0x0 2 0 0 0 0 0\n1: 1 0x0 2 0 0 0 0 0\n").unwrap();
         std::fs::write(root.join("ai/static.ai"), "alignment=-1, rank=0.5\nLookForTarget 500, 40000\n").unwrap();
-        std::fs::write(root.join("probe.cog"), "symbols\nmessage user0\nmessage user1\nmessage user2\nmessage user3\nmessage user4\nmessage user5\nmessage user6\nmessage user7\nmessage user8\nkeyframe clip=orphan.key local\nend\ncode\nuser0:\nSetInv(0, 130, AIGetMode(0));\nreturn;\nuser1:\nPlaySoundLocal(\"static.wav\", 1, 0, 0);\nreturn;\nuser2:\nSetInv(0, 131, GetKeyLen(clip));\nreturn;\nuser3:\nCreateThing(\"tablefx\", 0);\nreturn;\nuser4:\nCreateThing(\"tableparticle\", 0);\nreturn;\nuser5:\nPlaySoundLocal(\"orphan.wav\", 1, 0, 0);\nreturn;\nuser6:\nPlaySoundThing(\"orphan.wav\", 0, 1, 10, 30, 0);\nreturn;\nuser7:\nPlaySoundThing(\"static.wav\", 0, 1, 10, 30, 0);\nreturn;\nuser8:\nPlaySoundPos(\"orphan.wav\", GetThingPos(0), 1, 10, 30, 0);\nreturn;\nend\n").unwrap();
+        std::fs::write(root.join("probe.cog"), "symbols\nmessage startup\nmessage user0\nmessage user1\nmessage user2\nmessage user3\nmessage user4\nmessage user5\nmessage user6\nmessage user7\nmessage user8\nkeyframe clip=orphan.key local\nend\ncode\nstartup:\nAIClearMode(0, 0x4);\nreturn;\nuser0:\nSetInv(0, 130, AIGetMode(0));\nreturn;\nuser1:\nPlaySoundLocal(\"static.wav\", 1, 0, 0);\nreturn;\nuser2:\nSetInv(0, 131, GetKeyLen(clip));\nreturn;\nuser3:\nCreateThing(\"tablefx\", 0);\nreturn;\nuser4:\nCreateThing(\"tableparticle\", 0);\nreturn;\nuser5:\nPlaySoundLocal(\"orphan.wav\", 1, 0, 0);\nreturn;\nuser6:\nPlaySoundThing(\"orphan.wav\", 0, 1, 10, 30, 0);\nreturn;\nuser7:\nPlaySoundThing(\"static.wav\", 0, 1, 10, 30, 0);\nreturn;\nuser8:\nPlaySoundPos(\"orphan.wav\", GetThingPos(0), 1, 10, 30, 0);\nreturn;\nend\n").unwrap();
         std::fs::write(root.join("fileprobe.cog"), "symbols\nmessage user0\nend\ncode\nuser0:\nCreateThing(\"fileparticle\", 0);\nreturn;\nend\n").unwrap();
         std::fs::write(root.join("localvolume.cog"), "symbols\nmessage user0\nmessage user1\nend\ncode\nuser0:\nPlaySoundLocal(\"static.wav\", 0.5, 0, 0);\nreturn;\nuser1:\nPlaySoundThing(\"static.wav\", 0, 0.5, 10, 30, 0);\nreturn;\nend\n").unwrap();
         std::fs::write(root.join("orphan.key"), "FRAMES 17\nFPS 1\n").unwrap();
@@ -32463,7 +32492,9 @@ mod registration_tests {
             let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
             run_cog(&world.resource::<World>().cogs, &mut sim, index, "user0").unwrap();
         });
-        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&130), Some(&4100.0));
+        // `sithAI_Create` seeds `0x1004` before any Cog runs, so `probe.cog`'s startup
+        // `AIClearMode(0, 0x4)` leaves the one-shot latch `0x1000`.
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&130), Some(&4096.0));
         app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
             let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
             run_cog(&world.resource::<World>().cogs, &mut sim, index, "user1").unwrap();
@@ -32599,7 +32630,7 @@ mod registration_tests {
             let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
             run_cog(&world.resource::<World>().cogs, &mut sim, index, "user0").unwrap();
         });
-        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&130), Some(&4100.0));
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&130), Some(&4096.0));
         let old_sprites: Vec<_> = app.world_mut().query_filtered::<Entity, With<Sprite3d>>().iter(app.world()).collect();
         for entity in old_sprites { app.world_mut().despawn(entity); }
         app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {

@@ -9343,3 +9343,37 @@ covers the play, the stop at arrival, and a class without the mode; the app's `p
 system test queues a bound mode row, then a matching stop and two non-matching ones, and counts one
 player gone. The full `cargo test` run passed
 (564 tests). Route, audio, and windowed encounter gates were not run.
+
+## Gates after the slot pool and the AI save state
+
+The headless checks and both gates ran on the batch. `--weapons`, `--items`, `--save`, `--use-item`
+and `--pickup` passed, the route gate read 85 of 1,204 as before, and three things did not hold.
+
+`--force jump` spent no mana: `force_jump.cog` jumps only from a surface (`GetAttachFlags(player)
+& 1`), and the harness never lands the body on one, so it now stands the player on its floor before
+the release. `--force healing` named `force_healing.cog`, which the install does not have;
+`items.dat` binds bin 25 to `force_heal.cog`, and the harness now takes the script from the power's
+`items.dat` row. `--force pull` asserted a mana charge where `force_pull.cog` charges only with a
+victim in reach; the harness says so instead. Jump, healing, pull, seeing and speed pass.
+
+The audio gate read three differences against the port fixture, all `trprsht1.wav` shots gone.
+Reading the trace against the pre-batch commit `6462ce9` found the cause in the load order: the
+app attached the instinct classes and wrote `sithAI_Create`'s `0x1004` word after the Cogs'
+`loading`/`startup`, so `01_initialry.cog`'s `AIClearMode(joery, 0x606)` found a zero word and the
+seed then re-added the awake bit `0x4`. The intro Ree-Yees' `LookForTarget` (accept `0x204`) ran at
+its first pass, remembered the body, and its `BlindFire` fired at 1.5 s, where retail's series
+shows no shot for 7.4 s. The app now attaches and seeds before any Cog message; in
+`static_template_class_cog_is_shared_across_level_things`, `probe.cog`'s `startup` clears `0x4`
+and `AIGetMode` reads `0x1000` back. The replay now has five shots, all from the corridor guards,
+the first at 4.1 s (retail's first is at 3.6 s; the old replay's at 1.1 s), so `level1-audio-port.tsv`
+and `level1-audio-schedule.tsv` were regenerated from it.
+
+The gate then reached two checks the old fixture had hidden. `audio-schedule-verify` re-derived a
+Cog-named sound's radii from its `.snd` row; a Cog's own `PlaySound*` call carries the verb's radii
+instead (`-1` reads 0.5 and 2.5), so the verifier now keeps a `cog PlaySound*` row's own radii and
+checks the class row for class calls. The door fixture still carried that alert at 0.750 from
+before `885deae` preserved scripted radii; the replay reads 0.110 at 2.2 units, and
+`level1-audio-door-port.tsv` was regenerated. The audio gate passes end to end: determinism, the
+port oracle, the one-shot oracle with its re-derivation and window check, every self-check, the
+door oracle and fade; retail drift is reported (one state difference). The full `cargo test` run
+passed (564 tests). The windowed encounter gate was not run.
