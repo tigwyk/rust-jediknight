@@ -9163,24 +9163,7 @@ fn main() {
             assert!(blast.is_some(), "`{weapon}` names an `explode=` but left nothing behind");
             assert_eq!(rt.things.len(), before + 2, "the blast did not create a thing");
             let blast = blast.unwrap();
-            // Put the blast where the actor stands: the engine's explosion hurts whatever is
-            // inside its own body, so this is the same query with a measurable answer.
-            let at = rt.things[actor_index].pos;
-            rt.things[blast].pos = at;
-            let victims = rt.explode_hits(blast);
-            println!(
-                "hit: `{weapon}` left `{}` at the impact, which reaches {} thing(s)",
-                rt.templates[blast],
-                victims.len()
-            );
-            assert!(victims.contains(&actor_index), "the blast did not reach the actor it landed on");
-            let damage = rt.damage_of(&rt.templates[blast].clone());
-            if damage > 0.0 {
-                let before = rt.things[actor_index].health;
-                let left = rt.damage(actor_index as i64, damage);
-                println!("hit: the blast took {damage:.0} off the actor, {left:.0} health left");
-                assert!(left < before, "the blast dealt no damage");
-            }
+            println!("hit: `{weapon}` left `{}` at the impact", rt.templates[blast]);
             // `timer=` is the thing's life left: `THINGPARAM_TIMER` stores it in `msecLifeLeft` and
             // `sithThing_Update` destroys the thing when it runs out (`sithThing.c:224`). The impact
             // spark ships `timer=0.5`, so it has to be alive a third of a second in and gone by the
@@ -27226,9 +27209,8 @@ fn projectile_hits(
         .templates
         .iter()
         .position(|t| t.eq_ignore_ascii_case("walkplayer"));
-    // Blasts: a landed projectile that names `explode=` leaves that thing behind, and the blast
-    // hurts everything inside its own body. Both happen before the bolt is removed.
-    let mut blasts: Vec<usize> = Vec::new();
+    // A landed projectile that names `explode=` leaves that thing behind; its damage comes later,
+    // from `sithExplosion_Update`'s blast in the thing update.
     {
         let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
         let mut dispatch = |rt: &mut runtime::Runtime, events| {
@@ -27237,37 +27219,8 @@ fn projectile_hits(
             true
         };
         for (shot, _, _) in &impacts {
-            if let Some(explosion) = rt.explode_with_dispatch(*shot, Some(&mut dispatch)) {
-                blasts.push(explosion);
-            }
+            rt.explode_with_dispatch(*shot, Some(&mut dispatch));
         }
-    }
-    let player_index_blasts = rt
-        .templates
-        .iter()
-        .position(|t| t.eq_ignore_ascii_case("walkplayer"));
-    for explosion in &blasts {
-        let template = rt.templates.get(*explosion).cloned().unwrap_or_default();
-        let damage = rt.damage_of(&template);
-        let kind = rt.damage_kind_of(&template);
-        let name = rt.template_explode.iter().find(|(_, e)| **e == template).map(|(k, _)| k.clone());
-        if damage <= 0.0 {
-            continue;
-        }
-        for victim in rt.explode_hits(*explosion) {
-            if Some(victim) == player_index_blasts {
-                let (shields, health) = rt.damage_player(damage, kind);
-                println!("blast {template}: the player took {damage:.0}, {shields:.0} shield(s), {health:.0} health");
-            } else {
-                let owner = rt.things.get(*explosion).and_then(|t| t.owner).unwrap_or(0) as i64;
-                let left = rt.damage_typed_from(victim as i64, damage, kind, owner);
-                println!(
-                    "blast {template}: thing {victim} ({}) took {damage:.0}, {left:.0} health left",
-                    rt.templates.get(victim).cloned().unwrap_or_default()
-                );
-            }
-        }
-        let _ = name;
     }
     for (shot, target, damage) in impacts {
         // The player has a shield bar in front of their health; everything else is health only.
@@ -33104,7 +33057,6 @@ mod registration_tests {
         assert_eq!(rt.call("GetInv", &[cog::Value::Num(0.0), cog::Value::Num(125.0)]), cog::Value::Num(0.235565185546875), "explosion rotation must consume its random number before created");
         assert!((rt.things[blast].roll - 0.4174932).abs() < 0.02, "explosion orientation must include the engine's random roll");
         assert_eq!(rt.things[blast].pos[1], 9.0, "impact must see the created handler's movement");
-        assert!(rt.explode_hits(blast).is_empty(), "impact damage must use the moved blast");
         rt.things[2].type_flags |= 0x100;
         rt.call("SetLifeLeft", &[cog::Value::Num(2.0), cog::Value::Num(0.1)]);
         drop(rt);

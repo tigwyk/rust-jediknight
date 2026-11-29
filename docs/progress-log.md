@@ -8814,3 +8814,36 @@ The one-shot schedule oracle still differs: its rows predate class-row identity 
 and `io.snd` where the template classes are `ky.snd` and `rystr.snd`), the `reeyee02`
 radii now read 0.5/2.5, and three trooper shots remain mistimed. The oracle was not
 re-recorded because the mistimed shots have no engine explanation yet.
+
+## #156: sithExplosion_Update and sithExplosion_MakeBlast
+
+`sithExplosion_Update` (0x4fb860) now runs as the explosion arm of the thing update. It fires
+`sithExplosion_MakeBlast` (0x4fb920) once, when typeflag 2 is set and the life left reaches
+`blasttime`, and it ramps the light of a typeflag-0x10 explosion from `maxlight`. The
+`sithExplosion_ParseArg` (0x4fbbd0) values are loaded per template (`ExplosionParams`):
+`range`, `force`, `blasttime` (as `ftol(atof * 1000.0)` milliseconds), `maxlight`, the
+template `light=` and up to four `debris=` slots filled in base-to-derived order.
+
+The blast searches with flags 0x482 and the explosion's range. Only when the range is above
+0 and damage or force is above 0 does it raise awareness (kind 1, strength 3.0) and visit the
+records. Each record gets the falloff `1 - (d/range)^2`, clamped to [0.25, 1.0]. A thing is
+skipped when typeflag 0x40 spares the creator or when `sithCollision_HasLOS` (0x4e7500, flags
+0x2022) fails. A physics thing with physflag 0x4000 is pushed, and the thing is damaged with
+the explosion's damage class. A cog-linked surface receives `damaged` with the amount and the
+class (`sithSurface_HandleThingImpact`, 0x4e61f0). Debris is created with three `rand()` draws
+each, in pitch, yaw, roll order.
+
+Removed: the port's body-radius blast damage in the app (`explode_hits`) and the kind-1
+awareness raised for every explosion at creation. `sithWeapon_DestroyWeapon` now records the
+weapon's parent as the explosion's creator; the impact path leaves it empty, as
+`sithWeapon_HandleImpact` passes 0. The explosion also takes its template's thing flags.
+
+Shortcut: the life left is the port's seconds clock rounded to milliseconds.
+
+All 524 tests pass, including two new ones. The route gate keeps 96 of 1,204 mismatches, and
+the audio gate and schedule comparison read as before. The encounter gate now reports one
+drift: the settled player health is 33.4 against retail 22.3, because the last trooper hit
+lands after the settle sample. A probe that restored the removed per-explosion awareness gave
+22.0 again, so the drift comes from removing the invented awareness. The engine raises no
+awareness for a range-less `+laserhit`; `sithSoundMixer_PlaySoundThing` (0x4dba60) only does so
+for the player or an AI-controlled thing. The drift is reported, not fitted.

@@ -214,6 +214,56 @@ impl Drop for Borrow<'_> {
     }
 }
 
+/// An explosion template's `sithExplosion_ParseArg` (`0x4fbbd0`) values. `light` is
+/// `sithThing_ParseThingArg`'s `light=` (`thing + 0x11c`), the floor the explosion light adds to.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ExplosionParams {
+    /// `range=` (`+0x138`).
+    pub range: f32,
+    /// `force=` (`+0x13c`).
+    pub force: f32,
+    /// `blasttime=` (`+0x140`): `ftol(atof(text) * 1000.0)` milliseconds.
+    pub blast_ms: u32,
+    /// `maxlight=` (`+0x144`).
+    pub maxlight: f32,
+    pub light: f32,
+    /// `debris=` (`+0x160`): up to four templates, each filling the first empty slot.
+    pub debris: Vec<String>,
+}
+
+impl ExplosionParams {
+    fn parse(level: &Level, name: &str) -> Self {
+        let mut out = Self::default();
+        if !level.template_param(name, "type").is_some_and(|t| t.eq_ignore_ascii_case("explosion")) {
+            return out;
+        }
+        // A derived template starts from a copy of its base, then applies its own arguments.
+        let mut chain = Vec::new();
+        let mut current = Some(name);
+        while let Some(here) = current.filter(|_| chain.len() < 8) {
+            let Some(template) = level.templates.iter().find(|t| t.name.eq_ignore_ascii_case(here)) else { break };
+            chain.push(template);
+            current = template.base.as_deref();
+        }
+        for template in chain.iter().rev() {
+            for (key, value) in &template.params {
+                let number = || value.trim().parse::<f64>().unwrap_or(0.0);
+                match key.to_ascii_lowercase().as_str() {
+                    "range" => out.range = number() as f32,
+                    "force" => out.force = number() as f32,
+                    // `fmul [0x5231e4]` (1000.0) then `__ftol` (`0x512b30`, truncating).
+                    "blasttime" => out.blast_ms = (number() * 1000.0) as i64 as u32,
+                    "maxlight" => out.maxlight = number() as f32,
+                    "light" => out.light = number() as f32,
+                    "debris" if out.debris.len() < 4 => out.debris.push(value.trim().to_ascii_lowercase()),
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoundClassRow {
     pub wav: String,
@@ -1928,6 +1978,8 @@ pub struct Runtime {
     /// `_weapon` ships energy (`0x2`), `_debris` and `08tiebomb` impact (`0x1`), `_explosion` and
     /// `+grenade2` fire (`0x4`). Read through the template chain, so `+bryarbolt` inherits `_weapon`'s.
     pub template_damageclass: BTreeMap<String, u32>,
+    /// `sithExplosion_ParseArg` (`0x4fbbd0`) values of each explosion template.
+    pub template_explosion: BTreeMap<String, ExplosionParams>,
     /// A template's `soundclass=`, keyed by template name and reduced to the `.snd` class's lowercase
     /// basename: the class `talk` picks its mood sounds from (`sithSoundClass_PlayModeRandom`).
     pub template_soundclass: BTreeMap<String, String>,
@@ -2904,6 +2956,12 @@ impl Runtime {
                     .map(|kind| (t.name.to_ascii_lowercase(), kind))
             })
             .collect();
+        let template_explosion: BTreeMap<String, ExplosionParams> = level
+            .templates
+            .iter()
+            .map(|t| (t.name.to_ascii_lowercase(), ExplosionParams::parse(level, &t.name)))
+            .filter(|(_, params)| *params != ExplosionParams::default())
+            .collect();
         // `timer=` is the thing's life left, in seconds: `THINGPARAM_TIMER` stores
         // `lifeLeftSec * 1000` in `msecLifeLeft` and `sithThing_Update` destroys the thing when it
         // runs out. It is what makes an impact spark a spark — `+laserhit` ships `timer=0.5`.
@@ -3177,6 +3235,7 @@ impl Runtime {
             template_thingflags,
             template_typeflags,
             template_damageclass,
+            template_explosion,
             template_soundclass: level
                 .templates
                 .iter()
@@ -4185,10 +4244,13 @@ impl Runtime {
                 self.pending_messages.push((instance, "pulse", [0.0; 2], None, None));
             }
         }
-        // 3. The control arms (`0x4cc1e0:67-76`): `sithAI_Tick` for an AI thing. shortcut:
-        // `sithExplosion_Update` and `sithParticle_Update` have no port yet.
+        // 3. The control arms (`0x4cc1e0:61-69`): `sithAI_Tick` for an AI thing,
+        // `sithExplosion_Update` for an explosion. shortcut: `sithParticle_Update` has no port yet.
         let ai_geometry = geometry.or(pass.stored.as_deref());
         self.sith_ai_tick(i, dt, ai_geometry);
+        if self.types.get(i).copied() == Some(6) {
+            self.sith_explosion_update(i);
+        }
         // 4. The type arms (`0x4cc1e0:77-86`): an actor runs `sithActor_Update`; the player runs
         // `sithPlayer_Update` and then the same actor arm.
         let ms = (dt * 1000.0).round() as u32;
@@ -4368,6 +4430,8 @@ impl Runtime {
         };
         if let Some(blast) = blast {
             let parent = self.thing_parent(i);
+            // `sithThing_CreateThingAtPos(..., parent)` records the creator `MakeBlast` spares.
+            self.things[blast].owner = Some(parent).filter(|p| *p != i);
             if Some(parent) == self.local_player() {
                 let (sector, at) = (self.things[blast].sector, self.things[blast].pos);
                 self.transmit_awareness(sector, 0, at, AI_AWARE_WEAPON, Some(parent));
@@ -10818,7 +10882,7 @@ impl Runtime {
         sender: Option<usize>,
         msg: &'static str,
     ) -> usize {
-        self.sith_cog_send_message_ex(SURFACE_SOURCE, surface, sender, msg)
+        self.sith_cog_send_message_ex(SURFACE_SOURCE, surface, sender, msg, [0.0; 2])
     }
 
 
@@ -10858,7 +10922,7 @@ impl Runtime {
         sender: Option<usize>,
         msg: &'static str,
     ) -> usize {
-        self.sith_cog_send_message_ex(THING_SOURCE, thing, sender, msg)
+        self.sith_cog_send_message_ex(THING_SOURCE, thing, sender, msg, [0.0; 2])
     }
 
     /// `sithCog_ThingSendMessageEx` (`0x4dfaf0`) for the item's `touched`/`taken` paths:
@@ -10876,7 +10940,7 @@ impl Runtime {
         sender: Option<usize>,
         msg: &'static str,
     ) -> usize {
-        self.sith_cog_send_message_ex(SECTOR_SOURCE, sector, sender, msg)
+        self.sith_cog_send_message_ex(SECTOR_SOURCE, sector, sender, msg, [0.0; 2])
     }
 
     /// `sithCog_SendMessageEx` (`0x4dedc0`), the queue every world sender writes.
@@ -10891,6 +10955,7 @@ impl Runtime {
         source: usize,
         sender: Option<usize>,
         msg: &'static str,
+        params: [f64; 2],
     ) -> usize {
         // The identity the engine passes down (`SourceSender`): its `sender`/`sender_type` are what
         // `GetSenderRef`/`GetSenderType` answer inside the handler.
@@ -10909,7 +10974,7 @@ impl Runtime {
             .flatten();
         for instance in [class, capture].into_iter().flatten() {
             self.pending_messages
-                .push((instance as usize, msg, [0.0; 2], Some(0), Some(identity)));
+                .push((instance as usize, msg, params, Some(0), Some(identity)));
             sent += 1;
         }
         let mut skip_class = class.is_some();
@@ -10925,7 +10990,7 @@ impl Runtime {
                 continue;
             }
             self.pending_messages
-                .push((instance, msg, [0.0; 2], Some(link as i64), Some(identity)));
+                .push((instance, msg, params, Some(link as i64), Some(identity)));
             sent += 1;
         }
         sent
@@ -11276,6 +11341,145 @@ impl Runtime {
         [thing.pitch, thing.yaw, thing.roll] = angles;
     }
 
+    /// `sithExplosion_Update` (`0x4fb860`), the control-type-6 arm of `sithThing_Update`.
+    ///
+    /// shortcut: `lifeLeft` is the port's seconds clock rounded to milliseconds; upgrade when the
+    /// thing life clock is kept in the engine's integer milliseconds.
+    fn sith_explosion_update(&mut self, index: usize) {
+        let Some(template) = self.templates.get(index).map(|t| t.to_ascii_lowercase()) else { return };
+        let Some(params) = self.template_explosion.get(&template).cloned() else { return };
+        let ms = |secs: f32| (secs * 1000.0).round().max(0.0) as u32;
+        let left = ms(self.life_left.get(&index).copied().unwrap_or(0.0));
+        if self.things[index].type_flags & 2 != 0 && left <= params.blast_ms {
+            self.sith_explosion_make_blast(index, &template, &params);
+            self.things[index].type_flags &= !2;
+        }
+        if self.things[index].type_flags & 0x10 != 0 && self.things[index].flags & 1 != 0 {
+            let initial = ms(self.life_total.get(&index).copied().unwrap_or(0.0));
+            let (mut elapsed, mut span) = (left, params.blast_ms);
+            if span < elapsed {
+                elapsed = initial.wrapping_sub(elapsed);
+                span = initial.wrapping_sub(span);
+            }
+            self.things[index].light =
+                (f64::from(params.maxlight) * (f64::from(elapsed) / f64::from(span)) + f64::from(params.light)) as f32;
+        }
+    }
+
+    /// `sithExplosion_MakeBlast` (`0x4fb920`).
+    fn sith_explosion_make_blast(&mut self, index: usize, template: &str, params: &ExplosionParams) {
+        let range = params.range;
+        let force = params.force;
+        let damage = self.template_damage.get(template).copied().unwrap_or(0.0);
+        let class = self.template_damageclass.get(template).copied().unwrap_or(0);
+        let (pos, sector) = (self.things[index].pos, self.things[index].sector);
+        // `_DAT_005231f0` is 0.0.
+        if range > 0.0 && (damage > 0.0 || force > 0.0) {
+            self.transmit_awareness(sector, 1, pos, AI_AWARE_BLAST, Some(index));
+            let mut records = Vec::new();
+            if let Some(solids) = self.solids.clone()
+                && let Ok(here) = usize::try_from(sector)
+                && here < solids.sectors.len()
+            {
+                let mut search = crate::collide::CollisionSearch::new();
+                solids.search_for_collisions(here, None, pos, [0.0; 3], 0.0, range, self.gates(), 0x482, &mut search);
+                while let Some(record) = search.pop() {
+                    if let crate::collide::CollisionRecord::Solid(hit) = record {
+                        records.push(hit);
+                    }
+                }
+            }
+            let owner = self.things[index].owner;
+            for hit in records {
+                // `_DAT_005231f4` 1.0, `_DAT_005231f8` 0.25.
+                let mut scale = 1.0 - (hit.distance / range) * (hit.distance / range);
+                if scale < 0.25 {
+                    scale = 0.25;
+                } else if scale > 1.0 {
+                    scale = 1.0;
+                }
+                let Some(contact) = hit.thing else {
+                    // `sithSurface_HandleThingImpact` (`0x4e61f0`): a cog-linked surface hears
+                    // `damaged` (10) with the amount and the class.
+                    if self.surface_flags.get(hit.surface).is_some_and(|f| f & SITH_SURFACE_COG_LINKED != 0) {
+                        self.sith_cog_send_message_ex(
+                            SURFACE_SOURCE, hit.surface, Some(index), "damaged",
+                            [f64::from(scale * damage), f64::from(class)],
+                        );
+                    }
+                    continue;
+                };
+                let target = contact.thing;
+                // Typeflag `0x40` spares the thing that made the explosion.
+                if self.things[index].type_flags & 0x40 != 0 && owner == Some(target) {
+                    continue;
+                }
+                if !self.sith_collision_has_los(index, target, true) {
+                    continue;
+                }
+                let physics = self.templates.get(target)
+                    .and_then(|name| self.template_move.get(&name.to_ascii_lowercase()))
+                    .is_some_and(|movement| movement == "physics");
+                if force != 0.0 && physics && self.things[target].phys_flags & 0x4000 != 0 {
+                    let push = -(scale * force);
+                    let kick = hit.normal.map(|axis| axis * push);
+                    let mass = self.mass.get(&target).copied().unwrap_or(0.0);
+                    let mut vel = self.things[target].vel;
+                    let mut flags = 0;
+                    Self::sith_physics_apply_force(mass, kick, &mut vel, &mut flags, |vel| {
+                        self.sith_thing_detach_thing(target);
+                        *vel = self.things[target].vel;
+                    });
+                    self.things[target].vel = vel;
+                    self.things[target].phys_flags |= flags;
+                }
+                if damage != 0.0 {
+                    if target == self.player_thing() {
+                        self.damage_player(scale * damage, class);
+                    } else {
+                        let source = self.thing_parent(index) as i64;
+                        self.damage_typed_from(target as i64, scale * damage, class, source);
+                    }
+                }
+            }
+        }
+        for debris in &params.debris {
+            // `FUN_00512d00` is `rand()`; `_DAT_005231e8` is 1/32767 and `_DAT_005231ec` 360.0.
+            let mut angles = [0.0f32; 3];
+            for angle in &mut angles {
+                let random = crate::cog::pseudo_random() * 32768.0;
+                *angle = (random as f32) * f32::from_bits(0x3800_0100) * 360.0;
+            }
+            self.spawn_at(debris.clone(), pos, sector, angles);
+        }
+    }
+
+    /// `sithCollision_HasLOS` (`0x4e7500`) from one thing's centre to another's: the search runs
+    /// with flags `0x2122` (`0x2022` when `param_3` is set). The nearest record decides: the
+    /// target answers yes, the source is skipped, and anything else blocks.
+    fn sith_collision_has_los(&self, from: usize, to: usize, any_adjoin: bool) -> bool {
+        let (Some(source), Some(target)) = (self.things.get(from), self.things.get(to)) else { return false };
+        let Some(solids) = self.solids.as_deref() else { return true };
+        let Some(sector) = usize::try_from(source.sector).ok().filter(|s| *s < solids.sectors.len()) else {
+            return true;
+        };
+        let delta = [target.pos[0] - source.pos[0], target.pos[1] - source.pos[1], target.pos[2] - source.pos[2]];
+        let dist = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+        let dir = if dist == 0.0 { delta } else { delta.map(|axis| axis / dist) };
+        let flags = if any_adjoin { 0x2022 } else { 0x2122 };
+        let mut search = crate::collide::CollisionSearch::new();
+        solids.search_for_collisions(sector, None, source.pos, dir, dist, 0.0, self.gates(), flags, &mut search);
+        while let Some(record) = search.pop() {
+            let crate::collide::CollisionRecord::Solid(hit) = record else { continue };
+            match hit.thing {
+                Some(contact) if contact.thing == to => return true,
+                Some(contact) if contact.thing == from => continue,
+                _ => return false,
+            }
+        }
+        true
+    }
+
     /// The cel a sprite thing draws, out of `cels`.
     ///
     /// `sithExplosion_CreateThing` animates an explosion's sprite only when its template's
@@ -11323,7 +11527,7 @@ impl Runtime {
             roll: 0.0,
             head_pitch: 0.0,
             sector,
-            flags: 0,
+            flags: self.template_thingflags.get(&explode).copied().unwrap_or(0),
             type_flags: self.template_typeflags.get(&explode).copied().unwrap_or(0),
             health,
             frame: 0.0,
@@ -11373,35 +11577,7 @@ impl Runtime {
                 return None;
             }
         }
-        // `sithExplosion_MakeBlast` (`0x4fb920`) raises kind **1** at strength **3.0** (`0x40400000`)
-        // at the blast, with the blast thing as the source — a grenade is heard from further than a
-        // rifle shot.
-        self.transmit_awareness(self.things[index].sector, 1, self.things[index].pos, AI_AWARE_BLAST, Some(index));
         Some(index)
-    }
-
-    /// Everything an explosion at `at` hurts: actors and the player inside its body radius.
-    pub fn explode_hits(&self, explosion: usize) -> Vec<usize> {
-        let Some(blast) = self.things.get(explosion) else { return Vec::new() };
-        let template = self.templates.get(explosion).cloned().unwrap_or_default().to_ascii_lowercase();
-        let (radius, height) = self.template_body.get(&template).copied().unwrap_or((1.0, 2.0));
-        let player = self.player_thing();
-        let mut out = Vec::new();
-        for (index, thing) in self.things.iter().enumerate() {
-            let armed = self.types.get(index).copied() == Some(2) || index == player;
-            if !armed || index == explosion || thing.destroyed {
-                continue;
-            }
-            let (dx, dy) = (thing.pos[0] - blast.pos[0], thing.pos[1] - blast.pos[1]);
-            if (dx * dx + dy * dy).sqrt() > radius {
-                continue;
-            }
-            if thing.pos[2] + height < blast.pos[2] || thing.pos[2] > blast.pos[2] + height {
-                continue;
-            }
-            out.push(index);
-        }
-        out
     }
 
     /// Damage the **player**: `sithActor_DamageActor`'s subtraction, with the shield bar standing
@@ -16388,6 +16564,105 @@ mod tests {
         let attach = rt.things[0].floor_attach.expect("the actor attached to the slab");
         assert_eq!(attach.thing.map(|hit| hit.thing), Some(1));
         assert_eq!(rt.things[0].vel[2], 0.0, "the flat contact removes persistent normal velocity");
+    }
+
+    /// A blast fixture: thing 0 is the default player far away, thing 1 a trooper 0.3 units from
+    /// `+grenade_exp` (thing 2) at the origin.
+    fn blast_runtime(range: f32) -> Runtime {
+        let mut rt = door_runtime();
+        rt.things[0].pos = [50.0, 0.0, 0.0];
+        rt.things[0].sector = 0;
+        let mut trooper = rt.things[0].clone();
+        trooper.pos = [0.3, 0.0, 0.0];
+        trooper.phys_flags = 0x4000;
+        let mut blast = rt.things[0].clone();
+        blast.pos = [0.0; 3];
+        blast.flags = 1;
+        blast.type_flags = 0x17;
+        blast.owner = Some(0);
+        rt.things.extend([trooper, blast]);
+        rt.templates = vec!["walkplayer".into(), "trooper".into(), "+grenade_exp".into()];
+        rt.types = vec![10, 2, 6];
+        rt.mass.insert(1, 100.0);
+        rt.template_move.insert("trooper".into(), "physics".into());
+        rt.template_damage.insert("+grenade_exp".into(), 75.0);
+        rt.template_damageclass.insert("+grenade_exp".into(), 4);
+        rt.template_explosion.insert(
+            "+grenade_exp".into(),
+            ExplosionParams { range, force: 100.0, blast_ms: 700, maxlight: 0.8, light: 0.2, debris: Vec::new() },
+        );
+        rt.life_left.insert(2, 0.8);
+        rt.life_total.insert(2, 0.8);
+        let room = crate::collide::Solids {
+            sectors: vec![Vec::new()],
+            hull: vec![Vec::new()],
+            spheres: vec![([0.0; 3], 100.0)],
+            portals: vec![Vec::new()],
+            ..Default::default()
+        };
+        room.set_things(vec![crate::collide::ThingSolid {
+            index: 1,
+            centre: [0.3, 0.0, 0.0],
+            origin: [0.3, 0.0, 0.0],
+            radius: 0.2,
+            z_min: -0.2,
+            z_max: 0.2,
+            sector: 0,
+            half: None,
+            yaw: 0.0,
+            angles: [0.0; 3],
+            mesh: None,
+            thing_flags: 0,
+            collide: 1,
+            owner: None,
+            kind: 2,
+            item: false,
+        }]);
+        rt.solids = Some(std::sync::Arc::new(room));
+        rt
+    }
+
+    /// `sithExplosion_Update` (`0x4fb860`): the blast waits for `blasttime`, fires once, and hurts
+    /// and pushes a physics actor inside `range`.
+    #[test]
+    fn an_explosion_blasts_once_at_its_blasttime() {
+        let mut rt = blast_runtime(0.45);
+        rt.sith_explosion_update(2);
+        assert_eq!(rt.things[1].health, 100.0, "800 ms left is before the 700 ms blasttime");
+        assert_ne!(rt.things[2].type_flags & 2, 0);
+        // The light ramps up over the 100 ms before the blast: elapsed 0 of 100.
+        assert!((rt.things[2].light - 0.2).abs() < 1e-6);
+        rt.life_left.insert(2, 0.7);
+        rt.sith_explosion_update(2);
+        assert!(rt.things[1].health < 100.0, "the blast must damage the trooper");
+        assert!(rt.things[1].vel[0] > 0.0, "the blast must push the trooper away: {:?}", rt.things[1].vel);
+        assert_eq!(rt.things[2].type_flags & 2, 0, "the blast clears its pending bit");
+        // At the blast the light is full, then falls with the life left: 350 of 700 ms is half.
+        assert!((rt.things[2].light - 1.0).abs() < 1e-6, "light {}", rt.things[2].light);
+        let health = rt.things[1].health;
+        rt.life_left.insert(2, 0.35);
+        rt.sith_explosion_update(2);
+        assert_eq!(rt.things[1].health, health, "the blast fires once");
+        assert!((rt.things[2].light - 0.6).abs() < 1e-6, "light {}", rt.things[2].light);
+    }
+
+    /// `sithExplosion_MakeBlast` (`0x4fb920`) gates its search on `range > 0`, and debris still
+    /// comes out with three `rand()` draws each, in pitch, yaw, roll order.
+    #[test]
+    fn a_rangeless_blast_only_throws_debris() {
+        let mut rt = blast_runtime(0.0);
+        rt.template_explosion.get_mut("+grenade_exp").unwrap().debris = vec!["chip".into()];
+        rt.life_left.insert(2, 0.7);
+        crate::cog::set_random_seed(0);
+        let draws: Vec<f32> = (0..3)
+            .map(|_| (crate::cog::pseudo_random() * 32768.0) as f32 * f32::from_bits(0x3800_0100) * 360.0)
+            .collect();
+        crate::cog::set_random_seed(0);
+        rt.sith_explosion_update(2);
+        assert_eq!(rt.things[1].health, 100.0, "no range, no damage");
+        let chip = rt.things.len() - 1;
+        assert_eq!(rt.templates[chip], "chip");
+        assert_eq!([rt.things[chip].pitch, rt.things[chip].yaw, rt.things[chip].roll], [draws[0], draws[1], draws[2]]);
     }
 
     /// A projectile's own move is what the engine tests (`sithCollision_SearchForCollisions`), not
