@@ -264,6 +264,71 @@ impl ExplosionParams {
     }
 }
 
+/// A generated particle template's `sithParticle_ParseArg` (`0x4f1a60`) values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParticleParams {
+    /// `material=` (`+0x138`).
+    pub material: String,
+    /// `count=` (`+0x134`).
+    pub count: u32,
+    /// `elementsize=` (`+0x13c`).
+    pub elementsize: f32,
+    /// `maxthrust=` (`+0x140`): the grow arm's rate.
+    pub maxthrust: f32,
+    /// `minsize=` (`+0x144`).
+    pub minsize: f32,
+    /// `range=` (`+0x148`).
+    pub range: f32,
+    /// `pitchrange=` (`+0x14c`).
+    pub pitchrange: f32,
+    /// `yawrange=` (`+0x150`).
+    pub yawrange: f32,
+}
+
+impl ParticleParams {
+    /// `None` for a template that is not `type=particle`, or that loads a `particle=` cloud file
+    /// (`sithParticle_Initalize`'s duplicate arm, which draws no random numbers).
+    fn parse(level: &Level, name: &str) -> Option<Self> {
+        if !level.template_param(name, "type").is_some_and(|t| t.trim().eq_ignore_ascii_case("particle"))
+            || level.template_param(name, "particle").is_some()
+        {
+            return None;
+        }
+        let number = |key| level.template_f32(name, key).unwrap_or(0.0);
+        Some(Self {
+            material: level.template_param(name, "material")?.trim().to_ascii_lowercase(),
+            count: number("count").max(0.0) as u32,
+            elementsize: number("elementsize"),
+            maxthrust: number("maxthrust"),
+            minsize: number("minsize"),
+            range: number("range"),
+            pitchrange: number("pitchrange"),
+            yawrange: number("yawrange"),
+        })
+    }
+}
+
+/// A particle thing's own cloud.
+#[derive(Debug, Clone)]
+pub struct ParticleCloud {
+    /// Element offsets and cels (`rdParticle + 0x28`, `+ 0x2c`).
+    pub elements: Vec<crate::par::Vertex>,
+    /// The material's cel count (`rdMaterial + 100`).
+    pub cels: u32,
+    /// The grow arm's scale (`thing + 0x158`).
+    pub size: f32,
+    /// Seconds since creation (`thing + 0x15c`).
+    pub age: f32,
+    /// The cloud radius (`rdParticle + 0x3c`).
+    pub radius: f32,
+}
+
+/// `rand() * _DAT_00523130` (1/32767 as a float), the uniform draw the particle code multiplies
+/// in, kept unrounded as the x87 does.
+fn engine_frand() -> f64 {
+    crate::cog::pseudo_random() * 32768.0 * f64::from(f32::from_bits(0x3800_0100))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoundClassRow {
     pub wav: String,
@@ -1980,6 +2045,12 @@ pub struct Runtime {
     pub template_damageclass: BTreeMap<String, u32>,
     /// `sithExplosion_ParseArg` (`0x4fbbd0`) values of each explosion template.
     pub template_explosion: BTreeMap<String, ExplosionParams>,
+    /// `sithParticle_ParseArg` (`0x4f1a60`) values of each generated (`type=particle`) template.
+    pub template_particle: BTreeMap<String, ParticleParams>,
+    /// Cel count of each particle material (`rdMaterial + 100`); the loader has the files.
+    pub particle_cels: BTreeMap<String, u32>,
+    /// The cloud each particle thing owns (`thing + 200`, with its `+0x158`/`+0x15c` words).
+    pub particles: BTreeMap<usize, ParticleCloud>,
     /// A template's `soundclass=`, keyed by template name and reduced to the `.snd` class's lowercase
     /// basename: the class `talk` picks its mood sounds from (`sithSoundClass_PlayModeRandom`).
     pub template_soundclass: BTreeMap<String, String>,
@@ -2962,6 +3033,11 @@ impl Runtime {
             .map(|t| (t.name.to_ascii_lowercase(), ExplosionParams::parse(level, &t.name)))
             .filter(|(_, params)| *params != ExplosionParams::default())
             .collect();
+        let template_particle: BTreeMap<String, ParticleParams> = level
+            .templates
+            .iter()
+            .filter_map(|t| Some((t.name.to_ascii_lowercase(), ParticleParams::parse(level, &t.name)?)))
+            .collect();
         // `timer=` is the thing's life left, in seconds: `THINGPARAM_TIMER` stores
         // `lifeLeftSec * 1000` in `msecLifeLeft` and `sithThing_Update` destroys the thing when it
         // runs out. It is what makes an impact spark a spark — `+laserhit` ships `timer=0.5`.
@@ -3236,6 +3312,9 @@ impl Runtime {
             template_typeflags,
             template_damageclass,
             template_explosion,
+            template_particle,
+            particle_cels: Default::default(),
+            particles: Default::default(),
             template_soundclass: level
                 .templates
                 .iter()
@@ -3795,6 +3874,7 @@ impl Runtime {
         }
         self.arm_life(index);
         self.initialize_explosion(index, self.things[index].type_flags);
+        self.sith_particle_initialize(index);
         self.register_collision_thing(index);
         self.stage_created(index, pos, sector, angles);
         index
@@ -4245,11 +4325,13 @@ impl Runtime {
             }
         }
         // 3. The control arms (`0x4cc1e0:61-69`): `sithAI_Tick` for an AI thing,
-        // `sithExplosion_Update` for an explosion. shortcut: `sithParticle_Update` has no port yet.
+        // `sithExplosion_Update` for an explosion, `sithParticle_Update` for a particle cloud.
         let ai_geometry = geometry.or(pass.stored.as_deref());
         self.sith_ai_tick(i, dt, ai_geometry);
-        if self.types.get(i).copied() == Some(6) {
-            self.sith_explosion_update(i);
+        match self.types.get(i).copied() {
+            Some(6) => self.sith_explosion_update(i),
+            Some(11) => self.sith_particle_update(i, dt),
+            _ => {}
         }
         // 4. The type arms (`0x4cc1e0:77-86`): an actor runs `sithActor_Update`; the player runs
         // `sithPlayer_Update` and then the same actor arm.
@@ -4492,6 +4574,7 @@ impl Runtime {
         }
         self.play_key.remove(&i);
         self.key_base.remove(&i);
+        self.particles.remove(&i);
         self.air_ms.remove(&i);
         if let Some(kind) = self.types.get_mut(i) {
             *kind = 0;
@@ -10329,6 +10412,7 @@ impl Runtime {
         }
         self.arm_life(index);
         self.initialize_explosion(index, self.things[index].type_flags);
+        self.sith_particle_initialize(index);
         if let Some(dispatch) = dispatch {
             self.stage_created(index, pos, sector, [0.0, yaw, 0.0]);
             let events = std::mem::take(&mut self.sync_created);
@@ -11327,6 +11411,78 @@ impl Runtime {
         }
     }
 
+    /// `sithParticle_Initalize` (`0x4f1da0`) for a generated cloud: `count` elements, each from
+    /// three `rand()` draws (and a fourth for its cel under typeflag 4), at creation.
+    fn sith_particle_initialize(&mut self, index: usize) {
+        if self.types.get(index) != Some(&11) {
+            return;
+        }
+        let Some(params) = self.templates.get(index).and_then(|t| self.template_particle.get(&t.to_ascii_lowercase())) else {
+            return;
+        };
+        let cels = self.particle_cels.get(&params.material).copied().unwrap_or(1);
+        let cloud = crate::par::generate(
+            &params.material, params.count, params.elementsize, params.range, params.minsize,
+            params.pitchrange, params.yawrange, self.things[index].type_flags, cels, engine_frand,
+        );
+        let radius = params.range;
+        self.particles.insert(index, ParticleCloud { elements: cloud.vertices, cels, size: 1.0, age: 0.0, radius });
+    }
+
+    /// Generate the clouds of the level's placed particle things, in thing order, once the loader
+    /// has handed over `particle_cels`.
+    ///
+    /// shortcut: the engine interleaves these draws with placed explosions' rolls in thing order;
+    /// here they follow every placed explosion. Upgrade if a level places both.
+    pub fn initialize_placed_particles(&mut self) {
+        for index in 0..self.things.len() {
+            if !self.things[index].destroyed && !self.particles.contains_key(&index) {
+                self.sith_particle_initialize(index);
+            }
+        }
+    }
+
+    /// `sithParticle_Update` (`0x4f1c30`), the control-type-7 arm of `sithThing_Update`.
+    ///
+    /// shortcut: `lifeLeft` is the port's seconds clock rounded to milliseconds, as for explosions.
+    fn sith_particle_update(&mut self, index: usize, dt: f32) {
+        let flags = self.things[index].type_flags;
+        let left_ms = (self.life_left.get(&index).copied().unwrap_or(0.0) * 1000.0).round().max(0.0) as u32;
+        let Some(cloud) = self.particles.get_mut(&index) else { return };
+        cloud.age += dt;
+        if flags & 0x20 != 0 {
+            // `_DAT_0052312c` 1000.0.
+            let rate = f64::from(cloud.age) * 1000.0 / f64::from(left_ms);
+            for element in &mut cloud.elements {
+                let left = cloud.cels as i32 - element.cel - 1;
+                if left != 0 {
+                    let roll = engine_frand();
+                    if roll < f64::from(left as u32 as f32) * rate * f64::from(dt) {
+                        element.cel += 1;
+                    }
+                }
+            }
+        }
+        if flags & 1 != 0 {
+            let maxthrust = self.templates.get(index)
+                .and_then(|t| self.template_particle.get(&t.to_ascii_lowercase()))
+                .map_or(0.0, |params| params.maxthrust);
+            let cloud = self.particles.get_mut(&index).expect("checked above");
+            // `_DAT_00523134` and `0x3c23d70a` are both 0.01f.
+            let scale = if 0.01 <= cloud.size {
+                let grown = maxthrust * dt + cloud.size;
+                let scale = grown / cloud.size;
+                cloud.size = grown;
+                scale
+            } else {
+                let scale = 0.01 / cloud.size;
+                cloud.size = f32::from_bits(0x3c23_d70a);
+                scale
+            };
+            cloud.radius *= scale;
+        }
+    }
+
     /// `sithExplosion_CreateThing` (`0x4fb790`) rotates before sending `created`.
     fn initialize_explosion(&mut self, index: usize, flags: u32) {
         if self.types[index] != 6 || flags & 0x20 == 0 {
@@ -11569,6 +11725,7 @@ impl Runtime {
         self.types.push(kind);
         self.arm_life(index);
         self.initialize_explosion(index, self.things[index].type_flags);
+        self.sith_particle_initialize(index);
         self.register_collision_thing(index);
         if let Some(dispatch) = dispatch {
             self.stage_created(index, at, sector, [0.0; 3]);
@@ -16663,6 +16820,45 @@ mod tests {
         let chip = rt.things.len() - 1;
         assert_eq!(rt.templates[chip], "chip");
         assert_eq!([rt.things[chip].pitch, rt.things[chip].yaw, rt.things[chip].roll], [draws[0], draws[1], draws[2]]);
+    }
+
+    /// `sithParticle_Initalize` (`0x4f1da0`) and `sithParticle_Update` (`0x4f1c30`) draw from the
+    /// engine's `rand()` stream: four draws per element at creation under typeflag 4, then one per
+    /// element below the last cel per update under typeflag 0x20. The grow arm scales the cloud.
+    #[test]
+    fn a_particle_cloud_draws_the_engine_stream() {
+        let mut rt = door_runtime();
+        rt.template_types.insert("sparks".into(), 11);
+        rt.template_typeflags.insert("sparks".into(), 0x25);
+        rt.template_particle.insert("sparks".into(), ParticleParams {
+            material: "sparky.mat".into(), count: 2, elementsize: 0.005, maxthrust: 30.0,
+            minsize: 0.0, range: 0.04, pitchrange: 0.0, yawrange: 0.0,
+        });
+        rt.particle_cels.insert("sparky.mat".into(), 4);
+        crate::cog::set_random_seed(0);
+        for _ in 0..8 {
+            crate::cog::pseudo_random();
+        }
+        let after_creation = crate::cog::random_state();
+        crate::cog::set_random_seed(0);
+        let index = rt.spawn_at("sparks".into(), [0.0; 3], 0, [0.0; 3]);
+        assert_eq!(crate::cog::random_state(), after_creation, "two elements take four draws each");
+        assert_eq!(rt.particles[&index].elements.len(), 2);
+
+        rt.particles.get_mut(&index).unwrap().elements[0].cel = 3;
+        rt.particles.get_mut(&index).unwrap().elements[1].cel = 0;
+        rt.life_left.insert(index, 0.5);
+        crate::cog::set_random_seed(0);
+        crate::cog::pseudo_random();
+        let one_draw = crate::cog::random_state();
+        crate::cog::set_random_seed(0);
+        // Age 1 s of 500 ms left: the chance is 3 * 2 * 1, above any draw.
+        rt.sith_particle_update(index, 1.0);
+        assert_eq!(crate::cog::random_state(), one_draw, "the last-cel element draws nothing");
+        let cloud = &rt.particles[&index];
+        assert_eq!([cloud.elements[0].cel, cloud.elements[1].cel], [3, 1]);
+        assert_eq!(cloud.size, 31.0, "size grows by maxthrust * dt");
+        assert!((cloud.radius - 0.04 * 31.0).abs() < 1e-6);
     }
 
     /// A projectile's own move is what the engine tests (`sithCollision_SearchForCollisions`), not

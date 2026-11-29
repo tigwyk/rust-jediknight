@@ -20178,13 +20178,6 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
         if count == 0 {
             continue;
         }
-        let typeflags = level
-            .template_param(&template.name, "typeflags")
-            .and_then(|raw| {
-                let raw = raw.trim();
-                u32::from_str_radix(raw.trim_start_matches("0x").trim_start_matches("0X"), 16).ok()
-            })
-            .unwrap_or(0);
         // `sithParticle_ParseArg` (0x4f1a60) loads this material while parsing the template.
         let cels = static_assets.sprite_cels.get(&material).copied()
             .unwrap_or_else(|| effect_material_cels(gobs, &palette, &material, static_assets.materials.get(&material).map(AsRef::as_ref), &mut model_images));
@@ -20195,17 +20188,16 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
             }
             retained.sprite_cels.insert(material.clone(), cels);
         }
-        let cloud = par::generate(
-            &material,
-            count,
-            level.template_f32(&template.name, "elementsize").unwrap_or(0.0),
-            level.template_f32(&template.name, "range").unwrap_or(0.0),
-            level.template_f32(&template.name, "minsize").unwrap_or(0.0),
-            level.template_f32(&template.name, "pitchrange").unwrap_or(0.0),
-            level.template_f32(&template.name, "yawrange").unwrap_or(0.0),
-            typeflags,
-            cels,
-        );
+        // The elements are the thing's own: `sithParticle_Initalize` draws them from the engine's
+        // `rand()` stream when each particle thing is created (`Runtime::particles`).
+        let cloud = par::Par {
+            size: level.template_f32(&template.name, "elementsize").unwrap_or(0.0),
+            material: material.clone(),
+            lighting: 0,
+            radius: level.template_f32(&template.name, "range").unwrap_or(0.0),
+            insert: [0.0; 3],
+            vertices: Vec::new(),
+        };
         template_particle.insert(template.name.to_ascii_lowercase(), (std::sync::Arc::new(cloud), cels));
     }
     if !template_particle.is_empty() {
@@ -26772,67 +26764,28 @@ fn saber_blade(
     }
 }
 
-/// A generated particle cloud whose `typeflags & 1` grows every frame (`sithParticle_Update`'s
-/// grow arm: `scale += maxthrust * dt`, with the element offsets scaled about the cloud origin).
-/// `sithParticle_Update`'s grow gate: `typeflags & 1` and a nonzero `maxthrust`.
-fn particle_grows(typeflags: u32, rate: f32) -> bool {
-    typeflags & 1 != 0 && rate > 0.0
-}
-
-/// One update of the grow arm: `scale + maxthrust * dt`, floored at the engine's 0.001.
-fn particle_grow_scale(scale: f32, rate: f32, dt: f32) -> f32 {
-    (scale + rate * dt).max(0.001)
-}
-
-/// `sithParticle_Update`'s cel-cycling arm (`typeflags & 0x20`): each element advances its material
-/// cel with probability `(cels - cel - 1) * (age / life) * dt`, independently.
+/// One drawn element of a particle thing's cloud; its cel is the runtime's
+/// (`Runtime::particles`, advanced by `sithParticle_Update`).
 #[derive(Component)]
 struct ParticleCel {
     thing: usize,
+    element: usize,
     template: String,
     material: String,
     size: f32,
     cels: u32,
     cel: u32,
-    age: f32,
-    life: f32,
-    rng: u32,
-}
-
-/// One draw from the element's local LCG, so cycling does not perturb `cog::pseudo_random` (the AI
-/// stream).
-fn particle_cel_roll(rng: &mut u32) -> f32 {
-    *rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-    (*rng >> 8) as f32 / 16_777_216.0
-}
-
-/// The probability one element advances its cel this frame. The engine uses
-/// `(cels - cel - 1) * (age * 1000 / life) * dt`, with `life` in the same time base as `age`;
-/// the two `1000`s cancel.
-fn particle_cel_chance(cels: u32, cel: u32, age: f32, life: f32, dt: f32) -> f32 {
-    if life <= 0.0 || cel + 1 >= cels {
-        return 0.0;
-    }
-    let left = (cels - cel - 1) as f32;
-    (left * (age / life) * dt).max(0.0)
 }
 
 #[derive(Component)]
 struct ParticleGrow {
     thing: usize,
     offset: Vec3,
-    rate: f32,
-    scale: f32,
 }
 
-/// Draw whatever the scripts created after load, and move it as the runtime moves it.
-///
-/// Projectiles are `SITH_THING_WEAPON` templates with their own `.3do`; the level's own
-/// thing list never contains them, which is why nothing appeared when one was fired.
-/// `sithParticle_Update`'s cel-cycling arm: advance each element's cel and swap its sprite mesh.
+/// Show each element's current runtime cel by swapping its sprite mesh.
 fn cycle_particle_cels(
     sim: Option<Res<Sim>>,
-    time: Res<Time>,
     mut created: Option<ResMut<Created>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut elements: Query<(&mut Mesh3d, &mut ParticleCel)>,
@@ -26840,17 +26793,15 @@ fn cycle_particle_cels(
     let Some(created) = created.as_mut() else { return };
     let Some(sim) = sim else { return };
     let rt = sim.world.borrow();
-    let dt = time.delta_secs().clamp(0.0, 0.1);
     for (mut mesh3d, mut cel) in &mut elements {
-        cel.age += dt;
-        if !rt.things.get(cel.thing).is_some_and(|thing| thing.type_flags & 0x20 != 0) {
+        let Some(element) = rt.particles.get(&cel.thing).and_then(|cloud| cloud.elements.get(cel.element)) else {
+            continue;
+        };
+        let now = element.cel.clamp(0, cel.cels.saturating_sub(1) as i32) as u32;
+        if now == cel.cel {
             continue;
         }
-        let chance = particle_cel_chance(cel.cels, cel.cel, cel.age, cel.life, dt);
-        if chance <= 0.0 || particle_cel_roll(&mut cel.rng) >= chance {
-            continue;
-        }
-        cel.cel += 1;
+        cel.cel = now;
         let key = (cel.template.clone(), cel.material.clone(), cel.cel);
         let handle = created
             .sprite_meshes
@@ -26861,22 +26812,14 @@ fn cycle_particle_cels(
     }
 }
 
-/// `sithParticle_Update`'s grow arm (`typeflags & 1`): each frame the cloud's scale advances by
-/// `maxthrust * dt`, and every element's offset scales with it about the owning thing.
-fn grow_particles(
-    sim: Option<Res<Sim>>,
-    time: Res<Time>,
-    mut elements: Query<(&mut Transform, &mut ParticleGrow)>,
-) {
+/// `sithParticle_Update`'s grow arm scales the cloud (`thing + 0x158`); every element's offset
+/// scales with it about the owning thing.
+fn grow_particles(sim: Option<Res<Sim>>, mut elements: Query<(&mut Transform, &ParticleGrow)>) {
     let Some(sim) = sim else { return };
-    let dt = time.delta_secs().clamp(0.0, 0.1);
     let rt = sim.world.borrow();
-    for (mut transform, mut grow) in &mut elements {
+    for (mut transform, grow) in &mut elements {
         let Some(thing) = rt.things.get(grow.thing) else { continue };
-        if particle_grows(thing.type_flags, grow.rate) {
-            grow.scale = particle_grow_scale(grow.scale, grow.rate, dt);
-        }
-        let scale = grow.scale;
+        let scale = rt.particles.get(&grow.thing).map_or(1.0, |cloud| cloud.size);
         transform.translation = Vec3::from(thing.pos) + grow.offset * scale;
         transform.scale = Vec3::splat(scale);
     }
@@ -27004,11 +26947,11 @@ fn draw_created(
             if let Some((cloud, cels)) = world.template_particle.get(&template_key) {
                 let mut spawned = Vec::new();
                 let last_cel = cels.saturating_sub(1);
-                // `sithParticle_Update`'s grow arm (`typeflags & 1`) uses the template's
-                // `maxthrust` as the scale rate; the element offsets scale about the cloud origin.
-                let grow_rate = world.level.template_f32(&template_key, "maxthrust").unwrap_or(0.0);
-                let life = world.level.template_f32(&template_key, "timer").unwrap_or(0.0);
-                for element in &cloud.vertices {
+                // A generated cloud's elements are the thing's own (`Runtime::particles`); a
+                // `particle=` file's are the template's.
+                let elements = rt.particles.get(&index).map_or_else(|| cloud.vertices.clone(), |own| own.elements.clone());
+                let grows = rt.particles.contains_key(&index);
+                for (element_index, element) in elements.iter().enumerate() {
                     let cel = element.cel.clamp(0, last_cel as i32) as u32;
                     let key = (template_key.clone(), cloud.material.clone(), cel);
                     let mesh = created
@@ -27034,25 +26977,18 @@ fn draw_created(
                         Transform::from_translation(Vec3::from(thing.pos) + Vec3::from(offset)),
                         Sprite3d,
                     ));
-                    if grow_rate > 0.0 {
-                        entity.insert(ParticleGrow {
-                            thing: index,
-                            offset: Vec3::from(offset),
-                            rate: grow_rate,
-                            scale: 1.0,
-                        });
+                    if grows {
+                        entity.insert(ParticleGrow { thing: index, offset: Vec3::from(offset) });
                     }
                     if *cels > 1 {
                         entity.insert(ParticleCel {
                             thing: index,
+                            element: element_index,
                             template: template_key.clone(),
                             material: cloud.material.clone(),
                             size: cloud.size,
                             cels: *cels,
                             cel,
-                            age: 0.0,
-                            life,
-                            rng: 0x9e37_79b9 ^ (index as u32).wrapping_mul(31) ^ cel,
                         });
                     }
                     spawned.push(entity.id());
@@ -27060,7 +26996,7 @@ fn draw_created(
                 created.drawn.insert(index, spawned);
                 println!(
                     "drawing particle cloud thing {index} ({template}, {} element(s))",
-                    cloud.vertices.len()
+                    elements.len()
                 );
                 continue;
             }
@@ -28438,6 +28374,12 @@ fn setup(
             .enumerate()
             .map(|(index, name)| (name.trim().to_ascii_lowercase(), index as i32))
             .collect();
+        // A particle thing's cloud needs its material's cel count; placed clouds are generated
+        // now, before any script runs.
+        rt.particle_cels = world.template_particle.values()
+            .map(|(cloud, cels)| (cloud.material.clone(), *cels))
+            .collect();
+        rt.initialize_placed_particles();
     }
     let mut placed_cogs = Vec::new();
     for inst in &level.cogs {
@@ -34534,30 +34476,6 @@ mod viewmodel_framing_tests {
         let turn = super::thing_quat(0.0, 90.0, 0.0) * super::thing_quat(0.0, 0.0, 0.0).inverse();
         let p = turn * bevy::math::Vec3::new(1.0, 0.0, 0.0);
         assert!((p.x).abs() < 1e-5 && (p.y - 1.0).abs() < 1e-5);
-    }
-
-    /// The cel-cycling arm: probability is `(cels - cel - 1) * (age/life) * dt`; it starts at zero,
-    /// grows with age, and is zero on the last cel. `+whitecloud` (0x3f) has the arm.
-    #[test]
-    fn a_particle_cel_cycles_toward_the_last_cel() {
-        assert_eq!(super::particle_cel_chance(8, 0, 0.0, 0.2, 1.0 / 60.0), 0.0);
-        let mid = super::particle_cel_chance(8, 0, 0.1, 0.2, 1.0 / 60.0);
-        assert!(mid > 0.0 && mid < 1.0);
-        assert_eq!(super::particle_cel_chance(8, 7, 1.0, 0.2, 1.0), 0.0);
-        assert_eq!(super::particle_cel_chance(1, 0, 1.0, 0.2, 1.0), 0.0);
-    }
-
-    /// The generated-cloud grow arm: `typeflags & 1` plus a nonzero `maxthrust`; the shipped
-    /// `+whitecloud` line is `0x3f`/30, `+smoke` has `0x3e` but no `maxthrust`, `+force_heal` is
-    /// `0x3f`/0.01. The scale advances by `maxthrust * dt`, not multiplicatively.
-    #[test]
-    fn a_growing_cloud_scales_by_its_maxthrust() {
-        assert!(super::particle_grows(0x3f, 30.0));
-        assert!(super::particle_grows(0x3f, 0.01));
-        assert!(!super::particle_grows(0x3e, 0.0), "no maxthrust means no growth");
-        assert!(!super::particle_grows(0x20, 30.0), "bit 1 is the grow arm");
-        assert!((super::particle_grow_scale(1.0, 30.0, 0.1) - 4.0).abs() < 1e-5);
-        assert!((super::particle_grow_scale(1.0, 0.01, 0.1) - 1.001).abs() < 1e-5);
     }
 
     /// `rdMatrix_BuildRotate34` (`0x43fcf0`) writes **one** matrix from the three angles. Its column 1

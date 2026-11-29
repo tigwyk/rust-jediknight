@@ -124,12 +124,12 @@ pub fn parse(text: &str) -> Par {
 /// the unit vector `(0,1,0)` by `(pitch, yaw, 0)` and scales it by that radius; with that input the
 /// rotation's second column is exactly `(-sin(yaw)cos(pitch), cos(yaw)cos(pitch), sin(pitch))`.
 ///
-/// `typeflags & 4` gives every element a random material cel instead of `-1` (the engine's "use the
-/// material's own current cel"). The port's `-1` is clamped to cel 0 at draw, which is the same
-/// visible result for the single-cel effect materials shipped here.
+/// `typeflags & 4` gives every element a random material cel, `ftol(rand * cels)` capped at the
+/// last cel, instead of `-1` (the engine's "use the material's own current cel"). The port's `-1`
+/// is clamped to cel 0 at draw.
 ///
-/// The per-cloud RNG is local and seeded from the element count, not the shared `cog::pseudo_random`:
-/// loading a level must not consume the AI's random stream.
+/// `next` is one `rand() * (1/32767)` draw from the engine's shared stream: the engine calls
+/// `rand()` three times per element (pitch, yaw, radius), and a fourth for the cel.
 #[allow(clippy::too_many_arguments)]
 pub fn generate(
     material: &str,
@@ -141,25 +141,23 @@ pub fn generate(
     yawrange: f32,
     typeflags: u32,
     cels: u32,
+    mut next: impl FnMut() -> f64,
 ) -> Par {
     let span = |value: f32| if value == 0.0 { 720.0 } else { value * 2.0 };
     let pitch_span = span(pitchrange);
     let yaw_span = span(yawrange);
-    let radial_span = (range - minsize).max(0.0);
-    let mut seed = 0x1234_5678u32 ^ count;
-    let mut next = || {
-        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        (seed >> 8) as f32 / 16_777_216.0
-    };
+    let radial_span = if range - minsize <= 0.0 { 0.0 } else { range - minsize };
     let mut vertices = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        let pitch = (next() - 0.5) * pitch_span;
-        let yaw = (next() - 0.5) * yaw_span;
-        let radius = minsize + next() * radial_span;
+        // The x87 keeps `rand * (1/32767)` unrounded until each `fstp` to a float.
+        let pitch = ((next() - 0.5) * f64::from(pitch_span)) as f32;
+        let yaw = ((next() - 0.5) * f64::from(yaw_span)) as f32;
+        let radius = (next() * f64::from(radial_span) + f64::from(minsize)) as f32;
         let (sp, cp) = pitch.to_radians().sin_cos();
         let (sy, cy) = yaw.to_radians().sin_cos();
         let cel = if typeflags & 4 != 0 && cels > 1 {
-            ((next() * cels as f32) as u32).min(cels - 1) as i32
+            // `__ftol` (`0x512b30`) truncates; the result is capped at the last cel.
+            ((next() * f64::from(cels)) as u32).min(cels - 1) as i32
         } else {
             -1
         };
@@ -236,7 +234,8 @@ mod tests {
     /// `count=24`, `typeflags=0x27`).
     #[test]
     fn a_generated_cloud_fills_its_authored_radius() {
-        let par = generate("Sparky.mat", 64, 0.005, 0.04, 0.0, 0.0, 0.0, 0x27, 1);
+        let draw = || crate::cog::pseudo_random() * 32768.0 * f64::from(f32::from_bits(0x3800_0100));
+        let par = generate("Sparky.mat", 64, 0.005, 0.04, 0.0, 0.0, 0.0, 0x27, 1, draw);
         assert_eq!(par.vertices.len(), 64);
         assert_eq!(par.material, "sparky.mat");
         assert!((par.size - 0.005).abs() < 1e-6);
@@ -251,15 +250,15 @@ mod tests {
         }
         assert!(high && low, "the default angle span did not reach both hemispheres");
 
-        let inner = generate("sparky.mat", 32, 0.005, 0.04, 0.02, 0.0, 0.0, 0x27, 1);
+        let inner = generate("sparky.mat", 32, 0.005, 0.04, 0.02, 0.0, 0.0, 0x27, 1, draw);
         for v in &inner.vertices {
             let r = (v.pos[0].powi(2) + v.pos[1].powi(2) + v.pos[2].powi(2)).sqrt();
             assert!(r >= 0.02 - 1e-4, "element inside minsize: {r}");
         }
 
-        let cels = generate("sparky.mat", 32, 0.005, 0.04, 0.0, 0.0, 0.0, 0x27, 4);
+        let cels = generate("sparky.mat", 32, 0.005, 0.04, 0.0, 0.0, 0.0, 0x27, 4, draw);
         assert!(cels.vertices.iter().all(|v| (0..4).contains(&v.cel)));
-        let single = generate("sparky.mat", 8, 0.005, 0.04, 0.0, 0.0, 0.0, 0x20, 4);
+        let single = generate("sparky.mat", 8, 0.005, 0.04, 0.0, 0.0, 0.0, 0x20, 4, draw);
         assert!(single.vertices.iter().all(|v| v.cel == -1), "a cloud without bit 4 picked a cel");
     }
 }

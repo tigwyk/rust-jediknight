@@ -8847,3 +8847,26 @@ lands after the settle sample. A probe that restored the removed per-explosion a
 22.0 again, so the drift comes from removing the invented awareness. The engine raises no
 awareness for a range-less `+laserhit`; `sithSoundMixer_PlaySoundThing` (0x4dba60) only does so
 for the player or an AI-controlled thing. The drift is reported, not fitted.
+
+## #156: sithParticle_Initalize and sithParticle_Update
+
+A generated particle cloud (`type=particle` without `particle=`) now belongs to its thing, as in
+the engine. `sithParticle_Initalize` (0x4f1da0) runs at creation and draws from the shared
+`rand()` stream. Each element takes three draws (pitch, yaw, radius), plus a fourth for its
+cel under typeflag 4 (`ftol(rand * cels)`, capped at the last cel). `par::generate` now takes
+that draw instead of a private per-template generator. The template keeps only the cloud
+header for drawing.
+
+`sithParticle_Update` (0x4f1c30) is the control-type-7 arm of the thing update. Under typeflag
+0x20, each element below the last cel takes one draw. The element advances when
+`rand/32767 < (cels - cel - 1) * (age_ms / lifeLeft_ms) * dt`. Under typeflag 1, the scale
+(`thing + 0x158`) grows by `maxthrust * dt`, or snaps to 0.01 below that size, and the cloud
+radius scales with it. The app shows the runtime's cels and scale; its private cel generator
+and grow rule are removed, with their tests.
+
+Shortcuts: placed clouds are generated after every placed explosion's roll, not interleaved in
+thing order. The life left is the port's seconds clock rounded to milliseconds.
+
+All 523 tests pass. The route gate (96 of 1,204), the encounter gate (the one health drift
+from the explosion change), the audio gate, and the schedule comparison read as before. The
+encounter runs draw no particle thing.
