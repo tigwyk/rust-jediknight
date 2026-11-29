@@ -26780,6 +26780,7 @@ struct ParticleCel {
 #[derive(Component)]
 struct ParticleGrow {
     thing: usize,
+    element: usize,
     offset: Vec3,
 }
 
@@ -26813,13 +26814,18 @@ fn cycle_particle_cels(
 }
 
 /// `sithParticle_Update`'s grow arm scales the cloud (`thing + 0x158`); every element's offset
-/// scales with it about the owning thing.
-fn grow_particles(sim: Option<Res<Sim>>, mut elements: Query<(&mut Transform, &ParticleGrow)>) {
+/// scales with it about the owning thing. Elements a typeflag-8 cloud has shed
+/// (`sithParticle_DestroyParticle`) are hidden.
+fn grow_particles(sim: Option<Res<Sim>>, mut elements: Query<(&mut Transform, &mut Visibility, &ParticleGrow)>) {
     let Some(sim) = sim else { return };
     let rt = sim.world.borrow();
-    for (mut transform, grow) in &mut elements {
+    for (mut transform, mut visibility, grow) in &mut elements {
         let Some(thing) = rt.things.get(grow.thing) else { continue };
-        let scale = rt.particles.get(&grow.thing).map_or(1.0, |cloud| cloud.size);
+        let cloud = rt.particles.get(&grow.thing);
+        if cloud.is_some_and(|cloud| grow.element >= cloud.elements.len()) {
+            *visibility = Visibility::Hidden;
+        }
+        let scale = cloud.map_or(1.0, |cloud| cloud.size);
         transform.translation = Vec3::from(thing.pos) + grow.offset * scale;
         transform.scale = Vec3::splat(scale);
     }
@@ -26978,7 +26984,7 @@ fn draw_created(
                         Sprite3d,
                     ));
                     if grows {
-                        entity.insert(ParticleGrow { thing: index, offset: Vec3::from(offset) });
+                        entity.insert(ParticleGrow { thing: index, element: element_index, offset: Vec3::from(offset) });
                     }
                     if *cels > 1 {
                         entity.insert(ParticleCel {

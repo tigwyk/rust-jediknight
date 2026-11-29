@@ -8923,3 +8923,15 @@ matrix helpers are now crate-visible. The app's projectile sweep skips beams as 
 All 527 tests pass, including `a_beam_lays_its_chain_up_to_the_hit` and
 `arc_tan4_matches_the_yaw_convention`. The route gate (96 of 1,204), the encounter gate (one
 health drift) and the audio gate read as before.
+
+## sithParticle_DestroyParticle
+
+A particle thing's lifetime now ends in `sithParticle_DestroyParticle` (0x4f2010) instead of a
+plain `DestroyThing`. Under typeflag 8, the cloud sheds `ftol(rate * 0.1)` elements, at least
+one. If elements remain after that, the cloud lives `ftol(rand/32767 * 100) + 1` ms more; when
+the shed count reaches the element count, the cloud is destroyed. Typeflag-8 clouds such as
+`+whitecloud`, `+smoke` and `+sspks_wall` now thin out this way instead of vanishing at once.
+The app hides the elements the runtime has shed.
+
+All 527 tests pass; `a_particle_cloud_draws_the_engine_stream` now covers shedding. The route
+gate (96 of 1,204) and the encounter gate (one health drift) read as before.

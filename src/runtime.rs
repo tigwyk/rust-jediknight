@@ -330,6 +330,8 @@ pub struct ParticleParams {
     pub pitchrange: f32,
     /// `yawrange=` (`+0x150`).
     pub yawrange: f32,
+    /// `rate=` (`+0x154`): how many elements a typeflag-8 cloud sheds, times 0.1.
+    pub rate: f32,
 }
 
 impl ParticleParams {
@@ -351,6 +353,7 @@ impl ParticleParams {
             range: number("range"),
             pitchrange: number("pitchrange"),
             yawrange: number("yawrange"),
+            rate: number("rate"),
         })
     }
 }
@@ -4526,14 +4529,14 @@ impl Runtime {
                 self.note_shot_lost(i);
                 self.sith_weapon_destroy_weapon(i, dispatch);
             }
-            // `sithItem_DestroyItem` (`0x4fbf30`), `sithActor_DestroyCorpse` (`0x4ed7b0`) and
-            // `sithParticle_DestroyParticle` (`0x4f2010`) end in `DestroyThing`.
+            // `sithItem_DestroyItem` (`0x4fbf30`) and `sithActor_DestroyCorpse` (`0x4ed7b0`)
+            // end in `DestroyThing`.
             // shortcut: their deferrals are not ported — a corpse or item drawn in the last
-            // frame (`thing + 0x120 + 1 == the render frame`) gets 3 000 ms more, an item with a
-            // respawn sector and typeflag 2 respawns there (the port's `respawning` queue
-            // handles taken items instead), and a particle cloud with typeflag 8 sheds elements
-            // and lives on. Upgrade when the runtime knows which things were drawn.
-            Some(5 | 9 | 11) => self.sith_thing_destroy_thing(i),
+            // frame (`thing + 0x120 + 1 == the render frame`) gets 3 000 ms more, and an item
+            // with a respawn sector and typeflag 2 respawns there (the port's `respawning` queue
+            // handles taken items instead). Upgrade when the runtime knows which things were drawn.
+            Some(5 | 9) => self.sith_thing_destroy_thing(i),
+            Some(11) => self.sith_particle_destroy_particle(i),
             Some(10) => {}
             _ => self.sith_thing_destroy_thing(i),
         }
@@ -11517,6 +11520,29 @@ impl Runtime {
         }
     }
 
+    /// `sithParticle_DestroyParticle` (`0x4f2010`): a typeflag-8 cloud whose life ends sheds
+    /// `ftol(rate * 0.1)` elements (at least one) and lives `ftol(rand/32767 * 100) + 1` ms more,
+    /// until it has no more to shed; then it is destroyed.
+    fn sith_particle_destroy_particle(&mut self, i: usize) {
+        if self.things[i].type_flags & 8 != 0 {
+            let rate = self.templates.get(i)
+                .and_then(|t| self.template_particle.get(&t.to_ascii_lowercase()))
+                .map_or(0.0, |params| params.rate);
+            // `_DAT_00523148` 0.1, then `__ftol`.
+            let shed = ((f64::from(rate) * f64::from(0.1_f32)) as i64 as u32).max(1);
+            if let Some(cloud) = self.particles.get_mut(&i)
+                && (shed as usize) < cloud.elements.len()
+            {
+                cloud.elements.truncate(cloud.elements.len() - shed as usize);
+                // `_DAT_00523130` 1/32767 and `_DAT_0052314c` 100.0.
+                let ms = (engine_frand() * 100.0) as i64 + 1;
+                self.life_left.insert(i, ms as f32 / 1000.0);
+                return;
+            }
+        }
+        self.sith_thing_destroy_thing(i);
+    }
+
     /// `sithParticle_Update` (`0x4f1c30`), the control-type-7 arm of `sithThing_Update`.
     ///
     /// shortcut: `lifeLeft` is the port's seconds clock rounded to milliseconds, as for explosions.
@@ -17139,7 +17165,8 @@ mod tests {
 
     /// `sithParticle_Initalize` (`0x4f1da0`) and `sithParticle_Update` (`0x4f1c30`) draw from the
     /// engine's `rand()` stream: four draws per element at creation under typeflag 4, then one per
-    /// element below the last cel per update under typeflag 0x20. The grow arm scales the cloud.
+    /// element below the last cel per update under typeflag 0x20. The grow arm scales the cloud,
+    /// and `sithParticle_DestroyParticle` (`0x4f2010`) sheds a typeflag-8 cloud's elements.
     #[test]
     fn a_particle_cloud_draws_the_engine_stream() {
         let mut rt = door_runtime();
@@ -17147,7 +17174,29 @@ mod tests {
         rt.template_typeflags.insert("sparks".into(), 0x25);
         rt.template_particle.insert("sparks".into(), ParticleParams {
             material: "sparky.mat".into(), count: 2, elementsize: 0.005, maxthrust: 30.0,
-            minsize: 0.0, range: 0.04, pitchrange: 0.0, yawrange: 0.0,
+            minsize: 0.0, range: 0.04, pitchrange: 0.0, yawrange: 0.0, rate: 0.0,
+        });
+        rt.particle_cels.insert("sparky.mat".into(), 4);
+        let index = rt.spawn_at("sparks".into(), [0.0; 3], 0, [0.0; 3]);
+        rt.particles.get_mut(&index).unwrap().elements.resize(8, crate::par::Vertex::default());
+        rt.things[index].type_flags |= 8;
+        rt.template_particle.get_mut("sparks").unwrap().rate = 32.0;
+        // `sithParticle_DestroyParticle`: 32 * 0.1 sheds three, and the cloud lives on.
+        rt.sith_particle_destroy_particle(index);
+        assert_eq!(rt.particles[&index].elements.len(), 5);
+        assert!(!rt.things[index].destroyed);
+        let left = rt.life_left[&index];
+        assert!((0.001..=0.101).contains(&left), "life left {left}");
+        rt.particles.get_mut(&index).unwrap().elements.truncate(3);
+        rt.sith_particle_destroy_particle(index);
+        assert!(rt.things[index].destroyed, "three left and three to shed: the cloud is destroyed");
+
+        let mut rt = door_runtime();
+        rt.template_types.insert("sparks".into(), 11);
+        rt.template_typeflags.insert("sparks".into(), 0x25);
+        rt.template_particle.insert("sparks".into(), ParticleParams {
+            material: "sparky.mat".into(), count: 2, elementsize: 0.005, maxthrust: 30.0,
+            minsize: 0.0, range: 0.04, pitchrange: 0.0, yawrange: 0.0, rate: 0.0,
         });
         rt.particle_cels.insert("sparky.mat".into(), 4);
         crate::cog::set_random_seed(0);
