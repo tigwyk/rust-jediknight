@@ -6885,8 +6885,24 @@ impl Runtime {
                     ("flee", 1 | 2 | 4 | 0x100 | 0x400 | 0x800 | 0x1000) => {
                         self.sith_ai_cmd_flee(actor, slot, instinct, event)
                     }
-                    // primaryfire/turretfire/crouch also carry the 0x100 bit; their event arms are
-                    // not ported (#91/#93).
+                    // `primaryfire`'s event-`0x100` arm (`0x509e40`): the weapon follows the engaged
+                    // bit (`sithPuppet_SetArmedMode`, 1 under `0x200` and 0 without it), and an
+                    // engaged actor's burst starts over — the counter is `fltArg[8]` and its next
+                    // call is `intArg[5]` ms out, the engine's delay before an actor's first shot.
+                    // Returns 0.
+                    ("primaryfire", 0x100) => {
+                        let flags = self.ai_flags.get(&actor).copied().unwrap_or(0);
+                        self.armed_mode.insert(actor, u32::from(flags & 0x200 != 0));
+                        if flags & 0x200 != 0
+                            && let Some(thing) = self.things.get_mut(actor)
+                        {
+                            thing.ai_burst = instinct.args.get(7).copied().unwrap_or(0.0);
+                            thing.ai_wait = instinct.args.get(4).copied().unwrap_or(0.0).round() * 0.001;
+                        }
+                        false
+                    }
+                    // turretfire and crouch also carry the 0x100 bit; their event arms are not
+                    // ported (#91/#93).
                     _ => false,
                 };
                 if acted {
@@ -8625,10 +8641,11 @@ impl Runtime {
             let mode = self.ai_flags.get(&index).copied().unwrap_or(0);
             let ai_on = mode & 0x204 != 0;
             let looks = ai.as_ref().is_some_and(|class| class.instinct("LookForTarget").is_some());
-            let sighted = ai_on
-                && ai.as_ref().is_some_and(|ai| {
-                    self.check_sight_thing(index, eye, player, ai.fovcos(), ai.sightdist) == 0
-                });
+            // The code itself is kept: `sithAICmd_PrimaryFire`'s failed attempt reads it (`ai + 0x1f4`).
+            let sight_code = ai
+                .as_ref()
+                .map_or(3, |ai| self.check_sight_thing(index, eye, player, ai.fovcos(), ai.sightdist));
+            let sighted = ai_on && sight_code == 0;
             // `sithAI_CanDetectSightThing` (`0x4ec140`): a clear line is not the same as noticing. The
             // engine rolls its detection chance whenever it refreshes a target; the port rolls it when
             // the actor first registers the player and keeps the deterministic line test afterwards, so
@@ -8655,9 +8672,9 @@ impl Runtime {
                         // `(flags & 0xffff_fffb) | 0x232` (clear awake, set engaged/searching) and
                         // broadcasts `CreateTransmittingEvent(player->sector, actor->pos, kind 0,
                         // 3.0, player)`. The engaged bit makes it once per acquisition, not per frame.
-                        let flags = self.ai_flags.entry(index).or_insert(0);
-                        if *flags & 0x200 == 0 {
-                            *flags = (*flags & 0xffff_fffb) | 0x232;
+                        let old = self.ai_flags.get(&index).copied().unwrap_or(0);
+                        if old & 0x200 == 0 {
+                            self.ai_flags.insert(index, (old & 0xffff_fffb) | 0x232);
                             if let Some(sector) = self.things.get(player).map(|t| t.sector) {
                                 self.transmit_awareness(
                                     sector,
@@ -8667,6 +8684,11 @@ impl Runtime {
                                     Some(player),
                                 );
                             }
+                            // The handler returns 1 on that write, so the pass breaks into
+                            // `sithAI_EmitEvent(ai, 0x100, old word)`: the fire instincts' event
+                            // arms run there, and `PrimaryFire`'s draws the weapon and arms the
+                            // first shot.
+                            let _ = self.emit_ai_event_from(index, 0x100, None, old);
                         }
                     } else {
                         sighted = false;
@@ -8675,6 +8697,9 @@ impl Runtime {
                     sighted = false;
                 }
             }
+            // An acquisition's `0x100` cascade may have armed the shot clock (`PrimaryFire`'s event
+            // arm): the readiness read at the top of the loop is the one from before it.
+            let ready = ready && self.things.get(index).is_some_and(|t| t.ai_wait <= 0.0);
             // `sithAI_Process` -> `sithAI_InstinctUpdate`: the instinct pass runs after the sight
             // preamble (its handlers read the same eye/sight facts) and before the frame's motion
             // half — the engine's own order (decisions in the scheduler, motion in `sithAI_Tick`).
@@ -8894,8 +8919,14 @@ impl Runtime {
                         self.play_mode.insert(index, 0x25);
                     }
                     self.ai_flags.insert(index, (flags & 0xffff_f9dd) | 0x4);
+                    // The burst counter returns to the line's own count (`fltArg[8]`).
                     if let Some(thing) = self.things.get_mut(index) {
-                        thing.ai_burst = 0.0;
+                        thing.ai_burst = ai
+                            .as_ref()
+                            .and_then(|class| class.instinct("PrimaryFire"))
+                            .and_then(|line| line.args.get(7))
+                            .copied()
+                            .unwrap_or(0.0);
                     }
                     continue;
                 }
@@ -8969,6 +9000,40 @@ impl Runtime {
                 && ready
                 && ai.as_ref().is_some_and(|class| class.instinct("BlindFire").is_some())
                 && self.ai_last_seen.contains_key(&index);
+            // `sithAICmd_PrimaryFire`'s failed attempt (`0x509e40`): `sithAI_FireWeapon` answers 0
+            // while the target is out of sight (`ai + 0x1f4`), and the handler then restarts the
+            // burst (`fltArg[8]`), turns the body toward the target's position when it is only out
+            // of the cone (`sithAI_CheckSightThing` code 2), drops the owed-shot bit `0x400` when
+            // there is no line at all (code 3), and calls again in 250 ms. Its accept word `2` is
+            // the target bit acquisition sets. An engaged actor whose target stepped out of its cone
+            // therefore turns to face it; the port's stood where it was.
+            let primary_line = ai.as_ref().and_then(|class| class.instinct("PrimaryFire")).cloned();
+            let (primary_accept, primary_reject, _) = Self::instinct_registry("PrimaryFire");
+            let burst_count = primary_line.as_ref().and_then(|line| line.args.get(7)).copied().unwrap_or(0.0);
+            if ready
+                && !can_see
+                && primary_line.is_some()
+                && mode & primary_accept != 0
+                && mode & primary_reject == 0
+            {
+                match sight_code {
+                    2 => self.ai_set_look_frame(index, target),
+                    3 => {
+                        *self.ai_flags.entry(index).or_insert(0) &= !0x400;
+                    }
+                    _ => {}
+                }
+                if let Some(thing) = self.things.get_mut(index) {
+                    thing.ai_burst = burst_count;
+                    // The blind shot shares this clock, so only a slot it leaves alone waits.
+                    if !blind {
+                        thing.ai_wait = 0.25;
+                    }
+                }
+                if fire_trace {
+                    eprintln!("ai: {index} `{ai_template}`: primary fire refused, sight code {sight_code}");
+                }
+            }
             if !ready || (!can_see && !blind) {
                 if fire_trace && can_see {
                     eprintln!("ai: {index} ready {ready} not firing yet");
@@ -9069,11 +9134,9 @@ impl Runtime {
             } else {
                 (arg(0), arg(1), arg(2), arg(3), arg(4))
             };
-            let (burst, burst_ms) = if blind || turret_shot {
-                (1.0, 0.0)
-            } else {
-                (arg(8), arg(9))
-            };
+            // The blind shot and a turret's have no counter of their own (`BlindFire` carries none):
+            // each is a burst's last, at its own delay.
+            let (burst, burst_ms) = if blind || turret_shot { (0.0, 0.0) } else { (arg(8), arg(9)) };
             // A damaged turret's head sweep, applied to the shot's direction: `FUN_0050a0f0` re-rolls
             // ±arg2 yaw and ±arg3 pitch on every handler call and fires along that offset.
             if let Some((sweep_yaw, sweep_pitch)) = turret_sweep {
@@ -9212,8 +9275,23 @@ impl Runtime {
                 // #92: the engine's fire path sets a **look frame** (`sithAI_SetLookFrame`), never
                 // the yaw — the body blends onto the target while the bolt flies at the AI's aim.
                 self.ai_set_look_frame(index, shooting_at);
-            } else if let Some(thing) = self.things.get_mut(index) {
-                thing.ai_wait = 0.25;
+            } else {
+                // The failed attempt's other turn: an actor in sight of a physics target looks at
+                // where it will be half a second on (`target->pos + vel * 0.5`).
+                if aim.is_none() && sighted && engaged && self.floor_parent_move(target_thing) == 1
+                    && let Some(t) = self.things.get(target_thing)
+                {
+                    self.ai_set_look_frame(
+                        index,
+                        [t.pos[0] + t.vel[0] * 0.5, t.pos[1] + t.vel[1] * 0.5, t.pos[2] + t.vel[2] * 0.5],
+                    );
+                }
+                if let Some(thing) = self.things.get_mut(index) {
+                    thing.ai_wait = 0.25;
+                    if !blind && !turret_shot {
+                        thing.ai_burst = burst;
+                    }
+                }
             }
             if committed && let Some(thing) = self.things.get_mut(index) {
                 // `sithActor_UpdateAimJoints`: the aim points at the target in **three** dimensions.
@@ -9238,13 +9316,18 @@ impl Runtime {
                     .copied()
                     .unwrap_or(80.0);
                 thing.head_pitch = elevation.clamp(min, max);
-                // `sithAICmd_PrimaryFire`: a burst of `fltArg[8]` shots `intArg[9]` apart, then the
-                // shot delay jittered by ±20% (`(1.2 - 0.2 * frand) * fltArg[0]`).
-                if thing.ai_burst > 0.0 {
+                // `sithAICmd_PrimaryFire` (`0x509e40`): a shot that finds the burst counter
+                // non-zero spends one of it and calls again in `intArg[9]`; a shot that finds it
+                // zero is the burst's last — the counter restarts at `fltArg[8]` and the wait is
+                // the shot delay. The counter also restarts at `fltArg[8]` on a failed attempt, a
+                // dead target and the event-`0x100` arm, so a burst is `fltArg[8] + 1` shots. The
+                // blind shot and a turret's have no counter: each is a burst's last, at its own
+                // delay.
+                if !blind && !turret_shot && thing.ai_burst != 0.0 {
                     thing.ai_burst -= 1.0;
                     thing.ai_wait = burst_ms / 1000.0;
                 } else {
-                    thing.ai_burst = (burst - 1.0).max(0.0);
+                    thing.ai_burst = burst;
                     // `sithAICmd_PrimaryFire` jitters the shot delay by ±20% (the ledger's figure).
                     // The asymmetric `1.2 - 0.2 * frand` averaged 1.1 and put the door gunner's
                     // cadence at ~825 ms, where retail's fixture measures ~750 ms.
@@ -13582,14 +13665,6 @@ impl Runtime {
             Some((line, until)) if self.time < *until => Some(line),
             _ => None,
         }
-    }
-
-    /// Whether this thing's template carries a `weapon=`, which is the engine's own default for the
-    /// armed mode: a class that ships a weapon starts with it drawn.
-    pub fn thing_has_weapon(&self, thing: usize) -> bool {
-        self.templates
-            .get(thing)
-            .is_some_and(|name| self.template_weapon.contains_key(&name.to_ascii_lowercase()))
     }
 
     /// Whether `thing` took damage within the last fifth of a second — how long the puppet's `hit`
@@ -23537,6 +23612,173 @@ mod tests {
         assert_eq!(quiet.ai_tick(0, 0.1), 0, "the actor fired at a dead target");
         assert_eq!(quiet.ai_flags.get(&1), Some(&0x14));
         assert!(quiet.play_mode.get(&1).is_none(), "a victory track played with no shot owed");
+    }
+
+    /// `sithAICmd_PrimaryFire`'s event-`0x100` arm (`0x509e40`): the weapon follows the engaged bit
+    /// (`sithPuppet_SetArmedMode`, 1 under `0x200` and 0 without it), and an engaged actor's burst
+    /// starts over — the counter is `fltArg[8]` and its next call is `intArg[5]` ms out.
+    #[test]
+    fn primaryfires_event_arm_draws_the_weapon_and_delays_the_first_shot() {
+        let mut rt = door_runtime();
+        rt.ai.insert(
+            0,
+            crate::ai::parse("alignment=-1.0, rank=0.5\n\nPrimaryFire 750.0, 0.8, 4.0, 0.0, 0.0, 500.0, 0.0, 0.0, 2.0, 400.0\n"),
+        );
+        rt.things[0].ai_burst = 7.0;
+        rt.things[0].ai_wait = 3.0;
+        rt.ai_flags.insert(0, 0x232); // engaged
+        let _ = rt.emit_ai_event(0, 0x100, None);
+        assert_eq!(rt.armed_mode.get(&0), Some(&1), "an engaged actor did not draw its weapon");
+        assert_eq!((rt.things[0].ai_burst, rt.things[0].ai_wait), (2.0, 0.5));
+        // Not engaged: the weapon goes away and the two clocks are left alone.
+        rt.ai_flags.insert(0, 0x14);
+        let _ = rt.emit_ai_event(0, 0x100, None);
+        assert_eq!(rt.armed_mode.get(&0), Some(&0), "a disengaged actor kept its weapon out");
+        assert_eq!((rt.things[0].ai_burst, rt.things[0].ai_wait), (2.0, 0.5));
+    }
+
+    /// `sithAICmd_PrimaryFire`'s failed attempt (`0x509e40`): `sithAI_FireWeapon` answers 0 while the
+    /// target is out of sight, and the handler restarts the burst at `fltArg[8]`, turns the body
+    /// toward the target's position when it is only out of the cone (`sithAI_CheckSightThing` code
+    /// 2), drops the owed-shot bit `0x400` when there is no line at all (code 3), and calls again in
+    /// 250 ms. Code 1, out of range, turns nothing and clears nothing.
+    #[test]
+    fn an_engaged_actor_whose_target_left_its_cone_turns_to_face_it() {
+        let engaged = |rt: &mut Runtime, player_at: [f32; 3], remembered: [f32; 3]| {
+            let base = rt.things[0].clone();
+            let mut actor = base.clone();
+            actor.pos = [0.0, 0.0, 0.0];
+            actor.yaw = 0.0; // faces +y
+            let mut player = base.clone();
+            player.pos = player_at;
+            rt.things = vec![player, actor];
+            rt.templates = vec!["walkplayer".into(), "tuskan".into()];
+            rt.types = vec![10, 2];
+            rt.template_weapon.insert("tuskan".into(), "blaster".into());
+            rt.ai.insert(
+                1,
+                crate::ai::parse(
+                    "alignment=-1.0, rank=0.5, fov=180, maxstep=0.3, sightdist=5.0, heardist=2.0, accuracy=0.15\n\n\
+                     PrimaryFire 1500.0, 0.8, 4.0, 0.20, 0.0, 500.0, 0.00, 0.20, 1.00, 400.0\n",
+                ),
+            );
+            rt.ai_last_seen.insert(1, remembered);
+            rt.ai_flags.insert(1, 0x232 | 0x400); // engaged, and a shot still owed
+            rt.things[1].ai_burst = 3.0;
+            add_spawn_slots(rt, 1);
+        };
+        let word = |rt: &Runtime| rt.ai_flags.get(&1).copied().unwrap_or(0);
+        // Behind the actor and inside its sight: code 2, and the body turns.
+        let mut rt = door_runtime();
+        engaged(&mut rt, [0.0, -2.0, 0.0], [0.0, -2.0, 0.0]);
+        assert_eq!(rt.ai_tick(0, 0.1), 0, "the actor fired at a target it cannot see");
+        assert_eq!((rt.things[1].ai_wait, rt.things[1].ai_burst), (0.25, 1.0), "the failed attempt's clocks");
+        assert_ne!(word(&rt) & 0x8, 0, "the body was not turned toward the target");
+        assert_ne!(word(&rt) & 0x400, 0, "a target out of the cone cleared the owed shot");
+        // Out of range: code 1, and only the two clocks move.
+        let mut rt = door_runtime();
+        engaged(&mut rt, [0.0, -30.0, 0.0], [0.0, 0.0, 0.0]);
+        assert_eq!(rt.ai_tick(0, 0.1), 0);
+        assert_eq!((rt.things[1].ai_wait, rt.things[1].ai_burst), (0.25, 1.0), "the failed attempt's clocks");
+        assert_eq!(word(&rt) & 0x408, 0x400, "out of range turned the body or cleared the owed shot");
+        // A wall between the two: code 3, the owed shot goes and the body stays.
+        let mut rt = door_runtime();
+        engaged(&mut rt, [0.0, 3.0, 0.0], [0.0, 3.0, 0.0]);
+        let mut solids = crate::collide::test_room();
+        solids.walls.push(crate::collide::Face {
+            normal: [0.0, -1.0, 0.0],
+            point: [0.0, 1.0, 0.0],
+            verts: vec![[-1.0, 1.0, -1.0], [1.0, 1.0, -1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0]],
+            surface: 9,
+        });
+        rt.solids = Some(std::sync::Arc::new(solids));
+        assert_eq!(rt.ai_tick(0, 0.1), 0, "the actor fired through a wall");
+        assert_eq!((rt.things[1].ai_wait, rt.things[1].ai_burst), (0.25, 1.0), "the failed attempt's clocks");
+        assert_eq!(word(&rt) & 0x408, 0, "no line of sight kept the owed shot or turned the body");
+    }
+
+    /// `sithAICmd_PrimaryFire`'s burst (`0x509e40`): a shot that finds the counter non-zero spends
+    /// one and calls again in `intArg[9]`; a shot that finds it zero is the burst's last, restarting
+    /// the counter at `fltArg[8]` and waiting out the shot delay. With `fltArg[8]` 2 and `intArg[9]`
+    /// 400 ms that is three shots 400 ms apart, then the delay.
+    #[test]
+    fn a_burst_is_the_lines_count_plus_one_shots_at_its_interval() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut actor = base.clone();
+        actor.pos = [0.0, 0.0, 0.0];
+        actor.yaw = 0.0;
+        let mut player = base.clone();
+        player.pos = [0.0, 1.5, 0.0];
+        rt.things = vec![player, actor];
+        rt.templates = vec!["walkplayer".into(), "reeyeesgun".into()];
+        rt.types = vec![10, 2];
+        rt.template_weapon.insert("reeyeesgun".into(), "blaster".into());
+        rt.template_vel.insert("blaster".into(), [0.0, 8.0, 0.0]);
+        rt.template_damage.insert("blaster".into(), 10.0);
+        rt.ai.insert(
+            1,
+            crate::ai::parse(
+                "alignment=-1.0, rank=0.5, fov=180, sightdist=5.0\n\n\
+                 PrimaryFire 750.0, 0.8, 4.0, 0.0, 0.0, 500.0, 0.0, 0.0, 2.0, 400.0\n",
+            ),
+        );
+        rt.ai_detected.insert(1);
+        rt.ai_flags.insert(1, 0x232);
+        add_spawn_slots(&mut rt, 3);
+        // What the event-`0x100` arm leaves: the counter at the line's count.
+        rt.things[1].ai_burst = 2.0;
+        assert_eq!(rt.ai_tick(0, 1.0 / 60.0), 1, "the burst's first shot did not leave");
+        assert_eq!((rt.things[1].ai_burst, rt.things[1].ai_wait), (1.0, 0.4));
+        assert_eq!(rt.ai_tick(0, 0.4), 1, "the burst's second shot did not leave");
+        assert_eq!((rt.things[1].ai_burst, rt.things[1].ai_wait), (0.0, 0.4));
+        assert_eq!(rt.ai_tick(0, 0.4), 1, "the burst's last shot did not leave");
+        assert_eq!(rt.things[1].ai_burst, 2.0, "the burst's last shot did not restart the counter");
+        assert!(
+            (0.6..=0.9).contains(&rt.things[1].ai_wait),
+            "the wait {} is not the 750 ms shot delay within ±20%",
+            rt.things[1].ai_wait
+        );
+    }
+
+    /// The acquisition the sight preamble makes is the engine's `sithAICmd_LookForTarget`
+    /// returning 1 (`0x50aa80`): the pass breaks into `sithAI_EmitEvent(ai, 0x100, old word)`, whose
+    /// `PrimaryFire` arm draws the weapon and arms the first shot `intArg[5]` ms out — so an actor
+    /// does not fire on the tick it first sees the player.
+    #[test]
+    fn an_actor_that_acquires_draws_its_weapon_and_waits_out_its_first_shot() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut actor = base.clone();
+        actor.pos = [0.0, 0.0, 0.0];
+        actor.yaw = 0.0;
+        let mut player = base.clone();
+        player.pos = [0.0, 1.5, 0.0];
+        rt.things = vec![player, actor];
+        rt.templates = vec!["walkplayer".into(), "reeyeesgun".into()];
+        rt.types = vec![10, 2];
+        rt.template_weapon.insert("reeyeesgun".into(), "blaster".into());
+        rt.template_vel.insert("blaster".into(), [0.0, 8.0, 0.0]);
+        rt.template_damage.insert("blaster".into(), 10.0);
+        rt.ai.insert(
+            1,
+            crate::ai::parse(
+                "alignment=-1.0, rank=0.5, fov=180, sightdist=5.0\n\n\
+                 LookForTarget 500.0, 30000.0\n\
+                 PrimaryFire 750.0, 0.8, 4.0, 0.0, 0.0, 500.0, 0.0, 0.0, 0.0, 0.0\n",
+            ),
+        );
+        rt.ai_flags.insert(1, 0x4); // awake and searching, no target yet
+        add_spawn_slots(&mut rt, 1);
+        assert_eq!(rt.ai_tick(0, 1.0 / 60.0), 0, "the actor fired on the tick it saw the player");
+        assert!(rt.ai_detected.contains(&1), "the actor did not acquire the player");
+        assert_eq!(rt.armed_mode.get(&1), Some(&1), "acquisition did not draw the weapon");
+        assert!(
+            (rt.things[1].ai_wait - 0.5).abs() < 1e-6,
+            "the first shot was not armed intArg[5] ms out: {}",
+            rt.things[1].ai_wait
+        );
+        assert_eq!(rt.ai_tick(0, 0.6), 1, "the first shot did not leave once the delay passed");
     }
 
     /// `sithPuppet_UpdateThingMove` (`0x4e4380`): a puppet thing's stride follows its velocity in its

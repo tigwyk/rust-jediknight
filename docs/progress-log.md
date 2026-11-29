@@ -9523,3 +9523,58 @@ stride of each placed puppet thing instead of the old chooser. The full `cargo t
 tests); `--animate`, `--move`, `--ai`, `--weapons`, `--items`, `--save`, `--use-item`, `--pickup` and
 `--force` (jump, speed and healing) pass headless, the route gate reads 85 of 1,204 and the audio gate
 passes with its one retail drift at tick 180 as before. The windowed encounter gate was not run.
+
+## PrimaryFire's event arm, burst and failed attempt
+
+`sithAICmd_PrimaryFire` (`0x509e40`) has three arms the port's shot slot did not follow. Its
+event-`0x100` arm — the instinct carries the `0x100` mask, so `sithAI_EmitEvent`'s mode-change
+cascade reaches it — calls `sithPuppet_SetArmedMode` with the engaged bit, 1 under `0x200` and 0
+without it, and, for an engaged actor, restarts the burst counter at `fltArg[8]` with its next call
+`intArg[5]` ms out: the engine's delay before an actor's first shot (200 ms in `grdefault`, 500 in
+`rydefault`). `sithAIClass_LoadEntry` (`0x4f15c0`) keeps each line's numbers twice, the float at
+`+0xc + 4k` and the rounded int at `+0x4c + 4k`, which is where `fltArg[8]`, `intArg[5]` and
+`intArg[9]` come from. `sithPuppet_New` (`0x4e3d00`) zeroes the puppet and `sithPuppet_SetArmedMode`
+is the only writer of its armed mode, so a thing starts unarmed whatever its template carries:
+`animate_actors` reads `armed_mode` alone now and `thing_has_weapon` is gone, so an actor draws when
+it engages and holsters when it stops. That is a visual change; the windowed check is the user's.
+
+The sight preamble's acquisition wrote `(flags & !4) | 0x232` itself and raised nothing, and the pass
+that followed took the changed word as its start, so the cascade the engine gets from
+`sithAICmd_LookForTarget` returning 1 never ran on that path. The preamble now raises
+`emit_ai_event_from(index, 0x100, None, old)` after the write, and the shot's readiness is read again
+after it, so an actor does not fire on the tick it first sees the player. The first cut's unit test
+called `emit_ai_event` directly and did not show that.
+
+A fired shot that finds the counter non-zero spends one and calls again in `intArg[9]`; a shot that
+finds it zero (`_DAT_00523294` is 0.0) is the burst's last, restarts the counter at `fltArg[8]` and
+waits out the shot delay, jittered by ±20% as before. The counter also restarts at `fltArg[8]` on a
+failed attempt, a dead target and the event arm, so a burst is `fltArg[8] + 1` shots; the port fired
+`fltArg[8]`, after the delay. The blind shot and a turret's carry no counter: each is a burst's last,
+at its own delay.
+
+The failed attempt: `sithAI_FireWeapon` answers 0 while the target is out of sight (`ai + 0x1f4`,
+the code `sithAI_sub_4EAD60` (`0x4ead60`) refreshes each frame after copying the target's position
+to `ai + 0x1d4`), and the handler then restarts the burst, turns the body toward the target's
+position when it is only out of the cone (`sithAI_CheckSightThing` code 2) or, in sight, toward a
+physics target's place half a second on (`pos + vel * 0.5`), drops the owed-shot bit `0x400` when
+there is no line (code 3), and calls again in 250 ms. Code 1 turns nothing. The port's actor stood
+where it was. The preamble's sight code is kept for this arm. The blind stand-in shares the shot
+clock, so only a slot it leaves alone takes the 250 ms wait, and it also takes the `intArg[5]` delay
+at acquisition, which the engine's `BlindFire` (mask 0, a clock of its own) does not.
+
+`primaryfires_event_arm_draws_the_weapon_and_delays_the_first_shot` holds the event arm;
+`an_actor_that_acquires_draws_its_weapon_and_waits_out_its_first_shot` acquires through `ai_tick`
+and holds the cascade and the re-read readiness; `an_engaged_actor_whose_target_left_its_cone_turns_to_face_it`
+covers sight codes 1, 2 and 3; `a_burst_is_the_lines_count_plus_one_shots_at_its_interval` works a
+burst of three from `fltArg[8]` 2 and `intArg[9]` 400 ms. The full `cargo test` run passed (569
+tests); `--ai`, `--animate`, `--move`, `--weapons`, `--items`, `--save`, `--use-item`, `--pickup` and
+`--force` (jump, speed and healing) pass headless, and the route gate reads 85 of 1,204, unchanged.
+
+The level-1 replay's shots moved from ticks `280, 291, 318, 478` to `207, 277, 290, 320, 491`. A
+`BK_AI_TRACE=2` replay names them: the first is `reeyeesbhgun`'s blind shot at 3.45 s, with no line
+to the player (sight code 3), and it falls inside retail's 3.6 s window, where the port's first shot
+was at 4.67 s; `reeyeesgun` attempts at 3.55, 3.82, 4.08 and 4.35 s are refused in sight, 250 ms
+apart as the handler re-arms, and its first shot leaves at 4.62 s. `level1-audio-port.tsv` and
+`level1-audio-schedule.tsv` are regenerated for the five shots; the audio gate passes end to end
+with its one retail drift at tick 180 as before. The windowed encounter gate was not run, and the
+capture phase seeds no burst counter, so a seeded actor's first shot is a burst's last.

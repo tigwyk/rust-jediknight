@@ -22807,13 +22807,11 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
             .as_deref()
             .map(|sim| {
                 let rt = sim.world.borrow();
-                // `SetArmedMode(thing, 1)` is what a weapon cog calls when the weapon is drawn; a
-                // thing whose template carries a `weapon=` counts as armed until a script says
-                // otherwise, which is the engine's own default for a class that ships one.
-                let armed = match rt.armed_mode.get(&actor.thing) {
-                    Some(mode) => *mode as usize,
-                    None => usize::from(rt.thing_has_weapon(actor.thing)),
-                };
+                // `sithPuppet_New` (`0x4e3d00`) zeroes the puppet, so a thing starts unarmed
+                // whatever its template carries. The weapon comes out through
+                // `sithPuppet_SetArmedMode`: `PrimaryFire`'s event-`0x100` arm (`0x509e40`) calls
+                // it with the engaged bit, and a script's `SetArmedMode` writes it outright.
+                let armed = rt.armed_mode.get(&actor.thing).map_or(0, |mode| *mode as usize);
                 let armed = armed + 3 * rt.movement_mode.get(&actor.thing).copied().unwrap_or(0) as usize;
                 (rt.just_fired(actor.thing), rt.just_hit(actor.thing), armed, rt.time)
             })
