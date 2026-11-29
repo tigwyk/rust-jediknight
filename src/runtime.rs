@@ -277,6 +277,10 @@ pub struct WeaponImpact {
     pub step: f32,
     /// `trailthing=` (`+0x154`).
     pub trail: Option<String>,
+    /// `trailcylradius=` (`+0x15c`): how far the beam's chain may wander from the row.
+    pub cyl_radius: f32,
+    /// `trailrandangle=` (`+0x160`): the beam chain's largest turn per link, in degrees.
+    pub rand_angle: f32,
 }
 
 impl WeaponImpact {
@@ -291,8 +295,20 @@ impl WeaponImpact {
             size: number("size"),
             step: number("elementsize"),
             trail: level.template_param(name, "trailthing").map(|t| t.trim().to_ascii_lowercase()),
+            cyl_radius: number("trailcylradius"),
+            rand_angle: number("trailrandangle"),
         })
     }
+}
+
+/// `rdVector_Normalize3Acc` (`0x449b97`): a zero vector stays zero.
+fn normalize3_acc(v: [f32; 3]) -> [f32; 3] {
+    let length = (v[0] * v[0] + v[2] * v[2] + v[1] * v[1]).sqrt();
+    if length == 0.0 {
+        return v;
+    }
+    let scale = 1.0 / length;
+    v.map(|axis| scale * axis)
 }
 
 /// A generated particle template's `sithParticle_ParseArg` (`0x4f1a60`) values.
@@ -4391,9 +4407,8 @@ impl Runtime {
         true
     }
 
-    /// `sithWeapon_Update` (`0x4d3530`): the impact arm, damage decay and staggered weapon
-    /// awareness. shortcut: the `0x10000` beam arm (`sithWeapon_sub_4D3920`, `+force_lightning`)
-    /// is not ported; such a weapon does nothing until its timer ends.
+    /// `sithWeapon_Update` (`0x4d3530`): the impact (`0x2000`) and beam (`0x10000`) arms, damage
+    /// decay and staggered weapon awareness.
     fn sith_weapon_update(
         &mut self,
         index: usize,
@@ -4402,10 +4417,11 @@ impl Runtime {
     ) {
         let Some(flags) = self.things.get(index).map(|t| t.type_flags) else { return };
         if flags & 0x2000 != 0 {
-            self.sith_weapon_handle_impact(index, dispatch);
+            self.sith_weapon_instant_hit(index, false, dispatch);
             return;
         }
         if flags & 0x10000 != 0 {
+            self.sith_weapon_instant_hit(index, true, dispatch);
             return;
         }
         let thing = &mut self.things[index];
@@ -10902,8 +10918,8 @@ impl Runtime {
             .position(|t| t.eq_ignore_ascii_case("walkplayer"));
         for index in first_created..self.things.len() {
             let shot = &self.things[index];
-            // A typeflag-`0x2000` weapon never travels: `sithWeapon_HandleImpact` resolves it.
-            if shot.destroyed || shot.damage <= 0.0 || shot.type_flags & 0x2000 != 0 {
+            // Typeflag-`0x2000`/`0x10000` weapons never travel: `sithWeapon_Update` resolves them.
+            if shot.destroyed || shot.damage <= 0.0 || shot.type_flags & 0x12000 != 0 {
                 continue;
             }
             for (other, thing) in self.things.iter().enumerate() {
@@ -11712,15 +11728,19 @@ impl Runtime {
         self.things[target].phys_flags |= flags;
     }
 
-    /// `sithWeapon_HandleImpact` (`0x4d35e0`), the typeflag-`0x2000` arm of `sithWeapon_Update`:
-    /// an instant-hit weapon searches `range` along its look row and stops at the first thing or
-    /// surface. It damages that, pushes a physics thing by `force`, and creates its `explode=`
-    /// there. Typeflag `0x8000` lays `trailthing=` every `elementsize` up to the hit (or the
-    /// range), and typeflag `0x4000` takes `rate` per unit of distance off the damage. Then the
+    /// `sithWeapon_HandleImpact` (`0x4d35e0`, typeflag `0x2000`) and `sithWeapon_sub_4D3920`
+    /// (`0x4d3920`, typeflag `0x10000`, the beam): an instant-hit weapon searches `range` along its
+    /// look row and stops at the first thing or surface. It damages that, pushes a physics thing
+    /// by `force`, and creates its `explode=` there. Typeflag `0x4000` takes `rate` per unit of
+    /// distance off the damage. Typeflag `0x8000` lays `trailthing=` up to the hit (or the range):
+    /// the impact arm every `elementsize` along the row in the weapon's own orientation; the beam
+    /// arm as a wandering chain of `elementsize` links that turns by up to `trailrandangle` while
+    /// it stays within `trailcylradius` of the row and bends back toward it outside. Then the
     /// weapon is destroyed.
-    fn sith_weapon_handle_impact(
+    fn sith_weapon_instant_hit(
         &mut self,
         i: usize,
+        beam: bool,
         dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
     ) {
         let template = self.templates.get(i).map(|t| t.to_ascii_lowercase()).unwrap_or_default();
@@ -11752,16 +11772,76 @@ impl Runtime {
                 records.push(record);
             }
         }
-        let trail = params.trail.filter(|_| typeflags & 0x8000 != 0);
+        let trail = params.trail.clone().filter(|_| typeflags & 0x8000 != 0);
         let mut along = params.step;
-        // shortcut: a zero `elementsize` would never advance the engine's trail loop; the port
-        // lays no trail instead of hanging.
+        // The beam's chain: the next link's point and orientation (`local_98`, `local_30`).
+        let orient = crate::path_rotation::build_rotation(angles);
+        let (mut point, mut link) = (pos, orient);
         let mut lay_trail = |rt: &mut Self, until: f32, sector: i32| {
-            let Some(trail) = trail.as_ref().filter(|_| params.step > 0.0) else { return };
-            while along < until {
-                let at = [pos[0] + along * dir[0], pos[1] + along * dir[1], pos[2] + along * dir[2]];
-                rt.spawn_at(trail.clone(), at, sector, angles);
-                along += params.step;
+            let Some(trail) = trail.as_ref() else { return };
+            if !beam {
+                // shortcut: a zero `elementsize` would never advance the engine's loop; the port
+                // lays no trail instead of hanging.
+                while params.step > 0.0 && along < until {
+                    let at = [pos[0] + along * dir[0], pos[1] + along * dir[1], pos[2] + along * dir[2]];
+                    rt.spawn_at(trail.clone(), at, sector, angles);
+                    along += params.step;
+                }
+                return;
+            }
+            if !(along < until) {
+                return;
+            }
+            loop {
+                let rel = [point[0] - pos[0], point[1] - pos[1], point[2] - pos[2]];
+                along = rel[2] * dir[2] + rel[1] * dir[1] + rel[0] * dir[0];
+                if until < along {
+                    break;
+                }
+                let on_row = [along * dir[0] + pos[0], along * dir[1] + pos[1], along * dir[2] + pos[2]];
+                let off = [on_row[0] - point[0], on_row[1] - point[1], on_row[2] - point[2]];
+                if (off[2] * off[2] + off[1] * off[1] + off[0] * off[0]).sqrt() <= params.cyl_radius {
+                    // `_DAT_00522ecc` is 1/32767: a turn of up to `trailrandangle` on each axis.
+                    let turn = [0; 3].map(|_| {
+                        let random = crate::cog::pseudo_random() * 32768.0;
+                        let spread = params.rand_angle + params.rand_angle;
+                        (f64::from(spread) * random * f64::from(f32::from_bits(0x3800_0100))
+                            - f64::from(params.rand_angle)) as f32
+                    });
+                    link = crate::path_rotation::multiply(crate::path_rotation::build_rotation(turn), link);
+                    let l = link[1];
+                    if l[2] * dir[2] + l[1] * dir[1] + l[0] * dir[0] < 0.0 {
+                        link = orient;
+                    }
+                } else {
+                    // Bend back toward the row by a random share (`_DAT_00522ec4` 0.5).
+                    let back = normalize3_acc(off);
+                    let random = crate::cog::pseudo_random() * 32768.0;
+                    let share = (random * f64::from(f32::from_bits(0x3800_0100)) * 0.5) as f32;
+                    let keep = 1.0 - share;
+                    let v = normalize3_acc([
+                        dir[0] * keep + share * back[0],
+                        dir[1] * keep + share * back[1],
+                        dir[2] * keep + share * back[2],
+                    ]);
+                    // `rdVector_ExtractAngle` (`0x44a0ce`).
+                    let turned = [crate::path_rotation::arc_sin3(v[2]), crate::path_rotation::arc_tan4(v[1], v[0]), 0.0];
+                    link = crate::path_rotation::build_rotation(turned);
+                }
+                let mut at = point;
+                let found = match (rt.solids.clone(), usize::try_from(sector)) {
+                    (Some(solids), Ok(here)) if here < solids.sectors.len() => {
+                        solids.find_sector_in_radius(here, on_row, &mut at, 0.0, rt.gates()) as i32
+                    }
+                    _ => sector,
+                };
+                point = at;
+                rt.spawn_at(trail.clone(), point, found, crate::path_rotation::extract_angles(link));
+                // `rdMatrix_TransformPoint34(&(0, elementsize, 0), link)`.
+                point = [0, 1, 2].map(|axis| point[axis] + params.step * link[1][axis]);
+                if !(along < until) {
+                    break;
+                }
             }
         };
         let mut hit = false;
@@ -17011,7 +17091,7 @@ mod tests {
         rt.things[2].yaw = -90.0;
         rt.template_weapon_impact.insert(
             "+punch".into(),
-            WeaponImpact { range: 0.5, force: 50.0, size: 0.001, step: 0.0, trail: None },
+            WeaponImpact { range: 0.5, force: 50.0, size: 0.001, step: 0.0, trail: None, cyl_radius: 0.0, rand_angle: 0.0 },
         );
         rt.template_explode.insert("+punch".into(), "+punch_exp".into());
         rt.template_damageclass.insert("+punch".into(), 1);
@@ -17024,6 +17104,37 @@ mod tests {
         let spark = rt.things.len() - 1;
         assert_eq!(rt.templates[spark], "+punch_exp");
         assert!((0.05..0.15).contains(&rt.things[spark].pos[0]), "explode at the hit: {:?}", rt.things[spark].pos);
+    }
+
+    /// `sithWeapon_sub_4D3920` (`0x4d3920`): the beam hits like the impact arm and lays its
+    /// `trailthing=` chain up to the hit, one link per `elementsize` along the row, each link
+    /// inside `trailcylradius` turning by three `rand()` draws.
+    #[test]
+    fn a_beam_lays_its_chain_up_to_the_hit() {
+        let mut rt = blast_runtime(0.45);
+        rt.templates[2] = "+force_lightning".into();
+        rt.types[2] = 3;
+        rt.things[2].type_flags = 0x1840d;
+        rt.things[2].damage = 13.0;
+        rt.things[2].yaw = -90.0;
+        rt.template_collide.insert("+force_lightning".into(), 1);
+        rt.template_weapon_impact.insert(
+            "+force_lightning".into(),
+            WeaponImpact {
+                range: 1.5, force: 0.0, size: 0.005, step: 0.075, trail: Some("+force_ltpeice".into()),
+                cyl_radius: 0.05, rand_angle: 30.0,
+            },
+        );
+        crate::cog::set_random_seed(0);
+        let before = crate::cog::random_state();
+        rt.sith_weapon_update(2, 1.0 / 60.0, &mut None);
+        assert_eq!(rt.things[1].health, 87.0, "the beam must land its 13");
+        assert!(rt.things[2].destroyed);
+        let links: Vec<usize> = (3..rt.things.len()).filter(|&t| rt.templates[t] == "+force_ltpeice").collect();
+        assert!(!links.is_empty(), "no chain was laid");
+        assert_eq!(rt.things[links[0]].pos, [0.0; 3], "the chain starts at the weapon");
+        assert!(links.iter().all(|&t| rt.things[t].pos[0] < 0.1), "a link passed the hit");
+        assert_ne!(crate::cog::random_state(), before, "the links turn by rand() draws");
     }
 
     /// `sithParticle_Initalize` (`0x4f1da0`) and `sithParticle_Update` (`0x4f1c30`) draw from the

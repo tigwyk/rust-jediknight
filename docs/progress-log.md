@@ -8906,3 +8906,20 @@ Shortcuts: a zero `elementsize` lays no trail instead of looping forever. The 0x
 All 525 tests pass, including `an_impact_weapon_hits_the_first_thing_along_its_look_row`. The
 route gate (96 of 1,204), the encounter gate (one health drift) and the audio gate read as
 before.
+
+## sithWeapon_sub_4D3920, the beam arm
+
+The typeflag-0x10000 arm of `sithWeapon_Update` (`sithWeapon_sub_4D3920`, 0x4d3920;
+`+force_lightning`) is ported. It shares the impact arm's search and hit handling and differs
+only in its trail. Under typeflag 0x8000, it lays a chain of `trailthing=` links up to the hit,
+or up to the range when nothing is hit. Each link projects its point onto the look row. Inside
+`trailcylradius`, the link pre-rotates by three `rand()` draws within ±`trailrandangle` and
+resets to the weapon's orientation if it turns backwards. Outside, it bends back toward the row
+by a random share of up to 0.5, using `rdVector_ExtractAngle`. The link is placed through
+`sithCollision_FindSectorInRadius`, and the next point is one `elementsize` along the link's
+look row. `stdMath_ArcTan4` (0x432e0c) is ported for `ExtractAngle`'s yaw. The `path_rotation`
+matrix helpers are now crate-visible. The app's projectile sweep skips beams as well.
+
+All 527 tests pass, including `a_beam_lays_its_chain_up_to_the_hit` and
+`arc_tan4_matches_the_yaw_convention`. The route gate (96 of 1,204), the encounter gate (one
+health drift) and the audio gate read as before.
