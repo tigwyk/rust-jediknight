@@ -420,6 +420,9 @@ pub struct SoundLoop {
     pub min_radius: f32,
     pub max_radius: f32,
     pub flags: i32,
+    /// The thing `PlaySoundThing` bound the channel to (`channel + 0x3c`), so
+    /// `sithSoundMixer_FreeThing` can stop it when the thing is freed.
+    pub thing: Option<usize>,
 }
 
 /// `RotatePivot(thing, frame, seconds)`: spin a thing about the pivot its own `frame=` entry names.
@@ -4624,8 +4627,7 @@ impl Runtime {
     /// (`sithAI_Free`, `0x4e9d80`) and the puppet (`sithPuppet_Free`, `0x4e3d70`), and recycle the
     /// slot (type 0, the free-index stack).
     ///
-    /// shortcut: `sithSoundMixer_FreeThing`'s stop of the thing's playing sounds is not ported,
-    /// and the port's creation appends a new slot instead of popping the free stack
+    /// shortcut: the port's creation appends a new slot instead of popping the free stack
     /// (`sithThing_CreateThingAtPos`, `0x4cd9e0`); upgrade when thing indices must match retail's.
     fn sith_thing_free_destroyed(&mut self, i: usize) {
         self.with_collision_things(|things| crate::collide::Solids::remove_thing_in(things, i));
@@ -4642,12 +4644,21 @@ impl Runtime {
         }
         self.play_key.remove(&i);
         self.key_base.remove(&i);
+        self.sith_sound_mixer_free_thing(i);
         self.particles.remove(&i);
         self.air_ms.remove(&i);
         if let Some(kind) = self.types.get_mut(i) {
             *kind = 0;
         }
         self.free_things.push(i);
+    }
+
+    /// `sithSoundMixer_FreeThing` (`0x4dcf20`): every channel bound to the thing (`0x80`) either
+    /// stops and frees, when it loops (`1`), or is unbound and keeps playing at the thing's last
+    /// position (`0x40`). The port's one-shots already play where they were requested, so only
+    /// the loops have work to do.
+    fn sith_sound_mixer_free_thing(&mut self, i: usize) {
+        self.sound_loops.retain(|l| l.thing != Some(i));
     }
 
     /// `sithAI_Free` (`0x4e9d80`): the AI block is zeroed and returned.
@@ -15317,6 +15328,7 @@ impl Runtime {
                                 min_radius,
                                 max_radius,
                                 flags,
+                                thing: lower.contains("thing").then(|| idx(1) as usize),
                             });
                         }
                     } else {
@@ -23093,6 +23105,22 @@ mod tests {
         assert!(removed(0x400), "a cog-linked expiry sent no `removed`");
         assert!(!removed(0x400 | 0x100), "a 0x100 thing sent `removed`");
         assert!(!removed(0), "an unlinked thing sent `removed`");
+    }
+
+    /// `sithSoundMixer_FreeThing` (`0x4dcf20`): freeing a thing stops the loops bound to it and
+    /// leaves the others playing.
+    #[test]
+    fn freeing_a_thing_stops_its_bound_loops() {
+        let mut rt = arm_runtime();
+        let looping = |thing| SoundLoop {
+            name: "hum.wav".into(), volume: 1.0, pos: Some([0.0; 3]),
+            min_radius: 0.5, max_radius: 2.5, flags: 1, thing,
+        };
+        rt.sound_loops = vec![looping(Some(1)), looping(Some(0)), looping(None)];
+        rt.things[1].flags |= 2;
+        rt.step(None, 1.0 / 30.0);
+        assert_eq!(rt.types[1], 0, "the destroyed arm did not free the thing");
+        assert_eq!(rt.sound_loops, vec![looping(Some(0)), looping(None)]);
     }
 
     /// `opendoors` (handler 0x50abc0) runs the **player's activate action** on the actor's own body:

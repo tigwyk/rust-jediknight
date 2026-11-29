@@ -8951,3 +8951,15 @@ camera is not ported.
 
 All 528 tests pass, including `the_pit_death_kills_without_damage`. The route gate (96 of
 1,204) and the encounter gate (one health drift) read as before.
+
+## sithSoundMixer_FreeThing
+
+The destroyed-thing arm of `sithThing_Update` now calls `sithSoundMixer_FreeThing` (0x4dcf20)
+after it frees the AI and the puppet. The engine looks at every channel bound to the thing. A
+looping channel stops and is freed. Any other channel is unbound and keeps playing at the
+thing's last position. A `PlaySoundThing` loop now records the thing it was bound to
+(`SoundLoop::thing`), so freeing that thing stops it. The port's one-shots already play at the
+position they were requested at, so the unbind branch needs no work.
+
+All 529 tests pass, including `freeing_a_thing_stops_its_bound_loops`. The audio gate (the
+tick-180 ambient difference) and the encounter gate (one health drift) read as before.
