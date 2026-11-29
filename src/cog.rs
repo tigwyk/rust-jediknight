@@ -1019,6 +1019,13 @@ pub const WAITING: &str = "waiting on an engine event";
 
 pub trait CogDispatch {
     fn created(&mut self, rt: &mut crate::runtime::Runtime, active: Option<&mut Vm>, target: usize, thing: usize);
+    /// `sithCog_SendMessageEx` (`0x4dedc0`) as the weapon code calls it: run `label` on Cog `cog`
+    /// now, with `GetSenderRef()` = `sender_ref` and `GetSourceRef()` = `source`, and answer the
+    /// handler's `ReturnEx`, or [`crate::runtime::COG_NO_ANSWER`] when nothing stored one.
+    fn send(
+        &mut self, rt: &mut crate::runtime::Runtime, active: Option<&mut Vm>, cog: i32, label: &str,
+        sender_ref: i32, source: usize,
+    ) -> f32;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1613,6 +1620,21 @@ impl Vm {
             let value = runtime.fire_projectile(&args, Some(&mut dispatch));
             return match error { Some(err) => Err(err), None => Ok(value) };
         }
+        // The weapon selection verbs ask the weapon Cogs `autoselect` and read the answer before they
+        // return (`sithWeapon_SelectWeapon` `0x4d52d0`, `sithWeapon_AutoSelect` `0x4d57a0`), so their
+        // messages run now, through the host.
+        let lower = name.to_ascii_lowercase();
+        if matches!(lower.as_str(), "selectweapon" | "assignweapon" | "autoselectweapon" | "getweaponpriority")
+            && let Some(runtime) = rt.as_deref_mut()
+        {
+            *self.trace.calls.entry(name.to_string()).or_default() += 1;
+            runtime.caller_cog = self.cog_index;
+            runtime.caller_script.clone_from(&self.script_name);
+            let mut send = |runtime: &mut crate::runtime::Runtime, cog: i32, label: &'static str, sender_ref: i32, source: usize| {
+                Self::dispatch_send(Some(&mut *self), runtime, host, cog, label, sender_ref, source)
+            };
+            return Ok(runtime.weapon_verb(&lower, &args, &mut send));
+        }
         let mut events = Vec::new();
         let value = self.call_verb_inner(name, args, rt, &mut events);
         if !events.is_empty() {
@@ -1621,6 +1643,34 @@ impl Vm {
             }
         }
         Ok(value)
+    }
+
+    /// One synchronous message through the host, with the running VM's per-run state kept aside as
+    /// the `created` arm of [`Self::dispatch_spawn_events`] keeps it. Without a host the message is
+    /// queued for the frame's bus and nothing answers.
+    pub fn dispatch_send(
+        active: Option<&mut Vm>, rt: &mut crate::runtime::Runtime, host: &mut Option<&mut dyn CogDispatch>,
+        cog: i32, label: &'static str, sender_ref: i32, source: usize,
+    ) -> f32 {
+        let Some(host) = host.as_deref_mut() else {
+            rt.sith_weapon_send(cog, label, sender_ref, source);
+            return crate::runtime::COG_NO_ANSWER;
+        };
+        let Some(active) = active else { return host.send(rt, None, cog, label, sender_ref, source) };
+        let ret = active.ret.take();
+        let resume = active.resume.take();
+        let sleep_until = active.sleep_until;
+        let suspended = active.suspended;
+        let sleep_skip = active.sleep_skip;
+        let answer = host.send(rt, Some(&mut *active), cog, label, sender_ref, source);
+        active.ret = ret;
+        if resume.is_some() {
+            active.resume = resume;
+        }
+        active.sleep_until = sleep_until;
+        active.suspended = suspended;
+        active.sleep_skip = sleep_skip;
+        answer
     }
 
     pub fn dispatch_spawn_events(mut active: Option<&mut Vm>, rt: &mut crate::runtime::Runtime, host: &mut Option<&mut dyn CogDispatch>, events: Vec<crate::runtime::SpawnEvent>) -> Result<(), String> {

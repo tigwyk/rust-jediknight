@@ -820,6 +820,25 @@ pub const THING_SOURCE: i32 = 3;
 pub const SECTOR_SOURCE: i32 = 5;
 pub const SURFACE_SOURCE: i32 = 6;
 
+/// `sithCog_SendMessageEx`'s answer when no handler stores one: `cog->returnEx` starts at
+/// `0xc61c3ff3` (`_DAT_00522fa4`).
+pub const COG_NO_ANSWER: f32 = -9999.987;
+
+/// A weapon message run now: `(runtime, Cog id, message, sender ref, source thing)` gives the
+/// handler's `ReturnEx`, or [`COG_NO_ANSWER`].
+pub type WeaponSend<'a> = dyn FnMut(&mut Runtime, i32, &'static str, i32, usize) -> f32 + 'a;
+
+/// What `sithWeapon_ProcessWeaponControls` (`0x4d5830`) reads from `sithControl` this frame: the two
+/// fire keys held (`0xa` mode 0, `0xb` mode 1), the presses of the weapon keys `0xd..0x16`, and the
+/// presses of next (`0x1c`) and previous (`0x1d`) weapon.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WeaponControls {
+    pub held: [bool; 2],
+    pub select: [u32; 10],
+    pub next: u32,
+    pub prev: u32,
+}
+
 /// `SITH_SURFACE_COG_LINKED` (2): `sithCog_LinkCog` (`0x4df610:67`) ORs it into a surface's
 /// surfflags when a cog links it; `sithThing_AttachThingToSurface` (`0x4cde80:50`) tests it
 /// before sending `entered`.
@@ -2335,13 +2354,16 @@ pub struct Runtime {
     pub loaded_sounds: Vec<String>,
     /// `sithWeapon`'s local-player trigger state (`sithWeapon_StartupEntry`, `0x4d5270`): which fire
     /// keys are down (`0x8bd030`), the activated mode (`0x8bd064`, -1 for none), when each mode was
-    /// activated (`0x8bd0a0`, -1 for not), and the re-activate request a weapon switch leaves
-    /// (`0x8bd05c`). The fire rate and the next shot are [`Self::fire_wait`]/[`Self::next_fire`],
-    /// the mount wait [`Self::mount_wait_until`].
+    /// activated (`0x8bd0a0`, -1 for not), the re-activate request a weapon switch leaves
+    /// (`0x8bd05c`), the pending selection (`0x8bd024`, -1 for none) and its flag (`0x8bd028`, the
+    /// `selected` message's sender ref). The fire rate and the next shot are
+    /// [`Self::fire_wait`]/[`Self::next_fire`], the mount wait [`Self::mount_wait_until`].
     pub weapon_key_held: [bool; 2],
     pub weapon_mode: i32,
     pub weapon_activated_at: [f32; 2],
     pub weapon_reactivate: bool,
+    pub weapon_pending: i32,
+    pub weapon_select_arg: i32,
     /// `SetAutoSwitch`/`GetAutoSwitch`: the player's weapon-auto-switch bit field.
     pub auto_switch: u32,
     /// `SetAutoPickup`/`GetAutoPickup`: the same, for items.
@@ -2378,8 +2400,6 @@ pub struct Runtime {
     /// `sithPuppet_SetMoveMode`: land (0) or water (1), combined with the armed row when drawing.
     pub movement_mode: BTreeMap<usize, u32>,
     template_puppet: BTreeSet<String>,
-    /// `SetCurWeapon`'s weapon thing, when a script named one.
-    pub cur_weapon_thing: Option<usize>,
     /// `GetThingClassCog`: the cog a thing's class names.
     pub thing_class_cog: BTreeMap<usize, i32>,
     /// Lowercase template name to its shared class COG instance.
@@ -3265,6 +3285,8 @@ impl Runtime {
             weapon_mode: -1,
             weapon_activated_at: [-1.0; 2],
             weapon_reactivate: false,
+            weapon_pending: -1,
+            weapon_select_arg: 0,
             auto_switch: 1,
             auto_pickup: 1,
             super_flags: 0,
@@ -3282,7 +3304,6 @@ impl Runtime {
             movement_mode: BTreeMap::new(),
             template_puppet: level.templates.iter().filter(|t| level.template_param(&t.name, "puppet").is_some())
                 .map(|t| t.name.to_ascii_lowercase()).collect(),
-            cur_weapon_thing: None,
             thing_class_cog: BTreeMap::new(),
             template_class_cog: std::collections::HashMap::new(),
             static_cog_start: None,
@@ -10839,120 +10860,166 @@ impl Runtime {
             .next()
     }
 
-    /// `AutoSelectWeapon(player, kind)`: pick the weapon bin the player should be holding and arm it.
-    ///
-    /// `sithWeapon_AutoSelect` asks **each weapon cog** for a score (`SITH_MESSAGE_AUTOSELECT`) and
-    /// takes the highest. The item cogs are instantiated now (`load_item_cogs`, `items.dat`), but the
-    /// cog VMs are owned by the message-delivery systems (`deliver_*_messages`), not by this runtime,
-    /// so the query cannot be made from here — the score is the weapon's own `damage=`, the one
-    /// engine-side number that ranks the shipped weapons roughly the way the cogs' hand-tuned
-    /// constants do. `kind` (0..2 in the engine) is accepted and ignored: the cogs use it to answer
-    /// differently per slot, and the port asks nothing.
-    ///
-    /// ponytail: a damage ranking, not `pow_*.cog`'s `autoselect:` scores. Clearing an enemy with a
-    /// rifle equipped and then a concussion rifle is the shipped difference; a per-cog score is what
-    /// makes the choice contextual, and that arrives with inventory cogs.
-    pub fn auto_select_weapon(&mut self, kind: i32) -> i32 {
-        if !(0..=2).contains(&kind) {
-            return -1;
-        }
-        let mut best: Option<(i32, f32)> = None;
-        for bin in 1..=26 {
-            if self.inv.get(&bin).copied().unwrap_or(0.0) <= 0.0 {
-                continue;
-            }
-            let Some(template) = self.weapon_for_bin(bin) else { continue };
-            let score = self.template_damage.get(&template.to_ascii_lowercase()).copied().unwrap_or(0.0);
-            if score <= 0.0 {
-                continue;
-            }
-            // Ties keep the armed bin, so picking up the same class of weapon does not shuffle the
-            // player's hands for no reason.
-            if best.is_none_or(|(bin_now, score_now)| {
-                score > score_now || (score == score_now && bin == self.cur_bin && bin_now != bin)
-            }) {
-                best = Some((bin, score));
-            }
-        }
-        match best {
-            Some((bin, _)) => {
-                self.select_bin(bin);
-                bin
-            }
-            None => -1,
-        }
+    /// The Cog an inventory bin's `items.dat` row names (`sithInventory_GetType(bin)->cog`, `+0x8c`).
+    fn bin_cog(&self, bin: i32) -> Option<i32> {
+        self.bin_cog_index.get(&bin).copied()
     }
 
-    /// `jkPlayer_NextWeapon` / `jkPlayer_PrevWeapon`: step through the weapon bins the player is
-    /// carrying. The engine keeps a "weapons I own" mask and walks it; a count in `inv` is the same
-    /// set here, and `weapon_for_bin` says which of those are weapons at all.
-    ///
-    /// `step` is +1 or -1. Returns the bin armed after the move, or -1 when no weapon is carried.
-    pub fn cycle_weapon(&mut self, step: i32) -> i32 {
-        if step == 0 {
-            return -1;
-        }
-        let mut own: Vec<i32> = (1..=26)
-            .filter(|bin| self.inv.get(bin).copied().unwrap_or(0.0) > 0.0)
-            .filter(|bin| self.weapon_for_bin(*bin).is_some())
-            .collect();
-        if own.is_empty() {
-            return -1;
-        }
-        own.sort_unstable();
-        let next = match own.iter().position(|bin| *bin == self.cur_bin) {
-            Some(at) => {
-                let index = (at as i32 + step.signum()).rem_euclid(own.len() as i32);
-                own[index as usize]
-            }
-            None => own[0],
-        };
-        self.select_bin(next);
-        next
+    /// The bin's `items.dat` flag word has `flag` (`*sithInventory_GetType(bin) & flag`).
+    fn bin_flag(&self, bin: i32, flag: u32) -> bool {
+        self.item_flags.get(&bin).is_some_and(|flags| flags & flag != 0)
     }
 
-    /// `SetCurInvWeapon` / `SelectWeapon`: the bin the player has armed, and — when this
-    /// build can tell which template that bin means — the projectile it fires.
-    pub fn select_bin(&mut self, bin: i32) -> bool {
-        if !(0..=26).contains(&bin) {
-            return false;
+    /// `sithInventory_GetInventory` (`0x4d1fc0`): a registered bin's amount, else 0.
+    fn inventory_amount(&self, bin: i32) -> f32 {
+        if !self.item_flags.contains_key(&bin) {
+            return 0.0;
         }
-        // `sithWeapon_SelectWeapon` (`0x4d52d0`) tells the outgoing weapon's cog `deselected` and
-        // `deactivated` for each mode still activated; `sithWeapon_UpdateActorWeaponState`
-        // (`0x4d54c0`) then tells the incoming one `selected` and asks for a re-activation, which
-        // re-sends `activated` when a trigger is still held.
-        // shortcut: the switch is immediate. The engine's pending selection waits for the mount
-        // (`SetMountWait`) before `selected`, refuses a bin that is empty or unavailable, and first
-        // asks the incoming cog `autoselect`; upgrade with the selection keys of `0x4d5830`.
-        let previous = self.cur_bin;
-        let player = self.player_thing();
-        if previous != bin
-            && let Some(cog) = self.bin_cog_index.get(&previous).copied()
-        {
-            self.sith_weapon_send(cog, "deselected", -1, player);
-            for mode in 0..2 {
-                if self.weapon_activated_at[mode] != -1.0 {
-                    self.sith_weapon_send(cog, "deactivated", mode as i32, player);
-                }
-            }
-        }
+        self.inv.get(&bin).copied().unwrap_or(0.0)
+    }
+
+    /// Point the player's current weapon at `bin` (`sithInventory_SetCurrentWeapon`, `0x4d1710`), and
+    /// the projectile template the port's direct-fire path reads.
+    pub(crate) fn set_current_weapon(&mut self, bin: i32) {
         self.cur_bin = bin;
         if let Some(weapon) = self.weapon_for_bin(bin) {
             self.weapon = Some(weapon);
         }
-        if previous != bin
-            && let Some(cog) = self.bin_cog_index.get(&bin).copied()
-            && self.item_flags.get(&bin).is_some_and(|flags| flags & 4 != 0)
+    }
+
+    /// `sithInventory_SelectWeaponFollowing` (`0x4d16a0`): the `n`th bin, counted from 0, whose
+    /// `items.dat` flags carry `0x4`; -1 when there is none.
+    fn select_weapon_following(&self, n: i32) -> i32 {
+        usize::try_from(n).ok()
+            .and_then(|n| self.item_flags.iter().filter(|(_, flags)| *flags & 4 != 0).nth(n))
+            .map_or(-1, |(bin, _)| *bin)
+    }
+
+    /// A bin the weapon walk may stop on: its `items.dat` flags carry `0x4` and the player's bin is
+    /// available (`FUN_004d1180`/`FUN_004d1220`'s test).
+    fn weapon_walk_stop(&self, bin: i32) -> bool {
+        self.bin_flag(bin, 4) && self.inventory_available(bin)
+    }
+
+    /// `sithInventory_FindNextTypeID` (`0x4d1180`) with mask `0x4`: the first stop above `bin`, then
+    /// from 0 up to it; -1 when there is none.
+    fn find_next_weapon(&self, bin: i32) -> i32 {
+        ((bin + 1).max(0)..200).chain(0..bin).find(|&candidate| self.weapon_walk_stop(candidate)).unwrap_or(-1)
+    }
+
+    /// `sithInventory_FindPreviousTypeID` (`0x4d1220`) with mask `0x4`: the first stop below `bin`,
+    /// then from 199 down to it; -1 when there is none.
+    fn find_previous_weapon(&self, bin: i32) -> i32 {
+        (0..bin.min(200)).rev().chain(((bin + 1).max(0)..200).rev())
+            .find(|&candidate| self.weapon_walk_stop(candidate)).unwrap_or(-1)
+    }
+
+    /// `sithWeapon_SelectWeapon` (`0x4d52d0`). The bin must differ from the current weapon, be held
+    /// and available, and no other selection may be pending. The incoming weapon's Cog is asked
+    /// `autoselect` (sender ref -1) and a negative answer refuses. The outgoing Cog then gets
+    /// `deselected` and `deactivated` for each activated mode, and the bin becomes the pending
+    /// selection that [`Self::sith_weapon_update_actor_weapon_state`] completes after the mount wait.
+    /// The engine clears bit 2 of `0x8bd084`/`0x8bd090` around the query and restores it; nothing in
+    /// the port reads those words.
+    pub(crate) fn sith_weapon_select_weapon(&mut self, player: usize, bin: i32, flag: bool, send: &mut WeaponSend) -> bool {
+        let current = self.cur_bin;
+        if bin == current
+            || self.inventory_amount(bin) == 0.0
+            || !self.inventory_available(bin)
+            || self.weapon_pending != -1
         {
-            self.sith_weapon_send(cog, "selected", 0, player);
-            self.weapon_reactivate = true;
+            return false;
         }
+        if let Some(cog) = self.bin_cog(bin)
+            && send(self, cog, "autoselect", -1, player) < 0.0
+        {
+            return false;
+        }
+        if let Some(cog) = self.bin_cog(current) {
+            let pending = self.weapon_pending;
+            send(self, cog, "deselected", pending, player);
+            for mode in 0..2 {
+                if self.weapon_activated_at[mode] != -1.0 {
+                    send(self, cog, "deactivated", mode as i32, player);
+                }
+            }
+        }
+        self.weapon_pending = bin;
+        self.weapon_select_arg = i32::from(flag);
         true
     }
 
-    /// `sithCog_SendMessage(cog, msg, 1, senderRef, 3, player, 0)` as the weapon code sends it: the
-    /// handler reads the mode from `GetSenderRef()` and the player from `GetSourceRef()`.
-    fn sith_weapon_send(&mut self, cog: i32, msg: &'static str, sender_ref: i32, player: usize) {
+    /// `sithWeapon_AutoSelect` (`0x4d57a0`): ask every weapon bin's Cog `autoselect` (sender ref
+    /// `kind`) and answer the bin with the highest answer above -1, or -1.
+    pub(crate) fn sith_weapon_auto_select(&mut self, player: usize, kind: i32, send: &mut WeaponSend) -> i32 {
+        let weapons: Vec<(i32, i32)> = self.item_flags.iter()
+            .filter(|(_, flags)| *flags & 4 != 0)
+            .filter_map(|(bin, _)| self.bin_cog(*bin).map(|cog| (*bin, cog)))
+            .collect();
+        let (mut best, mut pick) = (-1.0f32, -1);
+        for (bin, cog) in weapons {
+            let answer = send(self, cog, "autoselect", kind, player);
+            if best < answer {
+                best = answer;
+                pick = bin;
+            }
+        }
+        pick
+    }
+
+    /// `sithWeapon_GetPriority` (`0x4d62b0`): the bin's `autoselect` answer for `kind`, or -1 when
+    /// the bin is not a weapon with a Cog.
+    pub(crate) fn sith_weapon_get_priority(&mut self, player: usize, bin: i32, kind: i32, send: &mut WeaponSend) -> f32 {
+        match self.bin_cog(bin) {
+            Some(cog) if self.bin_flag(bin, 4) => send(self, cog, "autoselect", kind, player),
+            _ => -1.0,
+        }
+    }
+
+    /// The weapon verbs that ask the weapon Cogs before they return: `SelectWeapon` (`0x5079d0`),
+    /// `AssignWeapon` (`0x507a10`), `AutoSelectWeapon` (`FUN_00507a50`) and `GetWeaponPriority`
+    /// (`0x507ae0`). `send` runs a message now and answers its `ReturnEx`.
+    pub(crate) fn weapon_verb(&mut self, verb: &str, args: &[Value], send: &mut WeaponSend) -> Value {
+        let num = |i: usize| args.get(i).map_or(0.0, |value| value.num());
+        // `sithCogExec_PopThing`: a live thing or nothing.
+        let thing = usize::try_from(num(0) as i64).ok()
+            .filter(|&index| self.things.get(index).is_some_and(|thing| !thing.destroyed));
+        match verb {
+            "selectweapon" | "assignweapon" => {
+                let assign = verb == "assignweapon";
+                let bin = num(1) as i32;
+                if let Some(player) = thing
+                    && bin >= i32::from(assign)
+                {
+                    self.sith_weapon_select_weapon(player, bin, assign, send);
+                }
+                Value::Nil
+            }
+            "autoselectweapon" => {
+                let kind = num(1) as i32;
+                match thing {
+                    Some(player) if (0..3).contains(&kind) => Value::Num(f64::from(self.sith_weapon_auto_select(player, kind, send))),
+                    _ => Value::Num(-1.0),
+                }
+            }
+            "getweaponpriority" => {
+                let (bin, kind) = (num(1) as i32, num(2) as i32);
+                let Some(player) = thing.filter(|&player| self.types.get(player) == Some(&10)) else {
+                    return Value::Num(-1.0);
+                };
+                if !(0..=2).contains(&kind) || !(0..200).contains(&bin) {
+                    return Value::Num(-1.0);
+                }
+                Value::Num(f64::from(self.sith_weapon_get_priority(player, bin, kind, send)))
+            }
+            _ => Value::Nil,
+        }
+    }
+
+    /// `sithCog_SendMessage(cog, msg, 1, senderRef, 3, player, 0)` as the weapon code sends it, queued
+    /// for the frame's bus: the handler reads the mode from `GetSenderRef()` and the player from
+    /// `GetSourceRef()`. The tick sends through here, where no Cog host runs.
+    pub(crate) fn sith_weapon_send(&mut self, cog: i32, msg: &'static str, sender_ref: i32, player: usize) {
         let Some(instance) = self.cog_instance(cog) else { return };
         let identity = SourceSender { source_type: 1, source: sender_ref, sender_type: THING_SOURCE, sender: player as i32 };
         self.pending_messages.push((instance, msg, [0.0; 2], None, Some(identity)));
@@ -10967,26 +11034,32 @@ impl Runtime {
         usize::try_from(cog).ok()
     }
 
-    /// The fire-key arm of `sithWeapon_ProcessWeaponControls` (`0x4d5830`, the control callback
-    /// registered at `0x402860`). For mode 1 and then mode 0: a released key sends the current
-    /// weapon's cog `deactivated(mode)` and re-activates the other mode if its key is still down; a
-    /// newly pressed key deactivates the other mode first and then sends `activated(mode)`. A
-    /// player with typeflag `0x200000` releases every held key instead, and nothing runs during the
-    /// mount wait.
+    /// The local player's weapon control callback, `sithWeapon_ProcessWeaponControls` (`0x4d5830`,
+    /// registered at `0x402860`).
     ///
-    /// shortcut: the weapon selection keys of the same callback stay in the app.
-    pub fn sith_weapon_process_fire_keys(&mut self, pressed: [bool; 2]) {
+    /// A player with typeflag `0x200000` releases every held fire key. Otherwise, once the mount
+    /// wait is over:
+    /// 1. Each pressed weapon key `0xd..0x16` selects `SelectWeaponFollowing(key - 0xc)`; the first
+    ///    selection that succeeds ends the callback.
+    /// 2. Each press of next (`0x1c`) or previous (`0x1d`) walks to the next available weapon bin,
+    ///    skipping bins whose Cog answers `autoselect` with exactly -1, and selects it.
+    /// 3. With no selection pending, the fire keys: for mode 1 and then mode 0, a released key sends
+    ///    `deactivated(mode)` and re-activates the other mode if its key is still down; a new press
+    ///    deactivates the other mode first and then sends `activated(mode)`.
+    ///
+    /// The engine's walk queries use sender type 0; `send` gives every message sender type 1, which
+    /// no shipped `autoselect:` handler reads.
+    pub fn sith_weapon_process_weapon_controls(&mut self, controls: WeaponControls, send: &mut WeaponSend) {
         let Some(player) = self.local_player() else { return };
         if self.types.get(player) != Some(&10) || self.things[player].flags & 0x200 != 0 {
             return;
         }
-        let cog = self.bin_cog_index.get(&self.cur_bin).copied();
         if self.things[player].type_flags & 0x20_0000 != 0 {
             for mode in 0..2 {
                 if self.weapon_key_held[mode] {
                     self.weapon_key_held[mode] = false;
-                    if let Some(cog) = cog {
-                        self.sith_weapon_send(cog, "deactivated", mode as i32, player);
+                    if let Some(cog) = self.bin_cog(self.cur_bin) {
+                        send(self, cog, "deactivated", mode as i32, player);
                     }
                 }
             }
@@ -10995,15 +11068,51 @@ impl Runtime {
         if self.mount_wait_until > self.time {
             return;
         }
+        for (key, presses) in controls.select.iter().enumerate() {
+            if *presses != 0 {
+                let bin = self.select_weapon_following(key as i32 + 1);
+                if self.sith_weapon_select_weapon(player, bin, false, send) {
+                    return;
+                }
+            }
+        }
+        for (presses, step) in [(controls.next, Self::find_next_weapon as fn(&Self, i32) -> i32), (controls.prev, Self::find_previous_weapon)] {
+            for _ in 0..presses {
+                let mut bin = step(self, self.cur_bin);
+                if bin == -1 {
+                    bin = step(self, 0);
+                }
+                // shortcut: the engine walks until an answer differs from -1 and spins forever when
+                // every weapon answers -1; the port stops after one lap of the 200 bins.
+                for _ in 0..200 {
+                    let answer = match self.bin_cog(bin) {
+                        Some(cog) => send(self, cog, "autoselect", 0, player),
+                        None => COG_NO_ANSWER,
+                    };
+                    if answer != -1.0 {
+                        break;
+                    }
+                    bin = step(self, bin);
+                    if bin == -1 {
+                        bin = step(self, 0);
+                    }
+                }
+                self.sith_weapon_select_weapon(player, bin, false, send);
+            }
+        }
+        if self.weapon_pending != -1 {
+            return;
+        }
+        let cog = self.bin_cog(self.cur_bin);
         for mode in [1usize, 0] {
             let other = 1 - mode;
-            if !pressed[mode] {
+            if !controls.held[mode] {
                 if self.weapon_key_held[mode] {
                     self.weapon_key_held[mode] = false;
                     if let Some(cog) = cog {
-                        self.sith_weapon_send(cog, "deactivated", mode as i32, player);
+                        send(self, cog, "deactivated", mode as i32, player);
                         if self.weapon_key_held[other] {
-                            self.sith_weapon_send(cog, "activated", other as i32, player);
+                            send(self, cog, "activated", other as i32, player);
                         }
                     }
                 }
@@ -11011,23 +11120,35 @@ impl Runtime {
                 self.weapon_key_held[mode] = true;
                 if let Some(cog) = cog {
                     if self.weapon_key_held[other] {
-                        self.sith_weapon_send(cog, "deactivated", other as i32, player);
+                        send(self, cog, "deactivated", other as i32, player);
                     }
-                    self.sith_weapon_send(cog, "activated", mode as i32, player);
+                    send(self, cog, "activated", mode as i32, player);
                 }
             }
         }
     }
 
-    /// `sithWeapon_UpdateActorWeaponState` (`0x4d54c0`) for the local player, without the pending
-    /// selection arm ([`Self::select_bin`] switches at once). After a switch, the re-activation
-    /// request re-sends `activated` for the activated mode once the mount wait is over; otherwise
-    /// an activated mode with a positive fire rate sends `fire` whenever `nextFire` comes due.
+    /// `sithWeapon_UpdateActorWeaponState` (`0x4d54c0`) for the local player, one arm per tick:
+    /// 1. A pending selection, once the mount wait is over, sends the weapon's Cog `selected` (sender
+    ///    ref the selection's flag) and asks for a re-activation; the pending bin clears either way.
+    /// 2. A re-activation request, once the mount wait is over, re-sends `activated` for the
+    ///    activated mode.
+    /// 3. An activated mode with a positive fire rate sends `fire` whenever `nextFire` comes due.
     fn sith_weapon_update_actor_weapon_state(&mut self) {
         let player = self.player_thing();
+        if self.weapon_pending != -1 && self.mount_wait_until <= self.time {
+            let bin = self.weapon_pending;
+            if self.bin_flag(bin, 4)
+                && let Some(cog) = self.bin_cog(bin)
+            {
+                self.sith_weapon_send(cog, "selected", self.weapon_select_arg, player);
+                self.weapon_reactivate = true;
+            }
+            self.weapon_pending = -1;
+            return;
+        }
         let bin = self.cur_bin;
-        let cog = self.bin_cog_index.get(&bin).copied()
-            .filter(|_| self.item_flags.get(&bin).is_some_and(|flags| flags & 4 != 0));
+        let cog = self.bin_cog(bin).filter(|_| self.bin_flag(bin, 4));
         if self.weapon_reactivate && self.mount_wait_until <= self.time {
             if let Some(cog) = cog
                 && self.weapon_mode != -1
@@ -14791,8 +14912,13 @@ impl Runtime {
             "getcurweaponmode" => {
                 Value::Num(self.armed_mode.get(&ti(0)).copied().unwrap_or(0) as f64)
             }
+            // `SetCurWeapon(player, n)` (`FUN_00507aa0`): a player's current weapon becomes the `n`th
+            // weapon bin (`sithInventory_SelectWeaponFollowing`). The weapon Cogs' `selected:` call it.
             "setcurweapon" => {
-                self.cur_weapon_thing = Some(ti(1));
+                if self.types.get(ti(0)) == Some(&10) {
+                    let bin = self.select_weapon_following(idx(1) as i32);
+                    self.set_current_weapon(bin);
+                }
                 Value::Nil
             }
             // Puppet modes: this build plays one key per thing, so the major mode is bookkeeping.
@@ -14861,9 +14987,6 @@ impl Runtime {
                 }
                 Value::Nil
             }
-            // `AutoSelectWeapon(player, kind)`: `sithCogFunction_AutoSelectWeapon` answers the bin
-            // `sithWeapon_AutoSelect` picked, or -1.
-            "autoselectweapon" => Value::Num(self.auto_select_weapon(idx(1) as i32) as f64),
             "jkgetflags" => Value::Num(self.thing(idx(0)).map(|t| t.jk_flags as f64).unwrap_or(0.0)),
             "jksetflags" => {
                 if let Some(thing) = self.thing_mut(idx(0)) {
@@ -14884,15 +15007,27 @@ impl Runtime {
             // length to decide whether to cut the sound off. Without the mixer's metadata
             // this answers one second, which keeps that comparison sane.
             "getsoundlen" => Value::Num(1.0),
-            // `SetCurInvWeapon(thing, bin)` / `SelectWeapon(thing, bin)`: the engine arms a
-            // weapon by inventory bin, not by template name.
-            // `SetCurInvWeapon(thing, bin)` / `SelectWeapon(thing, bin)`: the engine arms a
-            // weapon by inventory bin, not by template name.
-            "setcurinvweapon" | "selectweapon" | "assignweapon" => {
-                self.select_bin(idx(1) as i32);
+            // `SetCurInvWeapon(thing, bin)` (`FUN_00504130`): set the current weapon directly.
+            "setcurinvweapon" => {
+                if self.thing(idx(0)).is_some_and(|thing| !thing.destroyed) {
+                    self.set_current_weapon(idx(1) as i32);
+                }
                 Value::Nil
             }
-            "getcurinvweapon" => Value::Num(self.cur_bin as f64),
+            // The selection verbs, with nothing to answer their questions: the Cog VM routes them to
+            // `weapon_verb` with a host (`Vm::call_verb`); here the messages queue for the bus.
+            "selectweapon" | "assignweapon" | "autoselectweapon" | "getweaponpriority" => {
+                let verb = verb.to_ascii_lowercase();
+                let mut queue = |rt: &mut Runtime, cog: i32, label: &'static str, sender_ref: i32, source: usize| {
+                    rt.sith_weapon_send(cog, label, sender_ref, source);
+                    COG_NO_ANSWER
+                };
+                self.weapon_verb(&verb, args, &mut queue)
+            }
+            // `GetCurInvWeapon(thing)` (`FUN_00504160`): the current weapon, or -1 with no thing.
+            "getcurinvweapon" => Value::Num(if self.thing(idx(0)).is_some_and(|thing| !thing.destroyed) { f64::from(self.cur_bin) } else { -1.0 }),
+            // `GetCurWeapon(player)` (`FUN_00507b90`): a player's current weapon, else -1.
+            "getcurweapon" => Value::Num(if self.types.get(ti(0)) == Some(&10) { f64::from(self.cur_bin) } else { -1.0 }),
             // `sithItem_SetItemTaken` (`0x4fbea0`) sends `taken` for the local player;
             // the item's COG owns the inventory effect, not the collision handler.
             "takeitem" => {
@@ -15683,7 +15818,6 @@ impl Runtime {
             "getlocalplayerthing" => Value::Num(self.player_thing() as f64),
             "getdifficulty" => Value::Num(1.0),
             "isinvactivated" => Value::Num(0.0),
-            "getcurweapon" => Value::Num(0.0),
             _ => Value::Num(0.0),
         }
     }
@@ -18304,43 +18438,90 @@ mod tests {
         assert_eq!(rt.weapon_for_bin(2).as_deref(), Some("someblaster"));
     }
 
-    /// `jkPlayer_NextWeapon`: `[` and `]` step through the weapons carried. Nothing called
-    /// `select_bin` from input before this, so a picked-up blaster never reached the player's hands.
-    #[test]
-    fn weapon_cycling_walks_the_weapons_carried() {
+    /// A player with weapon bins 0..4 (`items.dat` flag 0x4; 0x20 makes them available): fists with
+    /// no Cog, an empty bin 1, `bryar` and `stlaser` with weapon Cogs 7 and 8, bin 2 current. Bin 5 is
+    /// held but neither a weapon nor available.
+    fn selection_runtime() -> (Runtime, usize) {
         let mut rt = door_runtime();
-        // Bins 2 and 3 are the ones `weapon_for_bin` knows (`bryar`, `stlaser`); 5 is carried by
-        // nobody, so it must never come up.
-        rt.inv.insert(2, 1.0);
-        rt.inv.insert(3, 1.0);
-        rt.inv.insert(5, 1.0);
-        // The item cogs the app's loader would have recorded, and their `items.dat` weapon flag.
+        let player = rt.local_player().expect("door_runtime has a player");
+        rt.types[player] = 10;
+        for (bin, flags) in [(0, 0x24), (1, 0x24), (2, 0xa4), (3, 0xa4), (5, 0x0)] {
+            rt.item_flags.insert(bin, flags);
+            rt.inv.insert(bin, 1.0);
+        }
+        rt.inv.insert(1, 0.0);
         rt.bin_cog_index.insert(2, 7);
         rt.bin_cog_index.insert(3, 8);
-        rt.item_flags.insert(2, 0xa4);
-        rt.item_flags.insert(3, 0xa4);
-        for name in ["bryarblaster", "stlaser"] {
-            rt.template_types.insert(name.to_string(), 3);
-            rt.template_damage.insert(name.to_string(), 20.0);
+        rt.cur_bin = 2;
+        (rt, player)
+    }
+
+    fn recording_send<'a>(
+        log: &'a std::cell::RefCell<Vec<(i32, &'static str, i32)>>, answers: &'a [(i32, f32)],
+    ) -> impl FnMut(&mut Runtime, i32, &'static str, i32, usize) -> f32 + 'a {
+        move |_, cog, label, sender_ref, _| {
+            log.borrow_mut().push((cog, label, sender_ref));
+            match label {
+                "autoselect" => answers.iter().find(|(c, _)| *c == cog).map_or(COG_NO_ANSWER, |(_, a)| *a),
+                _ => COG_NO_ANSWER,
+            }
         }
-        rt.select_bin(2);
-        assert_eq!(rt.cycle_weapon(1), 3, "next went the wrong way");
+    }
+
+    /// `sithWeapon_SelectWeapon` (`0x4d52d0`): ask the incoming Cog `autoselect(-1)`, refuse on a
+    /// negative answer, else tell the outgoing Cog `deselected` and `deactivated` per activated mode
+    /// and leave the bin pending; `UpdateActorWeaponState` sends `selected` once the mount wait is
+    /// over, and the handler's `SetCurWeapon(player, n)` makes the `n`th weapon bin current.
+    #[test]
+    fn select_weapon_asks_the_cog_and_waits_for_the_mount() {
+        let (mut rt, player) = selection_runtime();
+        let log = std::cell::RefCell::new(Vec::new());
+        assert!(!rt.sith_weapon_select_weapon(player, 3, false, &mut recording_send(&log, &[(8, -1.0)])));
+        assert_eq!(log.take(), [(8, "autoselect", -1)]);
+        assert_eq!(rt.weapon_pending, -1, "a refused bin went pending");
+        assert!(!rt.sith_weapon_select_weapon(player, 5, false, &mut recording_send(&log, &[])), "an unavailable bin was selected");
+        assert!(!rt.sith_weapon_select_weapon(player, 1, false, &mut recording_send(&log, &[])), "an empty bin was selected");
+        rt.weapon_activated_at[1] = 3.0;
+        assert!(rt.sith_weapon_select_weapon(player, 3, true, &mut recording_send(&log, &[(8, 400.0)])));
+        assert_eq!(log.take(), [(8, "autoselect", -1), (7, "deselected", -1), (7, "deactivated", 1)]);
+        assert_eq!((rt.weapon_pending, rt.cur_bin), (3, 2), "the switch did not wait");
+        assert!(!rt.sith_weapon_select_weapon(player, 2, false, &mut recording_send(&log, &[])), "a second selection while one is pending");
+        rt.time = 1.0;
+        rt.mount_wait_until = 2.0;
+        rt.sith_weapon_update_actor_weapon_state();
+        assert!(rt.pending_messages.is_empty(), "selected inside the mount wait");
+        rt.time = 2.0;
+        rt.sith_weapon_update_actor_weapon_state();
+        let queued: Vec<_> = rt.pending_messages.drain(..)
+            .map(|(instance, message, _, _, identity)| (instance, message, identity.map(|i| i.source)))
+            .collect();
+        assert_eq!(queued, [(8, "selected", Some(1))]);
+        assert_eq!((rt.weapon_pending, rt.weapon_reactivate), (-1, true));
+        // `weap_stlaser.cog`'s `selected:` calls `SetCurWeapon(player, 3)`: the fourth flag-4 bin is 3.
+        rt.call("SetCurWeapon", &[Value::Num(player as f64), Value::Num(3.0)]);
         assert_eq!(rt.cur_bin, 3);
-        // `sithWeapon_SelectWeapon` tells the old bin's cog `deselected`; the new one gets
-        // `selected` (the mount animation and the first-person model). Activation is the
-        // trigger's job, not the switch's.
-        let queued: Vec<(usize, &str)> =
-            rt.pending_messages.iter().map(|(instance, message, ..)| (*instance, *message)).collect();
-        assert!(queued.contains(&(7, "deselected")), "the old weapon was not told: {queued:?}");
-        assert!(queued.contains(&(8, "selected")), "the mount animation was never asked for: {queued:?}");
-        assert!(!queued.iter().any(|(_, message)| *message == "activated"), "a switch armed the trigger: {queued:?}");
-        // The point of switching: what fires next is the new gun's shot.
-        assert_eq!(rt.current_weapon(), "stlaser", "the armed weapon did not change");
-        assert_eq!(rt.cycle_weapon(1), 2, "cycling did not wrap");
-        assert_eq!(rt.cycle_weapon(-1), 3, "previous did not wrap the other way");
-        for _ in 0..4 {
-            assert_ne!(rt.cycle_weapon(1), 5, "a bin with no weapon template was armed");
-        }
+    }
+
+    /// Next weapon (`0x4d5830`, key `0x1c`) walks `FindNextTypeID`, skipping a bin whose Cog answers
+    /// exactly -1, and wraps past 199; `AutoSelectWeapon` takes the strictly highest answer.
+    #[test]
+    fn next_weapon_skips_bins_answering_minus_one() {
+        let (mut rt, player) = selection_runtime();
+        rt.item_flags.insert(4, 0xa4);
+        rt.inv.insert(4, 1.0);
+        rt.bin_cog_index.insert(4, 9);
+        let log = std::cell::RefCell::new(Vec::new());
+        let next = WeaponControls { next: 1, ..Default::default() };
+        rt.sith_weapon_process_weapon_controls(next, &mut recording_send(&log, &[(8, -1.0), (9, 5.0), (7, 5.0)]));
+        assert_eq!(rt.weapon_pending, 4, "bin 3 answered -1 and was still taken");
+        rt.weapon_pending = -1;
+        rt.cur_bin = 4;
+        log.take();
+        // From 4 the walk wraps to bin 0 (fists, no Cog: no answer, so taken), which is held.
+        rt.sith_weapon_process_weapon_controls(next, &mut recording_send(&log, &[]));
+        assert_eq!(rt.weapon_pending, 0);
+        rt.weapon_pending = -1;
+        assert_eq!(rt.sith_weapon_auto_select(player, 1, &mut recording_send(&log, &[(7, 500.0), (8, 500.0), (9, -1.0)])), 2);
     }
 
     /// A second borrow by the thread that already holds the world is a wiring mistake, and it used
@@ -18649,11 +18830,18 @@ mod tests {
                 })
                 .collect()
         };
+        let keys = |rt: &mut Runtime, held: [bool; 2]| {
+            let mut queue = |rt: &mut Runtime, cog: i32, label: &'static str, sender_ref: i32, source: usize| {
+                rt.sith_weapon_send(cog, label, sender_ref, source);
+                COG_NO_ANSWER
+            };
+            rt.sith_weapon_process_weapon_controls(WeaponControls { held, ..Default::default() }, &mut queue);
+        };
         rt.time = 10.0;
-        rt.sith_weapon_process_fire_keys([true, false]);
+        keys(&mut rt, [true, false]);
         assert_eq!(sent(&mut rt), [("activated", 0)]);
         // Held: no second `activated`.
-        rt.sith_weapon_process_fire_keys([true, false]);
+        keys(&mut rt, [true, false]);
         assert!(sent(&mut rt).is_empty());
         // The cog's `activated:` handler arms the weapon. `nextFire` starts at -1, so the first
         // shot waits for the next `sithPlayer_Update`.
@@ -18678,19 +18866,19 @@ mod tests {
         assert_eq!(sent(&mut rt), [("fire", 0)]);
         // Release: `deactivated(0)`, and the handler's `DeactivateWeapon` answers the hold time.
         rt.time = 12.0;
-        rt.sith_weapon_process_fire_keys([false, false]);
+        keys(&mut rt, [false, false]);
         assert_eq!(sent(&mut rt), [("deactivated", 0)]);
         let held = rt.call("DeactivateWeapon", &[Value::Num(player as f64), Value::Num(0.0)]);
         assert_eq!(held, Value::Num(1.0));
         assert_eq!((rt.weapon_mode, rt.fire_wait, rt.mount_wait_until), (-1, 0.0, 12.5));
         // The mount wait holds the keys: a press inside it does nothing.
-        rt.sith_weapon_process_fire_keys([true, false]);
+        keys(&mut rt, [true, false]);
         assert!(sent(&mut rt).is_empty());
         rt.time = 12.5;
-        rt.sith_weapon_process_fire_keys([false, true]);
+        keys(&mut rt, [false, true]);
         assert_eq!(sent(&mut rt), [("activated", 1)]);
         // The other key while one is held: deactivate that mode first, then activate this one.
-        rt.sith_weapon_process_fire_keys([true, true]);
+        keys(&mut rt, [true, true]);
         assert_eq!(sent(&mut rt), [("deactivated", 1), ("activated", 0)]);
     }
 

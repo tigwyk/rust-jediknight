@@ -13938,7 +13938,7 @@ fn arm_for_capture(sim: Option<Res<Sim>>, mut done: Local<bool>) {
     *done = true;
     let mut rt = sim.world.borrow_mut();
     rt.inv.insert(bin, 1.0);
-    rt.select_bin(bin);
+    rt.set_current_weapon(bin);
     // `BK_POV=<model>`: name the first-person model the way the weapon cog would
     // (`jkSetPOVModel`), so the draw path can be photographed without the cog chain.
     if let Ok(model) = std::env::var("BK_POV") {
@@ -14907,17 +14907,6 @@ fn ui_input(
                 overlay.dirty = true;
             }
         }
-    }
-    // `[` and `]`: previous and next weapon, as retail binds them. Without this there was no way to
-    // arm anything the player picked up — `select_bin` existed and nothing called it.
-    if overlay.menu.is_none()
-        && overlay.started
-        && let Some(sim) = sim.as_deref()
-        && (keys.just_pressed(KeyCode::BracketLeft) || keys.just_pressed(KeyCode::BracketRight))
-    {
-        let step = if keys.just_pressed(KeyCode::BracketLeft) { -1 } else { 1 };
-        let armed = sim.world.borrow_mut().cycle_weapon(step);
-        overlay.dirty = armed >= 0;
     }
     // `V`: third person. The boom is `Chase::length` behind the eye and `collide::camera_pull`
     // shortens it to whatever is in the way — the engine's own third-person behaviour, which retail
@@ -23277,18 +23266,38 @@ impl CogHost<'_> {
     }
 }
 
-impl cog::CogDispatch for CogHost<'_> {
-    fn created(
-        &mut self, rt: &mut runtime::Runtime, mut active: Option<&mut cog::Vm>,
-        target: usize, thing: usize,
-    ) {
+impl CogHost<'_> {
+    /// Run `label` on `target` now, for a message the engine sends synchronously: the interrupted VM
+    /// is parked in its slot so a nested message can reenter any ancestor, and the target's sender
+    /// fields and the shared message parameters are restored afterwards.
+    fn deliver_now(
+        &mut self, rt: &mut runtime::Runtime, mut active: Option<&mut cog::Vm>, target: usize,
+        label: &str, sender_ref: Option<i64>, identity: &runtime::SourceSender,
+    ) -> Option<Result<cog::Value, String>> {
         let index = match active.as_deref() {
-            Some(vm) => match self.instances.iter().position(|(_, candidate)| candidate.cog_index == vm.cog_index) {
-                Some(index) => Some(index),
-                None => return,
-            },
+            Some(vm) => Some(self.instances.iter().position(|(_, candidate)| candidate.cog_index == vm.cog_index)?),
             None => None,
         };
+        if let (Some(active), Some(index)) = (active.as_deref_mut(), index) {
+            std::mem::swap(active, &mut self.instances[index].1);
+        }
+        let own = self.instances[target].1.set_message_sender(sender_ref, Some(identity));
+        let params = std::mem::replace(&mut rt.last_params, vec![0.0, 0.0]);
+        let result = self.run_borrowed(target, label, rt);
+        rt.last_params = params;
+        self.instances[target].1.restore_message_sender(own);
+        if let (Some(active), Some(index)) = (active, index) {
+            std::mem::swap(active, &mut self.instances[index].1);
+        }
+        Some(result)
+    }
+}
+
+impl cog::CogDispatch for CogHost<'_> {
+    fn created(
+        &mut self, rt: &mut runtime::Runtime, active: Option<&mut cog::Vm>,
+        target: usize, thing: usize,
+    ) {
         if target >= self.instances.len() {
             return;
         }
@@ -23296,23 +23305,32 @@ impl cog::CogDispatch for CogHost<'_> {
         if !script.messages().any(|message| message.name == "created") || script.label("created").is_none() {
             return;
         }
-        // Park the interrupted VM so a nested message can reenter any ancestor.
-        if let (Some(active), Some(index)) = (active.as_deref_mut(), index) {
-            std::mem::swap(active, &mut self.instances[index].1);
-        }
         let identity = runtime::SourceSender {
             source_type: runtime::THING_SOURCE, source: thing as i32, sender_type: 0, sender: 0,
         };
-        let own = self.instances[target].1.set_message_sender(Some(0), Some(&identity));
-        let params = std::mem::replace(&mut rt.last_params, vec![0.0, 0.0]);
-        let result = self.run_borrowed(target, "created", rt);
-        rt.last_params = params;
-        self.instances[target].1.restore_message_sender(own);
-        if let (Some(active), Some(index)) = (active, index) {
-            std::mem::swap(active, &mut self.instances[index].1);
-        }
-        if let Err(error) = result && error != cog::SLEEPING && !error.starts_with("no label `") {
+        let result = self.deliver_now(rt, active, target, "created", Some(0), &identity);
+        if let Some(Err(error)) = result && error != cog::SLEEPING && !error.starts_with("no label `") {
             println!("trigger: spawned thing {thing}'s `created` failed: {error}");
+        }
+    }
+
+    fn send(
+        &mut self, rt: &mut runtime::Runtime, active: Option<&mut cog::Vm>, cog: i32, label: &str,
+        sender_ref: i32, source: usize,
+    ) -> f32 {
+        let Some(target) = rt.cog_instance(cog).filter(|target| *target < self.instances.len()) else {
+            return runtime::COG_NO_ANSWER;
+        };
+        let Some(script) = self.cogs.get(&self.instances[target].0) else { return runtime::COG_NO_ANSWER };
+        let Some(resolved) = script.label_for_name(label) else { return runtime::COG_NO_ANSWER };
+        // `sithCog_SendMessage(cog, msg, 1, senderRef, 3, player, 0)`: sender type 1 with the ref,
+        // source the player.
+        let identity = runtime::SourceSender {
+            source_type: 1, source: sender_ref, sender_type: runtime::THING_SOURCE, sender: source as i32,
+        };
+        match self.deliver_now(rt, active, target, &resolved, None, &identity) {
+            Some(Ok(cog::Value::Num(answer))) => answer as f32,
+            _ => runtime::COG_NO_ANSWER,
         }
     }
 }
@@ -25594,15 +25612,14 @@ fn demo_aim(
     }
 }
 
-/// The fire buttons: left is the primary trigger (mode 0), right the secondary (mode 1).
-///
-/// With a weapon cog on the current bin, the buttons' held state goes to the fire-key arm of
-/// `sithWeapon_ProcessWeaponControls` (`0x4d5830`) every frame, before `sithUpdate`, and the
-/// messages it sends run at once, as the engine's `sithCog_SendMessage` does; the cog's
-/// `ActivateWeapon` and `sithWeapon_UpdateActorWeaponState` then own the cadence. Without one, a
-/// press fires the port's direct shot.
+/// `sithWeapon_ProcessWeaponControls` (`0x4d5830`) for the local player, every frame before
+/// `sithUpdate`: the weapon keys `1`..`0` and `[`/`]` (previous/next) select, and the fire buttons
+/// (left mode 0, right mode 1) send the current weapon's Cog `activated`/`deactivated`. The messages
+/// run at once, as the engine's `sithCog_SendMessage` does, and `autoselect` answers come back from
+/// the Cog. Without a Cog on the current bin, a press fires the port's direct shot.
 fn fire_player(
     buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
     overview: Option<Res<Overview>>,
     demo: Option<Res<FireDemo>>,
     route_now: Option<Res<RouteNow>>,
@@ -25637,21 +25654,40 @@ fn fire_player(
     // changes what fires.
     rt.things[index].yaw = player.body.yaw.to_degrees();
     rt.things[index].pitch = player.body.pitch.to_degrees();
-    if rt.bin_cog_index.contains_key(&rt.cur_bin) {
-        let before = rt.pending_messages.len();
-        rt.sith_weapon_process_fire_keys(held);
-        drop(rt);
-        let Some(world) = world.as_deref() else { return };
-        // What the handlers send in turn (`ActivateWeapon`'s due `fire`) runs at once too; bounded
-        // like the bus.
-        for _round in 0..8 {
-            let at = before.min(handle.borrow().pending_messages.len());
-            let sent = handle.borrow_mut().pending_messages.split_off(at);
-            if sent.is_empty() {
-                break;
-            }
-            deliver_pending_messages(&world.cogs, &mut sim, sent);
+    let mut controls = runtime::WeaponControls { held, ..Default::default() };
+    if !capture {
+        const WEAPON_KEYS: [KeyCode; 10] = [
+            KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5,
+            KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit8, KeyCode::Digit9, KeyCode::Digit0,
+        ];
+        for (slot, key) in controls.select.iter_mut().zip(WEAPON_KEYS) {
+            *slot = u32::from(keys.just_pressed(key));
         }
+        controls.next = u32::from(keys.just_pressed(KeyCode::BracketRight));
+        controls.prev = u32::from(keys.just_pressed(KeyCode::BracketLeft));
+    }
+    let before = rt.pending_messages.len();
+    drop(rt);
+    let Some(level) = world.as_deref() else { return };
+    {
+        let mut host = CogHost { cogs: &level.cogs, instances: &mut sim.instances, world: handle.clone() };
+        let mut send = |rt: &mut runtime::Runtime, cog: i32, label: &'static str, sender_ref: i32, source: usize| {
+            cog::CogDispatch::send(&mut host, rt, None, cog, label, sender_ref, source)
+        };
+        handle.borrow_mut().sith_weapon_process_weapon_controls(controls, &mut send);
+    }
+    // What the handlers send in turn (`ActivateWeapon`'s due `fire`) runs at once too; bounded like
+    // the bus.
+    for _round in 0..8 {
+        let at = before.min(handle.borrow().pending_messages.len());
+        let sent = handle.borrow_mut().pending_messages.split_off(at);
+        if sent.is_empty() {
+            break;
+        }
+        deliver_pending_messages(&level.cogs, &mut sim, sent);
+    }
+    let mut rt = handle.borrow_mut();
+    if rt.bin_cog_index.contains_key(&rt.cur_bin) {
         return;
     }
     if (!buttons.just_pressed(MouseButton::Left) || capture) && !demo_shot && !routed {

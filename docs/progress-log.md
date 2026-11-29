@@ -9057,3 +9057,42 @@ start, and every second it caps mana at `GetInv(player, 20) * 50`.
 All 531 tests pass. The `--use-item`, `--items`, `--weapons`, `--save`, `--save-slots`,
 `--force-live` and `--live-play` checks pass. The route gate (96 of 1,204) and the audio gate (the
 tick-180 ambient difference) read as before. The encounter gate was not run.
+
+## Weapon selection: SelectWeapon, AutoSelect and the selection keys ask the weapon Cogs
+
+The port switched weapons at once and picked them itself. `select_bin` set the current bin
+immediately, `auto_select_weapon` ranked bins by their projectile's `damage=`, and the app's `[`/`]`
+keys called an invented `cycle_weapon`. The engine asks the weapon Cogs instead, and it waits for
+the mount. All three are gone, and these engine functions replace them:
+
+- `sithWeapon_SelectWeapon` (`0x4d52d0`) refuses the current bin, a bin with no amount, an
+  unavailable bin, or any bin while a selection is pending. It asks the incoming Cog `autoselect`
+  (sender ref -1) and refuses a negative answer. Then it sends the outgoing Cog `deselected` and
+  `deactivated` for each activated mode, and leaves the bin pending with its flag (`0x8bd028`).
+  It does not set the current weapon.
+- `sithWeapon_UpdateActorWeaponState`'s first arm, once the mount wait is over, sends the pending
+  bin's Cog `selected` with the flag as sender ref, and requests a re-activation. The handler's
+  `SetCurWeapon(player, n)` (`FUN_00507aa0`) sets the current weapon to
+  `sithInventory_SelectWeaponFollowing(n)`, the `n`th bin with `items.dat` flag 4.
+- `sithWeapon_AutoSelect` (`0x4d57a0`) and `sithWeapon_GetPriority` (`0x4d62b0`) answer from the
+  Cogs' `autoselect` answers, through `AutoSelectWeapon` and `GetWeaponPriority`.
+- `sithWeapon_ProcessWeaponControls` (`0x4d5830`) owns the selection keys. The keys `1`..`0` select
+  `SelectWeaponFollowing(1..10)`. Next and previous (`]`/`[`) walk `FindNextTypeID`/
+  `FindPreviousTypeID` and skip a bin whose Cog answers exactly -1. The fire keys run only while no
+  selection is pending. The engine spins forever when every weapon answers -1; the port stops after
+  200 bins, with a shortcut comment.
+- `SetCurInvWeapon`, `GetCurInvWeapon` and `GetCurWeapon` follow `FUN_00504130`, `FUN_00504160` and
+  `FUN_00507b90`. The `cur_weapon_thing` field is gone; only the old `SetCurWeapon` wrote it.
+
+`autoselect` needs an answer before the caller continues, so `CogDispatch` has a synchronous
+`send`. It is `sithCog_SendMessageEx` (`0x4dedc0`): it runs the handler now and answers its
+`ReturnEx`, or `-9999.987` (`_DAT_00522fa4`) when no handler stores one. The Cog VM routes the four
+selection verbs to `Runtime::weapon_verb` with a host. `fire_player` calls the control callback with
+one. The tick's `selected` still goes through the message queue, because no host runs there.
+`CogHost::created` and `send` share one park-and-run helper.
+
+The new tests are `select_weapon_asks_the_cog_and_waits_for_the_mount` and
+`next_weapon_skips_bins_answering_minus_one`. The trigger test now uses the new controls API.
+All 532 tests pass. The headless `--weapons`, `--items`, `--save` and `--use-item` checks pass. The
+route gate (96 of 1,204) and the audio gate (the tick-180 ambient difference) read as before. The
+windowed checks (`--live-play`, `--force-live`, the encounter gate) were not run.
