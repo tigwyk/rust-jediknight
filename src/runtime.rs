@@ -10666,27 +10666,19 @@ impl Runtime {
                 return FireOutcome::Deferred;
             }
         }
-        // The lead (`p7 & 1`): a target of thing type 1 that is moving is led by its velocity
-        // plus the bolt's flight time along the current line, accepted only while the adjusted
-        // line stays within `dot > 0.5` of the original.
+        // The lead (`p7 & 1`): a target that physics moves (`thing + 0x10` is `moveType`, 1 — the
+        // player and a physics actor) and that is moving (`+0x1d4..+0x1dc` not all zero) is led by
+        // its velocity plus the bolt's flight time along the current line, accepted only while the
+        // adjusted line stays within `dot > 0.5` of the original. The player's velocity is the
+        // walker's, published onto its thing every step.
         if fl & 1 != 0 && speed > 0.0 {
-            // The engine reads the target's physics velocity (`thing + 0x1d4`). An AI actor's is
-            // the record its move arm pushes. shortcut: the player's `ThingState::vel` is not that
-            // record (the walker integrates its own body), so a player target is not led; read the
-            // walker's velocity here when the player body moves into `ThingState`.
-            let is_actor = target == 0
-                || self
+            let physics = self
                 .templates
                 .get(target)
-                .and_then(|name| self.template_types.get(&name.to_ascii_lowercase()))
-                .is_some_and(|ty| *ty == 1)
-                || self.templates.get(target).is_none();
-            let vel = if self.ai.contains_key(&target) {
-                self.things.get(target).map_or([0.0; 3], |t| [t.vel[0], t.vel[1], 0.0])
-            } else {
-                [0.0; 3]
-            };
-            if is_actor && vel != [0.0; 3] {
+                .and_then(|name| self.template_move.get(&name.to_ascii_lowercase()))
+                .is_some_and(|m| m.eq_ignore_ascii_case("physics"));
+            let vel = self.things.get(target).map_or([0.0; 3], |t| t.vel);
+            if physics && vel != [0.0; 3] {
                 let cand = [
                     vel[0] + dir[0] * speed,
                     vel[1] + dir[1] * speed,
@@ -25064,27 +25056,47 @@ mod tests {
             "accuracy 1.0 still jittered: {vel:?}");
     }
 
-    /// The lead shot (`p7 & 1`): with the target an actor and moving, the engine aims along
-    /// `norm(target.vel + dir * weaponspeed)` when that stays within `dot > 0.5` of the line.
+    /// The lead shot (`p7 & 1`): `sithAI_FireWeapon` leads a target that physics moves (`moveType`
+    /// 1 — an actor or the player) by aiming along `norm(target.vel + dir * weaponspeed)` when that
+    /// stays within `dot > 0.5` of the line; a target physics does not move is not led.
     #[test]
     fn a_leading_actor_aims_ahead_of_its_target() {
-        let mut rt = fire_chain_runtime(
-            "alignment=-1.0, rank=0.5, fov=360, sightdist=9.0, accuracy=1.0\n\n\
-             PrimaryFire 750.0, 0.0, 9.0, 0.0, 0.0, 500.0, 1.0, 0.0, 0.0, 0.0\n",
-        );
-        // The target is an AI actor moving at 2 u/s along +X: its physics velocity is what the
-        // lead reads.
-        rt.ai.insert(0, crate::ai::parse(""));
-        rt.things[0].vel = [2.0, 0.0, 0.0];
-        let outcome = rt.sith_ai_fire_weapon(1, 0, [0.0, 2.0, 0.0], 0.0, 9.0, 0.0, 0.0, 0, 1, Some(1.0), &mut None);
-        assert!(matches!(outcome, FireOutcome::Shot(_)), "refused: {outcome:?}");
-        assert_eq!(rt.shots_fired, 1);
-        let shot = rt.things.len() - 1;
-        let vel = rt.things[shot].vel;
+        let rules = "alignment=-1.0, rank=0.5, fov=360, sightdist=9.0, accuracy=1.0\n\n\
+                     PrimaryFire 750.0, 0.0, 9.0, 0.0, 0.0, 500.0, 1.0, 0.0, 0.0, 0.0\n";
+        let fire_at = |rt: &mut Runtime| {
+            let outcome = rt.sith_ai_fire_weapon(1, 0, [0.0, 2.0, 0.0], 0.0, 9.0, 0.0, 0.0, 0, 1, Some(1.0), &mut None);
+            assert!(matches!(outcome, FireOutcome::Shot(_)), "refused: {outcome:?}");
+            rt.things[rt.things.len() - 1].vel
+        };
         let len = (2.0f32 * 2.0 + 4.0 * 4.0).sqrt();
+        // An AI actor moving at 2 u/s along +X: its physics velocity is what the lead reads.
+        let mut actor = fire_chain_runtime(rules);
+        actor.templates[0] = "tuskan".into();
+        actor.types[0] = 2;
+        actor.template_move.insert("tuskan".into(), "physics".into());
+        actor.things[0].vel = [2.0, 0.0, 0.0];
+        let vel = fire_at(&mut actor);
         assert!(
             (vel[0] - 2.0 * 4.0 / len).abs() < 1e-4 && (vel[1] - 4.0 * 4.0 / len).abs() < 1e-4,
-            "the shot did not lead the target's velocity: {vel:?}"
+            "the shot did not lead the actor's velocity: {vel:?}"
+        );
+        // The player: the walker publishes its velocity onto the thing every step, and the engine
+        // reads the same `thing + 0x1d4`.
+        let mut player = fire_chain_runtime(rules);
+        player.template_move.insert("walkplayer".into(), "physics".into());
+        player.things[0].vel = [2.0, 0.0, 0.0];
+        let vel = fire_at(&mut player);
+        assert!(
+            (vel[0] - 2.0 * 4.0 / len).abs() < 1e-4 && (vel[1] - 4.0 * 4.0 / len).abs() < 1e-4,
+            "the shot did not lead the player's velocity: {vel:?}"
+        );
+        // A target physics does not move (a path or a static thing) is shot straight.
+        let mut path = fire_chain_runtime(rules);
+        path.things[0].vel = [2.0, 0.0, 0.0];
+        let vel = fire_at(&mut path);
+        assert!(
+            (vel[0] - 0.0).abs() < 1e-4 && (vel[1] - 4.0).abs() < 1e-4,
+            "a target physics does not move was led: {vel:?}"
         );
     }
 

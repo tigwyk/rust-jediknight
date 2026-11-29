@@ -9416,3 +9416,16 @@ window is gone: that guard remembers the body 0.06 units away, inside `BlindFire
 passes end to end; retail's first shot is at 3.6 s. `--attach` fails the same way at `6462ce9`
 ("the attached thing did not follow its parent"), so it is not this change's. The windowed
 encounter gate was not run.
+
+## The lead reads the move type
+
+`sithAI_FireWeapon`'s lead (`0x4eba10`) tests the target's `thing + 0x10`, which is its `moveType`
+(`sithPuppet_UpdatePuppet` runs `UpdateThingMove` on 1 and the keyframe root motion on 2), not its
+type: a target that physics moves and that has a nonzero `thing + 0x1d4` velocity is led, by all
+three components. The port had read the field as the thing type and led only a target carrying an
+AI class, zero for the player; the walker publishes its velocity onto the player's thing every step
+(`step_player`), so the engine's rule drops in as is. `a_leading_actor_aims_ahead_of_its_target`
+now fires at a physics actor, at the player and at a path-moved target: the first two are led and
+the third is shot straight. The full `cargo test` run passed (564 tests), the route gate reads 85
+of 1,204, and the audio gate passes end to end with its fixtures unchanged. The windowed encounter
+gate was not run.
