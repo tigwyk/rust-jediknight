@@ -9411,7 +9411,8 @@ powers pass headless, and the route gate reads 85 of 1,204 as before. The audio 
 the random stream: the Ry and the classes without `LookForTarget` (16 of the 97 shipped classes,
 every pedestrian and droid) no longer draw detection rolls, so the corridor guards' first shot moved
 from tick 247 to 248 and the replay has four shots where it had five (the second one in the 5.3 s
-window is gone: that guard remembers the body 0.06 units away, inside `BlindFire`'s 0.8 minimum).
+window is gone: that guard's `BlindFire` at a remembered point 0.06 units away was refused by the
+port's minimum-distance reading of its 0.8 argument, which the BlindFire section below corrects).
 `level1-audio-port.tsv` and `level1-audio-schedule.tsv` were regenerated from it and the audio gate
 passes end to end; retail's first shot is at 3.6 s. `--attach` fails the same way at `6462ce9`
 ("the attached thing did not follow its parent"), so it is not this change's. The windowed
@@ -9429,3 +9430,33 @@ now fires at a physics actor, at the player and at a path-moved target: the firs
 the third is shot straight. The full `cargo test` run passed (564 tests), the route gate reads 85
 of 1,204, and the audio gate passes end to end with its fixtures unchanged. The windowed encounter
 gate was not run.
+
+## BlindFire's arguments and the reach test's cone arm
+
+Reading `FUN_00509b30` (`BlindFire`) line by line against the port showed two gaps in the blind shot.
+The shipped line is `750, 0.80, 0, 0.8, 0.0, 0.30`. In the handler `fltArg[1]` is the chance (a miss
+re-arms the call at 1 000 ms), `fltArg[2]` is unused, `fltArg[3]` is the limit the reach test
+`FUN_004eb300` receives, `fltArg[4]` is the minimum distance and `fltArg[5]` the spread, scaled by
+`fltArg[5] / dist` before `RandomFireVector`; the handler fires through `WeaponFire` with no facing
+gate. The port read `fltArg[2]` as the facing limit and `fltArg[3]` as the minimum distance, so every
+blind shot at a remembered point closer than 0.8 units was refused, and the reach test's cone arm
+never ran for any caller.
+
+`sith_ai_sub_4eb300` gained the engine's two parameters the port had dropped: the cone limit and the
+sweep radius. A limit above -1.0 runs the orientation arm on the mover's own basis, `uvec . dir` and
+`lvec . dir`: a limit of 0 or more refuses a goal behind the mover or steeper than
+`|uvec . dir| <= 1.0 - limit` (code 2), and a negative limit refuses only a goal that is behind and
+flatter than `limit + 1.0`. The four callers that pass -1.0 (`sithAI_sub_4EAF40`, `follow`,
+`circlestrafe` and `listen`) are unchanged. The blind path now passes `fltArg[3]` and the weapon's
+move size, asks the reach test for the remembered point within 10 units after the chance roll, re-arms
+the class interval when the test refuses, and reads its minimum distance and spread from `fltArg[4]`
+and `fltArg[5]`.
+
+`the_reach_test_answers_one_past_range_and_three_behind_a_wall` pins the cone arm (ahead and level
+pass, behind and too steep are code 2, a negative limit refuses only behind and flat). The full
+`cargo test` run passed (564 tests); `--weapons` and `--ai` pass headless and the route gate reads 85
+of 1,204. The corridor guard's blind shot at a remembered point 0.41 units away is no longer refused,
+so the audio replay's first shot is at 3.33 s, in retail's 3.6 s window, and the replay keeps four
+shots: `level1-audio-port.tsv` and `level1-audio-schedule.tsv` were regenerated (the first at tick
+200 instead of 248) and the audio gate passes end to end with the one retail drift at tick 180 as
+before; the door fixture is unchanged. The windowed encounter gate was not run.

@@ -7140,18 +7140,17 @@ impl Runtime {
     }
 
     /// `sithAI_sub_4EB300` (`0x4eb300`): can the body reach `goal` from `from`? Answers the
-    /// engine's code with the direction and distance it reports: past `maxsightdist` is 1; a
-    /// `0x2102` sweep (radius 0) from `mover` toward the goal that hits anything is 3; a clear
-    /// line is 0.
-    ///
-    /// shortcut: the cone arm (`param_4 > -1.0`, code 2) is dead content — every caller in the
-    /// executable passes `_DAT_00523064` = -1.0, so the orientation tests never run.
+    /// engine's code with the direction and distance it reports: past `maxsightdist` is 1; the
+    /// cone arm (`param_4 > -1.0`, code 2) when the caller passes a limit; a `0x2102` sweep of
+    /// `radius` from `mover` toward the goal that hits anything is 3; a clear line is 0.
     fn sith_ai_sub_4eb300(
         &self,
         mover: usize,
         from: [f32; 3],
         goal: [f32; 3],
         maxsightdist: f32,
+        cone: f32,
+        radius: f32,
     ) -> (u32, [f32; 3], f32) {
         let mut dir = [goal[0] - from[0], goal[1] - from[1], goal[2] - from[2]];
         let dist = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
@@ -7160,6 +7159,27 @@ impl Runtime {
         }
         if maxsightdist < dist {
             return (1, dir, dist);
+        }
+        // The cone arm runs for a caller that passes a limit: `BlindFire` (`0x509b30`) passes
+        // `fltArg[3]`, 0.8 shipped. `fVar2` is `uvec . dir` and `fVar1` is `lvec . dir`, read off
+        // the mover's own basis (`+0x88..+0x90` and `+0x94..+0x9c`). A limit of 0 or more wants
+        // the goal in front and no steeper than `|uvec . dir| <= 1 - limit`; a negative one
+        // refuses a goal behind and that flat.
+        if cone > -1.0 {
+            let (pitch, yaw) = self.things.get(mover).map_or((0.0, 0.0), |t| (t.pitch, t.yaw));
+            let (s, c) = yaw.to_radians().sin_cos();
+            let (sp, cp) = pitch.to_radians().sin_cos();
+            let lvec = [-s * cp, c * cp, sp];
+            let uvec = [s * sp, -c * sp, cp];
+            let up = (uvec[0] * dir[0] + uvec[1] * dir[1] + uvec[2] * dir[2]).abs();
+            let fwd = lvec[0] * dir[0] + lvec[1] * dir[1] + lvec[2] * dir[2];
+            if cone >= 0.0 {
+                if fwd < 0.0 || 1.0 - cone < up {
+                    return (2, dir, dist);
+                }
+            } else if fwd < 0.0 && up < cone + 1.0 {
+                return (2, dir, dist);
+            }
         }
         let Some(solids) = self.solids.as_deref() else {
             return (0, dir, dist);
@@ -7175,7 +7195,7 @@ impl Runtime {
         let mut search = crate::collide::CollisionSearch::new();
         search.exclude_thing(mover);
         solids.search_for_collisions(
-            sector, None, from, dir, dist, 0.0, self.gates(), 0x2102, &mut search,
+            sector, None, from, dir, dist, radius, self.gates(), 0x2102, &mut search,
         );
         if search.pop().is_some() {
             return (3, dir, dist);
@@ -7199,7 +7219,7 @@ impl Runtime {
         match target {
             None => {
                 let goal = self.ai_move.get(&index).copied().unwrap_or(pos);
-                let (code, dir, dist) = self.sith_ai_sub_4eb300(index, pos, goal, class.sightdist);
+                let (code, dir, dist) = self.sith_ai_sub_4eb300(index, pos, goal, class.sightdist, -1.0, 0.0);
                 self.ai_view.insert(index, AiView { dir, dist, sight: code, at: self.time });
                 if code == 0 {
                     self.ai_watched_seen.insert(index, goal);
@@ -7292,7 +7312,7 @@ impl Runtime {
         let point = [ax + view.dir[0] * scale, ay + view.dir[1] * scale, z];
         let sightdist = self.ai.get(&index).map_or(20.0, |class| class.sightdist);
         if instinct.args.get(2).copied().unwrap_or(0.0) == 0.0
-            && self.sith_ai_sub_4eb300(target, tpos, point, sightdist).0 != 0
+            && self.sith_ai_sub_4eb300(target, tpos, point, sightdist, -1.0, 0.0).0 != 0
         {
             return false;
         }
@@ -7563,7 +7583,7 @@ impl Runtime {
         let rotated = rotate3_yaw(v, side);
         let cand = [cpos[0] + rotated[0], cpos[1] + rotated[1], cpos[2] + rotated[2]];
         let Some(class) = self.ai.get(&index).cloned() else { return false };
-        let (code, _, _) = self.sith_ai_sub_4eb300(center, cpos, cand, class.sightdist);
+        let (code, _, _) = self.sith_ai_sub_4eb300(center, cpos, cand, class.sightdist, -1.0, 0.0);
         if code == 0 {
             self.ai_set_move_thing(index, cand, 0.5);
             self.ai_set_look_frame(index, cpos);
@@ -7623,7 +7643,7 @@ impl Runtime {
                     if self.time - at >= AI_AWARE_SECONDS {
                         continue; // The ring's slot is empty or stale.
                     }
-                    let (code, dir, dist) = self.sith_ai_sub_4eb300(index, ctx.from, pos, sightdist);
+                    let (code, dir, dist) = self.sith_ai_sub_4eb300(index, ctx.from, pos, sightdist, -1.0, 0.0);
                     let dot = forward[0] * dir[0] + forward[1] * dir[1];
                     if heardist < dist || (code != 0 && (1.0 <= dist || dot <= 0.5)) {
                         continue;
@@ -8782,10 +8802,11 @@ impl Runtime {
             }
 
             // `sithAICmd_BlindFire` (`0x509b30`): an actor that has lost sight but still remembers where
-            // the body was fires at **that** point — the engine tests the remembered spot against the
-            // class's cos limit and a fixed 10-unit reach, rolls the instinct's chance, and fires with
-            // its spread. The port reuses this same firing path with the remembered position as the
-            // target and the `BlindFire` arguments, so an actor that is out of sight is not silent.
+            // the body was fires at **that** point. The engine asks `sithAI_sub_4EB300` for the
+            // remembered spot (the line's limit as the cone, a fixed 10-unit reach, the weapon's move
+            // size as the sweep radius), tests its minimum distance, rolls the instinct's chance and
+            // fires with its spread. The port reuses this same firing path with the remembered
+            // position as the target and the `BlindFire` arguments.
             let blind = !can_see
                 && ready
                 && ai.as_ref().is_some_and(|class| class.instinct("BlindFire").is_some())
@@ -8853,10 +8874,11 @@ impl Runtime {
                 }
             };
             let (delay_ms, min_dot, max_dist, error, min_dist) = if blind {
-                // Every shipped line is `750, 0.80, 0, 0.8, 0.0, 0.30`: delay, chance, unused cos
-                // limit, minimum distance, spread. The reach is the engine's fixed 10 units, and
-                // `0x509b30` scales the spread by `fltArg[5] / dist` before `RandomFireVector`.
-                (arg(0), arg(2), 10.0, arg(5), arg(3))
+                // Every shipped line is `750, 0.80, 0, 0.8, 0.0, 0.30`: delay, chance, an unused
+                // number, the reach test's limit, the minimum distance, the spread. The reach is
+                // the engine's fixed 10 units, `0x509b30` scales the spread by `fltArg[5] / dist`,
+                // and it fires straight into `WeaponFire`: no facing gate, so `min_dot` is -1.
+                (arg(0), -1.0, 10.0, arg(5), arg(4))
             } else if turret_shot {
                 // `turretfire`'s shipped line is `750, 75, 160, 160, 5.0, 0.20, 500, 10000, 0`: delay,
                 // then the aim-head sweep (±arg2 yaw, ±arg3 pitch), the damaged-health fraction
@@ -8925,6 +8947,24 @@ impl Runtime {
                     thing.ai_wait = 1.0;
                 }
                 continue;
+            }
+            // `BlindFire` then asks `sithAI_sub_4EB300` for the remembered point: within the fixed
+            // 10 units, in front and no steeper than `|uvec . dir| <= 1 - fltArg[3]`, and a clear
+            // `0x2102` sweep of the weapon's radius. Anything but code 0 ends the call without a
+            // shot, at the instinct's own cadence.
+            if blind {
+                let radius = self
+                    .templates
+                    .get(index)
+                    .and_then(|name| self.template_weapon.get(&name.to_ascii_lowercase()))
+                    .and_then(|weapon| self.template_hit.get(weapon))
+                    .map_or(0.0, |(radius, _)| *radius);
+                if self.sith_ai_sub_4eb300(index, from, shooting_at, max_dist, arg(3), radius).0 != 0 {
+                    if let Some(thing) = self.things.get_mut(index) {
+                        thing.ai_wait = delay_ms / 1000.0;
+                    }
+                    continue;
+                }
             }
             let (sx, sy) = (shooting_at[0] - from[0], shooting_at[1] - from[1]);
             // A script that names a fire target is telling the actor to shoot *that*, so it turns to
@@ -24142,17 +24182,29 @@ mod tests {
         rt.templates = vec!["walkplayer".into(), "tuskan".into()];
         rt.types = vec![10, 2];
         rt.solids = Some(std::sync::Arc::new(solids));
-        let (code, dir, dist) = rt.sith_ai_sub_4eb300(1, [-1.0, 0.0, -0.93], [1.0, 0.0, -0.93], 10.0);
+        let (code, dir, dist) = rt.sith_ai_sub_4eb300(1, [-1.0, 0.0, -0.93], [1.0, 0.0, -0.93], 10.0, -1.0, 0.0);
         assert_eq!(code, 0, "a clear line across the room was refused");
         assert!((dist - 2.0).abs() < 1e-4 && dir[0] > 0.99, "the direction and distance: {dir:?} {dist}");
-        assert_eq!(rt.sith_ai_sub_4eb300(1, [-1.0, 0.0, -0.93], [1.0, 0.0, -0.93], 1.5).0, 1, "past maxsightdist");
+        assert_eq!(rt.sith_ai_sub_4eb300(1, [-1.0, 0.0, -0.93], [1.0, 0.0, -0.93], 1.5, -1.0, 0.0).0, 1, "past maxsightdist");
         // Down through the floor: the `0x2102` sweep hits the floor face. shortcut: a *vertical*
         // wall's polygon coverage is the port's 2D mask, so a wall crossing is not pinned here.
         assert_eq!(
-            rt.sith_ai_sub_4eb300(1, [0.0, 0.0, -0.5], [0.0, 0.0, -2.0], 10.0).0,
+            rt.sith_ai_sub_4eb300(1, [0.0, 0.0, -0.5], [0.0, 0.0, -2.0], 10.0, -1.0, 0.0).0,
             3,
             "a goal through the floor"
         );
+        // The cone arm (`BlindFire` passes 0.8): the mover faces +Y, so a goal level and ahead or
+        // abreast passes, a goal behind it or steeper than `|uvec . dir| <= 0.2` is code 2, and a
+        // negative limit refuses only a goal that is behind and flat.
+        let reach = |from: [f32; 3], goal: [f32; 3], cone: f32| {
+            rt.sith_ai_sub_4eb300(1, from, goal, 10.0, cone, 0.0).0
+        };
+        assert_eq!(reach([-1.0, 0.0, -0.93], [1.0, 0.0, -0.93], 0.8), 0, "abreast and level");
+        assert_eq!(reach([-1.0, 0.0, -0.93], [-1.0, 1.0, -0.93], 0.8), 0, "ahead and level");
+        assert_eq!(reach([-1.0, 0.0, -0.93], [-1.0, -1.0, -0.93], 0.8), 2, "behind");
+        assert_eq!(reach([-1.0, 0.0, -0.93], [-1.0, 0.447, 0.0], 0.8), 2, "too steep");
+        assert_eq!(reach([-1.0, 0.0, -0.93], [-1.0, -1.0, -0.93], -0.5), 2, "behind and flat under a negative limit");
+        assert_eq!(reach([-1.0, 0.0, -0.93], [-1.0, 1.0, -0.93], -0.5), 0, "ahead under a negative limit");
     }
 
     /// `follow` (`0x5093f0`), the scheduler arm: a **visible** target (sight 0) holds the
