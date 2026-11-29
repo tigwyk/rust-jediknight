@@ -8870,3 +8870,16 @@ thing order. The life left is the port's seconds clock rounded to milliseconds.
 All 523 tests pass. The route gate (96 of 1,204), the encounter gate (the one health drift
 from the explosion change), the audio gate, and the schedule comparison read as before. The
 encounter runs draw no particle thing.
+
+## sithAI_FireWeapon first gates
+
+`sithAI_FireWeapon` (0x4eba10) returns 0 before choosing a weapon in three cases: the debug
+word `DAT_008ee66c` has bit 0x80 set, the thing has flags 0x202, or an actor with typeflag
+0x80000 stands in an underwater sector (sector flag 2). `sithCommand_Startup` registers bit 0x80
+as the `noaishots` console command (`sithCommand_DebugMode` case 4), so normal play never sets
+it. The port now refuses on the other two gates. The port has no console, so it has no
+`noaishots` bit.
+
+All 524 tests pass, including `an_actor_that_cannot_shoot_underwater_holds_fire`. The route
+gate (96 of 1,204), the encounter gate (one health drift) and the schedule comparison (three
+mistimed trooper shots) read as before.

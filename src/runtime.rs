@@ -10032,6 +10032,15 @@ impl Runtime {
         dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
     ) -> FireOutcome {
         let Some(t) = self.things.get(index) else { return FireOutcome::Refused };
+        // `sithAI_FireWeapon`'s (`0x4eba10`) first gates: debug bit `0x80` (the `noaishots`
+        // console command, which the port has no console for), thing flags `0x202`, and an actor
+        // with typeflag `0x80000` in an underwater sector (sector flag 2) all return 0.
+        let underwater = usize::try_from(t.sector).ok()
+            .and_then(|s| self.sector_flags.get(s))
+            .is_some_and(|f| f & crate::collide::SECTOR_UNDERWATER != 0);
+        if t.flags & 0x202 != 0 || (underwater && t.type_flags & 0x80000 != 0) {
+            return FireOutcome::Refused;
+        }
         // `sithAI_FireWeapon`'s puppet branch tests the **actor word** (`thing + 0x130`,
         // `puVar1[0x4c] & 0x20000`), not the thing's own flags — since #90's split that word is
         // `actor_flags`.
@@ -23177,6 +23186,29 @@ mod tests {
             (vel[0] - 2.0 * 4.0 / len).abs() < 1e-4 && (vel[1] - 4.0 * 4.0 / len).abs() < 1e-4,
             "the shot did not lead the target's velocity: {vel:?}"
         );
+    }
+
+    /// `sithAI_FireWeapon`'s first gate: an actor with typeflag `0x80000` cannot fire from an
+    /// underwater sector, and a thing with flag `0x200` cannot fire at all.
+    #[test]
+    fn an_actor_that_cannot_shoot_underwater_holds_fire() {
+        let rules = "alignment=-1.0, rank=0.5, fov=360, sightdist=9.0, accuracy=1.0\n\n\
+             PrimaryFire 750.0, 0.0, 9.0, 0.0, 0.0, 500.0, 0.0, 0.0, 0.0, 0.0\n";
+        let mut rt = fire_chain_runtime(rules);
+        let sector = rt.things[1].sector as usize;
+        rt.sector_flags = vec![0; sector + 1];
+        rt.sector_flags[sector] = crate::collide::SECTOR_UNDERWATER;
+        rt.things[1].type_flags |= 0x80000;
+        let outcome = rt.sith_ai_fire_weapon(1, 0, [0.0, 2.0, 0.0], 0.0, 9.0, 0.0, 0.0, 0, 0, Some(1.0), &mut None);
+        assert!(matches!(outcome, FireOutcome::Refused), "fired underwater: {outcome:?}");
+        rt.sector_flags[sector] = 0;
+        let outcome = rt.sith_ai_fire_weapon(1, 0, [0.0, 2.0, 0.0], 0.0, 9.0, 0.0, 0.0, 0, 0, Some(1.0), &mut None);
+        assert!(matches!(outcome, FireOutcome::Shot(_)), "refused on dry land: {outcome:?}");
+
+        let mut rt = fire_chain_runtime(rules);
+        rt.things[1].flags |= 0x200;
+        let outcome = rt.sith_ai_fire_weapon(1, 0, [0.0, 2.0, 0.0], 0.0, 9.0, 0.0, 0.0, 0, 0, Some(1.0), &mut None);
+        assert!(matches!(outcome, FireOutcome::Refused), "a 0x200 thing fired: {outcome:?}");
     }
 
     /// The lob (`p7 & 2`): the engine scales the direction by the weapon speed, lifts z by
