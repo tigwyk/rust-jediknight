@@ -6926,7 +6926,7 @@ impl Runtime {
     /// `0x1000` one-shot latch `sithAI_Create` seeds — are checked by the caller inside the tick's
     /// actor loop; what remains here is the pass deadline (`ai + 0x190 <= now`), which holds the
     /// whole slot until the earliest armed instinct of the modes the word accepts comes due.
-    fn ai_process(&mut self, index: usize, player: usize, ctx: &AiCtx, dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>) {
+    fn ai_process(&mut self, index: usize, player: usize, ctx: &AiCtx, dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>, fired: &mut usize) {
         if self
             .ai_next_due
             .get(&index)
@@ -6934,7 +6934,7 @@ impl Runtime {
         {
             return;
         }
-        self.ai_instinct_update(index, player, ctx, dispatch);
+        self.ai_instinct_update(index, player, ctx, dispatch, fired);
     }
 
     /// `sithAI_InstinctUpdate` (`0x4e9e90`): one pass over the actor's instincts in class-file
@@ -6945,7 +6945,7 @@ impl Runtime {
     /// after the mode word changed raises the `0x100` mode-change cascade and **restarts the scan
     /// from the first instinct**. The pass writes the slot's next deadline (`ai + 0x190`) as the
     /// earliest armed clock of the accepted instincts, `now + 5000` at the most.
-    fn ai_instinct_update(&mut self, index: usize, player: usize, ctx: &AiCtx, dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>) {
+    fn ai_instinct_update(&mut self, index: usize, player: usize, ctx: &AiCtx, dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>, fired: &mut usize) {
         let Some(count) = self.ai.get(&index).map(|class| class.instincts.len()) else {
             return;
         };
@@ -6960,13 +6960,23 @@ impl Runtime {
                 let (accept, reject, _) = Self::instinct_registry(&class.instincts[i].name);
                 let flags = self.ai_flags.get(&index).copied().unwrap_or(0);
                 if accept & flags == 0 || reject & flags != 0 {
+                    // `BK_AI_TRACE=2`: the blind shot's own word, since a rejected slot leaves no
+                    // other line.
+                    if class.instincts[i].name.eq_ignore_ascii_case("blindfire")
+                        && std::env::var("BK_AI_TRACE").is_ok_and(|v| v == "2")
+                    {
+                        eprintln!(
+                            "ai: {index} blind fire is off: mode {flags:#x} does not accept it (time {:.2} s)",
+                            self.time
+                        );
+                    }
                     continue;
                 }
                 if self.ai_inst[&index][i] <= self.time {
                     // Arm before the call, exactly as the engine does.
                     self.ai_inst.get_mut(&index).unwrap()[i] = self.time + 1.0;
                     let instinct = class.instincts[i].clone();
-                    let acted = self.ai_instinct_handler(index, i, &instinct, player, ctx, dispatch);
+                    let acted = self.ai_instinct_handler(index, i, &instinct, player, ctx, dispatch, fired);
                     if acted
                         && self.ai_flags.get(&index).copied().unwrap_or(0) != flags_at_scan
                     {
@@ -6996,6 +7006,7 @@ impl Runtime {
         player: usize,
         ctx: &AiCtx,
         dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
+        fired: &mut usize,
     ) -> bool {
         // Thin wrapper so the arms read `rearm(self, t)`; the body is `ai_rearm`'s.
         let rearm = |rt: &mut Self, next: f32| rt.ai_rearm(index, slot, next);
@@ -7105,6 +7116,9 @@ impl Runtime {
             // `lobfire` (`0x509cd0`, accept 2): see `sithAICmd_LobFire` — the scheduler branch
             // fires the lobbed shot itself.
             "lobfire" => self.sith_ai_cmd_lobfire(index, slot, instinct, player, ctx, dispatch),
+            // `blindfire` (`0x509b30`, accept 2 reject 0xc00): see `sithAICmd_BlindFire` — the
+            // scheduler branch fires at the last-seen position on its own clock.
+            "blindfire" => self.sith_ai_cmd_blind_fire(index, slot, instinct, player, ctx, dispatch, fired),
             // `retreat` (`0x50bc60`, accept 2 reject 0x800): when health falls under
             // `fltArg[0] x max` and a `fltArg[1]` roll passes, set the alert bit and hand the
             // player to `withdraw`'s target slot.
@@ -7968,6 +7982,122 @@ impl Runtime {
         self.last_shot.insert(index, self.time);
         false
     }
+
+    /// `sithAICmd_BlindFire` (`0x509b30`), on its own clock. A missed chance (`fltArg[1] < rand`) or
+    /// a cooldown still running (`ai + 0x288`, the lob's lockout) re-arms the call in 1000 ms.
+    /// Otherwise the next call is the line's first number (`fltArg[0]`, the delay) out, whatever
+    /// follows; the third number selects the weapon (1 the second, else the first); and with no
+    /// target or no weapon the target bit `0x2` goes and the handler returns 1. `sithAI_sub_4EB300`
+    /// tests the last-seen position (`ai + 0x1f8`)
+    /// against the line's cone limit `fltArg[3]` and a fixed 10-unit reach, sweeping the weapon's
+    /// move size; code 0 with `fltArg[4] <= dist` scatters the direction by `fltArg[5] / dist` and
+    /// fires straight into `WeaponFire` — no readiness, range or facing gate — behind the weapon's
+    /// fire sound, and the `fired` message follows a projectile. Returns 0.
+    fn sith_ai_cmd_blind_fire(
+        &mut self,
+        index: usize,
+        slot: usize,
+        instinct: &crate::ai::Instinct,
+        player: usize,
+        ctx: &AiCtx,
+        dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
+        fired: &mut usize,
+    ) -> bool {
+        let arg = |k: usize| {
+            if k == 0 {
+                instinct.weight
+            } else {
+                instinct.args.get(k - 1).copied().unwrap_or(0.0)
+            }
+        };
+        let now = self.time;
+        if std::env::var("BK_AI_TRACE").is_ok_and(|v| v == "2") {
+            eprintln!("ai: {index} blind fire called, slot {slot}, delay {} ms (time {now:.2} s)", arg(0));
+        }
+        let cooling = self.ai_fire_lock.get(&index).is_some_and(|at| now < *at);
+        // A chance of 0 never fires and a chance of 1 always does (`chance < rand`).
+        if arg(1) < crate::cog::pseudo_random() as f32 || cooling {
+            if std::env::var("BK_AI_TRACE").is_ok_and(|v| v == "2") {
+                eprintln!(
+                    "ai: {index} blind fire holds: chance missed or fire lockout on (time {now:.2} s)"
+                );
+            }
+            self.ai_rearm(index, slot, now + 1.0);
+            return false;
+        }
+        self.ai_rearm(index, slot, now + arg(0) * 0.001);
+        // The port's target is the word's `0x2` bit, which the registry's accept word already
+        // required; what remains of the engine's check is the weapon.
+        let mode = (arg(2) as u32).min(1);
+        let weapon = self
+            .templates
+            .get(index)
+            .and_then(|name| {
+                let name = name.to_ascii_lowercase();
+                if mode == 1 {
+                    self.template_weapon2.get(&name)
+                } else {
+                    self.template_weapon.get(&name)
+                }
+                .cloned()
+            });
+        let Some(weapon) = weapon else {
+            *self.ai_flags.entry(index).or_insert(0) &= !0x2;
+            return true;
+        };
+        let Some(remembered) = self.ai_last_seen.get(&index).copied() else {
+            return false;
+        };
+        let radius = self.template_hit.get(&weapon).map_or(0.0, |(radius, _)| *radius);
+        let (code, _dir, dist) = self.sith_ai_sub_4eb300(index, ctx.from, remembered, 10.0, arg(3), radius);
+        if std::env::var("BK_AI_TRACE").is_ok_and(|v| v == "2") {
+            eprintln!(
+                "ai: {index} blind reach at ({:.2},{:.2}) code {code} dist {dist:.2}",
+                remembered[0], remembered[1]
+            );
+        }
+        if code != 0 || arg(4) > dist {
+            return false;
+        }
+        // `RandomFireVector` scales `fltArg[5]` by the remembered distance; there is no accuracy
+        // gate.
+        let err = if dist != 0.0 { arg(5) / dist } else { 0.0 };
+
+        // `WeaponFire` directly: the engine's bit 8 (`sithAI_FireWeapon`'s `param_7 & 8`) skips
+        // its readiness, range, facing and deferral gates.
+        let outcome = self.sith_ai_fire_weapon(
+            index,
+            self.ai_fire_target.get(&index).copied().unwrap_or(player),
+            remembered,
+            0.0,
+            0.0,
+            0.0,
+            err,
+            mode,
+            8,
+            None,
+            dispatch,
+        );
+        if let FireOutcome::Shot(shot) = outcome {
+            *fired += 1;
+            if std::env::var("BK_AI_TRACE").is_ok_and(|v| v == "2") {
+                eprintln!(
+                    "ai: {index} fires BlindFire at ({:.2},{:.2}) (time {now:.2} s)",
+                    remembered[0], remembered[1]
+                );
+            }
+            self.last_shot.insert(index, now);
+            // `sithCog_ThingSendMessage(shooter, projectile, 0x24)` — the `fired` message.
+            self.send_thing_message(index, "fired", [shot as f64, 0.0]);
+            // `sithWeapon_WeaponFire` raises kind 1 at strength 2.0 from the shooter.
+            if let Some(thing) = self.things.get(index) {
+                let (sector, pos) = (thing.sector, thing.pos);
+                self.transmit_awareness(sector, 1, pos, AI_AWARE_SHOT, Some(index));
+            }
+        }
+        false
+    }
+
     /// The nearest actor a shot from `from` along `dir` would sweep into within `range` — the port's
     /// stand-in for the engine's `sithCollision_SearchForCollisions` in the player-fire pre-sweep. The
     /// engine collides the shot by its own `movesize` against the actor's body cylinder; this uses the
@@ -8714,7 +8844,7 @@ impl Runtime {
                 template: ai_template.clone(),
             };
             if ai.is_some() {
-                self.ai_process(index, player, &ctx, &mut dispatch);
+                self.ai_process(index, player, &ctx, &mut dispatch, &mut fired);
             }
             // `forcepowers` (`0x40ff40`): the handler's own clock is `fltArg[0]`; while the target is
             // visible (`ai + 0x1f4 == 0`) and the ability cooldown (`ai + 0x288`) has passed, it
@@ -8990,16 +9120,6 @@ impl Runtime {
                 }
             }
 
-            // `sithAICmd_BlindFire` (`0x509b30`): an actor that has lost sight but still remembers where
-            // the body was fires at **that** point. The engine asks `sithAI_sub_4EB300` for the
-            // remembered spot (the line's limit as the cone, a fixed 10-unit reach, the weapon's move
-            // size as the sweep radius), tests its minimum distance, rolls the instinct's chance and
-            // fires with its spread. The port reuses this same firing path with the remembered
-            // position as the target and the `BlindFire` arguments.
-            let blind = !can_see
-                && ready
-                && ai.as_ref().is_some_and(|class| class.instinct("BlindFire").is_some())
-                && self.ai_last_seen.contains_key(&index);
             // `sithAICmd_PrimaryFire`'s failed attempt (`0x509e40`): `sithAI_FireWeapon` answers 0
             // while the target is out of sight (`ai + 0x1f4`), and the handler then restarts the
             // burst (`fltArg[8]`), turns the body toward the target's position when it is only out
@@ -9025,27 +9145,19 @@ impl Runtime {
                 }
                 if let Some(thing) = self.things.get_mut(index) {
                     thing.ai_burst = burst_count;
-                    // The blind shot shares this clock, so only a slot it leaves alone waits.
-                    if !blind {
-                        thing.ai_wait = 0.25;
-                    }
+                    thing.ai_wait = 0.25;
                 }
                 if fire_trace {
                     eprintln!("ai: {index} `{ai_template}`: primary fire refused, sight code {sight_code}");
                 }
             }
-            if !ready || (!can_see && !blind) {
+            if !ready || !can_see {
                 if fire_trace && can_see {
                     eprintln!("ai: {index} ready {ready} not firing yet");
                 }
                 continue;
             }
-            if blind {
-                shooting_at = self.ai_last_seen.get(&index).copied().unwrap_or(shooting_at);
-            }
-            let instinct = if blind {
-                "BlindFire"
-            } else if ai.as_ref().and_then(|class| class.instinct("PrimaryFire")).is_none()
+            let instinct = if ai.as_ref().and_then(|class| class.instinct("PrimaryFire")).is_none()
                 && ai.as_ref().is_some_and(|class| class.instinct("TurretFire").is_some())
             {
                 "TurretFire"
@@ -9060,18 +9172,9 @@ impl Runtime {
             // is a joint articulation the port cannot reproduce, so that is on the ledger, not hidden.
             let turret_shot = instinct == "TurretFire";
             // The registry words gate the arm as `sithAI_InstinctUpdate` (`0x4e9e90`) gates the
-            // handler that owns it: `primaryfire` accepts `2`, `blindfire` accepts `2` and rejects
-            // `0xc00`, `turretfire` accepts `2` and rejects `0x800`. A script that cleared the
-            // searching bit switched the shot off with it. The blind shot is the port's stand-in
-            // for an out-of-sight actor, and the engine's `PrimaryFire` (`0x509e40`, reject word 0,
-            // no line test of its own) runs first for a class that has it, so its words are the
-            // blind shot's; `BlindFire`'s own `0xc00` binds a class without `PrimaryFire`.
-            let words = if blind && ai.as_ref().is_some_and(|class| class.instinct("PrimaryFire").is_some()) {
-                "PrimaryFire"
-            } else {
-                instinct
-            };
-            let (accept, reject, _) = Self::instinct_registry(words);
+            // handler that owns it: `primaryfire` accepts `2`, `turretfire` accepts `2` and rejects
+            // `0x800`. A script that cleared the searching bit switched the shot off with it.
+            let (accept, reject, _) = Self::instinct_registry(instinct);
             if mode & accept == 0 || mode & reject != 0 {
                 if fire_trace {
                     eprintln!("ai: {index} `{ai_template}`: mode {mode:#x} does not accept {instinct}");
@@ -9096,13 +9199,7 @@ impl Runtime {
                     primary.args.get(k - 1).copied().unwrap_or(0.0) as f32
                 }
             };
-            let (delay_ms, min_dot, max_dist, error, min_dist) = if blind {
-                // Every shipped line is `750, 0.80, 0, 0.8, 0.0, 0.30`: delay, chance, an unused
-                // number, the reach test's limit, the minimum distance, the spread. The reach is
-                // the engine's fixed 10 units, `0x509b30` scales the spread by `fltArg[5] / dist`,
-                // and it fires straight into `WeaponFire`: no facing gate, so `min_dot` is -1.
-                (arg(0), -1.0, 10.0, arg(5), arg(4))
-            } else if turret_shot {
+            let (delay_ms, min_dot, max_dist, error, min_dist) = if turret_shot {
                 // `turretfire`'s shipped line is `750, 75, 160, 160, 5.0, 0.20, 500, 10000, 0`: delay,
                 // then the aim-head sweep (±arg2 yaw, ±arg3 pitch), the damaged-health fraction
                 // (arg5 = 0.20), the damaged cadence (arg6 = 500 ms) and the self-destruct delay
@@ -9134,9 +9231,8 @@ impl Runtime {
             } else {
                 (arg(0), arg(1), arg(2), arg(3), arg(4))
             };
-            // The blind shot and a turret's have no counter of their own (`BlindFire` carries none):
-            // each is a burst's last, at its own delay.
-            let (burst, burst_ms) = if blind || turret_shot { (0.0, 0.0) } else { (arg(8), arg(9)) };
+            // A turret's shot has no counter of its own: it is a burst's last, at its own delay.
+            let (burst, burst_ms) = if turret_shot { (0.0, 0.0) } else { (arg(8), arg(9)) };
             // A damaged turret's head sweep, applied to the shot's direction: `FUN_0050a0f0` re-rolls
             // ±arg2 yaw and ±arg3 pitch on every handler call and fires along that offset.
             if let Some((sweep_yaw, sweep_pitch)) = turret_sweep {
@@ -9156,45 +9252,6 @@ impl Runtime {
                     from[2] + pitch.sin() * reach,
                 ];
             }
-            // `BlindFire`'s own cadence: the handler rolls the chance **once per call**, and a failed
-            // roll sets its next call to now + **1000 ms** (a success schedules its own interval,
-            // `class+0x4c` = 750 ms shipped). The port re-rolled at the shot slot's cadence, which
-            // rolls more often than the engine does; the wait is written here so the retry is the
-            // engine's.
-            // A chance of 0 never fires (the engine's `chance < rand` test), so the roll is not
-            // skipped for it; a chance of 1 always does.
-            if blind && crate::cog::pseudo_random() > arg(1) as f64 {
-                if let Some(thing) = self.things.get_mut(index) {
-                    thing.ai_wait = 1.0;
-                }
-                continue;
-            }
-            // `BlindFire` then asks `sithAI_sub_4EB300` for the remembered point: within the fixed
-            // 10 units, in front and no farther off the facing axis than `|rvec . dir| <=
-            // 1 - fltArg[3]`, and a clear `0x2102` sweep of the weapon's radius. Anything but
-            // code 0 ends the call without a shot, at the instinct's own cadence.
-            if blind {
-                let radius = self
-                    .templates
-                    .get(index)
-                    .and_then(|name| self.template_weapon.get(&name.to_ascii_lowercase()))
-                    .and_then(|weapon| self.template_hit.get(weapon))
-                    .map_or(0.0, |(radius, _)| *radius);
-                let (code, dir, dist) = self.sith_ai_sub_4eb300(index, from, shooting_at, max_dist, arg(3), radius);
-                if fire_trace {
-                    let yaw = self.things.get(index).map_or(0.0, |t| t.yaw);
-                    eprintln!(
-                        "ai: {index} blind reach at ({:.2},{:.2}) code {code} dist {dist:.2} yaw {yaw:.1} dir ({:.2},{:.2},{:.2})",
-                        shooting_at[0], shooting_at[1], dir[0], dir[1], dir[2]
-                    );
-                }
-                if code != 0 {
-                    if let Some(thing) = self.things.get_mut(index) {
-                        thing.ai_wait = delay_ms / 1000.0;
-                    }
-                    continue;
-                }
-            }
             let (sx, sy) = (shooting_at[0] - from[0], shooting_at[1] - from[1]);
             // A script that names a fire target is telling the actor to shoot *that*, so it turns to
             // it first — `00_AITurnCoat.cog` turns an actor on a victim behind it. The engine's
@@ -9206,13 +9263,19 @@ impl Runtime {
             // What the shot is aimed at: the scripted `AISetFireTarget` thing when one is named,
             // otherwise the player. That is the engine's own target, not the aim point.
             let target_thing = self.ai_fire_target.get(&index).copied().unwrap_or(player);
+            // `sithAI_FireWeapon` runs `sithAI_sub_4EAD60` (`0x4ead60`) first: with the target in
+            // sight it copies the target's position to `ai + 0x1f8` and the time to `ai + 0x81`,
+            // the point `BlindFire` later fires at. The port wrote it at acquisition only.
+            if let Some(at) = self.things.get(target_thing).map(|t| t.pos) {
+                self.remember(index, at, "sight");
+            }
             // `sithAICmd_PrimaryFire` (`0x509e40`) rolls `fltArg[6]` for the lead flag and
             // `fltArg[7]` for the second weapon, in that order and each only when its argument is
             // non-zero, before `sithAI_FireWeapon` runs (which draws the accuracy gate next).
             // The range, facing and visibility gates themselves are `sithAI_FireWeapon`'s own.
             let mut fl = 0u32;
             let mut mode = 0u32;
-            if !blind && !turret_shot {
+            if !turret_shot {
                 if arg(6) != 0.0 && crate::cog::pseudo_random() <= arg(6) as f64 {
                     fl |= 1;
                 }
@@ -9220,28 +9283,7 @@ impl Runtime {
                     mode = 1;
                 }
             }
-            // `BK_AI_TRACE=2`: when the shot actually leaves, so an acquisition delay can be measured
-            // against a level's spawn (the ledger's spawn-combat row).
-            if fire_trace {
-                eprintln!(
-                    "ai: {index} fires {instinct} at ({sx:.2},{sy:.2}) fl {fl} mode {mode} (time {:.2} s)",
-                    self.time
-                );
-            }
-            // `BlindFire`'s inline path (`0x509b30`) scales `fltArg[5]` by the remembered
-            // distance before `RandomFireVector`, and has no accuracy gate of its own.
-            let err = if blind {
-                let dz = shooting_at[2] - from[2];
-                let len = (sx * sx + sy * sy + dz * dz).sqrt();
-                if len > 1e-6 {
-                    error / len
-                } else {
-                    0.0
-                }
-            } else {
-                error
-            };
-            let accuracy = if blind { None } else { ai.as_ref().map(|c| c.accuracy) };
+            let accuracy = ai.as_ref().map(|c| c.accuracy);
             // The engine's handler fires `sithAI_FireWeapon` synchronously and schedules its
             // cadence only on a fired (or deferred) shot; a refusal retries in 250 ms (`0xfa`).
             let outcome = self.sith_ai_fire_weapon(
@@ -9251,7 +9293,7 @@ impl Runtime {
                 min_dist,
                 max_dist,
                 min_dot,
-                err,
+                error,
                 mode,
                 fl,
                 accuracy,
@@ -9259,6 +9301,14 @@ impl Runtime {
             );
             let committed = !matches!(outcome, FireOutcome::Refused);
             if committed {
+                // `BK_AI_TRACE=2`: when the shot actually leaves, so an acquisition delay can be measured
+                // against a level's spawn (the ledger's spawn-combat row).
+                if fire_trace {
+                    eprintln!(
+                        "ai: {index} fires {instinct} at ({sx:.2},{sy:.2}) fl {fl} mode {mode} (time {:.2} s)",
+                        self.time
+                    );
+                }
                 if let FireOutcome::Shot(shot) = outcome {
                     shooters.push(index);
                     // `sithCog_ThingSendMessage(shooter, projectile, 0x24)` — the `fired`
@@ -9288,7 +9338,7 @@ impl Runtime {
                 }
                 if let Some(thing) = self.things.get_mut(index) {
                     thing.ai_wait = 0.25;
-                    if !blind && !turret_shot {
+                    if !turret_shot {
                         thing.ai_burst = burst;
                     }
                 }
@@ -9320,10 +9370,9 @@ impl Runtime {
                 // non-zero spends one of it and calls again in `intArg[9]`; a shot that finds it
                 // zero is the burst's last — the counter restarts at `fltArg[8]` and the wait is
                 // the shot delay. The counter also restarts at `fltArg[8]` on a failed attempt, a
-                // dead target and the event-`0x100` arm, so a burst is `fltArg[8] + 1` shots. The
-                // blind shot and a turret's have no counter: each is a burst's last, at its own
-                // delay.
-                if !blind && !turret_shot && thing.ai_burst != 0.0 {
+                // dead target and the event-`0x100` arm, so a burst is `fltArg[8] + 1` shots. A
+                // turret's shot has no counter: it is a burst's last, at its own delay.
+                if !turret_shot && thing.ai_burst != 0.0 {
                     thing.ai_burst -= 1.0;
                     thing.ai_wait = burst_ms / 1000.0;
                 } else {
@@ -23926,9 +23975,9 @@ mod tests {
         miss.ai_flags.insert(1, 0x232); // the word acquisition writes: engaged and searching
         assert_eq!(miss.ai_tick(0, 0.1), 0, "a zero-chance blind fire still fired");
         assert!(
-            (miss.things[1].ai_wait - 1.0).abs() < 1e-4,
+            (miss.ai_inst[&1][0] - 1.0).abs() < 1e-4,
             "a failed blind-fire roll did not schedule the engine's 1 s retry: {}",
-            miss.things[1].ai_wait
+            miss.ai_inst[&1][0]
         );
 
         // A control class without `BlindFire` stays silent with the same memory.
@@ -24165,6 +24214,80 @@ mod tests {
             "the leaf was messaged as well as the plate: {:?}",
             both.pending_messages
         );
+    }
+
+    /// `sithAICmd_BlindFire` (`0x509b30`) is a scheduled instinct: it runs on its own clock, under
+    /// its own words (accept `2`, reject `0xc00`), whatever `PrimaryFire`'s clock says. The call
+    /// is armed at `fltArg[0]` before the reach test, so a shot and a refused reach test leave the
+    /// same clock; the shot leaves while `PrimaryFire` is still waiting out its first-shot delay.
+    #[test]
+    fn blindfire_runs_on_its_own_clock_under_its_own_words() {
+        let ready = |rt: &mut Runtime| {
+            let base = rt.things[0].clone();
+            let mut actor = base.clone();
+            actor.pos = [0.0, 0.0, 0.0];
+            actor.yaw = -90.0; // faces +x
+            let mut player = base.clone();
+            player.pos = [-5.0, 0.0, 0.0];
+            rt.things = vec![player, actor];
+            rt.templates = vec!["walkplayer".into(), "tuskan".into()];
+            rt.types = vec![10, 2];
+            rt.template_weapon.insert("tuskan".into(), "blaster".into());
+            rt.ai.insert(1, crate::ai::parse("alignment=-1.0, rank=0.5, fov=180, maxstep=0.3, sightdist=2.0, heardist=2.0, accuracy=0.15\n\nPrimaryFire 1500.0, 0.8, 4.0, 0.20, 0.0, 500.0, 0.00, 0.20, 0.00, 0.00\nBlindFire 750.0, 1.0, 0, 0.8, 0.0, 0.30\n"));
+            rt.ai_flags.insert(1, 0x232);
+            add_spawn_slots(rt, 1);
+        };
+        // `PrimaryFire` is still waiting out its first-shot delay: the blind shot leaves anyway,
+        // on its own clock, without touching `PrimaryFire`'s or setting the owed-shot bit.
+        let mut rt = door_runtime();
+        ready(&mut rt);
+        rt.ai_last_seen.insert(1, [3.0, 0.0, 0.0]);
+        rt.things[1].ai_wait = 0.5;
+        assert_eq!(rt.ai_tick(0, 1.0 / 60.0), 1, "the blind shot waited for PrimaryFire's clock");
+        assert_eq!(rt.things[1].ai_wait, 0.5 - 1.0 / 60.0, "the blind shot moved PrimaryFire's clock");
+        assert_eq!(rt.ai_flags.get(&1), Some(&0x232), "a blind shot set the owed-shot bit");
+        assert_eq!(rt.ai_inst[&1][1], 750.0 * 0.001, "a shot did not re-arm the call at fltArg[0]");
+        // A remembered point abreast of the body is refused by the reach test's cone: no shot,
+        // and the next call is `intArg[0]` out, not the 1000 ms of a missed chance.
+        let mut rt = door_runtime();
+        ready(&mut rt);
+        rt.ai_last_seen.insert(1, [0.0, 3.0, 0.0]);
+        assert_eq!(rt.ai_tick(0, 0.1), 0);
+        assert_eq!(rt.ai_inst[&1][1], 750.0 * 0.001);
+        // The owed-shot bit is in the reject word: no blind shot while it is set.
+        let mut rt = door_runtime();
+        ready(&mut rt);
+        rt.ai_last_seen.insert(1, [3.0, 0.0, 0.0]);
+        rt.ai_flags.insert(1, 0x232 | 0x400);
+        assert_eq!(rt.ai_tick(0, 0.1), 0, "a blind shot left while a shot was still owed");
+    }
+
+    /// `sithAI_FireWeapon` (`0x4eba10`) runs `sithAI_sub_4EAD60` (`0x4ead60`) first: with the
+    /// target in sight it copies the target's position to `ai + 0x1f8` and the time to `ai + 0x81`,
+    /// the point `BlindFire` later fires at. The port wrote it at acquisition only, so an actor
+    /// that kept the player in sight blind-fired at where the player was first seen.
+    #[test]
+    fn an_in_sight_fire_attempt_refreshes_the_remembered_position() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut actor = base.clone();
+        actor.pos = [0.0, 0.0, 0.0];
+        actor.yaw = 0.0; // faces +y
+        let mut player = base.clone();
+        player.pos = [0.0, 1.5, 0.0];
+        rt.things = vec![player, actor];
+        rt.templates = vec!["walkplayer".into(), "tuskan".into()];
+        rt.types = vec![10, 2];
+        rt.template_weapon.insert("tuskan".into(), "blaster".into());
+        rt.ai.insert(1, crate::ai::parse("alignment=-1.0, rank=0.5, fov=180, maxstep=0.3, sightdist=5.0, heardist=3.0\n\nPrimaryFire 1500.0, 0.8, 4.0, 0.20, 0.0, 500.0, 0.00, 0.00, 0.00, 0.00\n"));
+        rt.ai_flags.insert(1, 0x232);
+        rt.ai_detected.insert(1);
+        rt.ai_last_seen.insert(1, [7.0, 7.0, 7.0]);
+        rt.ai_last_seen_at.insert(1, -5.0);
+        add_spawn_slots(&mut rt, 1);
+        assert_eq!(rt.ai_tick(0, 1.8), 1, "the in-sight shot did not leave");
+        assert_eq!(rt.ai_last_seen.get(&1), Some(&[0.0, 1.5, 0.0]));
+        assert_eq!(rt.ai_last_seen_at.get(&1), Some(&rt.time));
     }
 
     /// The surface half of the same sweep: a linked surface is used when its centre is inside the

@@ -9578,3 +9578,59 @@ apart as the handler re-arms, and its first shot leaves at 4.62 s. `level1-audio
 `level1-audio-schedule.tsv` are regenerated for the five shots; the audio gate passes end to end
 with its one retail drift at tick 180 as before. The windowed encounter gate was not run, and the
 capture phase seeds no burst counter, so a seeded actor's first shot is a burst's last.
+
+## BlindFire is a scheduled instinct on its own clock
+
+`sithAI_InstinctUpdate` (`0x4e9e90`) runs every instinct on its own clock: the pass arms each due
+slot at `now + 1000`, calls the handler, and the handler writes its own next call. `BlindFire`
+(`0x509b30`) is one of them (accept `2`, reject `0xc00`), but the port had no handler for it: its
+blind shot came out of the fire arm, on the clock that arm shares with `PrimaryFire` and behind that
+arm's `intArg[5]` first-shot delay (round 307's named stand-in). The engine's `PrimaryFire` never
+fires blind: `sithAI_FireWeapon` (`0x4eba10`) refuses while `ai + 0x1f4` (the sight code) is
+non-zero, and `sithAI_sub_4EAD60` (`0x4ead60`) aims it at the target's true position only.
+
+`sith_ai_cmd_blind_fire` is the handler now, run from the instinct pass (`ai_instinct_update`,
+through `ai_process`, before the fire arm) under its own words. Its body is the engine's: a missed
+chance (`fltArg[1] < rand`) or the fire lockout still running (`ai + 0x288`) re-arms the call in
+1 000 ms; otherwise the next call is the line's first number out, whatever follows. With no weapon
+the target bit `0x2` goes and the handler returns 1. The remembered point (`ai + 0x1f8`) goes
+through the reach test with `fltArg[3]` as the cone limit and a fixed 10-unit reach; code 0 with
+`fltArg[4] <= dist` scatters the direction by `fltArg[5] / dist` and fires — `RandomFireVector`, no
+accuracy gate — straight into `WeaponFire`. In the port that is `sith_ai_fire_weapon` with the
+engine's bit `8`, which skips `FireWeapon`'s readiness, range, facing and deferral gates the way the
+direct call does; the shot sets `last_shot` (the fire track), sends `fired` (`0x24`) and raises
+awareness at strength 2 (`AI_AWARE_SHOT`). The fire arm's blind branch (its spread roll and its
+reach test) is gone, and a `0x400` owed shot no longer holds a blind shot: it is in the reject word.
+
+Two facts came with the handler. First, `sithAI_FireWeapon` runs `sithAI_sub_4EAD60` first, and
+with the target in sight it copies the target's position to `ai + 0x1f8` and the time to `ai + 0x81`
+— the point `BlindFire` later aims at. The port wrote that point at acquisition only, so an actor
+that kept the player in sight blind-fired at where the player was first seen; the fire arm now
+refreshes it before each in-sight attempt, with the time the `LookForTarget` decay reads. Second,
+the miss test's `1.0` was the scheduler's own pre-arm — the value a miss writes is the value the
+pass writes before the handler runs — so the new tests hold the success re-arm instead. The handler
+keeps `FireWeapon`'s first gates (thing flags `0x202`, a typeflag `0x80000` actor underwater), which
+the engine's direct `WeaponFire` call does not run; that is the row's one named limit.
+
+`blindfire_runs_on_its_own_clock_under_its_own_words` holds the shot under a waiting `PrimaryFire`
+(without moving its clock or setting `0x400`), the re-arm at the line's delay, the refused reach at
+the same delay, and the `0x400` reject; `an_in_sight_fire_attempt_refreshes_the_remembered_position`
+holds the refresh. `cargo test` passes 571 tests. `--weapons`, `--items`, `--save`, `--use-item`,
+`--pickup` and `--force` (jump, speed and healing) pass headless, the route gate reads 85 of 1,204,
+unchanged, and `--ai` exits 0.
+
+The level-1 replay's shots moved again. `level1-audio-schedule.tsv` carries `trprsht1.wav` at ticks
+`273, 277, 303, 491` in place of `207, 277, 290, 320, 491`, and `level1-audio-port.tsv` is
+regenerated for them. The 3.45 s shot was the stand-in's: called at acquisition (3.05 s), the
+handler finds the remembered point abreast of the body (reach code 2 — the body has not turned yet)
+and calls again at its line's delay: 1 500 ms, the parsed shipped line's first number in the
+Ree-Yees classes (the `blind fire called` line prints it). `reeyeesgun`'s 4.55 s shot is the
+handler's (reach code 0, roll passed), 70 ms before its own `PrimaryFire` shot at 4.62 s.
+`reeyeesbhgun`'s `PrimaryFire` attempts at 3.98, 4.25, 4.52 and 4.78 s are refused by facing, its
+4.55 s blind call misses the roll, and its first shot leaves at 5.05 s. The port's rolls are its
+own stream, so retail's 3.6 s shot is not reproduced by either clock. `BK_AI_TRACE=2` now prints
+each call (`blind fire called`), each held call (`blind fire holds`), each rejected slot (`blind
+fire is off`) and each blind shot (`fires BlindFire`), and `fires PrimaryFire` prints only for a
+shot that leaves, so a missing call or a refused attempt is read off the log rather than inferred
+from a missing line. The audio gate passes end to end with its one retail drift at tick 180; the
+windowed encounter gate was not run.
