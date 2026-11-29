@@ -9634,3 +9634,22 @@ fire is off`) and each blind shot (`fires BlindFire`), and `fires PrimaryFire` p
 shot that leaves, so a missing call or a refused attempt is read off the log rather than inferred
 from a missing line. The audio gate passes end to end with its one retail drift at tick 180; the
 windowed encounter gate was not run.
+
+## Row 150's remainder was stale; the named remainders are accepted
+
+Roadmap row 150 (#102's attachment remainder) still said the port carries riders from the published
+parent pose without truncating the parent's step at a blocked rider. Commit `d3f3888` (2026-11-25,
+"Port recursive rider movement") ported that loop without touching the roadmap or this log:
+`Runtime::move_riders` runs `sithCollision_MoveThing`'s child loop (`0x4e7950:49-76`) before the
+parent's own sweep — each non-rigid rider sweeps the parent's displacement with `0x40`, a blocked
+rider cuts the parent's step to the distance it traveled (a rider on a thing face only when the
+move presses into that face), and the rider takes `100 × (full − traveled)` unless the parent is
+flagged `0x800` — and `place_rigid_riders` carries an attach-flag-`0x8` rider by the published pose.
+`non_rigid_riders_move_in_attachment_order_before_their_parent` (`src/main.rs`) holds the truncation
+in both child orders and is in the passing suite. The row's remainder now reads so; no code changed.
+
+The remainders rows 207, 208 and 210 still name are accepted as they stand, by the user's decision
+at the end of this session: row 210's awareness queue (the immediate-delivery shortcut stands),
+row 207's `sithAI_Jump` vel fallback (it needs puppets that drive the body, which only a windowed
+run can check) and the blind shot's shared first gates, and row 208's one-lap bound on the
+next/previous weapon walk (deliberate: the engine's loop hangs when every weapon answers -1).
