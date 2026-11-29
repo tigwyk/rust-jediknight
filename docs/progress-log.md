@@ -9096,3 +9096,38 @@ The new tests are `select_weapon_asks_the_cog_and_waits_for_the_mount` and
 All 532 tests pass. The headless `--weapons`, `--items`, `--save` and `--use-item` checks pass. The
 route gate (96 of 1,204) and the audio gate (the tick-180 ambient difference) read as before. The
 windowed checks (`--live-play`, `--force-live`, the encounter gate) were not run.
+
+## sithRender_RenderThing: the drawn frame, the corpse and item deferral, and the explosion flash
+
+`sithRender_RenderThing` (`0x4c8070`) had only its first-draw `sighted` arm in the port
+(`thing_sighted`). It is now `Runtime::sith_render_render_thing(thing, eye)`, with every arm:
+
+- The first draw latches `SITH_TF_INCAMFOV` and sends `sighted` to a Cog-linked thing, as before.
+  It also clears an AI-controlled thing's one-shot latch `ai+8 & 0x1000`. This is the latch's other
+  writer, which the `emit_ai_event` comment said it could not find. The comment was about the
+  setter; this is a second clearer.
+- Every draw stores the `sithUpdate` frame (`DAT_008ee640`) in `thing + 0x120`
+  (`Runtime::rendered_frame`).
+- An explosion with typeflag `0x100` flashes once. With the eye `d` units away,
+  `s = ((r + g + b) * 0.013020833 - 0.4 d) * 0.1`. Here 0.4 is the camera's attenuation minimum,
+  which `sithCamera_Open` sets. A positive `s` adds `ftol(c * s - 0.5)` per channel through
+  `sithPlayer_AddDyamicAdd` (`0x4c8cd0`). `ftol` (`0x512b30`) truncates. The flag clears either way.
+  The colours come from the new `flashrgb=` field of `ExplosionParams` (`sithExplosion_ParseArg`
+  case `0x28`, `sscanf("(%d/%d/%d)")`). In the shipped data, `+ssparks_saber` (150/160/150) and
+  `+ssparks_wall` (80/90/80) carry it.
+
+`sithActor_DestroyCorpse` (`0x4ed7b0`) and the no-respawn arm of `sithItem_DestroyItem`
+(`0x4fbf30`) now read the drawn frame. A corpse or item drawn in the previous frame
+(`thing + 0x120 + 1 == DAT_008ee640`) gets 3,000 ms more life instead of being destroyed. Before
+this change, the port destroyed it at once.
+
+The app's `cull_sectors` decides what is drawn. It now applies the gates of
+`sithRender_RenderThings` (`0x4c7be0`): it skips things with flags `0x80012` or `0x8`, and the local
+player's own thing in first person. The per-thing clip is still the app's 1-unit sphere in the
+frustum inside a visible sector. The engine uses the model's radius.
+
+New tests: `a_flash_explosion_adds_to_the_palette_once_by_distance` (it also covers the `sscanf`
+scan) and `a_corpse_drawn_last_frame_waits_three_seconds`. All 534 tests pass. The headless
+`--weapons`, `--items`, `--save` and `--use-item` checks pass. The route gate now has 85 mismatches
+of 1,204, down from 96. The audio gate reads as before (the tick-180 ambient difference). The
+windowed checks were not run.

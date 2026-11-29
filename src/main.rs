@@ -3643,7 +3643,9 @@ fn main() {
             flags & runtime::TF_CAPTURED != 0,
             "thing {goal_thing} is not CAPTURED, so `sighted` would reach nobody"
         );
-        let sent = sim_world.borrow_mut().thing_sighted(goal_thing);
+        // The eye only matters for an explosion's flash; 8t88 is not one.
+        let eye = sim_world.borrow().things[goal_thing].pos;
+        let sent = sim_world.borrow_mut().sith_render_render_thing(goal_thing, eye);
         println!("endlevel: the thing is drawn for the first time -> {sent} `sighted` message(s)");
         assert!(sent > 0, "the goal thing sent no `sighted` message");
         let mut delivered = 0usize;
@@ -22326,6 +22328,7 @@ fn cull_sectors(
     collisions: Option<Res<Collision>>,
     cams: Query<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>,
     mut batches: Query<(&SectorId, &mut Visibility)>,
+    chase: Option<Res<Chase>>,
     mut shown: Local<Option<(usize, usize)>>,
 ) {
     let _span = Span::new("cull_sectors");
@@ -22478,17 +22481,21 @@ fn cull_sectors(
         // engine's class scripts arm their wake-up timers before the first frame is drawn.
         // A thing counts as drawn when its own sector is visible and its body is inside the frustum.
         // That is coarser than the engine's per-thing clip (no per-triangle test), so it can fire a
-        // frame early for something in the same room behind a pillar.
+        // frame early for something in the same room behind a pillar. `sithRender_RenderThings`
+        // (`0x4c7be0`) skips flags `0x80012` and `0x8`, and the first-person camera's own thing.
+        let first_person = chase.as_deref().is_none_or(|chase| !chase.third_person());
+        let player = rt.local_player();
         let seen: Vec<usize> = rt
             .things
             .iter()
             .enumerate()
+            .filter(|(index, t)| t.flags & 0x80012 == 0 && t.flags & 8 == 0 && !(first_person && Some(*index) == player))
             .filter(|(_, t)| wanted.get(t.sector.max(0) as usize).copied().unwrap_or(true))
             .filter(|(_, t)| sphere_in_frustum(&planes, Vec3::from(t.pos), 1.0))
             .map(|(index, _)| index)
             .collect();
         for index in seen {
-            rt.thing_sighted(index);
+            rt.sith_render_render_thing(index, here.to_array());
         }
     }
 
@@ -23474,7 +23481,7 @@ fn pump_cog_messages(cogs: &HashMap<String, cog::Cog>, sim: &mut Sim) -> usize {
     let handle = sim.world.clone();
     let mut fired = 0usize;
     // The renderer's own messages: `sithRender` latches "seen" and sends `sighted` to the cogs on a
-    // room or a thing (`thing_sighted`/`sector_sighted` push into `pending_messages`). Nothing on the
+    // room or a thing (`sith_render_render_thing`/`sector_sighted` push into `pending_messages`). Nothing on the
     // live path ever drained that queue, so **seeing 8t88 queued the goal's message and dropped it** —
     // the level's first objective could never start. Delivered here, ahead of the ordinary bus.
     // Taken into a local first: a `handle.borrow_mut()` in the `for` header lives for the whole loop,

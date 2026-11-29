@@ -227,6 +227,9 @@ pub struct ExplosionParams {
     /// `maxlight=` (`+0x144`).
     pub maxlight: f32,
     pub light: f32,
+    /// `flashrgb=` (`+0x154..+0x15c`): `sscanf("(%d/%d/%d)")`, the bytes `sithRender_RenderThing`
+    /// flashes into the player's palette add.
+    pub flash_rgb: [i32; 3],
     /// `debris=` (`+0x160`): up to four templates, each filling the first empty slot.
     pub debris: Vec<String>,
 }
@@ -256,11 +259,22 @@ impl ExplosionParams {
                     "maxlight" => out.maxlight = number() as f32,
                     "light" => out.light = number() as f32,
                     "debris" if out.debris.len() < 4 => out.debris.push(value.trim().to_ascii_lowercase()),
+                    "flashrgb" => scan_rgb(value, &mut out.flash_rgb),
                     _ => {}
                 }
             }
         }
         out
+    }
+}
+
+/// `sscanf(text, "(%d/%d/%d)", ...)`: each field it converts is stored, and it stops at the first that
+/// fails.
+fn scan_rgb(text: &str, out: &mut [i32; 3]) {
+    let fields = text.trim().strip_prefix('(').unwrap_or("").split(['/', ')']);
+    for (slot, field) in out.iter_mut().zip(fields) {
+        let Ok(parsed) = field.trim().parse::<i32>() else { break };
+        *slot = parsed;
     }
 }
 
@@ -2523,6 +2537,9 @@ pub struct Runtime {
     pub time: f32,
     /// `sithUpdate`'s wrapping frame counter (`DAT_008ee640`).
     update_frame: u32,
+    /// `thing + 0x120`: the `sithUpdate` frame (`DAT_008ee640`) the renderer last drew each thing in,
+    /// written by [`Self::sith_render_render_thing`].
+    rendered_frame: BTreeMap<usize, u32>,
     /// The millisecond game clock (`0x836c14`) sampled by the item collision handler.
     game_clock: std::time::Duration,
     pub(crate) cog_timer_events: VecDeque<CogTimerEvent>,
@@ -3554,6 +3571,7 @@ impl Runtime {
             bin_wait: BTreeMap::new(),
             time: 0.0,
             update_frame: 0,
+            rendered_frame: BTreeMap::new(),
             game_clock: std::time::Duration::ZERO,
             cog_timer_events: VecDeque::new(),
             fire_wait: -1.0,
@@ -4551,15 +4569,24 @@ impl Runtime {
             }
             // `sithItem_DestroyItem` (`0x4fbf30`) and `sithActor_DestroyCorpse` (`0x4ed7b0`)
             // end in `DestroyThing`.
-            // shortcut: their deferrals are not ported — a corpse or item drawn in the last
-            // frame (`thing + 0x120 + 1 == the render frame`) gets 3 000 ms more, and an item
-            // with a respawn sector and typeflag 2 respawns there (the port's `respawning` queue
-            // handles taken items instead). Upgrade when the runtime knows which things were drawn.
-            Some(5 | 9) => self.sith_thing_destroy_thing(i),
+            // shortcut: `sithItem_DestroyItem`'s respawn branch (a respawn sector with typeflag 2)
+            // is the port's `respawning` queue, which handles taken items instead.
+            Some(5 | 9) => self.sith_actor_destroy_corpse(i),
             Some(11) => self.sith_particle_destroy_particle(i),
             Some(10) => {}
             _ => self.sith_thing_destroy_thing(i),
         }
+    }
+
+    /// `sithActor_DestroyCorpse` (`0x4ed7b0`), and `sithItem_DestroyItem`'s (`0x4fbf30`) arm without a
+    /// respawn: a thing drawn in the previous frame (`thing + 0x120 + 1 == DAT_008ee640`) gets 3 000 ms
+    /// more life instead, so nothing vanishes in view; otherwise `sithThing_DestroyThing`.
+    fn sith_actor_destroy_corpse(&mut self, i: usize) {
+        if self.rendered_frame.get(&i).is_some_and(|frame| frame.wrapping_add(1) == self.update_frame) {
+            self.life_left.insert(i, 3.0);
+            return;
+        }
+        self.sith_thing_destroy_thing(i);
     }
 
     /// `sithActor_DestroyActor` (`0x4ed760`): an actor whose life runs out becomes a corpse —
@@ -9830,7 +9857,7 @@ impl Runtime {
     }
 
     /// The local player's thing, when the level has one and the runtime holds it.
-    fn local_player(&self) -> Option<usize> {
+    pub(crate) fn local_player(&self) -> Option<usize> {
         self.templates
             .iter()
             .position(|t| t.eq_ignore_ascii_case("walkplayer"))
@@ -11689,25 +11716,57 @@ impl Runtime {
         out
     }
 
-    /// `sithRender_RenderThing` (`0x4c8070`): the first time the renderer draws a **thing**.
+    /// `sithRender_RenderThing` (`0x4c8070`): the engine-side effects of drawing a **thing**, which the
+    /// app calls for every thing it counts as drawn this frame. `camera` is the eye position.
     ///
-    /// `SITH_TF_INCAMFOV` (`0x100000`) is latched, and a thing whose flags carry `SITH_TF_CAPTURED`
-    /// (`0x400` — the bit `sithCog_LinkCog`, `0x4df610`, sets when a cog is placed on it) is sent
-    /// message id 9 (`sighted`) through `sithCog_ThingSendMessage(thing, 0, 9)`: sender 0, i.e. the
-    /// world, which is what `GetSenderId()` reads as 0. Level 1's goal is exactly this —
-    /// `01_goal0.cog 204` puts the script on 8t88, so *seeing him* completes "Find 8t88 before he
-    /// escapes Nar Shaddaa". The same pass wakes a sleeping actor in the engine, which this port has no
-    /// sleep state for.
-    pub fn thing_sighted(&mut self, thing: usize) -> usize {
-        let Some(t) = self.things.get_mut(thing) else { return 0 };
-        if t.flags & TF_INCAMFOV != 0 {
-            return 0;
+    /// 1. The first draw latches `SITH_TF_INCAMFOV` (`0x100000`). A thing whose flags carry
+    ///    `SITH_TF_CAPTURED` (`0x400`, a Cog is linked to it) is sent `sighted` (message 9) from the
+    ///    world (`sithCog_ThingSendMessage(thing, 0, 9)`), and an AI-controlled thing's one-shot latch
+    ///    `ai+8 & 0x1000` clears. Level 1's goal is this: `01_goal0.cog 204` puts the script on 8t88.
+    /// 2. Every draw stores the frame in `thing + 0x120`, which the corpse and item deferral reads.
+    /// 3. An explosion with `SITHEXPLOSION_FLAG_FLASH` (`0x100`) flashes once: with the eye `d` away,
+    ///    `s = ((r + g + b) / 76.8 - 0.4 d) / 10`, where 0.4 is `rdCamera`'s attenuation minimum
+    ///    (`sithCamera_Open`). A positive `s` adds `trunc(c s - 0.5)` per channel through
+    ///    `sithPlayer_AddDyamicAdd`. The flag clears either way.
+    ///
+    /// Returns the number of `sighted` messages sent.
+    pub fn sith_render_render_thing(&mut self, thing: usize, camera: [f32; 3]) -> usize {
+        let Some(t) = self.things.get(thing) else { return 0 };
+        let mut sent = 0;
+        if t.flags & TF_INCAMFOV == 0 {
+            if t.flags & TF_CAPTURED != 0 {
+                sent = self.sith_cog_thing_send_message(thing, None, "sighted");
+            }
+            if self.ai.contains_key(&thing)
+                && let Some(flags) = self.ai_flags.get_mut(&thing)
+            {
+                *flags &= !0x1000;
+            }
+            self.things[thing].flags |= TF_INCAMFOV;
         }
-        t.flags |= TF_INCAMFOV;
-        if t.flags & TF_CAPTURED == 0 {
-            return 0;
+        self.rendered_frame.insert(thing, self.update_frame);
+        if self.types.get(thing) == Some(&6) && self.things[thing].type_flags & 0x100 != 0 {
+            let rgb = self.templates.get(thing)
+                .and_then(|template| self.template_explosion.get(&template.to_ascii_lowercase()))
+                .map_or([0; 3], |params| params.flash_rgb);
+            let pos = self.things[thing].pos;
+            let dist = (0..3).map(|axis| f64::from(pos[axis] - camera[axis]).powi(2)).sum::<f64>().sqrt();
+            let scale = (f64::from(rgb[0] + rgb[1] + rgb[2]) * f64::from(0.013_020_833_f32) - f64::from(0.4_f32) * dist)
+                * f64::from(0.1_f32);
+            if scale > 0.0 {
+                self.sith_player_add_dynamic_add(rgb.map(|channel| (f64::from(channel) * scale - 0.5) as i32));
+            }
+            self.things[thing].type_flags &= !0x100;
         }
-        self.sith_cog_thing_send_message(thing, None, "sighted")
+        sent
+    }
+
+    /// `sithPlayer_AddDyamicAdd` (`0x4c8cd0`): each byte of the player's palette add grows by the
+    /// channel, unsigned, and caps at `0xff`.
+    fn sith_player_add_dynamic_add(&mut self, rgb: [i32; 3]) {
+        for (channel, add) in self.dynamic_add.iter_mut().zip(rgb) {
+            *channel = (*channel as u32).wrapping_add(add as u32).min(0xff) as i32;
+        }
     }
 
     /// `sithRender_BuildVisibleSectorList` (`0x4c6650`): the first time the renderer draws a sector.
@@ -15667,10 +15726,7 @@ impl Runtime {
             // (`0x4c8cd0`) only for the local player: each byte adds unsigned and caps at 0xff.
             "adddynamicadd" => {
                 if self.local_player() == usize::try_from(idx(0)).ok() && self.types.get(idx(0) as usize) == Some(&10) {
-                    for (channel, at) in self.dynamic_add.iter_mut().zip(1..) {
-                        let sum = (*channel as u32).wrapping_add(idx(at) as i32 as u32);
-                        *channel = sum.min(0xff) as i32;
-                    }
+                    self.sith_player_add_dynamic_add([idx(1) as i32, idx(2) as i32, idx(3) as i32]);
                 }
                 Value::Nil
             }
@@ -17336,7 +17392,7 @@ mod tests {
         rt.template_damageclass.insert("+grenade_exp".into(), 4);
         rt.template_explosion.insert(
             "+grenade_exp".into(),
-            ExplosionParams { range, force: 100.0, blast_ms: 700, maxlight: 0.8, light: 0.2, debris: Vec::new() },
+            ExplosionParams { range, force: 100.0, blast_ms: 700, maxlight: 0.8, light: 0.2, debris: Vec::new(), ..Default::default() },
         );
         rt.life_left.insert(2, 0.8);
         rt.life_total.insert(2, 0.8);
@@ -18159,6 +18215,63 @@ mod tests {
         assert_eq!(rt.dynamic_add, [91, 0, 246]);
         add(&mut rt, [200.0, 0.0, 0.0]);
         assert_eq!(rt.dynamic_add[0], 255);
+    }
+
+    /// `sithRender_RenderThing` (`0x4c8070`): `+ssparks_wall`'s `flashrgb=(150/160/150)` two units from
+    /// the eye flashes `s = (460 / 76.8 - 0.8) / 10` into the add, `trunc(c s - 0.5)` per channel,
+    /// once; the second draw only refreshes the drawn frame.
+    #[test]
+    fn a_flash_explosion_adds_to_the_palette_once_by_distance() {
+        let mut rt = door_runtime();
+        let mut rgb = [9; 3];
+        scan_rgb("(150/160/150)", &mut rgb);
+        assert_eq!(rgb, [150, 160, 150]);
+        let mut partial = [9; 3];
+        scan_rgb("(1/x/3)", &mut partial);
+        assert_eq!(partial, [1, 9, 9], "sscanf stops at the first field it cannot convert");
+        let spark = rt.things.len();
+        rt.things.push(rt.things[0].clone());
+        rt.types.push(6);
+        rt.templates.push("+ssparks_wall".into());
+        rt.things[spark].flags = 0;
+        rt.things[spark].type_flags = 0x112;
+        rt.template_explosion.insert(
+            "+ssparks_wall".into(),
+            ExplosionParams { flash_rgb: [150, 160, 150], ..Default::default() },
+        );
+        let pos = rt.things[spark].pos;
+        let eye = [pos[0] + 2.0, pos[1], pos[2]];
+        rt.sith_render_render_thing(spark, eye);
+        assert_eq!(rt.dynamic_add, [77, 82, 77]);
+        assert_eq!(rt.things[spark].type_flags, 0x12, "the flash flag stayed set");
+        rt.sith_render_render_thing(spark, eye);
+        assert_eq!(rt.dynamic_add, [77, 82, 77], "flashed twice");
+        // Past `(r + g + b) / 76.8 / 0.4` units nothing is added, and the flag still clears.
+        rt.things[spark].type_flags = 0x112;
+        rt.sith_render_render_thing(spark, [pos[0] + 15.0, pos[1], pos[2]]);
+        assert_eq!(rt.dynamic_add, [77, 82, 77]);
+        assert_eq!(rt.things[spark].type_flags, 0x12);
+    }
+
+    /// `sithActor_DestroyCorpse` (`0x4ed7b0`): a corpse drawn in the previous frame gets 3 000 ms
+    /// more life; one not drawn then is destroyed.
+    #[test]
+    fn a_corpse_drawn_last_frame_waits_three_seconds() {
+        let mut rt = door_runtime();
+        let corpse = rt.things.len();
+        rt.things.push(rt.things[0].clone());
+        rt.types.push(9);
+        rt.templates.push("corpse".into());
+        rt.things[corpse].flags = 0;
+        rt.update_frame = 41;
+        rt.sith_render_render_thing(corpse, [0.0; 3]);
+        rt.update_frame = 42;
+        rt.sith_thing_destroy_by_type(corpse, &mut None);
+        assert_eq!(rt.life_left.get(&corpse), Some(&3.0));
+        assert_eq!(rt.things[corpse].flags & 2, 0, "a corpse in view was destroyed");
+        rt.update_frame = 43;
+        rt.sith_thing_destroy_by_type(corpse, &mut None);
+        assert_ne!(rt.things[corpse].flags & 2, 0, "an unseen corpse was kept");
     }
 
     #[test]
