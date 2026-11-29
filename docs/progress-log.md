@@ -8935,3 +8935,19 @@ The app hides the elements the runtime has shed.
 
 All 527 tests pass; `a_particle_cloud_draws_the_engine_stream` now covers shedding. The route
 gate (96 of 1,204) and the encounter gate (one health drift) read as before.
+
+## sithPlayer_Update's pit arm and sithPlayer_KillPlayer
+
+The fall death now follows `sithPlayer_Update` (0x4c89d0) and `sithPlayer_KillPlayer`
+(0x4c91e0). The arm fires only for an unattached player that does not yet carry typeflag
+`0x400000`. That player must fall faster than 3 u/s in a sector with flag `0x40`. The arm sets
+typeflag `0x400000` and thing flag `0x200`. The fade clock falls by `dt * 0.7`. When it reaches
+zero, `KillPlayer` runs. Before this change, the port dealt 1,000 points of fall damage instead.
+`KillPlayer` deals no damage. A cog-linked player hears `killed` from itself, and a handler
+that destroys the thing keeps it in play. Otherwise, the attached things detach, the head pitch
+and velocity reset, and the game restores a save. The port's stand-in for that restore is the
+respawn at the level's start, which now also clears the two pit flags. The external death
+camera is not ported.
+
+All 528 tests pass, including `the_pit_death_kills_without_damage`. The route gate (96 of
+1,204) and the encounter gate (one health drift) read as before.

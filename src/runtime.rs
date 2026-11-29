@@ -8963,26 +8963,33 @@ impl Runtime {
         });
         body.last_move = achieved_len;
         body.grounded = body.attach.is_some() || landed || body.vy == 0.0;
-        // The engine's fall death (`sithPlayer.c:251`).
-        if !body.fall_killed
-            && crate::fall_death_rule(
-                -body.vy / crate::physics_scale().max(1.0).sqrt(),
-                world.borrow().sector_flags.get(body.sector).copied().unwrap_or(0),
-            )
+        // `sithPlayer_Update`'s pit arm (`0x4c89d0`): an unattached player without typeflag
+        // `0x400000`, falling faster than 3 u/s (`_DAT_00522e50` -3.0) in a `0x40` sector, takes
+        // typeflag `0x400000` and thing flag `0x200`; the palette effect's fade then falls by
+        // `dt * 0.7` (`_DAT_00522e54`) and `sithPlayer_KillPlayer` runs once it reaches zero.
+        // shortcut: the external death camera (`sithCamera_SetCameraFocus`) is not switched to.
         {
-            body.fall_killed = true;
-            body.fall_fade = 1.0;
-            println!("fall death: the player fell out of the level; the palette starts to fade");
-        }
-        if body.fall_killed {
-            body.fall_fade -= dt * 0.7;
-            if body.fall_fade <= 0.0 {
-                body.fall_killed = false;
-                body.fall_fade = 1.0;
-                let mut rt = world.borrow_mut();
-                // Self-inflicted, like `CollideHurt`'s `DamageThing(thing, thing, ..)`; 0 would name thing 0.
-                let source = rt.local_player().map_or(-1, |index| index as i64);
-                rt.hurt_player_fall(1000.0, source);
+            let mut rt = world.borrow_mut();
+            let player = rt.local_player();
+            let typeflags = player.map_or(0, |p| rt.things[p].type_flags);
+            if typeflags & 0x40_0000 == 0
+                && body.attach.is_none()
+                && let Some(p) = player
+                && crate::fall_death_rule(
+                    -body.vy / crate::physics_scale().max(1.0).sqrt(),
+                    rt.sector_flags.get(body.sector).copied().unwrap_or(0),
+                )
+            {
+                rt.things[p].type_flags |= 0x40_0000;
+                rt.things[p].flags |= 0x200;
+                body.fall_killed = true;
+                println!("fall death: the player fell out of the level; the palette starts to fade");
+            }
+            if body.fall_killed {
+                body.fall_fade -= dt * 0.7;
+                if body.fall_fade <= 0.0 {
+                    rt.sith_player_kill_player();
+                }
             }
         }
         // Water halves movement: the engine reads the surface under the feet (`SITH_SURFACE_WATER`
@@ -10004,6 +10011,30 @@ impl Runtime {
             self.player_dead = true;
         }
         println!("fall: {damage:.0} damage, {left:.0} health left");
+    }
+
+    /// `sithPlayer_KillPlayer` (`0x4c91e0`), the pit fall's death: no damage. A cog-linked player
+    /// (`0x400`) hears `killed` from itself and keeps living if a handler destroyed it (`2`);
+    /// otherwise its attached things detach, the head pitch and movement reset, and the
+    /// single-player game restores the quicksave or the level's `JKAUTO` save.
+    ///
+    /// shortcut: the restore is the port's respawn at the level's start (`respawn_on_death`), and
+    /// the sound stop, physflags and puppet sync are left to it; upgrade with a save restore.
+    pub(crate) fn sith_player_kill_player(&mut self) {
+        let Some(i) = self.local_player() else { return };
+        if self.things[i].flags & 0x400 != 0 {
+            self.sith_cog_thing_send_message(i, Some(i), "killed");
+            if self.things[i].flags & 2 != 0 {
+                return;
+            }
+        }
+        while let Some(child) = self.things[i].first_child {
+            self.sith_thing_detach_thing(child);
+        }
+        let t = &mut self.things[i];
+        t.head_pitch = 0.0;
+        t.vel = [0.0; 3];
+        self.player_dead = true;
     }
 
     /// `sithPlayer_Update`: the dynamic tint falls by 0.4 per second on every channel, never below
@@ -12175,6 +12206,9 @@ impl Runtime {
             thing.health = health;
             thing.destroyed = false;
             thing.vel = [0.0; 3];
+            // The save restore brings back the flags the pit arm set.
+            thing.flags &= !0x200;
+            thing.type_flags &= !0x40_0000;
         }
         let previous = body.sector;
         self.teleport_player(body, spawn, sector);
@@ -17004,6 +17038,20 @@ mod tests {
         let attach = rt.things[0].floor_attach.expect("the actor attached to the slab");
         assert_eq!(attach.thing.map(|hit| hit.thing), Some(1));
         assert_eq!(rt.things[0].vel[2], 0.0, "the flat contact removes persistent normal velocity");
+    }
+
+    /// `sithPlayer_KillPlayer` (`0x4c91e0`): the pit death deals no damage; the head pitch resets
+    /// and the game restores (the port's death flag).
+    #[test]
+    fn the_pit_death_kills_without_damage() {
+        let mut rt = blast_runtime(0.0);
+        let health = rt.things[0].health;
+        rt.things[0].flags |= 0x400;
+        rt.things[0].head_pitch = 30.0;
+        rt.sith_player_kill_player();
+        assert!(rt.player_dead);
+        assert_eq!(rt.things[0].health, health);
+        assert_eq!(rt.things[0].head_pitch, 0.0);
     }
 
     /// A blast fixture: thing 0 is the default player far away, thing 1 a trooper 0.3 units from
