@@ -2174,6 +2174,13 @@ pub struct Runtime {
     /// The player's shield bar (`SITHBIN_SHIELDS`, 0..=200) and whether health has reached 0.
     pub player_shields: f32,
     pub player_dead: bool,
+    /// `sithPlayer_KillPlayer`'s single-player `sithGamesave_Restore`: the app restores the last
+    /// save, else the level's `_JKAUTO_` save, and clears this.
+    pub restore_requested: bool,
+    /// `DAT_0083583c`: when `sithPlayer_PlayerKilledAction` killed the local player, the world time
+    /// 3 s later. The dead player's control arm waits for it, then prints the restore prompt and
+    /// clears it.
+    pub death_prompt_at: Option<f32>,
     /// `(cog instance, link id, surface)` for every `surface` symbol a level's scripts declare:
     /// `sithCog_LinkCogToSurface` in tabular form. The player's use action messages these.
     pub surface_links: Vec<(usize, i32, usize)>,
@@ -3432,6 +3439,8 @@ impl Runtime {
             thing_timer: BTreeMap::new(),
             player_shields: 100.0,
             player_dead: false,
+            restore_requested: false,
+            death_prompt_at: None,
             ir_mode: false,
             map_mode_flags: 0,
             sector_links: Vec::new(),
@@ -10063,8 +10072,7 @@ impl Runtime {
             let damage = crate::fall_damage(impact);
             if damage > 0.0 {
                 self.queue_mode_sound(index, "hitdamaged", state.pos);
-                let left = self.damage_typed_from(index as i64, damage, DAMAGE_FALL, index as i64);
-                if state.kind == 10 && left <= 0.0 { self.player_dead = true; }
+                let _ = self.damage_typed_from(index as i64, damage, DAMAGE_FALL, index as i64);
             }
             self.queue_mode_sound(index, "landhurt", state.pos);
         }
@@ -10107,19 +10115,17 @@ impl Runtime {
     fn hurt_player_fall(&mut self, damage: f32, source: i64) {
         let Some(index) = self.local_player() else { return };
         let left = self.damage_typed_from(index as i64, damage, DAMAGE_FALL, source);
-        if left <= 0.0 {
-            self.player_dead = true;
-        }
         println!("fall: {damage:.0} damage, {left:.0} health left");
     }
 
     /// `sithPlayer_KillPlayer` (`0x4c91e0`), the pit fall's death: no damage. A cog-linked player
     /// (`0x400`) hears `killed` from itself and keeps living if a handler destroyed it (`2`);
     /// otherwise its attached things detach, the head pitch and movement reset, and the
-    /// single-player game restores the quicksave or the level's `JKAUTO` save.
+    /// single-player game restores the last save or the level's `_JKAUTO_` save
+    /// ([`Self::restore_requested`], which the app's `sith_player_restore` answers).
     ///
-    /// shortcut: the restore is the port's respawn at the level's start (`respawn_on_death`), and
-    /// the sound stop, physflags and puppet sync are left to it; upgrade with a save restore.
+    /// shortcut: the sound stop, physflags and puppet sync are not ported; the restore replaces
+    /// the whole thing, so they show only for the frame before it.
     pub(crate) fn sith_player_kill_player(&mut self) {
         let Some(i) = self.local_player() else { return };
         if self.things[i].flags & 0x400 != 0 {
@@ -10135,6 +10141,41 @@ impl Runtime {
         t.head_pitch = 0.0;
         t.vel = [0.0; 3];
         self.player_dead = true;
+        self.restore_requested = true;
+    }
+
+    /// `sithPlayer_PlayerKilledAction` (`0x4c9150`), from `sithActor_KillActor` for a player: the
+    /// thing becomes dead (`0x200`) and loses `SITH_AF_` `0x2000`, its movement stops,
+    /// `sithInventory_BroadcastKilledMessage` (`0x4d3280`) sends `killed` to every registered,
+    /// activated bin's Cog (source the player, sender the killer or -1), and the local player's
+    /// restore prompt is due in 3 000 ms.
+    ///
+    /// shortcut: the physflags (`& !0x900 | 0x11`) and the puppet sync are not ported, because the
+    /// snapshot a restore reads does not carry physflags back.
+    pub(crate) fn sith_player_player_killed_action(&mut self, index: usize, killer: Option<usize>) {
+        let Some(t) = self.things.get_mut(index) else { return };
+        t.flags |= 0x200;
+        t.type_flags &= !0x2000;
+        t.vel = [0.0; 3];
+        let bins: Vec<i32> = self.inv_activated.iter().filter(|(_, on)| **on).map(|(bin, _)| *bin).collect();
+        for bin in bins {
+            if !self.item_flags.contains_key(&bin) {
+                continue;
+            }
+            let Some(cog) = self.bin_cog_index.get(&bin).copied() else { continue };
+            let Some(instance) = self.cog_instance(cog) else { continue };
+            let identity = SourceSender {
+                source_type: THING_SOURCE,
+                source: index as i32,
+                sender_type: THING_SOURCE,
+                sender: killer.map_or(-1, |k| k as i32),
+            };
+            self.pending_messages.push((instance, "killed", [0.0; 2], killer.map(|k| k as i64), Some(identity)));
+        }
+        if Some(index) == self.local_player() {
+            self.death_prompt_at = Some(self.time + 3.0);
+            self.player_dead = true;
+        }
     }
 
     /// `sithPlayer_Update`: the dynamic tint falls by 0.4 per second on every channel, never below
@@ -12418,11 +12459,15 @@ impl Runtime {
             self.player_shields = shields_left;
             left = health_part;
         }
+        let was_dead = self.things.get(player).is_some_and(|t| t.flags & 0x200 != 0);
         if let Some(thing) = self.things.get_mut(player) {
             thing.health = (thing.health - left).max(0.0);
             if thing.health <= 0.0 {
                 thing.destroyed = true;
-                self.player_dead = true;
+                // `sithActor_KillActor` runs its body only for a thing not yet dead (`0x200`).
+                if !was_dead {
+                    self.sith_player_player_killed_action(player, None);
+                }
             }
         }
         if self.encounter_events_enabled {
@@ -12507,43 +12552,6 @@ impl Runtime {
         {
             self.sith_cog_sector_send_message(sector, Some(player), "entered");
         }
-    }
-
-    /// Put the player back on its feet at the level's own spawn: full health and shields, the
-    /// death flag cleared, and the body reset to the spawn pose. The engine reloads or respawns at
-    /// the last checkpoint; this build has no checkpoint list yet, so it is the level's
-    /// `walkplayer` position.
-    pub fn respawn_player(
-        &mut self,
-        body: &mut PlayerBody,
-        spawn: [f32; 3],
-        sector: Option<usize>,
-    ) -> (f32, f32) {
-        let player = self.player_thing();
-        let health = self
-            .templates
-            .get(player)
-            .and_then(|name| self.template_health.get(name))
-            .copied()
-            .unwrap_or(100.0);
-        if let Some(thing) = self.things.get_mut(player) {
-            thing.health = health;
-            thing.destroyed = false;
-            thing.vel = [0.0; 3];
-            // The save restore brings back the flags the pit arm set.
-            thing.flags &= !0x200;
-            thing.type_flags &= !0x40_0000;
-        }
-        let previous = body.sector;
-        self.teleport_player(body, spawn, sector);
-        if previous == body.sector {
-            self.queue_player_sector_entry(player, body.sector);
-        }
-        body.fall_killed = false;
-        body.fall_fade = 1.0;
-        self.player_shields = 100.0;
-        self.player_dead = false;
-        (self.player_shields, health)
     }
 
     /// The radius a projectile carries into its hit test: its template's own `movesize=` — the
@@ -12709,6 +12717,7 @@ impl Runtime {
         // A hit flinches: `sithPuppet_SetMode` plays the puppet's `hit` track off a damage message,
         // and 127 of level 1's 128 actors ship one.
         self.last_hit.insert(index, self.time);
+        let was_dead = self.things.get(index).is_some_and(|t| t.flags & 0x200 != 0);
         let left = if let Some(t) = self.things.get_mut(index) {
             t.health -= amount;
             if t.health <= 0.0 {
@@ -12727,6 +12736,10 @@ impl Runtime {
                 let (sector, at) = (t.sector, t.pos);
                 let killer = usize::try_from(source).ok().filter(|k| *k != index);
                 self.transmit_awareness(sector, 0, at, AI_AWARE_KILL, killer);
+                // `sithActor_KillActor`'s player arm; the `0x200` guard is its first test.
+                if self.types.get(index).copied() == Some(10) && !was_dead {
+                    self.sith_player_player_killed_action(index, usize::try_from(source).ok().filter(|_| source > 0));
+                }
             }
         }
         // `SITH_MESSAGE_DAMAGED` (10) and `SITH_MESSAGE_KILLED` (12) go to the cogs linked to the
@@ -13210,6 +13223,10 @@ impl Runtime {
         self.inv = save.inv.clone();
         self.weapon = save.weapon.clone();
         self.cur_bin = save.cur_bin;
+        // A save is never written for a dead player (`sithGamesave_Save` refuses `0x200`).
+        self.player_dead = false;
+        self.restore_requested = false;
+        self.death_prompt_at = None;
         if let Some(blade) = &save.saber {
             let player = self.player_thing();
             self.saber.insert(player, blade.clone());
@@ -17401,7 +17418,7 @@ mod tests {
         rt.things[0].flags |= 0x400;
         rt.things[0].head_pitch = 30.0;
         rt.sith_player_kill_player();
-        assert!(rt.player_dead);
+        assert!(rt.player_dead && rt.restore_requested);
         assert_eq!(rt.things[0].health, health);
         assert_eq!(rt.things[0].head_pitch, 0.0);
     }

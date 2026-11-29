@@ -9192,3 +9192,44 @@ headless `--weapons`, `--items`, `--save`, `--use-item`, `--pickup` and `--force
 The route gate (85 of 1,204) and the audio gate read as before. `--force jump` fails with "the power
 spent no mana", and it failed the same way at the parent commit `638e5a2098`. `force_jump.cog` jumps
 only for an attached player, and the harness's player is not attached.
+
+## The player's death and save restore
+
+Before this change, a dead player respawned at once at the level's `walkplayer` spot with full bars.
+The engine instead restores a save, on two paths:
+
+- `sithPlayer_KillPlayer` (`0x4c91e0`), the pit death, restores at once. The port now sets
+  `Runtime::restore_requested`, and the app's `sith_player_restore` answers it in the same frame.
+- `sithActor_KillActor` (`0x4ecfe0`) calls `sithPlayer_PlayerKilledAction` (`0x4c9150`) for a
+  player. That function is now ported: thing flag `0x200`, typeflag `0x2000` cleared, movement
+  stopped, `sithInventory_BroadcastKilledMessage` (`0x4d3280`) to every registered, activated bin's
+  Cog, and `DAT_0083583c = now + 3000`. It runs from `damage_typed_from` and `damage_player` when
+  the player's health reaches 0, behind `KillActor`'s `0x200` guard. The scattered
+  `player_dead = true` writes are gone.
+- The player control handler's dead arm (`0x4d8882`; Ghidra has no function there) runs for a
+  player with `0x200` and without `0x400000`. It waits for `DAT_0083583c`, then prints
+  `PRESS_ACTIVATE_TO_RESTART` when the last save starts with `_JKAUTO_`, else
+  `PRESS_ACTIVATE_TO_RESTORE`. The activate key (`0xc`, E) or the fire key (`0xa`, left mouse)
+  then calls `sithPlayer_debug_loadauto` (`0x4c8e10`).
+
+Both paths restore `DAT_008bbc80` (the last save written or read), else
+`_JKAUTO_<level>.jks`. That name is `"%s%s"` of `_JKAUTO_` and the level file, with
+`stdFnames_ChangeExt(…, "jks")`. `sithOpenPostProcess` writes it at level open, after `startup`
+and the `created` messages. The `AutoSaveGame` verb (`0x507e40`) writes the same file. The port
+wrote `autosave.jks` for the verb and nothing at level open; both now write the `_JKAUTO_` file.
+A level opened for a save restore writes none, because the engine opens it through
+`sithOpenNormal`. `sithGamesave_Save` refuses a dead player (`0x200`), and so does the port.
+`LastSave` tracks `DAT_008bbc80`: quicksave writes and loads, and the autosave, set it. The F9
+load and the death restore share `restore_game`.
+
+`respawn_player` and `respawn_on_death` are deleted. The `--die` check now checks the killed
+action and a restore of a snapshot taken before the hits. Remaining shortcuts, each commented at
+its site: the physflags and puppet sync of both death functions, `sithSoundMixer_ResumeMusic`,
+and the shield bar. The bar is `Runtime::player_shields`, not bin 60, and the snapshot does not
+carry it, so a restore keeps the bar the player died with.
+
+New test: `a_dead_player_restores_the_level_autosave_on_the_activate_key`.
+`the_pit_death_kills_without_damage` now also asserts the restore request. All 537 tests pass. The
+headless `--die`, `--save`, `--weapons`, `--items`, `--use-item`, `--pickup` and `--force speed`
+checks pass. The route gate (85 of 1,204) and the audio gate read as before. The windowed checks
+were not run.

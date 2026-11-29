@@ -6728,8 +6728,9 @@ fn main() {
     }
 
     if die_check {
-        // The player's own damage path: the shield script's split, then health, then the level's
-        // start. Energy is a kind `item_shields.cog` protects (an impact blast bypasses the bar).
+        // The player's own damage path: the shield script's split, then health, then
+        // `sithPlayer_PlayerKilledAction` and a save restore. Energy is a kind `item_shields.cog`
+        // protects (an impact blast bypasses the bar).
         let sim_world = runtime::Runtime::handle(&world.level);
         let mut rt = sim_world.borrow_mut();
         let player = rt
@@ -6737,7 +6738,7 @@ fn main() {
             .iter()
             .position(|t| t.eq_ignore_ascii_case("walkplayer"))
             .expect("a level has a walkplayer");
-        let spawn = rt.things[player].pos;
+        let saved = rt.snapshot();
         let (health, shields) = (rt.things[player].health, rt.player_shields);
         println!("die: player starts with {health:.0} health and {shields:.0} shields");
         let (shields, health) = rt.damage_player(30.0, runtime::DAMAGE_ENERGY);
@@ -6750,17 +6751,13 @@ fn main() {
         assert_eq!(shields, 0.0, "shields should be spent");
         assert_eq!(health, 0.0, "the player should be dead");
         assert!(rt.player_dead, "the death flag is not set");
-        let (shields, health) = rt.respawn_player(
-            &mut runtime::PlayerBody {
-                eye: PLAYER_EYE,
-                ..Default::default()
-            },
-            spawn,
-            None,
-        );
-        println!("die: respawn at the level's start -> {health:.0} health, {shields:.0} shields");
-        assert!(!rt.player_dead, "respawn left the death flag set");
-        assert!(health > 0.0 && shields > 0.0, "respawn did not restore the bars");
+        assert!(rt.things[player].flags & 0x200 != 0, "the killed action did not mark the player dead");
+        assert_eq!(rt.death_prompt_at, Some(rt.time + 3.0), "the restore prompt is not 3 s out");
+        rt.restore(&saved);
+        let health = rt.things[player].health;
+        println!("die: restore the save taken before the hits -> {health:.0} health");
+        assert!(!rt.player_dead && rt.death_prompt_at.is_none(), "the restore left the death state");
+        assert!(rt.things[player].flags & 0x200 == 0 && health > 0.0, "the restore did not bring the player back");
         println!("--- die check passed ---");
         return;
     }
@@ -12542,6 +12539,7 @@ fn main() {
         .insert_resource(PendingRestore::default())
         .insert_resource(SaveLoad::default())
         .insert_resource(SaveSlot::default())
+        .insert_resource(LastSave::default())
         .insert_resource(SaveDir(
             std::env::var_os("BK_SAVE_DIR")
                 .map(std::path::PathBuf::from)
@@ -12659,7 +12657,7 @@ fn main() {
                     play_exit,
                 )
                     .run_if(no_screen_open),
-                (demo_aim, health_follows_damage, infrared_follows_force, sprite_demo, draw_created, grow_particles, cycle_particle_cels, projectile_hits, respawn_on_death)
+                (demo_aim, health_follows_damage, infrared_follows_force, sprite_demo, draw_created, grow_particles, cycle_particle_cels, projectile_hits, sith_player_restore)
                     .chain()
                     .run_if(no_screen_open),
                 (
@@ -13761,10 +13759,59 @@ fn restore_sim(sim: &mut Sim, world: &World, snapshot: &runtime::Snapshot) -> Re
     Ok(())
 }
 
-/// `F5` writes a quicksave, `F9` loads one.
-///
-/// The save carries the level it belongs to. Loading the *same* level restores in place; loading
-/// another one asks for that level first and hands the snapshot to [`restore_pending`].
+/// `sithGamesave_Restore` (`0x4da6a0`) as the app drives it: read the save at `path`. A save of the
+/// level that is loaded restores in place; another level is loaded first and the snapshot handed
+/// to [`restore_pending`]. `false` when the file does not read, as the engine's restore answers 0.
+/// A restore that starts makes `path` the last save (`DAT_008bbc80`, which `RestoreFile` sets).
+fn restore_game(
+    path: &std::path::Path,
+    sim: &mut Sim,
+    world: Option<&World>,
+    here: &str,
+    (pending_level, pending): (&mut PendingLevel, &mut PendingRestore),
+    last: Option<&mut LastSave>,
+) -> bool {
+    let Some((level, snapshot)) = read_save(path) else {
+        println!("restore: no save at `{}`", path.display());
+        return false;
+    };
+    // A `.jks` carries the bare level file name (`02narshadda.jkl`), the way the engine writes
+    // it, while `here` is the archive index's path (`jkl\02narshadda.jkl`). Compare the file
+    // names, not the raw strings, or a same-level save is mistaken for a level change.
+    let file_name = |s: &str| s.rsplit(['/', '\\']).next().unwrap_or(s).to_ascii_lowercase();
+    if file_name(&level) == file_name(here) || level.is_empty() {
+        let Some(world) = world else { return false };
+        if let Err(error) = restore_sim(sim, world, &snapshot) {
+            println!("restore: could not restore `{}`: {error}", path.display());
+            return false;
+        }
+        println!("restore: loaded `{}` in place ({} things)", path.display(), snapshot.things.len());
+    } else {
+        pending.0 = Some(snapshot);
+        pending_level.0 = Some(level.clone());
+        println!("restore: loading level `{level}` before restoring `{}`", path.display());
+    }
+    if let Some(last) = last {
+        last.0 = Some(path.to_path_buf());
+    }
+    true
+}
+
+/// `DAT_008bbc80`: the file the last save wrote or the last restore read. `sithPlayer_KillPlayer`
+/// and the dead player's restore key go back to it before the level's `_JKAUTO_` save.
+#[derive(Resource, Default)]
+struct LastSave(Option<std::path::PathBuf>);
+
+/// The level's autosave: `_JKAUTO_` and the level's file name with its extension changed to `jks`,
+/// as `sithOpenPostProcess`, `AutoSaveGame` and `sithPlayer_KillPlayer` build it (`"%s%s"`, then
+/// `stdFnames_ChangeExt`).
+fn jkauto_path(dir: &std::path::Path, level: &str) -> std::path::PathBuf {
+    let file = level.rsplit(['/', '\\']).next().unwrap_or(level);
+    dir.join(std::path::Path::new(&format!("_JKAUTO_{file}")).with_extension("jks"))
+}
+
+/// `F5` writes a quicksave, `F9` loads one, through [`restore_game`].
+#[allow(clippy::too_many_arguments)]
 fn quick_save(
     keys: Res<ButtonInput<KeyCode>>,
     sim: Option<ResMut<Sim>>,
@@ -13777,6 +13824,7 @@ fn quick_save(
     // request, and this system is the one that holds the runtime, the directory and the plan.
     mut menu: ResMut<SaveLoad>,
     slot_res: Option<ResMut<SaveSlot>>,
+    mut last: Option<ResMut<LastSave>>,
 ) {
     let (Some(mut sim), Some(dir)) = (sim, dir) else { return };
     // Save slots: `quicksave.jks` was the only place a game could go, so a second save overwrote the
@@ -13805,32 +13853,18 @@ fn quick_save(
         let rt = sim.world.borrow();
         let level = plan.as_ref().map(|p| p.level.clone()).unwrap_or_default();
         match write_snapshot(&path, &level, &rt, Some(&sim.instances)) {
-            Ok(bytes) => println!("quicksave: wrote {bytes} bytes to `{}`", path.display()),
+            Ok(bytes) => {
+                println!("quicksave: wrote {bytes} bytes to `{}`", path.display());
+                if let Some(last) = last.as_deref_mut() {
+                    last.0 = Some(path.clone());
+                }
+            }
             Err(e) => println!("quicksave: could not write `{}`: {e}", path.display()),
         }
     }
     if load {
-        let Some((level, snapshot)) = read_save(&path) else {
-            println!("quicksave: no save at `{}`", path.display());
-            return;
-        };
         let here = plan.as_ref().map(|p| p.level.clone()).unwrap_or_default();
-        // A `.jks` carries the bare level file name (`02narshadda.jkl`), the way the engine writes
-        // it, while `here` is the archive index's path (`jkl\02narshadda.jkl`). Compare the file
-        // names, not the raw strings, or a same-level save is mistaken for a level change.
-        let file_name = |s: &str| s.rsplit(['/', '\\']).next().unwrap_or(s).to_ascii_lowercase();
-        if file_name(&level) == file_name(&here) || level.is_empty() {
-            let Some(world) = world.as_deref() else { return };
-            if let Err(error) = restore_sim(&mut sim, world, &snapshot) {
-                println!("quicksave: could not restore `{}`: {error}", path.display());
-                return;
-            }
-            println!("quicksave: loaded `{}` in place ({} things)", path.display(), snapshot.things.len());
-        } else {
-            pending.0 = Some(snapshot);
-            pending_level.0 = Some(level.clone());
-            println!("quicksave: loading level `{level}` before restoring `{}`", path.display());
-        }
+        restore_game(&path, &mut sim, world.as_deref(), &here, (&mut *pending_level, &mut *pending), last.as_deref_mut());
     }
 }
 
@@ -25406,32 +25440,76 @@ fn things_follow_geomode(
     }
 }
 
-fn respawn_on_death(sim: Option<Res<Sim>>, mut player: Option<ResMut<Player>>, world: Option<Res<World>>) {
-    let (Some(sim), Some(player), Some(world)) = (sim, player.as_mut(), world) else { return };
-    let spawn = world
-        .level
-        .things
-        .iter()
-        .find(|t| t.template.eq_ignore_ascii_case("walkplayer"))
-        .map(|t| ([t.pos[0], t.pos[1], t.pos[2] + PLAYER_RADIUS], t.sector));
-    let mut rt = sim.world.borrow_mut();
-    if !rt.player_dead {
+/// The dead local player's restore, on both engine paths:
+/// - `sithPlayer_KillPlayer` (`0x4c91e0`, the pit death) restores at once
+///   ([`runtime::Runtime::restore_requested`]).
+/// - The player control handler's dead arm (`0x4d8882`) runs for a player that is dead (`0x200`)
+///   and not falling to its death (`0x400000`). It waits for `DAT_0083583c`, the 3 000 ms that
+///   `sithPlayer_PlayerKilledAction` set, and then prints `PRESS_ACTIVATE_TO_RESTART` when the last
+///   save is a `_JKAUTO_` one, else `PRESS_ACTIVATE_TO_RESTORE`. The activate (`0xc`) or fire
+///   (`0xa`) key then restores through `sithPlayer_debug_loadauto` (`0x4c8e10`).
+///
+/// Both paths restore the last save (`DAT_008bbc80`), else the level's `_JKAUTO_` save.
+///
+/// shortcut: `sithSoundMixer_ResumeMusic(1)` is not ported, and the shield bar
+/// (`Runtime::player_shields`, not bin 60) is not in the snapshot, so a restore keeps the bar the
+/// player died with; upgrade when the bar becomes the inventory bin.
+#[allow(clippy::too_many_arguments)]
+fn sith_player_restore(
+    keys: Res<ButtonInput<KeyCode>>,
+    buttons: Option<Res<ButtonInput<MouseButton>>>,
+    sim: Option<ResMut<Sim>>,
+    mut player: Option<ResMut<Player>>,
+    world: Option<Res<World>>,
+    (dir, plan): (Option<Res<SaveDir>>, Option<Res<FlowPlan>>),
+    mut last: Option<ResMut<LastSave>>,
+    (mut pending_level, mut pending): (ResMut<PendingLevel>, ResMut<PendingRestore>),
+) {
+    let Some(mut sim) = sim else { return };
+    let restore = {
+        let mut rt = sim.world.borrow_mut();
+        if rt.restore_requested {
+            rt.restore_requested = false;
+            true
+        } else {
+            let Some(index) = rt.local_player() else { return };
+            let thing = &rt.things[index];
+            if thing.flags & 0x200 == 0 || thing.type_flags & 0x40_0000 != 0 {
+                return;
+            }
+            if let Some(at) = rt.death_prompt_at {
+                if at > rt.time {
+                    return;
+                }
+                let autosave = last
+                    .as_ref()
+                    .and_then(|last| last.0.as_ref())
+                    .and_then(|path| path.file_name())
+                    .is_some_and(|name| name.to_string_lossy().starts_with("_JKAUTO_"));
+                let key = if autosave { "PRESS_ACTIVATE_TO_RESTART" } else { "PRESS_ACTIVATE_TO_RESTORE" };
+                let until = rt.time + runtime::Runtime::HUD_MESSAGE_TIME;
+                rt.hud_message = Some((key.into(), until));
+                rt.death_prompt_at = None;
+            }
+            keys.just_pressed(KeyCode::KeyE) || buttons.as_ref().is_some_and(|b| b.just_pressed(MouseButton::Left))
+        }
+    };
+    if !restore {
         return;
     }
-    let Some((spawn, sector)) = spawn else { return };
-    // The sector is part of the body's state, not just its position: leaving the sector the player
-    // died in makes the containment rule refuse every move at the spawn (it is a different room),
-    // and the body stands there unable to walk. The walker's velocity goes too — a respawn is not a
-    // fall. The runtime's entry point resets the pose and clears the fall state.
-    let (shields, health) = rt.respawn_player(
-        &mut player.body,
-        spawn,
-        (sector >= 0).then_some(sector as usize),
-    );
-    drop(rt);
-    player.health = health;
-    player.shields = shields;
-    println!("player: died; respawned at the level's start with {health:.0} health and {shields:.0} shields");
+    let here = plan.as_ref().map(|p| p.level.clone()).unwrap_or_default();
+    let last_path = last.as_ref().and_then(|last| last.0.clone());
+    let restored = last_path.is_some_and(|path| {
+        restore_game(&path, &mut sim, world.as_deref(), &here, (&mut *pending_level, &mut *pending), last.as_deref_mut())
+    }) || dir.as_ref().is_some_and(|dir| {
+        let path = jkauto_path(&dir.0, &here);
+        restore_game(&path, &mut sim, world.as_deref(), &here, (&mut *pending_level, &mut *pending), last.as_deref_mut())
+    });
+    // The pit fade (`playerInfo + 0x24`) is part of the restored player block.
+    if restored && let Some(player) = player.as_mut() {
+        player.body.fall_killed = false;
+        player.body.fall_fade = 1.0;
+    }
 }
 
 /// `--sprite <template>`: keep one of an effect template alive in front of the camera, so a
@@ -25691,22 +25769,35 @@ fn write_snapshot(
     Ok(bytes.len())
 }
 
-/// `AutosaveGame()`: the first system to see the flag writes the checkpoint and clears it.
+/// `sithGamesave_Save` (`0x4da490`) of the level's `_JKAUTO_` save, for both of its callers:
+/// `sithOpenPostProcess` at level open and the `AutoSaveGame` verb (`0x507e40`). Both raise the
+/// flag, and the first system to see it writes the file and clears it, as `sithGamesave_Process`
+/// writes the requested save on the next frame. A dead player (`0x200`) is not saved. The written
+/// file becomes the last save.
 fn autosave(
     sim: Option<Res<Sim>>,
     dir: Option<Res<SaveDir>>,
     plan: Option<Res<FlowPlan>>,
+    mut last: Option<ResMut<LastSave>>,
 ) {
     let (Some(sim), Some(dir)) = (sim, dir) else { return };
-    let path = dir.0.join("autosave.jks");
     let mut rt = sim.world.borrow_mut();
     if !rt.autosave {
         return;
     }
     rt.autosave = false;
+    if rt.local_player().is_some_and(|index| rt.things[index].flags & 0x200 != 0) {
+        return;
+    }
     let level = plan.as_ref().map(|p| p.level.clone()).unwrap_or_default();
+    let path = jkauto_path(&dir.0, &level);
     match write_snapshot(&path, &level, &rt, Some(&sim.instances)) {
-        Ok(bytes) => println!("autosave: `AutosaveGame` wrote {bytes} bytes to `{}`", path.display()),
+        Ok(bytes) => {
+            println!("autosave: wrote {bytes} bytes to `{}`", path.display());
+            if let Some(last) = last.as_deref_mut() {
+                last.0 = Some(path);
+            }
+        }
         Err(e) => println!("autosave: could not write `{}`: {e}", path.display()),
     }
 }
@@ -27856,7 +27947,7 @@ fn setup(
     near: Res<Near>,
     stand: Res<Stand>,
     look: Res<Look>,
-    (deliver, disabled): (Res<Deliver>, Res<AiDisabled>),
+    (deliver, disabled, restoring): (Res<Deliver>, Res<AiDisabled>, Option<Res<PendingRestore>>),
     mut ambience: ResMut<Ambience>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -28555,6 +28646,11 @@ fn setup(
                 println!("trigger: `{}`'s `created` failed: {error}", sim.instances[index].0);
             }
         }
+    }
+    // `sithOpenPostProcess` closes with `sithGamesave_Save` of the level's `_JKAUTO_` save. A
+    // save restore opens the level through `sithOpenNormal` instead, so it writes none.
+    if restoring.as_ref().is_none_or(|pending| pending.0.is_none()) {
+        sim.world.borrow_mut().autosave = true;
     }
 
     let (lo, hi) = level.bounds();
@@ -31918,7 +32014,7 @@ mod registration_tests {
         });
         let auto = app.world_mut().register_system(autosave);
         app.world_mut().run_system(auto).unwrap();
-        let (_, snapshot) = read_save(&dir.join("autosave.jks")).unwrap();
+        let (_, snapshot) = read_save(&jkauto_path(&dir, "")).unwrap();
         let world = app.world().resource::<World>();
         let runtime = runtime::Runtime::handle(&world.level);
         let mut instances = Vec::new();
@@ -31949,6 +32045,50 @@ mod registration_tests {
         app.world_mut().run_system(update).unwrap();
         app.world_mut().run_system(resume).unwrap();
         assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&121), Some(&13.0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_dead_player_restores_the_level_autosave_on_the_activate_key() {
+        let mut world = bare_world(HashMap::new());
+        world.level = jkl::parse("World templates 1\nwalkplayer none type=player health=100\nend\nWorld things 1\n0: walkplayer kyle 0 0 0 0 0 0 0\nend\n");
+        let runtime = runtime::Runtime::handle(&world.level);
+        let sim = Sim { world: runtime, instances: Vec::new(), entities: HashMap::new(), elapsed: 0.0, reported: 0.0, escaped: Default::default() };
+        let dir = std::env::temp_dir().join(format!("bk-death-restore-{}", std::process::id()));
+        let mut app = App::new();
+        app.insert_resource(world).insert_resource(sim)
+            .insert_resource(ButtonInput::<KeyCode>::default())
+            .insert_resource(SaveDir(dir.clone()))
+            .insert_resource(LastSave::default())
+            .insert_resource(PendingLevel::default())
+            .insert_resource(PendingRestore::default());
+        // Level open raises the flag; the autosave writes `_JKAUTO_` and makes it the last save.
+        app.world().resource::<Sim>().world.borrow_mut().autosave = true;
+        let auto = app.world_mut().register_system(autosave);
+        app.world_mut().run_system(auto).unwrap();
+        assert_eq!(app.world().resource::<LastSave>().0, Some(jkauto_path(&dir, "")));
+        {
+            let sim = app.world().resource::<Sim>();
+            let mut rt = sim.world.borrow_mut();
+            rt.damage_typed_from(0, 500.0, runtime::DAMAGE_IMPACT, 0);
+            assert!(rt.things[0].flags & 0x200 != 0, "the killed action did not mark the player dead");
+            assert_eq!(rt.death_prompt_at, Some(rt.time + 3.0));
+        }
+        let restore = app.world_mut().register_system(sith_player_restore);
+        // Inside the 3 000 ms the dead arm returns before it reads a key.
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyE);
+        app.world_mut().run_system(restore).unwrap();
+        assert!(app.world().resource::<Sim>().world.borrow().player_dead);
+        // After them the prompt names a restart (the last save is the autosave) and the key restores.
+        app.world().resource::<Sim>().world.borrow_mut().time += 3.0;
+        app.world_mut().run_system(restore).unwrap();
+        {
+            let rt = app.world().resource::<Sim>().world.borrow();
+            assert!(!rt.player_dead, "the restore left the player dead");
+            assert_eq!(rt.things[0].flags & 0x200, 0);
+            assert!(rt.things[0].health > 0.0);
+            assert_eq!(rt.hud_line(), Some("PRESS_ACTIVATE_TO_RESTART"));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
