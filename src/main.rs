@@ -11646,12 +11646,15 @@ fn main() {
                 );
             }
         }
-        // The locomotion chooser, against the level's own puppets: every state it can return must
-        // name a keyfile the actor's puppet actually ships, or `animate_actors` falls back to
-        // `stand` and the actor glides. The steps are velocities in the actor's own frame.
+        // The stride chooser, against the level's own puppets: for every placed puppet thing the
+        // runtime's `sithPuppet_UpdateThingMove` must pick each stride from the world velocity, at
+        // the actor's own yaw, that produces it. The steps are read the way the engine reads them.
+        // `walkable` and `running` count the actors whose puppet ships a drawable mode-0 `walk` or
+        // `run` key: a stride with no key falls back to `stand` and the actor glides.
         let mut walkable = 0usize;
         let mut running = 0usize;
-        for thing in &world.level.things {
+        let strides = runtime::Runtime::handle(&world.level);
+        for (index, thing) in world.level.things.iter().enumerate() {
             let Some(puppet) = world
                 .level
                 .template_param(&thing.template, "puppet")
@@ -11668,17 +11671,32 @@ fn main() {
                 .collect();
             let yaw = thing.yaw;
             let (sin, cos) = yaw.to_radians().sin_cos();
-            let forward = Vec3::new(cos, sin, 0.0);
-            let right = Vec3::new(-sin, cos, 0.0);
+            let forward = Vec3::new(-sin, cos, 0.0);
+            let right = Vec3::new(cos, sin, 0.0);
+            // The player thing runs from 1.0 u/s; every other thing from 0.5.
+            let player = world
+                .level
+                .template_param(&thing.template, "type")
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("player"));
             for (want, vel) in [
                 ("stand", Vec3::ZERO),
                 ("walk", forward * 0.3),
-                ("run", forward * 0.8),
+                ("run", forward * if player { 1.2 } else { 0.8 }),
                 ("walkback", forward * -0.3),
                 ("straferight", right * 0.3),
                 ("strafeleft", right * -0.3),
             ] {
-                assert_eq!(locomotion_state(vel, yaw), want, "{}: {want} from {vel}", thing.template);
+                let got = {
+                    let mut rt = strides.borrow_mut();
+                    rt.things[index].vel = [vel.x, vel.y, vel.z];
+                    rt.things[index].attach_flags = 1;
+                    rt.update_frame = 4 - (index as u32 % 4);
+                    rt.sith_puppet_update_thing_move(index);
+                    rt.puppet_stride
+                        .get(&index)
+                        .map_or("stand", |&(mode, _)| pup::MODE_NAMES[mode as usize])
+                };
+                assert_eq!(got, want, "{}: {want} from {vel}", thing.template);
                 if !states.contains_key(&(want.to_string(), 0)) {
                     continue;
                 }
@@ -21599,9 +21617,11 @@ struct Actor {
     /// `strafeleft`, `straferight`, … The `.pup` row order is the engine's animation index, so
     /// the names are the engine's own (`sithPuppet.c`'s `animNames`). Armed modes (`mode=1`) are
     /// skipped: the port draws the unarmed puppet.
-    /// Name and **mode** -> the `.key` it plays. A `.pup` names the same animation twice, once for
-    /// the weapon holstered (mode 0) and once drawn (mode 1), so the key is the pair.
-    states: std::collections::BTreeMap<(String, usize), String>,
+    /// Name and **mode** -> the `.key` it plays and the row's flags. A `.pup` names the same
+    /// animation twice, once for the weapon holstered (mode 0) and once drawn (mode 1), so the key
+    /// is the pair. A row flagged `1` is a stride: `sithPuppet_UpdatePuppet` advances it by the
+    /// body's speed, not by its FPS.
+    states: std::collections::BTreeMap<(String, usize), (String, u32)>,
     /// The state name currently playing, so a change restarts the clip (`sithPuppet_PlayMode`
     /// resets `animStartedMs`).
     state: String,
@@ -21747,14 +21767,14 @@ fn spawn_models(
         // Every animation the puppet can play, so a state name can become a keyfile when the
         // actor starts moving. Mode 0 is the unarmed set — a `stand` lookup above already takes
         // the first row, and mode 1 is the same animations with the weapon drawn.
-        let states: std::collections::BTreeMap<(String, usize), String> = puppet
+        let states: std::collections::BTreeMap<(String, usize), (String, u32)> = puppet
             .map(|puppet| {
                 puppet
                     .states
                     .iter()
                     .filter(|s| world.keys.get(&s.key.to_ascii_lowercase()).is_some_and(|key| key.is_drawable()))
                     .map(|s| {
-                        ((s.name.to_ascii_lowercase(), s.mode), s.key.to_ascii_lowercase())
+                        ((s.name.to_ascii_lowercase(), s.mode), (s.key.to_ascii_lowercase(), s.flags))
                     })
                     .collect()
             })
@@ -22755,22 +22775,28 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
         }
         // A script can replace the puppet's own state track with one of its `keyframe` symbols
         // (`PlayKey`): level 1's TIE bomber swaps in `01VTieB.key` from frame 0x14 when the player
-        // first sees it. The velocity is the body's physics velocity (`physicsParams.vel`,
-        // `+0x1d4`), which `sithPuppet_UpdateThingMove` transforms into the thing's own frame to
-        // choose a state.
-        let (scripted, pose, walk, head_pitch) = sim
+        // first sees it. The stride is the runtime's: `sithPuppet_UpdateThingMove` reads the body's
+        // velocity (`physicsParams.vel`, `+0x1d4`) in the thing's own frame each update and leaves
+        // its choice, and the speed a stride key advances by, in `puppet_stride`.
+        let (scripted, pose, head_pitch, stride, stride_speed) = sim
             .as_deref()
             .map(|sim| {
                 let rt = sim.world.borrow();
+                let (stride, stride_speed) = rt
+                    .puppet_stride
+                    .get(&actor.thing)
+                    .map_or(("stand", 0.0), |&(mode, speed)| {
+                        (pup::MODE_NAMES.get(mode as usize).copied().unwrap_or("stand"), speed)
+                    });
                 (
                     rt.play_key.get(&actor.thing).cloned(),
                     rt.things.get(actor.thing).map(|t| t.yaw),
-                    rt.things.get(actor.thing).map(|t| t.vel),
                     rt.things.get(actor.thing).map(|t| t.head_pitch).unwrap_or(0.0),
+                    stride,
+                    stride_speed,
                 )
             })
-            .unwrap_or((None, None, None, 0.0));
-        let vel = walk.map_or(Vec3::ZERO, |[x, y, _]| Vec3::new(x, y, 0.0));
+            .unwrap_or((None, None, 0.0, "stand", 0.0));
         if dead.contains(&actor.thing) {
             actor.dying = true;
         }
@@ -22792,27 +22818,14 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
                 (rt.just_fired(actor.thing), rt.just_hit(actor.thing), armed, rt.time)
             })
             .unwrap_or((false, false, 0, 0.0));
-        // How fast the body is turning, in degrees per second: a body that turns in place plays its
-        // `turnleft`/`turnright` track, which 226 of level 1's puppets ship and no code played.
+        // The yaw drawn this frame, for `actors_follow_runtime`'s trace.
         let yaw_now = pose.unwrap_or(0.0);
-        let turn = actor
-            .drawn_yaw
-            .map(|before| {
-                let mut delta = (yaw_now - before) % 360.0;
-                if delta > 180.0 {
-                    delta -= 360.0;
-                } else if delta < -180.0 {
-                    delta += 360.0;
-                }
-                delta / dt.max(1e-4)
-            })
-            .unwrap_or(0.0);
         actor.drawn_yaw = Some(yaw_now);
         // A change of armed mode plays the puppet's own draw or holster row first — this is the
         // body half of what a weapon cog's `selected:`/`deselected:` does (`SetArmedMode`).
         if actor.drawn_mode != armed {
             if let Some(row) = draw_row(actor.drawn_mode, armed)
-                && let Some(key) = actor
+                && let Some((key, _)) = actor
                     .states
                     .get(&(row.to_string(), armed))
                     .or_else(|| actor.states.get(&(row.to_string(), 0)))
@@ -22842,7 +22855,7 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
         }) {
             row
         } else {
-            actor_state(vel, pose.unwrap_or(0.0), firing, hit, turn, armed, |name| {
+            actor_state(firing, hit, stride, |name| {
                 actor.states.contains_key(&(name.to_string(), armed))
                     || actor.states.contains_key(&(name.to_string(), 0))
             })
@@ -22853,7 +22866,7 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
                 .states
                 .get(&(state.to_string(), armed))
                 .or_else(|| actor.states.get(&(state.to_string(), 0)))
-                .cloned()
+                .map(|(key, _)| key.clone())
                 .unwrap_or_else(|| animating_key(actor, actor.dying).to_string()),
         };
         if actor.state.as_str() != state || actor.drawn_key != next {
@@ -22868,7 +22881,7 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
                     "actor: thing {} plays `{}` ({state}, {:.2} u/s at yaw {:.0})",
                     actor.thing,
                     actor.drawn_key,
-                    horizontal_speed(vel),
+                    stride_speed.abs(),
                     pose.unwrap_or(0.0)
                 );
             }
@@ -22906,16 +22919,17 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
         let hold = scripted
             .as_ref()
             .is_some_and(|(_, flags, _)| flags & (0x2 | 0x4 | 0x20) != 0);
-        // A locomotion clip advances with the distance the body covered, not the clock
-        // (`sithPuppet_UpdatePuppet` advances the track by `speed * dt * const`), so the legs keep
-        // pace with the body instead of sliding on a fixed rate. ponytail: that units-to-frames
-        // constant is not recovered, so the clip is normalised at the walk/run threshold above —
-        // 0.5 u/s plays it at its authored rate — and capped at the floor and twice that.
-        let moving = !state.is_empty() && state != "stand" && state != "death";
-        let rate = if moving {
-            key.fps * (horizontal_speed(vel) / 0.5).clamp(0.5, 2.0)
-        } else {
-            key.fps
+        // A stride row flagged `1` advances with the distance the body covered, not the clock:
+        // `sithPuppet_UpdatePuppet` advances it by `|speed| * dt * 280` frames
+        // (`rdPuppet_AdvanceTrack`), with the speed `sithPuppet_UpdateThingMove` returned. Every
+        // other row runs at its own FPS.
+        let rate = match actor
+            .states
+            .get(&(state.to_string(), armed))
+            .or_else(|| actor.states.get(&(state.to_string(), 0)))
+        {
+            Some((_, flags)) if flags & 1 != 0 => 280.0 * stride_speed.abs(),
+            _ => key.fps,
         };
         if restored.is_none() {
             actor.phase += dt * rate;
@@ -22970,64 +22984,14 @@ fn draw_row(from: usize, to: usize) -> Option<&'static str> {
     }
 }
 
-/// The part of a velocity that drives a stride: a body riding a lift is not walking.
-fn horizontal_speed(vel: Vec3) -> f32 {
-    (vel.x * vel.x + vel.y * vel.y).sqrt()
-}
-
-/// Which puppet state a moving actor plays, from `sithPuppet_UpdateThingMove` (`0x4e4380`).
+/// The state an actor plays: its action track while it is shooting or reeling, else the stride the
+/// runtime chose (`Runtime::puppet_stride`, `sithPuppet_UpdateThingMove`).
 ///
-/// The engine transforms the thing's velocity into its own frame and picks by the dominant
-/// axis: forward is `walk` below the walk/run threshold and `run` above it, a negative forward
-/// component is `walkback`, and a lateral component that dominates the forward one is
-/// `strafeleft`/`straferight`. Under 0.02 u/s the actor is standing still — it would play its
-/// turn animation there if the AI's turning flag were modelled, which it is not.
-///
-/// The threshold is `local_10` in that function: 0.5 u/s, and 1.0 for a player thing.
-/// ponytail: the port feeds this its own averaged displacement rather than a physics velocity,
-/// because `ai_tick` moves actors by writing their position and no velocity exists to read.
-/// Same selector, different source; a teleport reads as one huge step and snaps the clip.
-fn locomotion_state(vel: Vec3, yaw_deg: f32) -> &'static str {
-    // Only horizontal motion picks a stride. Retail compares the component it measured on the
-    // dominant axis; here the measured quantity is a velocity, so the horizontal magnitude is
-    // what must clear the dead zone.
-    let speed = horizontal_speed(vel);
-    if speed <= 0.02 {
-        return "stand";
-    }
-    let (sin, cos) = yaw_deg.to_radians().sin_cos();
-    let forward = vel.x * cos + vel.y * sin;
-    let lateral = -vel.x * sin + vel.y * cos;
-    if forward.abs() >= lateral.abs() {
-        if forward <= 0.0 {
-            "walkback"
-        } else if speed < 0.5 {
-            "walk"
-        } else {
-            "run"
-        }
-    } else if lateral >= 0.0 {
-        "straferight"
-    } else {
-        "strafeleft"
-    }
-}
-
-/// The state an actor plays: its action track while it is shooting, else the stride.
-///
-/// `sithPuppet_UpdateThingMove` prefers the action track (`fire`) over the locomotion one, and falls
+/// The engine plays the action track (`fire`, `hit`) over the locomotion one, and the port falls
 /// back to the stride when the puppet ships no such row — a droid with no `fire` row still walks and
 /// shoots, it just does not animate the shot. `has` is the puppet's own state list, which keeps this
 /// a pure function the tests can drive without a Bevy world.
-fn actor_state(
-    vel: Vec3,
-    yaw_deg: f32,
-    firing: bool,
-    hit: bool,
-    turn: f32,
-    armed: usize,
-    has: impl Fn(&str) -> bool,
-) -> &'static str {
+fn actor_state(firing: bool, hit: bool, stride: &'static str, has: impl Fn(&str) -> bool) -> &'static str {
     // The engine's order: a hit reaction interrupts everything but death, and `fire` outranks the
     // stride (`sithPuppet_UpdateThingMove`).
     if hit && has("hit") {
@@ -23036,16 +23000,7 @@ fn actor_state(
     if firing && has("fire") {
         return "fire";
     }
-    // A body pivoting in place turns; one that is walking uses its stride instead — locomotion wins
-    // over a turn while the body is moving.
-    let moving = horizontal_speed(vel) > 0.02;
-    if !moving && turn.abs() > 40.0 {
-        let wanted = if turn > 0.0 { "turnleft" } else { "turnright" };
-        if has(wanted) {
-            return wanted;
-        }
-    }
-    locomotion_state(vel, yaw_deg)
+    stride
 }
 
 /// Which keyfile an actor plays: its `stand` loop, or its `death` animation once dead (a
@@ -31769,7 +31724,6 @@ mod scene_tint_tests {
 #[cfg(test)]
 mod actor_state_tests {
     use super::actor_state;
-    use bevy::math::Vec3;
 
     /// A shooting actor plays its `fire` track; a puppet without one falls back to the stride
     /// rather than to nothing.
@@ -31777,38 +31731,20 @@ mod actor_state_tests {
     /// distance that puts it off the edge is how this went wrong twice.
     #[test]
     fn shooting_picks_the_fire_track_when_the_puppet_has_one() {
-        let still = Vec3::ZERO;
         let stormtrooper = |name: &str| ["stand", "walk", "run", "fire"].contains(&name);
         let droid = |name: &str| ["stand", "walk"].contains(&name);
-        let unarmed = 0;
-        assert_eq!(actor_state(still, 0.0, false, false, 0.0, unarmed, stormtrooper), "stand");
-        assert_eq!(actor_state(still, 0.0, true, false, 0.0, unarmed, stormtrooper), "fire");
+        assert_eq!(actor_state(false, false, "stand", stormtrooper), "stand");
+        assert_eq!(actor_state(true, false, "stand", stormtrooper), "fire");
         // A puppet with no `fire` row keeps its own state: it shoots without animating the shot.
-        assert_eq!(actor_state(still, 0.0, true, false, 0.0, unarmed, droid), "stand");
+        assert_eq!(actor_state(true, false, "stand", droid), "stand");
         // Movement still loses to the action track, which is the engine's ordering.
-        let running = Vec3::new(1.0, 0.0, 0.0);
-        assert_eq!(actor_state(running, 0.0, false, false, 0.0, unarmed, stormtrooper), "run");
-        assert_eq!(actor_state(running, 0.0, true, false, 0.0, unarmed, stormtrooper), "fire");
-        // The armed set is what `SetArmedMode(thing, 1)` selects: mode 1 rows are the same
-        // animation with the weapon drawn, and a state without one falls back to mode 0.
-        let armed = 1;
-        let drawn = |name: &str| ["stand", "walk", "run"].contains(&name);
-        assert_eq!(actor_state(still, 0.0, false, false, 0.0, armed, drawn), "stand");
-        assert_eq!(actor_state(still, 0.0, true, false, 0.0, armed, |_| false), "stand");
+        assert_eq!(actor_state(false, false, "run", stormtrooper), "run");
+        assert_eq!(actor_state(true, false, "run", stormtrooper), "fire");
         // A hit interrupts a shot and a stride; a puppet with no `hit` row is unaffected.
-        assert_eq!(actor_state(still, 0.0, false, true, 0.0, unarmed, stormtrooper), "stand");
+        assert_eq!(actor_state(false, true, "stand", stormtrooper), "stand");
         let flinching = |name: &str| ["stand", "walk", "run", "fire", "hit"].contains(&name);
-        // A body pivoting in place turns; one that is walking does not, and a puppet with no turn
-        // row keeps its stride.
-        let turning = |name: &str| ["stand", "walk", "run", "turnleft", "turnright"].contains(&name);
-        assert_eq!(actor_state(still, 0.0, false, false, 120.0, unarmed, turning), "turnleft");
-        assert_eq!(actor_state(still, 0.0, false, false, -120.0, unarmed, turning), "turnright");
-        assert_eq!(actor_state(running, 0.0, false, false, 120.0, unarmed, turning), "run");
-        assert_eq!(actor_state(still, 0.0, false, false, 120.0, unarmed, stormtrooper), "stand");
-        // A slow pivot is not a turn: the threshold keeps a settling yaw from flickering.
-        assert_eq!(actor_state(still, 0.0, false, false, 10.0, unarmed, turning), "stand");
-        assert_eq!(actor_state(still, 0.0, false, true, 0.0, unarmed, flinching), "hit");
-        assert_eq!(actor_state(running, 0.0, true, true, 0.0, unarmed, flinching), "hit");
+        assert_eq!(actor_state(false, true, "stand", flinching), "hit");
+        assert_eq!(actor_state(true, true, "run", flinching), "hit");
     }
 }
 
@@ -34196,7 +34132,7 @@ mod rules_tests {
             model: "3do/rystr.3do".into(),
             key: "kystand0.key".into(),
             death: Some("kyftdeth.key".into()),
-            states: std::collections::BTreeMap::from([(("stand".to_string(), 0), "kystand0.key".to_string())]),
+            states: std::collections::BTreeMap::from([(("stand".to_string(), 0), ("kystand0.key".to_string(), 0))]),
             state: "stand".into(),
             phase: 0.0,
             parts: Vec::new(),
@@ -34237,29 +34173,6 @@ mod rules_tests {
         // The world path has no key: `to_image` writes 255 for every pixel, which is why a spark
         // cannot simply borrow it without punching holes in level textures.
         assert_eq!(keyed.len(), bitmap.indices.len() * 4);
-    }
-
-    /// `sithPuppet_UpdateThingMove` (`0x4e4380`) picks the animation from the velocity in the
-    /// thing's own frame: the dominant axis says forward (walk/run/walkback) or sideways
-    /// (strafe), and 0.5 u/s is where walk becomes run. A yaw of 0 faces `+x`, so these
-    /// velocities are already in world terms.
-    /// The view model has to land **inside the frame and in front of the near plane**; a scale or a
-    /// distance that puts it off the edge is how this went wrong twice.
-    #[test]
-    fn locomotion_is_chosen_from_the_velocity_axis_and_speed() {
-        assert_eq!(locomotion_state(Vec3::ZERO, 0.0), "stand");
-        // Below the 0.02 u/s dead zone: a body being nudged in place is still standing.
-        assert_eq!(locomotion_state(Vec3::new(0.01, 0.0, 0.0), 0.0), "stand");
-        assert_eq!(locomotion_state(Vec3::new(0.3, 0.0, 0.0), 0.0), "walk");
-        assert_eq!(locomotion_state(Vec3::new(0.5, 0.0, 0.0), 0.0), "run");
-        assert_eq!(locomotion_state(Vec3::new(0.3, 0.3, 0.0), 45.0), "walk");
-        assert_eq!(locomotion_state(Vec3::new(-0.3, 0.0, 0.0), 0.0), "walkback");
-        assert_eq!(locomotion_state(Vec3::new(0.0, 0.3, 0.0), 0.0), "straferight");
-        assert_eq!(locomotion_state(Vec3::new(0.0, -0.3, 0.0), 0.0), "strafeleft");
-        // Turning the body turns its answer: the same world velocity is forward at yaw 90.
-        assert_eq!(locomotion_state(Vec3::new(0.0, 0.3, 0.0), 90.0), "walk");
-        // Vertical motion never picks a walk: a lift or a fall is not a stride.
-        assert_eq!(locomotion_state(Vec3::new(0.0, 0.0, 2.0), 0.0), "stand");
     }
 
     /// The view model has to land **inside the frame and in front of the near plane**; a scale or a

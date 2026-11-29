@@ -17,6 +17,55 @@
 //! `.key` file that plays it, a flags word, and the first/last frame of the loop.
 //! `mode=` starts a new mode; its rows inherit the previous mode named by `basedon`.
 
+/// The engine's animation names in index order (`sithPuppet`'s name table, `0x54b0f4` in the
+/// shipped image): what `sithPuppet_UpdateThingMove`'s stride index and a `.pup` row's name both
+/// name. Index 0 is the table's own placeholder.
+pub const MODE_NAMES: [&str; 43] = [
+    "--reserved--",
+    "stand",
+    "walk",
+    "run",
+    "walkback",
+    "strafeleft",
+    "straferight",
+    "death",
+    "fire",
+    "fire3",
+    "fire4",
+    "death2",
+    "hit",
+    "hit2",
+    "rising",
+    "toss",
+    "place",
+    "drop",
+    "fire2",
+    "fall",
+    "land",
+    "crouchforward",
+    "crouchback",
+    "activate",
+    "magic",
+    "choke",
+    "leap",
+    "jump",
+    "reserved",
+    "block",
+    "block2",
+    "turnleft",
+    "turnright",
+    "fidget",
+    "fidget2",
+    "magic2",
+    "magic3",
+    "victory",
+    "windup",
+    "holster",
+    "drawfists",
+    "drawgun",
+    "drawsaber",
+];
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct State {
     /// Animation name the AI and scripts ask for (`stand`, `walk`, `fire`).

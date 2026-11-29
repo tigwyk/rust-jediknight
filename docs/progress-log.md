@@ -9479,3 +9479,47 @@ that a target exists.
 full `cargo test` run passed (565 tests); `--weapons` and `--ai` pass headless, the route gate reads
 85 of 1,204 and the audio gate passes with its fixtures unchanged (the replay's player never dies).
 The windowed encounter gate was not run.
+
+## The actors' stride is the runtime's
+
+`sithPuppet_UpdateThingMove` (`0x4e4380`) is ported as `Runtime::sith_puppet_update_thing_move`
+and runs from `sithThing_Update` for every active thing, after its track. The engine transforms the
+body's velocity (`thing + 0x1d4`) into its own frame and keeps the axis with the larger component,
+right (`rvec . vel`) or forward (`lvec . vel`). Forward is `walkback` under 0, `walk` under the limit
+and `run` above it; the limit is 1.0 for the player (type 10) and 0.5 for everything else. Right is
+`strafeleft` at or under 0 and `straferight` above. A body that is not attached, not flying (physics
+flag `0x2000`) and not in water reads its vertical speed instead: `fall` at or under -3, `drop` under
+0, `rising` with no forward speed and `leap` with one. Within 0.02 the body stands, or turns: an AI
+actor (`thing + 0x14` is 2 and `thing + 0x278` is set) with its turning bit `0x8` plays `turnleft` at
+speed 0.2, and any other puppet turns on its yaw rate (`thing + 0x1e4`, times 0.0002) above 0.01 and
+below -0.01, which is 50 degrees per second, on one frame in four. An attached physics thing with
+physics flags `0x210000` crouches (`0x15`, or `0x16` moving back). On land the puppet's move mode
+becomes 0 and in water 1. The constants are read from the shipped image: `_DAT_00522fbc` is 280.0,
+`_DAT_00522fd8` 0.02, `_DAT_00522fe4` 0.0002, `_DAT_00522fe8` -0.01, `_DAT_00522fec` 0.01 and
+`_DAT_00522fdc` -3.0.
+
+The function returns the chosen axis's speed, and `sithPuppet_UpdatePuppet` (`0x4e3de0`) advances a
+stride key flagged `1` by `|speed| * dt * 280` frames; the port's `animate_actors` does the same with
+the speed stored in `Runtime::puppet_stride`. Entering `fall` plays the class's `falling` sound first
+(`sithSoundClass_PlayModeFirst`, mode `0x36`) and sets typeflag `0x10000` on a live thing; any other
+stride stops the mode and clears the flag. The engine compares the stride's whole table entry, armed
+mode included, where the port compares the index, which is the same for the sound arm.
+`pup::MODE_NAMES` is the engine's animation name table (`0x54b0f4`), which the stride index and a
+`.pup` row's name both name.
+
+The port's stride chooser was the app's own: `locomotion_state` read an averaged displacement and
+mapped the axes by a yaw of 0 facing `+x`, where the engine's frame at that yaw faces `+y` and keeps
+`+x` on the body's right, so a body walking forward at yaw 0 played a strafe and one moving sideways
+played `walk`; no turn, crouch, `drop` or `leap` was ever picked. `locomotion_state`,
+`horizontal_speed` and the velocity-taking `actor_state` are gone: `actor_state(firing, hit, stride,
+has)` puts `fire` and `hit` over the runtime's stride and falls back to the stride when the puppet
+ships no such row. `Actor.states` carries each row's flags, so a stride flagged `1` runs at
+`280 * |speed|` frames per second instead of its own FPS.
+
+`a_puppet_thing_walks_runs_strafes_and_falls_by_its_own_frame` holds the runtime to each axis and its
+own yaw, the player's limit, the turning bit, and the `falling` sound's play, stop and flag; the
+`actor_state_tests` module follows the new signature. `--animate`'s audit asks the runtime for every
+stride of each placed puppet thing instead of the old chooser. The full `cargo test` run passed (565
+tests); `--animate`, `--move`, `--ai`, `--weapons`, `--items`, `--save`, `--use-item`, `--pickup` and
+`--force` (jump, speed and healing) pass headless, the route gate reads 85 of 1,204 and the audio gate
+passes with its one retail drift at tick 180 as before. The windowed encounter gate was not run.

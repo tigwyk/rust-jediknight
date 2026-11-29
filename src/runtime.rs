@@ -2456,6 +2456,10 @@ pub struct Runtime {
     pub key_base: std::collections::BTreeMap<usize, ([f32; 3], f32, f32, f32)>,
     /// `PlayMode`: which animation a script asked a thing to play.
     pub play_mode: std::collections::BTreeMap<usize, i32>,
+    /// `sithPuppet_UpdateThingMove`'s (`0x4e4380`) stride per puppet thing: the engine's animation
+    /// index (`puppet+0x2c`) and the speed it returned, which `sithPuppet_UpdatePuppet` advances a
+    /// stride key flagged `1` by.
+    pub puppet_stride: std::collections::BTreeMap<usize, (i32, f32)>,
     /// The renderer's single visible track, retained for save/restore.
     pub render_animation: BTreeMap<usize, (String, String, f32)>,
     pub restored_animation: BTreeMap<usize, (String, String, f32)>,
@@ -2696,7 +2700,7 @@ pub struct Runtime {
     /// Seconds this world has been stepped, which the hold timers read.
     pub time: f32,
     /// `sithUpdate`'s wrapping frame counter (`DAT_008ee640`).
-    update_frame: u32,
+    pub(crate) update_frame: u32,
     /// `thing + 0x120`: the `sithUpdate` frame (`DAT_008ee640`) the renderer last drew each thing in,
     /// written by [`Self::sith_render_render_thing`].
     rendered_frame: BTreeMap<usize, u32>,
@@ -3604,6 +3608,7 @@ impl Runtime {
             user_data: Default::default(),
             actor_weapon: Default::default(),
             play_mode: Default::default(),
+            puppet_stride: Default::default(),
             render_animation: BTreeMap::new(),
             restored_animation: BTreeMap::new(),
             signature: Vec::new(),
@@ -4123,6 +4128,7 @@ impl Runtime {
         self.play_key.remove(&index);
         self.key_base.remove(&index);
         self.play_mode.remove(&index);
+        self.puppet_stride.remove(&index);
         self.render_animation.remove(&index);
         self.restored_animation.remove(&index);
         self.particles.remove(&index);
@@ -4380,6 +4386,7 @@ impl Runtime {
             if self.sith_thing_update_one(&mut pass, geometry, index, &mut None) {
                 Self::thing_motion_with(&mut ContactRuntime::Tick(self), &mut pass, geometry, index);
                 self.sith_puppet_thing_key(&mut pass, index);
+                self.sith_puppet_update_thing_move(index);
                 if let Some(solids) = geometry.or(pass.stored.as_deref()) {
                     ContactRuntime::Tick(self).sync_pose(solids, index);
                 }
@@ -4450,6 +4457,7 @@ impl Runtime {
                 let mut contact = ContactRuntime::Mover { world, index, dispatch: &mut dispatch };
                 Self::thing_motion_with(&mut contact, &mut pass, geometry, index);
                 world.borrow_mut().sith_puppet_thing_key(&mut pass, index);
+                world.borrow_mut().sith_puppet_update_thing_move(index);
                 if Some(index) == pass.player_at {
                     callback(true);
                 }
@@ -5632,6 +5640,125 @@ impl Runtime {
             println!("key: thing {thing} pos now {:?}", t.pos);
         }
         pass.moved.push(thing);
+    }
+
+    /// `sithPuppet_UpdateThingMove` (`0x4e4380`): the stride a puppet thing plays, chosen from its
+    /// own velocity in its frame — `rvec . vel` (right), `lvec . vel` (forward) and `uvec . vel` —
+    /// and written to [`Runtime::puppet_stride`] as the engine's animation index. The axis with the
+    /// larger component wins: forward is `walkback` under 0, `walk` under a limit (1.0 for the
+    /// player on land, 0.5 otherwise) and `run` above it; right is `strafeleft` at or under 0 and
+    /// `straferight` above. A free body — not attached, not flying (physics flag `0x2000`), not in
+    /// water — reads its vertical speed instead: `fall` at or under -3, `drop` under 0, `rising`
+    /// with no forward speed and `leap` with one. A thing still within 0.02 stands, or turns: an
+    /// AI actor (`thing + 0x14 == 2`, which `sithAI_Create` writes) with its turning bit `0x8` plays
+    /// `turnleft` at speed 0.2; any other puppet turns on its yaw rate (`thing + 0x1e4`, the
+    /// angular velocity's second component) — above 50 degrees per second `turnright`, below -50
+    /// `turnleft` — on one frame in four. An attached physics thing with physics flags `0x210000`
+    /// crouches instead: `crouchforward`, or `crouchback` when its forward speed is negative. On
+    /// land the puppet's move mode becomes 0 and in water 1, whatever set it.
+    ///
+    /// Entering `fall` plays the class's `falling` sound first (`sithSoundClass_PlayModeFirst`,
+    /// mode `0x36`) and sets typeflag `0x10000` on a live thing that lacks it; any other stride
+    /// stops that mode and clears the flag. The engine compares the stride's whole table entry,
+    /// armed mode included; the port compares the index, which is the same for the sound arm. Returns
+    /// the chosen axis's speed, which `sithPuppet_UpdatePuppet` advances a stride key flagged `1`
+    /// by: `|speed| * dt * 280` frames.
+    pub fn sith_puppet_update_thing_move(&mut self, index: usize) -> f32 {
+        const STRAFE: u8 = 0;
+        const FORWARD: u8 = 1;
+        const VERTICAL: u8 = 2;
+        const STILL: f32 = 0.02;
+        const FALL: i32 = 0x13;
+        let no_puppet = !self
+            .templates
+            .get(index)
+            .is_some_and(|name| self.template_puppet.contains(name));
+        let Some((sector, yaw, pitch, vel, attach_flags, phys_flags, yaw_rate, pos)) = self
+            .things
+            .get(index)
+            .map(|t| (t.sector, t.yaw, t.pitch, t.vel, t.attach_flags, t.phys_flags, t.rot_vel[1], t.pos))
+        else {
+            return 0.0;
+        };
+        if no_puppet {
+            return 0.0;
+        }
+        let no_sector = sector < 0;
+        let in_water = usize::try_from(sector)
+            .ok()
+            .and_then(|s| self.sector_flags.get(s))
+            .is_some_and(|flags| flags & crate::collide::SECTOR_UNDERWATER != 0);
+        let (s, c) = yaw.to_radians().sin_cos();
+        let (sp, cp) = pitch.to_radians().sin_cos();
+        let dot = |v: [f32; 3]| v[0] * vel[0] + v[1] * vel[1] + v[2] * vel[2];
+        let strafe = dot([c, s, 0.0]);
+        let forward = dot([-s * cp, c * cp, sp]);
+        let (mut speed, axis) = if no_sector || vel == [0.0; 3] {
+            (0.0, STRAFE)
+        } else if attach_flags == 0 && phys_flags & 0x2000 == 0 && !in_water {
+            (vel[2], VERTICAL)
+        } else if forward.abs() <= strafe.abs() {
+            (strafe, STRAFE)
+        } else {
+            (forward, FORWARD)
+        };
+        let mut limit = 0.5;
+        let mut mode = None;
+        if no_sector || !in_water {
+            if self.types.get(index) == Some(&10) {
+                limit = 1.0;
+            }
+            if self.movement_mode.get(&index).is_some_and(|m| *m != 0) {
+                self.movement_mode.insert(index, 0);
+            }
+            if self.floor_parent_move(index) == 1 && attach_flags != 0 && phys_flags & 0x210000 != 0 {
+                mode = Some(if axis != FORWARD || speed >= 0.0 { 0x15 } else { 0x16 });
+            }
+        } else if self.movement_mode.get(&index).is_some_and(|m| *m != 1) {
+            self.movement_mode.insert(index, 1);
+        }
+        let mode = match mode {
+            Some(mode) => Some(mode),
+            None if speed.abs() <= STILL => {
+                if self.ai.contains_key(&index) {
+                    speed = 0.2;
+                    Some(if self.ai_flags.get(&index).is_some_and(|f| f & 8 != 0) { 0x1f } else { 1 })
+                } else if (index as u32).wrapping_add(self.update_frame) & 3 != 0 {
+                    // The engine staggers by the thing's guid (`thing + 4`); its low bits are the index.
+                    None
+                } else {
+                    let turn = yaw_rate * 0.0002;
+                    Some(if turn < -0.01 { 0x1f } else if turn > 0.01 { 0x20 } else { 1 })
+                }
+            }
+            None => Some(match axis {
+                STRAFE => if speed <= 0.0 { 5 } else { 6 },
+                FORWARD => if speed < 0.0 { 4 } else if speed < limit { 2 } else { 3 },
+                VERTICAL if speed <= 0.0 => if speed <= -3.0 { 0x13 } else { 0x11 },
+                VERTICAL if forward <= STILL => 0xe,
+                VERTICAL => 0x1a,
+                _ => 1,
+            }),
+        };
+        let Some(mode) = mode else { return speed };
+        let changed = self.puppet_stride.get(&index).is_none_or(|(current, _)| *current != mode);
+        self.puppet_stride.insert(index, (mode, speed));
+        if !changed {
+            return speed;
+        }
+        if mode == FALL {
+            let Some(t) = self.things.get(index) else { return speed };
+            if t.flags & 0x200 == 0 && t.type_flags & 0x10000 == 0 {
+                self.queue_first_mode_sound(index, "falling", pos, 1.0);
+                self.things[index].type_flags |= 0x10000;
+            }
+        } else if let Some(t) = self.things.get_mut(index)
+            && t.type_flags & 0x10000 != 0
+        {
+            self.sith_sound_class_stop_mode(index, "falling");
+            self.things[index].type_flags &= !0x10000;
+        }
+        speed
     }
 
     /// Finish the thing update and report all moved things.
@@ -7759,8 +7886,8 @@ impl Runtime {
 
     /// `FUN_00509cd0` (`sithAICmd_LobFire`, accept 2, event mask `0x100`) — the handler wiring #93
     /// left out. The scheduler branch (event 0) is the fire path: with the player `0x202`-flagged
-    /// (gone) it stops the fight — the `flee` sound (`PlayModeRandom 0x52`) when a shot is still
-    /// owed (`0x400`), the puppet land track (`PlayMode 0x25`, no port puppet), and
+    /// (gone) it stops the fight — the `victory` sound (`PlayModeRandom 0x52`) when a shot is still
+    /// owed (`0x400`), the puppet victory track (`PlayMode 0x25`, no port puppet), and
     /// `flags = (flags & 0xfffff9dd) | 4`. Otherwise `sithAI_FireWeapon` with `fl = 2` — the lob,
     /// #93's arithmetic — with `minD/maxD/dotTol/err` from the class's numbers 3-6 and a weapon-2
     /// roll (`rand()/32768 < fltArg[5]`). Fired: `flags |= 0x400`, and both the fire lockout
@@ -7785,7 +7912,7 @@ impl Runtime {
             .is_some_and(|t| t.flags & 0x202 == 0 && !t.destroyed);
         if player_gone {
             if flags & 0x400 != 0 {
-                self.queue_mode_sound(index, "flee", ctx.from);
+                self.queue_mode_sound(index, "victory", ctx.from);
             }
             self.ai_flags.insert(index, (flags & 0xffff_f9dd) | 0x4);
             return true;
@@ -8746,7 +8873,7 @@ impl Runtime {
             }
             // `sithAICmd_PrimaryFire` (`0x509e40`) runs for an actor that has a target, sight or
             // not, and its first arm ends the fight on a target that is dead (`0x200`) or disabled
-            // (`0x2`): an actor that still owed a shot (`0x400`) plays its `flee` sound
+            // (`0x2`): an actor that still owed a shot (`0x400`) plays its `victory` sound
             // (`PlayModeRandom 0x52`) and its victory track (`PlayMode 0x25`, recorded; no port
             // puppet plays it), the burst counter starts over, and the word drops `0x622` for the
             // searching bit `4`. `LobFire` (`0x509cd0`) runs the same arm without the counter;
@@ -8763,7 +8890,7 @@ impl Runtime {
                     .is_some_and(|t| t.flags & 0x202 == 0 && !t.destroyed);
                 if target_gone && flags & accept != 0 && flags & reject == 0 {
                     if flags & 0x400 != 0 {
-                        self.queue_mode_sound(index, "flee", from);
+                        self.queue_mode_sound(index, "victory", from);
                         self.play_mode.insert(index, 0x25);
                     }
                     self.ai_flags.insert(index, (flags & 0xffff_f9dd) | 0x4);
@@ -23410,6 +23537,90 @@ mod tests {
         assert_eq!(quiet.ai_tick(0, 0.1), 0, "the actor fired at a dead target");
         assert_eq!(quiet.ai_flags.get(&1), Some(&0x14));
         assert!(quiet.play_mode.get(&1).is_none(), "a victory track played with no shot owed");
+    }
+
+    /// `sithPuppet_UpdateThingMove` (`0x4e4380`): a puppet thing's stride follows its velocity in its
+    /// own frame — forward (`lvec`) is `walk` under the limit and `run` above it, right (`rvec`) is
+    /// `strafeleft` at or under 0 — and a free body reads its vertical speed, where a fast drop is
+    /// `fall`: the class's `falling` sound plays first and typeflag `0x10000` is set until the body
+    /// lands on another stride.
+    #[test]
+    fn a_puppet_thing_walks_runs_strafes_and_falls_by_its_own_frame() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut body = base.clone();
+        body.pos = [0.0; 3];
+        body.yaw = 0.0; // faces +y
+        rt.things = vec![body];
+        rt.types = vec![2];
+        rt.templates = vec!["troop".into()];
+        rt.template_puppet.insert("troop".into());
+        rt.template_move.insert("troop".into(), "physics".into());
+        rt.template_soundclass.insert("troop".into(), "troop.snd".into());
+        rt.sound_classes.insert(
+            "troop.snd".into(),
+            std::collections::BTreeMap::from([(
+                "falling".to_string(),
+                vec![std::sync::Arc::new(SoundClassRow {
+                    wav: "fall.wav".into(),
+                    class: "troop.snd".into(),
+                    event: "falling".into(),
+                    min: 0.0,
+                    max: 0.0,
+                    volume: 1.0,
+                })],
+            )]),
+        );
+        for flags in &mut rt.sector_flags {
+            *flags = 0;
+        }
+        // Seated on the floor, the body reads its own frame.
+        rt.things[0].attach_flags = 1;
+        let stride = |rt: &mut Runtime, vel: [f32; 3]| {
+            rt.things[0].vel = vel;
+            let speed = rt.sith_puppet_update_thing_move(0);
+            (rt.puppet_stride[&0].0, speed)
+        };
+        assert_eq!(stride(&mut rt, [0.0; 3]), (1, 0.0), "a body at rest stands");
+        // Forward is the body's own `lvec`, +y at yaw 0: walk under 0.5 u/s, run above.
+        assert_eq!(stride(&mut rt, [0.0, 0.3, 0.0]), (2, 0.3));
+        assert_eq!(stride(&mut rt, [0.0, 0.8, 0.0]), (3, 0.8));
+        assert_eq!(stride(&mut rt, [0.0, -0.3, 0.0]), (4, -0.3), "backwards is walkback");
+        // +x at yaw 0 is the body's right: straferight; -x is strafeleft.
+        assert_eq!(stride(&mut rt, [0.3, 0.0, 0.0]), (6, 0.3));
+        assert_eq!(stride(&mut rt, [-0.3, 0.0, 0.0]), (5, -0.3));
+        // Turned to face +x (yaw -90), the same world velocity is its walk.
+        rt.things[0].yaw = -90.0;
+        assert_eq!(stride(&mut rt, [0.3, 0.0, 0.0]), (2, 0.3));
+        rt.things[0].yaw = 0.0;
+        // The player walks up to 1.0 u/s.
+        rt.types = vec![10];
+        assert_eq!(stride(&mut rt, [0.0, 0.8, 0.0]), (2, 0.8));
+        rt.types = vec![2];
+        // An AI actor standing still plays `turnleft` while its turning bit is up, at speed 0.2.
+        rt.ai.insert(0, crate::ai::parse("alignment=-1.0, rank=0.5\n"));
+        rt.ai_flags.insert(0, 0x8);
+        assert_eq!(stride(&mut rt, [0.0; 3]), (0x1f, 0.2));
+        rt.ai_flags.insert(0, 0x0);
+        assert_eq!(stride(&mut rt, [0.0; 3]), (1, 0.2));
+        rt.ai.clear();
+        rt.ai_flags.clear();
+        // A free body reads its vertical speed: a fast drop is `fall`, which plays the class's
+        // `falling` sound first and sets typeflag `0x10000`; a slow one is `drop`, a rise `rising`.
+        rt.things[0].attach_flags = 0;
+        assert_eq!(stride(&mut rt, [0.0, 0.0, -3.5]), (0x13, -3.5));
+        let played: Vec<_> = rt.sounds.iter().filter(|s| s.class_row.is_some())
+            .map(|s| (s.thing, s.class_row.as_ref().unwrap().event.clone())).collect();
+        assert_eq!(played, [(Some(0), "falling".to_string())], "falling did not play its sound first");
+        assert_eq!(rt.things[0].type_flags & 0x10000, 0x10000);
+        assert_eq!(stride(&mut rt, [0.0, 0.0, -1.0]), (0x11, -1.0), "a slow drop");
+        assert_eq!(rt.sound_stops, [(0, "falling".to_string())], "leaving fall did not release the mode");
+        assert_eq!(rt.things[0].type_flags & 0x10000, 0, "leaving fall did not clear the flag");
+        assert_eq!(stride(&mut rt, [0.0, 0.0, 1.0]), (0xe, 1.0), "rising without forward speed");
+        // Falling again replays the sound: the flag went with the first landing.
+        let played = rt.sounds.iter().filter(|s| s.class_row.is_some()).count();
+        stride(&mut rt, [0.0, 0.0, -3.5]);
+        assert_eq!(rt.sounds.iter().filter(|s| s.class_row.is_some()).count(), played + 1);
     }
 
     /// `blindfire` (`0x509b30`) fires at the **remembered** position when the body is out of sight:
