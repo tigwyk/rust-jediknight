@@ -29,6 +29,8 @@ mod pup;
 mod path_rotation;
 mod rows;
 mod runtime;
+mod save_ai;
+mod save_puppet;
 mod sft;
 mod cutscene;
 mod smk;
@@ -4749,6 +4751,7 @@ fn main() {
             vm.source = player as i64;
             // `selected:` is where a weapon cog sets its first-person model and mesh (`jkSetPOVModel`,
             // `jkSetWeaponMesh`); `activated:` is the pressed trigger that arms it.
+            let before = sim_world.borrow().spawn_count;
             for label in ["selected", "activated", "fire"] {
                 let outcome = script
                     .label(label)
@@ -4759,7 +4762,7 @@ fn main() {
                 }
             }
             let rt = sim_world.borrow();
-            let spawned = rt.things.len().saturating_sub(world.level.things.len());
+            let spawned = rt.spawn_count - before;
             println!(
                 "weapons: the bryar's own `activated:` armed mode {} at rate {:.2}, and its `fire:` spawned {spawned} thing(s) with {:.0} round(s) left in bin 11",
                 rt.weapon_mode,
@@ -5061,7 +5064,7 @@ fn main() {
             // Only the level's own bodies. A spawned effect (a bolt, a blast) can legitimately be
             // created at an impact point the sector test rounds outside, and `--hit` already covers
             // those.
-            if index >= world.level.things.len() {
+            if rt.created_thing_serial(index).is_some() {
                 continue;
             }
             // A body outside every sector has fallen out of the world; the walker's own gate reports
@@ -5125,7 +5128,7 @@ fn main() {
         println!(
             "soak: {entered_handlers} script(s) can answer a sector `entered`, {sector_changes} sector crossing(s), the walk ended in sector {ended_in} (target {watched})"
         );
-        let grew = rt.things.len().saturating_sub(world.level.things.len());
+        let grew = rt.spawn_count;
         println!(
             "soak: {:.0} s of level time ({} steps) with {} script(s) and {} sector link(s): {messages} message(s) delivered, {} thing(s) spawned, {bad_position} non-finite position(s), {outside} body(ies) outside every sector, clock {:.1}",
             seconds,
@@ -5888,9 +5891,9 @@ fn main() {
         );
         let shots = |rt: &mut runtime::Runtime, pos: [f32; 3]| {
             rt.things[player].pos = pos;
-            let before = rt.things.len();
+            let before = rt.spawn_count;
             let fired = rt.ai_tick(player, 1.0);
-            (fired, rt.things.len() - before)
+            (fired, rt.spawn_count - before)
         };
         let (seen, spawned) = shots(&mut rt, inside);
         // `BlindFire` (`0x509b30`) legitimately fires at a **remembered** position, and the inside
@@ -8927,7 +8930,6 @@ fn main() {
         let solids = collide::build(&world.level);
         let mut rt = sim_world.borrow_mut();
         rt.solids = Some(std::sync::Arc::new(solids));
-        let first_created = world.level.things.len();
         let player = rt
             .templates
             .iter()
@@ -8981,7 +8983,7 @@ fn main() {
         let mut landed = None;
         for _ in 0..60 {
             rt.step(None, dt);
-            if let Some(hit) = rt.impacts(first_created, dt).into_iter().next() {
+            if let Some(hit) = rt.impacts(0, dt).into_iter().next() {
                 landed = Some(hit);
                 break;
             }
@@ -9040,11 +9042,11 @@ fn main() {
         let with_explode = rt.template_explode.keys().cloned().collect::<Vec<_>>();
         println!("hit: {} template(s) name an `explode=`; first {:?}", with_explode.len(), with_explode.first());
         if let Some(weapon) = with_explode.first().cloned() {
-            let before = rt.things.len();
+            let before = rt.spawn_count;
             let bolt = rt.fire(actor_index as i64, &weapon).expect("a projectile");
             let blast = rt.explode(bolt);
             assert!(blast.is_some(), "`{weapon}` names an `explode=` but left nothing behind");
-            assert_eq!(rt.things.len(), before + 2, "the blast did not create a thing");
+            assert_eq!(rt.spawn_count, before + 2, "the blast did not create a thing");
             let blast = blast.unwrap();
             println!("hit: `{weapon}` left `{}` at the impact", rt.templates[blast]);
             // `timer=` is the thing's life left: `THINGPARAM_TIMER` stores it in `msecLifeLeft` and
@@ -9090,7 +9092,7 @@ fn main() {
         let mut landed = None;
         for _ in 0..60 {
             rt.step(None, dt);
-            if let Some(hit) = rt.impacts(first_created, dt).into_iter().find(|(_, t, _)| *t == player) {
+            if let Some(hit) = rt.impacts(0, dt).into_iter().find(|(_, t, _)| *t == player) {
                 landed = Some(hit);
                 break;
             }
@@ -9523,7 +9525,7 @@ fn main() {
         );
         assert_eq!(pose, ([7.0, 8.0, 9.0], 10.0, 20.0, 30.0), "the teleport did not copy the pose");
         // `CreateThingAtPos`: an absolute pose, no marker involved.
-        let before = rt.things.len();
+        let before = rt.spawn_count;
         let sector = rt.things[a].sector;
         let spawned = rt.call(
             "CreateThingAtPos",
@@ -9539,12 +9541,13 @@ fn main() {
             other => panic!("CreateThingAtPos answered {other:?}"),
         };
         println!(
-            "things: CreateThingAtPos(`{template}`) made thing {index} at {:?} facing {:.0} deg ({before} things -> {})",
+            "things: CreateThingAtPos(`{template}`) made thing {index} at {:?} facing {:.0} deg ({before} spawns -> {})",
             rt.things[index].pos,
             rt.things[index].yaw,
-            rt.things.len()
+            rt.spawn_count
         );
-        assert_eq!(rt.things.len(), before + 1, "CreateThingAtPos did not add a thing");
+        assert_eq!(rt.spawn_count, before + 1, "CreateThingAtPos did not add a thing");
+        assert!(rt.created_thing_serial(index).is_some(), "CreateThingAtPos did not return a live created thing");
         assert_eq!(rt.things[index].pos, [4.0, 5.0, 6.0], "the spawn landed elsewhere");
         assert_eq!(rt.things[index].yaw, 90.0, "the spawn lost its angles");
         // `FireProjectile`: the thing's own `weapon=`, answered with the bolt.
@@ -9554,12 +9557,12 @@ fn main() {
                 .is_some_and(|name| rt.template_weapon.contains_key(name))
         });
         if let Some(armed) = armed {
-            let before = rt.things.len();
+            let before = rt.spawn_count;
             let bolt = rt.call("FireProjectile", &[cog::Value::Num(armed as f64)]);
             println!(
                 "things: FireProjectile(thing {armed}, `{}`) answered {bolt:?} and added {} thing(s)",
                 rt.templates[armed],
-                rt.things.len() - before
+                rt.spawn_count - before
             );
             assert!(
                 matches!(bolt, cog::Value::Num(n) if n >= 0.0),
@@ -21606,7 +21609,7 @@ struct Actors(Vec<Actor>);
 /// nowhere on screen. This is the other half of that.
 #[derive(Resource, Default)]
 struct Created {
-    drawn: HashMap<usize, Vec<Entity>>,
+    drawn: HashMap<usize, (u32, Vec<Entity>)>,
     meshes: HashMap<(String, i32), Handle<Mesh>>,
     /// Sprite quads are shared per `(template, material, cel)`: `+laserhit` is one rectangle of
     /// eight frames, so every impact in the level drawing the same frame reuses one mesh.
@@ -22624,7 +22627,7 @@ fn actors_follow_runtime(
         .iter()
         .position(|t| t.eq_ignore_ascii_case("walkplayer"));
     for actor in actors.0.iter_mut() {
-        if Some(actor.thing) == local_player {
+        if Some(actor.thing) == local_player || runtime.created_thing_serial(actor.thing).is_some() {
             continue;
         }
         let Some(thing) = runtime.things.get(actor.thing) else { continue };
@@ -22657,6 +22660,17 @@ fn actors_follow_runtime(
         actor.drawn_at = target;
         actor.drawn_vis = vis;
     }
+}
+
+fn restored_actor_phase(
+    saved: Option<(String, String, f32)>,
+    state: &str,
+    key: &str,
+    start: f32,
+) -> Option<f32> {
+    saved.and_then(|(saved_state, saved_key, phase)| {
+        (saved_state == state && saved_key == key).then_some(phase - start)
+    })
 }
 
 /// Play every placed actor's current puppet state: each `.key`'s own `FPS` field is the
@@ -22696,6 +22710,15 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
         })
         .unwrap_or_default();
     for actor in &mut actors.0 {
+        if sim.as_deref().is_some_and(|sim| {
+            let rt = sim.world.borrow();
+            rt.created_thing_serial(actor.thing).is_some()
+                || rt.things.get(actor.thing).is_none()
+                || !rt.templates.get(actor.thing).zip(world.level.things.get(actor.thing))
+                    .is_some_and(|(template, placed)| template.eq_ignore_ascii_case(&placed.template))
+        }) {
+            continue;
+        }
         // A script can replace the puppet's own state track with one of its `keyframe` symbols
         // (`PlayKey`): level 1's TIE bomber swaps in `01VTieB.key` from frame 0x14 when the player
         // first sees it. The velocity is the body's physics velocity (`physicsParams.vel`,
@@ -22790,17 +22813,16 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
                     || actor.states.contains_key(&(name.to_string(), 0))
             })
         };
-        if actor.state.as_str() != state {
-            let next = match &scripted {
-                Some((key, _, _)) => key.clone(),
-                None => actor
-                    .states
-                    .get(&(state.to_string(), armed))
-                    .or_else(|| actor.states.get(&(state.to_string(), 0)))
-                    .cloned()
-                    .or_else(|| Some(animating_key(actor, actor.dying).to_string()))
-                    .unwrap_or_default(),
-            };
+        let next = match &scripted {
+            Some((key, _, _)) => key.clone(),
+            None => actor
+                .states
+                .get(&(state.to_string(), armed))
+                .or_else(|| actor.states.get(&(state.to_string(), 0)))
+                .cloned()
+                .unwrap_or_else(|| animating_key(actor, actor.dying).to_string()),
+        };
+        if actor.state.as_str() != state || actor.drawn_key != next {
             // A state change restarts the clip: `sithPuppet_PlayMode` resets `animStartedMs`.
             actor.state.clear();
             actor.state.push_str(state);
@@ -22817,8 +22839,23 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
                 );
             }
         }
+        let start = scripted.as_ref().map_or(0.0, |(_, _, frame)| *frame as f32);
+        let restored = sim.as_deref().and_then(|sim| {
+            let saved = sim.world.borrow_mut().restored_animation.remove(&actor.thing);
+            restored_actor_phase(saved, state, &actor.drawn_key, start)
+        });
+        if let Some(phase) = restored {
+            actor.phase = phase;
+            actor.drawn = i32::MIN;
+        }
         let (Some(model), Some(key)) = (world.models.get(&actor.model), world.keys.get(&actor.drawn_key))
         else {
+            if let Some(sim) = sim.as_deref() {
+                sim.world.borrow_mut().render_animation.insert(
+                    actor.thing,
+                    (actor.state.clone(), actor.drawn_key.clone(), actor.phase + start),
+                );
+            }
             continue;
         };
         // Loop over the keyfile's own frame count: the `.pup` row's last two numbers are
@@ -22827,7 +22864,6 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
         // ponytail: a scripted clip is offset by its start frame but has no own epoch, so the
         // `PlayKey(..., frame)` start looks like a loop offset rather than a timed track.
         let last = key.frames.max(1) as f32 - 1.0;
-        let start = scripted.as_ref().map_or(0.0, |(_, _, frame)| *frame as f32);
         // `sithPuppet_PlayKey` turns the cog's `flags` into a `rdPuppet` status: 0x2/0x4/0x20 all
         // clamp the track at its last frame and stop it (`rdPuppet_AdvanceTrack`, 0x43eAA0), which
         // is the one-shot "hold the ending pose" a placed-decor clip like level 1's `THout.key`
@@ -22847,7 +22883,15 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
         } else {
             key.fps
         };
-        actor.phase += dt * rate;
+        if restored.is_none() {
+            actor.phase += dt * rate;
+        }
+        if let Some(sim) = sim.as_deref() {
+            sim.world.borrow_mut().render_animation.insert(
+                actor.thing,
+                (actor.state.clone(), actor.drawn_key.clone(), actor.phase + start),
+            );
+        }
         let clock = actor.phase + start;
         let frame = if actor.dying || hold {
             clock.min(last).floor() as i32
@@ -23251,6 +23295,23 @@ impl CogHost<'_> {
 }
 
 impl cog::CogDispatch for CogHost<'_> {
+    fn message(
+        &mut self, rt: &mut runtime::Runtime, target: usize, label: &'static str,
+        params: [f64; 2], sender: Option<i64>, identity: Option<runtime::SourceSender>,
+    ) {
+        let Some((name, _)) = self.instances.get(target) else { return };
+        let Some(script) = self.cogs.get(name) else { return };
+        let Some(resolved) = script.label_for_name(label) else { return };
+        let own = self.instances[target].1.set_message_sender(sender, identity.as_ref());
+        let old_params = std::mem::replace(&mut rt.last_params, params.to_vec());
+        let result = self.run_borrowed(target, &resolved, rt);
+        rt.last_params = old_params;
+        self.instances[target].1.restore_message_sender(own);
+        if let Err(error) = result && error != cog::SLEEPING {
+            println!("trigger: `{}`'s `{resolved}` failed: {error}", self.instances[target].0);
+        }
+    }
+
     fn created(
         &mut self, rt: &mut runtime::Runtime, active: Option<&mut cog::Vm>,
         target: usize, thing: usize,
@@ -25417,13 +25478,13 @@ fn things_follow_geomode(
     body_parts: Query<Entity, With<PlayerBodyMesh>>,
 ) {
     let Some(sim) = sim else { return };
-    let modes = sim.world.borrow().thing_geomode.clone();
+    let rt = sim.world.borrow();
     // The local player body is not the geomode to control: `draw_player_body` owns it, hiding it in
     // first person and when the boom parks the camera inside it. This system wrote `Inherited` over that
     // every frame, which is what put an arm across the first-person view.
     let body: std::collections::HashSet<Entity> = body_parts.iter().collect();
     for (thing, entities) in &sim.entities {
-        let want = if modes.get(thing).copied().unwrap_or(1) == 0 {
+        let want = if rt.created_thing_serial(*thing).is_some() || rt.thing_geomode.get(thing).copied().unwrap_or(1) == 0 {
             Visibility::Hidden
         } else {
             Visibility::Inherited
@@ -25520,7 +25581,7 @@ fn sith_player_restore(
 /// re-created after it expires, so whichever frame gets captured has one.
 fn sprite_demo(
     demo: Option<Res<SpriteDemo>>,
-    mut live: Local<Option<usize>>,
+    mut live: Local<Option<(usize, u32)>>,
     mut frame: Local<u32>,
     player: Option<Res<Player>>,
     sim: Option<Res<Sim>>,
@@ -25533,13 +25594,13 @@ fn sprite_demo(
         return;
     }
     let mut rt = sim.world.borrow_mut();
-    if live.is_some_and(|index| rt.things.get(index).is_some_and(|t| !t.destroyed)) {
+    if live.is_some_and(|(index, serial)| rt.created_thing_serial(index) == Some(serial)) {
         // Keep it in front of the camera as the camera moves. A JK yaw `a` faces `(-sin a, cos a)`
         // — the engine's own basis, which `docs/formats.md` §24 recovered and `yaw_axes` holds —
         // so `(cos, sin)` puts the thing 90 degrees to the side instead.
         let ahead = env_f32("BK_SPRITE_AHEAD", 1.5);
         let (sin, cos) = player.body.yaw.sin_cos();
-        if let Some(index) = *live
+        if let Some((index, _)) = *live
             && let Some(thing) = rt.things.get_mut(index)
         {
             thing.pos = [
@@ -25557,7 +25618,9 @@ fn sprite_demo(
         &[cog::Value::Str(template.to_string()), cog::Value::Num(player_thing as f64)],
     );
     let cog::Value::Num(index) = created else { return };
+    if index < 0.0 { return; }
     let index = index as usize;
+    let Some(serial) = rt.created_thing_serial(index) else { return };
     let (sin, cos) = player.body.yaw.sin_cos();
     let ahead = env_f32("BK_SPRITE_AHEAD", 1.5);
     let at = [
@@ -25570,7 +25633,7 @@ fn sprite_demo(
         thing.sector = player.body.sector as i32;
     }
     println!("sprite demo: `{template}` at {at:?}, thing {index}");
-    *live = Some(index);
+    *live = Some((index, serial));
 }
 
 /// `--fire-demo`: point the player at the nearest actor once, so the stream of bolts has
@@ -26201,14 +26264,14 @@ fn draw_player_body(
     // has parked the camera closer than the body is big, where `cull_mode: None` shows its inside.
     let Some(sim) = sim else { return };
     let player = sim.world.borrow().player_thing();
-    let pos = {
+    let (pos, placed) = {
         let rt = sim.world.borrow();
         let Some(thing) = rt.things.get(player) else { return };
-        thing.pos
+        (thing.pos, !thing.destroyed && rt.created_thing_serial(player).is_none())
     };
     // Under 0.6 the boom has pulled the camera inside him, where `cull_mode: None` shows his insides;
     // retail never meets this because it draws no local body at all.
-    let shown = chase.third_person()
+    let shown = placed && chase.third_person()
         && cam
             .iter()
             .next()
@@ -26522,16 +26585,16 @@ impl SolidShapes {
     }
 
     /// The solids for a runtime, whose things carry the moved positions and their own sectors.
-    /// A runtime slot keeps the placement's shape only while it is still that placement's
-    /// template; anything else resolves through the template map (#83).
-    fn place(&self, things: &[crate::runtime::ThingState], templates: &[String]) -> Vec<collide::ThingSolid> {
+    /// A runtime slot keeps its placement's shape only while that placement still occupies it;
+    /// created occupants resolve through the template map (#83).
+    fn place(&self, things: &[crate::runtime::ThingState], templates: &[String], created: impl Fn(usize) -> bool) -> Vec<collide::ThingSolid> {
         let resolved: Vec<Option<SolidShape>> = things
             .iter()
             .enumerate()
             .map(|(i, thing)| {
                 if thing.destroyed { return None; }
                 let name = templates.get(i).map(|t| t.to_ascii_lowercase());
-                let is_placement = i < self.placement_templates.len()
+                let is_placement = !created(i) && i < self.placement_templates.len()
                     && name.as_deref() == Some(self.placement_templates[i].as_str());
                 let mut shape = if is_placement {
                     self.placements[i].clone()
@@ -26718,8 +26781,16 @@ fn draw_created(
     let _span = Span::new("draw_created");
     let (Some(sim), Some(world), Some(created)) = (sim, world, created.as_mut()) else { return };
     let mut rt = sim.world.borrow();
-    let first_created = world.level.things.len();
-    for index in first_created..rt.things.len() {
+    for index in 0..rt.things.len() {
+        let serial = rt.created_thing_serial(index);
+        if created.drawn.get(&index).is_some_and(|(drawn_serial, _)| Some(*drawn_serial) != serial) {
+            if let Some((_, entities)) = created.drawn.remove(&index) {
+                for entity in entities {
+                    commands.entity(entity).despawn();
+                }
+            }
+        }
+        let Some(serial) = serial else { continue };
         // A projectile that has left the level's sectors has hit a wall: nothing traces
         // the polygon it struck yet, so it is removed here rather than flying through.
         let pos = rt.things[index].pos;
@@ -26732,7 +26803,7 @@ fn draw_created(
             (0..3).any(|k| p[k] < bounds.0[k] - 4.0 || p[k] > bounds.1[k] + 4.0)
         };
         if !collisions.is_some() || outside(pos) {
-            let entities = created.drawn.remove(&index).unwrap_or_default();
+            let entities = created.drawn.remove(&index).map(|(_, entities)| entities).unwrap_or_default();
             for entity in entities {
                 commands.entity(entity).despawn();
             }
@@ -26744,7 +26815,7 @@ fn draw_created(
             continue;
         }
         let thing = &rt.things[index];
-        let entities = created.drawn.get(&index).cloned().unwrap_or_default();
+        let entities = created.drawn.get(&index).map(|(_, entities)| entities.clone()).unwrap_or_default();
         if thing.destroyed {
             for entity in entities {
                 commands.entity(entity).despawn();
@@ -26804,11 +26875,12 @@ fn draw_created(
                                 Vec3::from(thing.pos) + Vec3::from(face.offset),
                             ),
                             Sprite3d,
+                            LevelEntity,
                         ))
                         .id();
                     spawned.push(entity);
                 }
-                created.drawn.insert(index, spawned);
+                created.drawn.insert(index, (serial, spawned));
                 println!("drawing sprite thing {index} ({template}, {} face(s))", faces.len());
                 continue;
             }
@@ -26850,6 +26922,7 @@ fn draw_created(
                         MeshMaterial3d(materials.add(material)),
                         Transform::from_translation(Vec3::from(thing.pos) + Vec3::from(offset)),
                         Sprite3d,
+                        LevelEntity,
                     ));
                     if grows {
                         entity.insert(ParticleGrow { thing: index, element: element_index, offset: Vec3::from(offset) });
@@ -26867,7 +26940,7 @@ fn draw_created(
                     }
                     spawned.push(entity.id());
                 }
-                created.drawn.insert(index, spawned);
+                created.drawn.insert(index, (serial, spawned));
                 println!(
                     "drawing particle cloud thing {index} ({template}, {} element(s))",
                     elements.len()
@@ -26876,7 +26949,7 @@ fn draw_created(
             }
             let Some(model_name) = world.template_model.get(&template_key) else {
                 // A template with no model and no sprite (a hint) has nothing to draw yet.
-                created.drawn.insert(index, Vec::new());
+                created.drawn.insert(index, (serial, Vec::new()));
                 continue;
             };
             let Some(model) = world.models.get(model_name) else { continue };
@@ -26914,14 +26987,14 @@ fn draw_created(
                     None => material.base_color = Color::srgb(0.9, 0.75, 0.3),
                 }
                 let entity = commands
-                    .spawn((Mesh3d(mesh), MeshMaterial3d(materials.add(material)), transform))
+                    .spawn((Mesh3d(mesh), MeshMaterial3d(materials.add(material)), transform, LevelEntity))
                     .id();
                 spawned.push(entity);
             }
             if !spawned.is_empty() {
                 println!("drawing created thing {index} ({template})");
             }
-            created.drawn.insert(index, spawned);
+            created.drawn.insert(index, (serial, spawned));
         } else if let Some(faces) = world.template_sprite.get(&template_key) {
             // The sprite's frame comes from the thing's life, so a spark walks its eight cels as
             // it burns out (`Runtime::sprite_cel`).
@@ -26980,7 +27053,6 @@ fn projectile_hits(
         .as_deref()
         .and_then(|c| c.0)
         .unwrap_or_else(|| time.delta_secs());
-    let first_created = world.level.things.len();
     // The scan itself lives in `Runtime::impacts`, so `--hit` drives the same code the game
     // does instead of a copy of it.
     // `BK_AI_TRACE`: why a bolt that was fired at the player misses it. Prints every live shot
@@ -26989,7 +27061,7 @@ fn projectile_hits(
         && let Some(player) = rt.templates.iter().position(|t| t.eq_ignore_ascii_case("walkplayer"))
         && let Some(body) = rt.things.get(player).map(|t| (t.pos, t.sector))
     {
-        for shot in first_created..rt.things.len() {
+        for shot in (0..rt.things.len()).filter(|&index| rt.created_thing_serial(index).is_some()) {
             let thing = &rt.things[shot];
             if thing.destroyed || thing.damage <= 0.0 {
                 continue;
@@ -27014,7 +27086,9 @@ fn projectile_hits(
         }
     }
     // The shot's own move is swept (a fast bolt crosses a body between frames).
-    let impacts = rt.impacts(first_created, step);
+    let impacts: Vec<_> = rt.impacts(0, step).into_iter().filter_map(|(shot, target, damage)| {
+        rt.created_thing_serial(shot).map(|serial| (shot, target, damage, serial))
+    }).collect();
     let player_index = rt
         .templates
         .iter()
@@ -27028,11 +27102,16 @@ fn projectile_hits(
                 .expect("impact creation has a Cog host");
             true
         };
-        for (shot, _, _) in &impacts {
-            rt.explode_with_dispatch(*shot, Some(&mut dispatch));
+        for (shot, _, _, serial) in &impacts {
+            if rt.created_thing_serial(*shot) == Some(*serial) {
+                rt.explode_with_dispatch(*shot, Some(&mut dispatch));
+            }
         }
     }
-    for (shot, target, damage) in impacts {
+    for (shot, target, damage, serial) in impacts {
+        if rt.created_thing_serial(shot) != Some(serial) {
+            continue;
+        }
         // The player has a shield bar in front of their health; everything else is health only.
         // `BK_HIT_TRACE` adds the shot's owner, so a trace can say who hit whom.
         let owner = rt.things.get(shot).and_then(|t| t.owner);
@@ -27066,7 +27145,9 @@ fn projectile_hits(
             rt.damage_typed_from(target as i64, damage, kind, owner.unwrap_or(0) as i64)
         };
         rt.things[shot].destroyed = true;
-        if let Some(entities) = created.drawn.remove(&shot) {
+        if created.drawn.get(&shot).is_some_and(|(drawn_serial, _)| *drawn_serial == serial)
+            && let Some((_, entities)) = created.drawn.remove(&shot)
+        {
             for entity in entities {
                 commands.entity(entity).despawn();
             }
@@ -27093,7 +27174,8 @@ fn show_taken(
     let body: std::collections::HashSet<Entity> = body_parts.iter().collect();
     for (index, entities) in &sim.entities {
         // `sithRender_RenderThings` skips a disabled thing (`0x80000`): a taken item waiting to respawn.
-        let alive = rt.things.get(*index).is_none_or(|t| !t.destroyed && t.flags & 0x80000 == 0);
+        let alive = rt.created_thing_serial(*index).is_none()
+            && rt.things.get(*index).is_some_and(|t| !t.destroyed && t.flags & 0x80000 == 0);
         let want = if alive { Visibility::Visible } else { Visibility::Hidden };
         for entity in entities {
             if body.contains(entity) {
@@ -30143,7 +30225,7 @@ fn sith_update(
     // collides with its own template's shape, not the placement list's word for that index.
     if let (Some(solids), Some(shapes)) = (collisions.as_deref(), shapes.as_deref()) {
         let world = sim.world.borrow();
-        solids.0.set_things(shapes.place(&world.things, &world.templates));
+        solids.0.set_things(shapes.place(&world.things, &world.templates, |i| world.created_thing_serial(i).is_some()));
     }
     // 4. `sithAI_Process`. The route capture's `--no-ai`: retail runs the same route under
     // `disableai`, so the AI tick (and its encounter sampling) is skipped and the scripted
@@ -30214,7 +30296,7 @@ fn sith_update(
                 fired += pump_movement_messages(&world.cogs, &mut sim_cell.borrow_mut());
             },
         );
-    }, Some(&mut spawn_dispatch));
+    }, if world.is_some() { Some(&mut spawn_dispatch) } else { None });
     drop(sim_cell);
     if let Some(player) = player.as_deref_mut() {
         runtime::Runtime::sync_player_body(&handle, &mut player.body);
@@ -30240,7 +30322,7 @@ fn sith_update(
         w.things
             .iter()
             .enumerate()
-            .filter(|(i, _)| changed.binary_search(i).is_ok())
+            .filter(|(i, _)| changed.binary_search(i).is_ok() && w.created_thing_serial(*i).is_none())
             .map(|(i, t)| {
                 (
                     i,
@@ -31767,7 +31849,7 @@ mod registration_tests {
         use std::sync::Arc;
 
         fn walled_level() -> jkl::Level {
-            let mut level = jkl::Level::default();
+            let mut level = jkl::Level { thing_capacity: 2, ..Default::default() };
             let template = |name: &str, base: Option<&str>, params: Vec<(&str, &str)>| jkl::Template {
                 name: name.into(),
                 base: base.map(str::to_string),
@@ -31878,10 +31960,68 @@ mod registration_tests {
         );
     }
 
+    #[test]
+    fn reused_placed_slot_replaces_its_visual_and_restore_removes_it() {
+        let mut world = bare_world(HashMap::new());
+        world.level.thing_capacity = 2;
+        world.level.templates.push(jkl::Template {
+            name: "item".into(), base: None,
+            params: vec![("type".into(), "item".into())], model3d: None, sprite: None,
+        });
+        for _ in 0..2 {
+            world.level.things.push(jkl::Thing {
+                template: "item".into(), pos: [0.0; 3], pitch: 0.0, yaw: 0.0, roll: 0.0,
+                sector: 0, flags: 0, type_flags: None, explosion_type_flags: 0,
+                frames: Vec::new(), vel: [0.0; 3], aiclass: None, cogs: Vec::new(),
+            });
+        }
+        world.template_sprite.insert("item".into(), std::sync::Arc::new(vec![spr::Face {
+            material: "item.mat".into(), width: 1.0, height: 1.0, offset: [0.0; 3],
+        }]));
+        let handle = runtime::Runtime::handle(&world.level);
+        let snapshot = handle.borrow().snapshot();
+        let mut app = App::new();
+        let placed = app.world_mut().spawn(Visibility::Visible).id();
+        app.insert_resource(world)
+            .insert_resource(Sim {
+                world: handle.clone(), instances: Vec::new(), entities: HashMap::from([(0, vec![placed])]),
+                elapsed: 0.0, reported: 0.0, escaped: Default::default(),
+            })
+            .insert_resource(Collision(std::sync::Arc::new(collide::LevelGeometry::default())))
+            .insert_resource(Created::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<Image>::default())
+            .add_systems(Update, (show_taken, draw_created).chain());
+        let create = |rt: &mut runtime::Runtime| {
+            rt.call("DestroyThing", &[cog::Value::Num(0.0)]);
+            assert_eq!(rt.call("CreateThing", &[cog::Value::Str("item".into()), cog::Value::Num(1.0)]), cog::Value::Num(0.0));
+        };
+        create(&mut handle.borrow_mut());
+        app.update();
+        assert_eq!(*app.world().get::<Visibility>(placed).unwrap(), Visibility::Hidden);
+        let (serial, entity) = {
+            let (serial, entities) = &app.world().resource::<Created>().drawn[&0];
+            (*serial, entities[0])
+        };
+        create(&mut handle.borrow_mut());
+        app.update();
+        let (next_serial, entities) = &app.world().resource::<Created>().drawn[&0];
+        assert_ne!(*next_serial, serial);
+        assert_ne!(entities[0], entity);
+        assert!(app.world().get_entity(entity).is_err());
+        let replacement = entities[0];
+        handle.borrow_mut().restore(&snapshot);
+        app.update();
+        assert_eq!(*app.world().get::<Visibility>(placed).unwrap(), Visibility::Visible);
+        assert!(app.world().get_entity(replacement).is_err());
+        assert!(!app.world().resource::<Created>().drawn.contains_key(&0));
+    }
+
     /// Just enough `World` for a message pump: the real systems read the scripts, and nothing else.
     pub(super) fn bare_world(cogs: HashMap<String, cog::Cog>) -> World {
         World {
-            level: jkl::Level::default(),
+            level: jkl::Level { thing_capacity: 64, ..Default::default() },
             static_level: std::sync::Arc::new(jkl::Level::default()),
             static_cogs: std::sync::Arc::new(HashMap::new()),
             static_assets: std::sync::Arc::new(StaticAssets::default()),
@@ -32101,10 +32241,10 @@ mod registration_tests {
         std::fs::create_dir_all(root.join("misc/snd")).unwrap();
         std::fs::create_dir_all(root.join("sound")).unwrap();
         std::fs::write(root.join("jkl/static.jkl"), "World materials 4\n0: free.mat 1.0 1.0\n1: free-sprite.mat 1.0 1.0\n2: free-particle.mat 1.0 1.0\n3: file-particle.mat 1.0 1.0\nend\nWorld sounds 1\norphan.wav\nend\nWorld models 1\n0: table.3do\nend\nWorld sprites 1\n0: table.spr\nend\nWorld keyframes 1\n0: orphan.key\nend\nWorld puppets 1\n0: table.pup\nend\nWorld aiclasses 1\n0: table.ai\nend\nWorld soundclasses 1\n0: table.snd\nend\nWorld cogs 1\n0: notice.cog\nend\nWorld templates 5\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\n_animated none type=actor model3d=static.3do puppet=static.pup aiclass=static.ai soundclass=static.snd\n_generated none type=particle material=generated.mat count=1 elementsize=0.1 range=1\nend\n").unwrap();
-        std::fs::write(root.join("level.jkl"), "World templates 5\n_base none type=actor cog=shadow.cog\nderived _base\nspark _spark\ncloud _cloud\ngenerated _generated\nend\nWorld things 2\n0: derived one 0 0 0 0 0 0 0\n1: derived two 0 0 0 0 0 0 0\nend\n").unwrap();
-        std::fs::write(root.join("next.jkl"), "World cogs 2\n0: probe.cog\n1: localvolume.cog\nend\nWorld templates 1\nanimated _animated\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
-        std::fs::write(root.join("next2.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 2\nanimated _animated model3d=table.3do puppet=table.pup aiclass=table.ai soundclass=table.snd health=100\ntablefx none type=actor sprite=table.spr\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
-        std::fs::write(root.join("next3.jkl"), "World cogs 2\n0: probe.cog\n1: fileprobe.cog\nend\nWorld templates 4\nanimated _animated model3d=dynamic.3do\ntablefx none type=actor sprite=free.spr\ntableparticle none type=particle material=free-particle.mat count=1 elementsize=0.1 range=1\nfileparticle none type=actor particle=free.par\nend\nWorld things 1\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::write(root.join("level.jkl"), "World templates 5\n_base none type=actor cog=shadow.cog\nderived _base\nspark _spark\ncloud _cloud\ngenerated _generated\nend\nWorld things 16\n0: derived one 0 0 0 0 0 0 0\n1: derived two 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::write(root.join("next.jkl"), "World cogs 2\n0: probe.cog\n1: localvolume.cog\nend\nWorld templates 1\nanimated _animated\nend\nWorld things 16\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::write(root.join("next2.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 2\nanimated _animated model3d=table.3do puppet=table.pup aiclass=table.ai soundclass=table.snd health=100\ntablefx none type=actor sprite=table.spr\nend\nWorld things 16\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::write(root.join("next3.jkl"), "World cogs 2\n0: probe.cog\n1: fileprobe.cog\nend\nWorld templates 4\nanimated _animated model3d=dynamic.3do\ntablefx none type=actor sprite=free.spr\ntableparticle none type=particle material=free-particle.mat count=1 elementsize=0.1 range=1\nfileparticle none type=actor particle=free.par\nend\nWorld things 16\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("ai/table.ai"), "alignment=-1, rank=0.5\nLookForTarget 500, 40000\n").unwrap();
         std::fs::write(root.join("table.pup"), "mode=0\nstand table.key 0x00 0 0\nend\n").unwrap();
         std::fs::write(root.join("table.key"), "FRAMES 2\nFPS 1\nJOINTS 1\nNODES 1\nNODE 0\nMESH NAME first\nENTRIES 2\n0: 0 0x0 2 0 0 0 0 0\n1: 1 0x0 2 0 0 0 0 0\n").unwrap();
@@ -32204,6 +32344,18 @@ mod registration_tests {
         app.add_systems(Update, draw_created);
         app.update();
         assert_eq!(app.world_mut().query::<&Sprite3d>().iter(app.world()).count(), 1);
+        let (slot, serial, old_entity) = {
+            let created = app.world().resource::<Created>();
+            let (&slot, (serial, entities)) = created.drawn.iter().find(|(_, (_, entities))| !entities.is_empty()).unwrap();
+            (slot, *serial, entities[0])
+        };
+        app.world_mut().resource_mut::<Created>().drawn.get_mut(&slot).unwrap().0 = serial.wrapping_sub(1);
+        app.update();
+        let created = app.world().resource::<Created>();
+        let (drawn_serial, entities) = &created.drawn[&slot];
+        assert_eq!(*drawn_serial, serial, "a reused slot must draw its current occupant");
+        assert_ne!(entities[0], old_entity, "a reused slot must replace the old visual");
+        assert!(app.world().get_entity(old_entity).is_err(), "the stale visual must be despawned");
         app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
             let index = sim.world.borrow().thing_class_cog[&0] as usize;
             run_cog(&world.resource::<World>().cogs, &mut sim, index, "user2").unwrap();
@@ -32801,7 +32953,7 @@ mod registration_tests {
         app.update();
         let sim = app.world().resource::<Sim>();
         let owner = sim.world.borrow().thing_class_cog[&0] as usize;
-        assert_eq!(sim.world.borrow().things.len(), 2, "CreateThing must spawn the item");
+        assert_eq!(sim.world.borrow().spawn_count, 1, "CreateThing must spawn the item");
         assert_eq!(sim.instances[owner].1.trace.prints, vec!["1", "2", "3"]);
         assert_eq!(sim.instances[owner].1.var("voice"), cog::Value::Str("gonktalk1.wav".into()));
         assert_eq!(sim.world.borrow().things[0].flags & 0x400, 0x400);
@@ -32880,7 +33032,7 @@ mod registration_tests {
         sim.world.borrow_mut().messages.push(("activated".into(), Some(0), Some(owner as i32), [0.0; 2]));
         let world = app.world().resource::<World>();
         assert_eq!(pump_cog_messages(&world.cogs, &mut sim), 1);
-        assert_eq!(sim.world.borrow().things.len(), 2);
+        assert_eq!(sim.world.borrow().spawn_count, 1);
         assert_eq!(sim.instances[owner].1.trace.prints, vec!["7"]);
         let bolt = sim.world.borrow().thing_class_cog[&1] as usize;
         assert_eq!(sim.instances[bolt].1.trace.prints, vec!["0"]);
@@ -32918,7 +33070,8 @@ mod registration_tests {
         drop(rt);
         runtime::Runtime::sith_thing_update_with_dispatch(&handle, None, 0.2, |_| {}, Some(&mut dispatch));
         let rt = handle.borrow();
-        let expiry_blast = rt.things.len() - 1;
+        let expiry_blast = (0..rt.things.len()).filter_map(|index| rt.created_thing_serial(index).map(|serial| (serial, index)))
+            .max_by_key(|(serial, _)| *serial).expect("expiry blast").1;
         assert_eq!(rt.things[expiry_blast].pos[1], 9.0);
         assert!(rt.things[2].destroyed, "expiry must finish destroying the projectile");
         let blast_cog = rt.thing_class_cog[&expiry_blast] as usize;
@@ -32929,7 +33082,7 @@ mod registration_tests {
         let impact_shot = rt.player_fire_with_dispatch(0, "bolt", Some(&mut dispatch)).expect("player shot");
         rt.things[impact_shot].pos = rt.things[1].pos;
         rt.things[impact_shot].vel = [0.0; 3];
-        assert!(rt.impacts(1, 0.1).iter().any(|(shot, target, _)| *shot == impact_shot && *target == 1));
+        assert!(rt.impacts(0, 0.1).iter().any(|(shot, target, _)| *shot == impact_shot && *target == 1));
         drop(rt);
         drop(dispatch);
         assert_eq!(host.instances[blast_cog].1.trace.prints[0], "0");
@@ -33000,7 +33153,7 @@ mod registration_tests {
         app.update();
         let sim = app.world().resource::<Sim>();
         let rt = sim.world.borrow();
-        assert_eq!(rt.things.len(), 3);
+        assert_eq!(rt.spawn_count, 2);
         let a = rt.thing_class_cog[&0] as usize;
         let b = rt.thing_class_cog[&1] as usize;
         assert_eq!(rt.thing_class_cog[&2] as usize, a);
@@ -33081,7 +33234,7 @@ mod registration_tests {
         let world = app.world().resource::<World>();
         assert_eq!(pump_cog_messages(&world.cogs, &mut sim), 1);
         let rt = sim.world.borrow();
-        assert_eq!(rt.things.len(), 6);
+        assert_eq!(rt.spawn_count, 5);
         assert_eq!(rt.things[1].flags & 0x100, 0x100);
         assert_eq!(rt.things[2].flags & 0x100, 0x100);
         assert!(rt.backpack[&5].contains(&(123, 99.0)), "created runs before backpack inventory is copied");
@@ -33150,6 +33303,82 @@ mod registration_tests {
     }
 
     #[test]
+    fn expiring_actor_delivers_detach_and_floor_messages_before_landing() {
+        let script = cog::parse(
+            "symbols\nmessage exited\nmessage entered\nend\ncode\n\
+             exited:\nif (GetSenderType() == 3) { Print(\"child\"); Print(GetThingType(0)); \
+             Print(GetThingFlags(0) & 0x200); Print(GetThingAttachFlags(1)); SetThingVel(0, VectorSet(0, 0, -2)); } \
+             else { Print(\"old\"); Print(GetThingAttachFlags(0)); Print(VectorZ(GetThingVel(0))); \
+             SetThingVel(0, VectorSet(0, 0, -3)); }\nreturn;\n\
+             entered:\nPrint(\"new\"); Print(GetThingType(0)); Print(GetThingAttachFlags(0)); \
+             Print(VectorZ(GetThingVel(0))); SetThingVel(0, VectorSet(0, 0, -10));\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let cogs = HashMap::from([("floor.cog".to_string(), script)]);
+        for had_floor in [false, true] {
+            let mut level = jkl::Level { thing_capacity: 2, gravity: 0.0, ..Default::default() };
+            for (name, kind) in [("actor", "actor"), ("child", "item")] {
+                level.templates.push(jkl::Template {
+                    name: name.into(), base: None, model3d: None, sprite: None,
+                    params: vec![("type".into(), kind.into()), ("move".into(), if name == "actor" { "physics" } else { "none" }.into())],
+                });
+                level.things.push(jkl::Thing {
+                    template: name.into(), pos: [0.0, 0.0, 0.065], sector: 0, flags: 0,
+                    type_flags: None, explosion_type_flags: 0, pitch: 0.0, yaw: 0.0, roll: 0.0,
+                    frames: Vec::new(), vel: [0.0; 3], aiclass: None, cogs: Vec::new(),
+                });
+            }
+            let handle = runtime::Runtime::handle(&level);
+            {
+                let mut rt = handle.borrow_mut();
+                rt.seated_load = true;
+                rt.things[0].flags |= 0x400;
+                rt.things[0].vel = [0.0, 0.0, -1.0];
+                rt.thing_links.push((0, 1, 0));
+                rt.surface_links = vec![(0, 2, 0), (0, 3, 1)];
+                rt.surface_flags = vec![2, 2];
+                rt.link_masks.insert((runtime::THING_SOURCE, 0, 1, 0), 1 << 5);
+                rt.link_masks.insert((runtime::SURFACE_SOURCE, 0, 2, 0), 1 << 9);
+                rt.link_masks.insert((runtime::SURFACE_SOURCE, 0, 3, 1), 1 << 9);
+                rt.call("AttachThingToThing", &[cog::Value::Num(1.0), cog::Value::Num(0.0)]);
+                if had_floor {
+                    rt.things[0].floor_attach = Some(collide::Attach {
+                        normal: [0.0, 0.0, 1.0], point: [0.0; 3], surface: Some(1), thing: None, friction: 1.0,
+                    });
+                    rt.things[0].attach_flags = 1;
+                }
+                rt.life_left.insert(0, 0.01);
+                rt.template_soundclass.insert("actor".into(), "actor.snd".into());
+                let row = runtime::SoundClassRow {
+                    wav: "hurt.wav".into(), class: "actor.snd".into(), event: "landhurt".into(),
+                    min: 0.0, max: 1.0, volume: 1.0,
+                };
+                rt.sound_classes.entry("actor.snd".into()).or_default()
+                    .insert("landhurt".into(), vec![std::sync::Arc::new(row)]);
+            }
+            let mut solids = super::walker_tests::step_room();
+            solids.faces = solids.floors.clone();
+            let mut instances = vec![("floor.cog".into(), cog::Vm::with_world(handle.clone()))];
+            let mut host = CogHost { cogs: &cogs, instances: &mut instances, world: handle.clone() };
+            let mut dispatch = |rt: &mut runtime::Runtime, events| {
+                cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut host), events).expect("Cog host");
+                true
+            };
+            runtime::Runtime::sith_thing_update_with_dispatch(&handle, Some(&solids), 0.02, |_| {}, Some(&mut dispatch));
+            drop(dispatch);
+            let expected = if had_floor {
+                vec!["child", "2", "512", "4", "old", "1", "-2", "new", "9", "1", "-3"]
+            } else {
+                vec!["child", "2", "512", "4", "new", "9", "1", "-2"]
+            };
+            assert_eq!(host.instances[0].1.trace.prints, expected);
+            let rt = handle.borrow();
+            assert_eq!(rt.things[0].vel, [0.0, 0.0, -10.0]);
+            assert_eq!(rt.things[0].floor_attach.and_then(|a| a.surface), Some(0));
+            assert_eq!(rt.sounds.iter().any(|sound| sound.name == "hurt.wav"), !had_floor);
+        }
+    }
+
+    #[test]
     fn player_crossing_runs_scripts_at_contact_and_keeps_their_warps() {
         let script = "symbols\nmessage crossed\nmessage exited\nmessage entered\nend\ncode\n\
             crossed:\nPrint(\"crossed\");\nPrint(GetSenderId());\nPrint(GetSenderRef());\nPrint(GetSourceRef());\n\
@@ -33162,7 +33391,7 @@ mod registration_tests {
             SetThingPos(GetSourceRef(), VectorAdd(GetThingPos(GetSourceRef()), '4 0 0'));\n\
             ClearAdjoinFlags(0, 2);\nreturn;\nend\n";
         let cogs = HashMap::from([("crossing.cog".to_string(), cog::parse(script).expect("parses"))]);
-        let mut level = jkl::Level::default();
+        let mut level = jkl::Level { thing_capacity: 1, ..Default::default() };
         level.templates.push(jkl::Template {
             name: "walkplayer".into(), base: None, model3d: None, sprite: None,
             params: vec![
@@ -33225,7 +33454,7 @@ mod registration_tests {
     #[test]
     fn non_rigid_riders_move_in_attachment_order_before_their_parent() {
         for free_first in [true, false] {
-            let mut level = jkl::Level { gravity: 0.0, ..Default::default() };
+            let mut level = jkl::Level { thing_capacity: 16, gravity: 0.0, ..Default::default() };
             for (name, movement, pos, yaw) in [
                 ("lift", "path", [-2.0, 0.0, 0.0], 45.0),
                 ("blocked", "physics", [0.5, 1.0, 0.0], 17.0),
@@ -33290,7 +33519,7 @@ mod registration_tests {
 
     #[test]
     fn rotating_parent_sweeps_and_rotates_both_kinds_of_rider() {
-        let mut level = jkl::Level { gravity: 0.0, ..Default::default() };
+        let mut level = jkl::Level { thing_capacity: 16, gravity: 0.0, ..Default::default() };
         for (name, movement, pos, yaw) in [
             ("turntable", "path", [0.0, 0.0, 0.0], 0.0),
             ("rider", "none", [1.0, 0.0, 0.0], 17.0),
@@ -33336,7 +33565,7 @@ mod registration_tests {
 
     #[test]
     fn snapshot_restores_saved_attachments_and_replaces_stale_links() {
-        let mut level = jkl::Level { gravity: 0.0, ..Default::default() };
+        let mut level = jkl::Level { thing_capacity: 16, gravity: 0.0, ..Default::default() };
         for (name, movement, pos) in [
             ("lift", "path", [0.0, 0.0, 0.0]),
             ("first", "none", [1.0, 2.0, 3.0]),
@@ -33397,7 +33626,7 @@ mod registration_tests {
 
     #[test]
     fn player_body_syncs_after_a_later_lift_moves_its_rider() {
-        let mut level = jkl::Level { gravity: 0.0, ..Default::default() };
+        let mut level = jkl::Level { thing_capacity: 16, gravity: 0.0, ..Default::default() };
         for (name, kind, movement, pos) in [
             ("walkplayer", "player", "physics", [0.0, 1.0, 1.0]),
             ("lift", "cog", "path", [0.0, 0.0, 0.0]),
@@ -33461,7 +33690,7 @@ mod registration_tests {
             SetThingPos(GetSourceRef(), VectorAdd(GetThingPos(GetSourceRef()), '4 0.1 0'));\nreturn;\n\
             splash:\nPrint(\"splash\"); Print(GetSenderRef());\nreturn;\nend\n";
         let cogs = HashMap::from([("crossing.cog".to_string(), cog::parse(script).expect("parses"))]);
-        let mut level = jkl::Level { gravity: 0.0, ..Default::default() };
+        let mut level = jkl::Level { thing_capacity: 16, gravity: 0.0, ..Default::default() };
         for (name, kind, pos, vel) in [
             ("actor", "actor", [0.0, -0.01, 0.1], [0.0, 1.0, 0.0]),
             ("walkplayer", "player", [0.0, -2.0, 0.1], [0.0; 3]),
@@ -33544,7 +33773,7 @@ mod registration_tests {
              Print(IsThingMoving(0)); {retarget} SetThingPos(1, '7 0 0'); return;\nend\n"
         );
         let cogs = HashMap::from([("path.cog".to_string(), cog::parse(&script).expect("parses"))]);
-        let mut level = jkl::Level { gravity: 0.0, ..Default::default() };
+        let mut level = jkl::Level { thing_capacity: 16, gravity: 0.0, ..Default::default() };
         for (name, kind, movement) in [("lift", "cog", "path"), ("walkplayer", "player", "physics")] {
             level.templates.push(jkl::Template {
                 name: name.into(), base: None, model3d: None, sprite: None,
@@ -33617,7 +33846,7 @@ mod registration_tests {
             SetThingPos(GetSourceRef(), VectorAdd(GetThingPos(GetSourceRef()), '0 2 0'));\n\
             SetThingVel(GetSourceRef(), VectorSet(0, 3, 0));\nreturn;\nend\n";
         let cogs = HashMap::from([("touch.cog".to_string(), cog::parse(script).expect("parses"))]);
-        let mut level = jkl::Level { gravity: 0.0, ..Default::default() };
+        let mut level = jkl::Level { thing_capacity: 16, gravity: 0.0, ..Default::default() };
         for (name, kind, pos, flags) in [
             ("actor", "actor", [0.0, 0.0, 0.1], 0),
             ("target", "actor", [0.5, 0.0, 0.1], 0x400),
@@ -33684,7 +33913,7 @@ mod registration_tests {
              taken:\nPrint(GetSenderRef()); Print(GetSourceRef()); ChangeInv(GetSourceRef(), 45, 1); return;\nend\n",
         ).expect("touch script parses");
         let cogs = HashMap::from([("touch.cog".into(), script)]);
-        let mut level = jkl::Level::default();
+        let mut level = jkl::Level { thing_capacity: 16, ..Default::default() };
         for (name, kind, pos) in [
             ("walkplayer", "player", [0.0; 3]),
             ("shelf", "item", [0.5, 0.0, 0.1875]),
@@ -33794,10 +34023,19 @@ mod registration_tests {
 mod rules_tests {
     use super::*;
 
+    #[test]
+    fn restored_actor_phase_matches_state_and_key_and_removes_script_offset() {
+        let saved = Some(("".to_string(), "clip.key".to_string(), 25.5));
+        assert_eq!(restored_actor_phase(saved.clone(), "", "clip.key", 20.0), Some(5.5));
+        assert_eq!(restored_actor_phase(saved.clone(), "stand", "clip.key", 20.0), None);
+        assert_eq!(restored_actor_phase(saved, "", "other.key", 20.0), None);
+        assert_eq!(restored_actor_phase(None, "", "clip.key", 20.0), None);
+    }
+
     /// The shipped `walkplayer` numbers, without needing the install: `maxthrust=2`,
     /// `surfdrag=3`, `jumpspeed=1.5` (from `_actor`), gravity 4, scale 10.
     fn shipped() -> Rules {
-        let mut level = jkl::Level { gravity: 4.0, ..Default::default() };
+        let mut level = jkl::Level { thing_capacity: 16, gravity: 4.0, ..Default::default() };
         level.templates.push(jkl::Template {
             name: "walkplayer".into(),
             base: Some("_actor".into()),
@@ -33984,7 +34222,7 @@ mod walker_tests {
         };
         let runtime_things = vec![thing_at(0.0), thing_at(5.0), thing_at(9.0)];
         let templates = vec!["crate".to_string(), "barrel".to_string(), "barrel".to_string()];
-        let solids = shapes.place(&runtime_things, &templates);
+        let solids = shapes.place(&runtime_things, &templates, |i| i != 0);
         assert_eq!(solids.len(), 3, "a spawned thing never joined the collision world");
         assert_eq!(solids[1].radius, 0.3, "the spawned thing did not take its own template's sphere");
         assert_eq!(solids[2].radius, 0.3, "a reused slot kept the destroyed placement's shape");
@@ -34031,7 +34269,7 @@ mod walker_tests {
     const RISER: f32 = 0.05;
     /// `sithPhysics_GetThingHeight` for `walkplayer`: its model insert height.
     const HEIGHT: f32 = 0.120114;
-    fn step_room() -> collide::Solids {
+    pub(super) fn step_room() -> collide::Solids {
         let plane = |normal: [f32; 3], point: [f32; 3]| collide::Plane {
             normal,
             point,
@@ -34548,7 +34786,7 @@ mod no_ai_tests {
     #[test]
     fn disabled_ai_suppresses_event_dispatch_in_the_live_runtime() {
         for disabled in [false, true] {
-            let mut level = jkl::Level::default();
+            let mut level = jkl::Level { thing_capacity: 1, ..Default::default() };
             level.things.push(jkl::Thing {
                 template: "actor".into(),
                 pos: [0.0; 3],

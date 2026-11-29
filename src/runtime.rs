@@ -1046,6 +1046,11 @@ pub struct ThingSave {
     pub frame: f32,
     /// Absent when loading a snapshot without path state.
     pub path: Option<(PathState, Option<(f32, f32)>, bool, Option<PivotSpin>)>,
+    /// Absent in snapshots written before path frames were included.
+    pub frames: Option<Vec<[f32; 6]>>,
+    /// Physics velocity and actor head pitch saved by `sithDSSThing_FullDescription` (0x4f4210).
+    pub velocity: Option<[f32; 3]>,
+    pub head_pitch: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1074,8 +1079,11 @@ pub struct Snapshot {
     pub adjoin_flags: Vec<u16>,
     pub sector_light: Vec<f32>,
     pub attachments: Option<Vec<AttachmentSave>>,
+    pub(crate) slot_pool: Option<(Vec<usize>, Vec<bool>, Vec<i32>)>,
     pub(crate) cog_timer_events: Option<Vec<CogTimerEvent>>,
     pub(crate) cog_states: Option<Vec<crate::cog::VmState>>,
+    pub(crate) ai_state: Option<Vec<u8>>,
+    pub(crate) puppet_state: Option<Vec<u8>>,
 }
 
 /// The snapshot's on-disk bytes. Little-endian, length-prefixed strings, one record per thing:
@@ -1274,6 +1282,49 @@ impl Snapshot {
                 }
             }
         }
+        if let Some((free, created, types)) = &self.slot_pool {
+            out.extend_from_slice(b"BKS1");
+            out.extend_from_slice(&(free.len() as u32).to_le_bytes());
+            for &index in free { out.extend_from_slice(&(index as u32).to_le_bytes()); }
+            out.extend_from_slice(&(created.len() as u32).to_le_bytes());
+            for (&is_created, &kind) in created.iter().zip(types) {
+                out.push(u8::from(is_created));
+                out.extend_from_slice(&kind.to_le_bytes());
+            }
+        }
+        if self.things.iter().any(|thing| thing.frames.is_some()) {
+            out.extend_from_slice(b"BKF1");
+            out.extend_from_slice(&(self.things.len() as u32).to_le_bytes());
+            for thing in &self.things {
+                if let Some(frames) = &thing.frames {
+                    out.push(1);
+                    out.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+                    for frame in frames {
+                        for value in frame { out.extend_from_slice(&value.to_le_bytes()); }
+                    }
+                } else {
+                    out.push(0);
+                }
+            }
+        }
+        if self.things.iter().any(|thing| thing.velocity.is_some() || thing.head_pitch.is_some()) {
+            out.extend_from_slice(b"BKM1");
+            out.extend_from_slice(&(self.things.len() as u32).to_le_bytes());
+            for thing in &self.things {
+                out.push(u8::from(thing.velocity.is_some()) | (u8::from(thing.head_pitch.is_some()) << 1));
+                if let Some(velocity) = thing.velocity {
+                    for value in velocity { out.extend_from_slice(&value.to_le_bytes()); }
+                }
+                if let Some(pitch) = thing.head_pitch { out.extend_from_slice(&pitch.to_le_bytes()); }
+            }
+        }
+        for (tag, state) in [(b"BKAI", &self.ai_state), (b"BKPU", &self.puppet_state)] {
+            if let Some(state) = state {
+                out.extend_from_slice(tag);
+                out.extend_from_slice(&(state.len() as u32).to_le_bytes());
+                out.extend_from_slice(state);
+            }
+        }
         out
     }
 
@@ -1296,6 +1347,9 @@ impl Snapshot {
                 destroyed: at.u8()? != 0,
                 frame: at.f32()?,
                 path: None,
+                frames: None,
+                velocity: None,
+                head_pitch: None,
             });
         }
         for _ in 0..at.u32()? {
@@ -1464,8 +1518,8 @@ impl Snapshot {
                     }
                     save.cog_timer_events = Some(events);
                 }
-                if at.at < data.len() {
-                    if at.take(4)? != b"BKC2" { return None; }
+                if data[at.at..].starts_with(b"BKC2") {
+                    at.take(4)?;
                     let count = at.u32()? as usize;
                     if count > data.len() / 16 { return None; }
                     let mut states = Vec::with_capacity(count);
@@ -1521,6 +1575,77 @@ impl Snapshot {
                         });
                     }
                     save.cog_states = Some(states);
+                }
+                if data[at.at..].starts_with(b"BKS1") {
+                    at.take(4)?;
+                    let count = at.u32()? as usize;
+                    if count > save.things.len() { return None; }
+                    let mut free = Vec::with_capacity(count);
+                    let mut free_mask = vec![false; save.things.len()];
+                    for _ in 0..count {
+                        let index = at.u32()? as usize;
+                        if index >= save.things.len() || free_mask[index] { return None; }
+                        free_mask[index] = true;
+                        free.push(index);
+                    }
+                    if at.u32()? as usize != save.things.len() { return None; }
+                    let mut created = Vec::with_capacity(save.things.len());
+                    let mut types = Vec::with_capacity(save.things.len());
+                    for index in 0..save.things.len() {
+                        let value = match at.u8()? { 0 => false, 1 => true, _ => return None };
+                        let kind = at.i32()?;
+                        if free_mask[index] && (value || kind != 0) { return None; }
+                        created.push(value);
+                        types.push(kind);
+                    }
+                    save.slot_pool = Some((free, created, types));
+                }
+                if data[at.at..].starts_with(b"BKF1") {
+                    at.take(4)?;
+                    if at.u32()? as usize != save.things.len() { return None; }
+                    for thing in &mut save.things {
+                        thing.frames = match at.u8()? {
+                            0 => None,
+                            1 => {
+                                let count = at.u32()? as usize;
+                                if count > (data.len() - at.at) / 24 { return None; }
+                                let mut frames = Vec::with_capacity(count);
+                                for _ in 0..count {
+                                    let mut frame = [0.0; 6];
+                                    for value in &mut frame { *value = at.f32()?; }
+                                    frames.push(frame);
+                                }
+                                Some(frames)
+                            }
+                            _ => return None,
+                        };
+                    }
+                }
+                if data[at.at..].starts_with(b"BKM1") {
+                    at.take(4)?;
+                    if at.u32()? as usize != save.things.len() { return None; }
+                    for thing in &mut save.things {
+                        let flags = at.u8()?;
+                        if flags & !3 != 0 { return None; }
+                        if flags & 1 != 0 {
+                            thing.velocity = Some([at.f32()?, at.f32()?, at.f32()?]);
+                        }
+                        if flags & 2 != 0 { thing.head_pitch = Some(at.f32()?); }
+                    }
+                }
+                if data[at.at..].starts_with(b"BKAI") {
+                    at.take(4)?;
+                    let len = at.u32()? as usize;
+                    let state = at.take(len)?;
+                    if !crate::save_ai::validate(state, save.things.len()) { return None; }
+                    save.ai_state = Some(state.to_vec());
+                }
+                if data[at.at..].starts_with(b"BKPU") {
+                    at.take(4)?;
+                    let len = at.u32()? as usize;
+                    let state = at.take(len)?;
+                    if !crate::save_puppet::validate(state, save.things.len()) { return None; }
+                    save.puppet_state = Some(state.to_vec());
                 }
                 if at.at != data.len() { return None; }
             }
@@ -2055,6 +2180,7 @@ pub(crate) enum SpawnEvent {
     Created { cog: usize, thing: usize },
     Child { parent: usize, template: String, pos: [f32; 3], sector: i32, angles: [f32; 3] },
     Backpack { thing: usize },
+    Message { instance: usize, label: &'static str, params: [f64; 2], sender: Option<i64>, identity: Option<SourceSender> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2067,6 +2193,7 @@ pub(crate) struct CogTimerEvent {
 
 pub struct Runtime {
     pub things: Vec<ThingState>,
+    placed_things: Vec<Option<ThingState>>,
     /// Template name per thing, for `GetThingTemplate`.
     pub templates: Vec<String>,
     /// `GetThingType` per thing, from the template's `type=` (`SITH_THING_*` values).
@@ -2094,6 +2221,10 @@ pub struct Runtime {
     /// live things: a bolt can be born and destroyed between two frames at 10 fps. The count is
     /// cheap and always kept; the per-event timeline below is only queued when the harness asks.
     pub shots_fired: usize,
+    /// Successful runtime allocations, including allocations into recycled slots.
+    pub spawn_count: usize,
+    created_serials: Vec<Option<u32>>,
+    next_thing_serial: u32,
     /// `BK_ENCOUNTER_OUT`: shots and landed player hits in time order, drained by the app into the
     /// door-encounter TSV. Empty unless the capture harness sets the variable.
     pub encounter_events: Vec<EncounterEvent>,
@@ -2322,6 +2453,9 @@ pub struct Runtime {
     pub key_base: std::collections::BTreeMap<usize, ([f32; 3], f32, f32, f32)>,
     /// `PlayMode`: which animation a script asked a thing to play.
     pub play_mode: std::collections::BTreeMap<usize, i32>,
+    /// The renderer's single visible track, retained for save/restore.
+    pub render_animation: BTreeMap<usize, (String, String, f32)>,
+    pub restored_animation: BTreeMap<usize, (String, String, f32)>,
     /// `GetThingSignature`: a stable id per thing, so a timer can tell "still the same thing" from
     /// "that index was recycled".
     pub signature: Vec<u32>,
@@ -2588,6 +2722,9 @@ pub struct Runtime {
     /// When `remember` last wrote `ai_last_seen` — the engine's `ai+0x81` clock, which
     /// `lookfortarget`'s branch B reads as a memory-decay timeout (`last_seen + fltArg[1] < now`).
     pub ai_last_seen_at: BTreeMap<usize, f32>,
+    /// `sithAI_sub_4EAF40`'s separate watched-target position and clock (`ai[0x8f..0x92]`).
+    pub ai_watched_seen: BTreeMap<usize, [f32; 3]>,
+    pub ai_watched_seen_at: BTreeMap<usize, f32>,
     /// Actors that have **registered** the player: `sithAI_CanDetectSightThing` (`0x4ec140`) is a
     /// probability roll and the engine re-rolls it while refreshing a target; the port rolls it on
     /// acquisition and then keeps the deterministic sight test (ledger).
@@ -2678,7 +2815,7 @@ pub struct Runtime {
     pub ai_withdraw: BTreeMap<usize, (usize, Option<f32>)>,
     /// `sithAI_sub_4EAF40`'s view record (`ai + 0x8a..0x92`): the direction and distance to what
     /// the actor watches (`ai + 0x85`, or its own move position), the last sight code, and the
-    /// tick it was refreshed. The last-known position itself stays in `ai_last_seen`.
+    /// tick it was refreshed. The last-known position itself stays in `ai_watched_seen`.
     pub ai_view: BTreeMap<usize, AiView>,
     /// The per-instinct float slot at `instinct + 8` — the word the engine's handlers keep state
     /// in: `follow`'s searching latch (1.0), `circlestrafe`'s direction (±1.0), `listen`'s
@@ -3187,9 +3324,10 @@ impl Runtime {
         let excluded: Vec<bool> = level
             .things
             .iter()
-            .map(|t| t.flags & TF_NOT_MEDIUM != 0)
+            .map(|t| t.template.is_empty() || t.flags & TF_NOT_MEDIUM != 0)
             .collect();
         let mut runtime = Self {
+            placed_things: Vec::new(),
             things: level
                 .things
                 .iter()
@@ -3313,6 +3451,9 @@ impl Runtime {
                 .collect(),
             gravity: level.gravity,
             shots_fired: 0,
+            spawn_count: 0,
+            created_serials: Vec::new(),
+            next_thing_serial: 1,
             encounter_events: Vec::new(),
             encounter_shot_time: BTreeMap::new(),
             encounter_events_enabled: encounter_capture(),
@@ -3462,6 +3603,8 @@ impl Runtime {
             user_data: Default::default(),
             actor_weapon: Default::default(),
             play_mode: Default::default(),
+            render_animation: BTreeMap::new(),
+            restored_animation: BTreeMap::new(),
             signature: Vec::new(),
             view_list: Vec::new(),
             view_at: 0,
@@ -3656,6 +3799,8 @@ impl Runtime {
             ai_look: BTreeMap::new(),
             ai_last_seen: BTreeMap::new(),
             ai_last_seen_at: BTreeMap::new(),
+            ai_watched_seen: BTreeMap::new(),
+            ai_watched_seen_at: BTreeMap::new(),
             ai_detected: std::collections::BTreeSet::new(),
             backpack: BTreeMap::new(),
             ai_cleared: std::collections::BTreeSet::new(),
@@ -3771,7 +3916,25 @@ impl Runtime {
             adjoins_changes: 0,
             things_moved: 0,
         };
-        for (index, thing) in level.things.iter().enumerate() {
+        let capacity = level.thing_capacity;
+        runtime.things.truncate(capacity);
+        runtime.templates.truncate(capacity);
+        runtime.types.truncate(capacity);
+        runtime.things.resize_with(capacity, || ThingState { destroyed: true, sector: -1, ..Default::default() });
+        runtime.templates.resize_with(capacity, String::new);
+        runtime.types.resize(capacity, 0);
+        runtime.signature.resize(capacity, 0);
+        runtime.created_serials.resize(capacity, None);
+        runtime.free_things = (0..capacity).rev().filter(|&i| {
+            i >= level.things.len() || excluded[i]
+        }).collect();
+        for index in 0..level.things.len().min(capacity) {
+            if !excluded[index] {
+                runtime.signature[index] = runtime.next_thing_serial;
+                runtime.next_thing_serial = runtime.next_thing_serial.wrapping_add(1).max(1);
+            }
+        }
+        for (index, thing) in level.things.iter().take(capacity).enumerate() {
             runtime.sith_item_initialize(index);
             if runtime.things[index].destroyed || runtime.types[index] != 6 {
                 continue;
@@ -3779,6 +3942,9 @@ impl Runtime {
             let flags = runtime.template_typeflags.get(&thing.template.to_ascii_lowercase()).copied().unwrap_or(0);
             runtime.initialize_explosion(index, flags);
         }
+        runtime.placed_things = runtime.things.iter().take(level.things.len()).enumerate()
+            .map(|(index, thing)| (!excluded[index]).then(|| thing.clone()))
+            .collect();
         runtime
     }
 
@@ -3916,75 +4082,114 @@ impl Runtime {
         });
     }
 
+    fn allocate_thing_slot(&mut self, kind: i32) -> Option<usize> {
+        if self.free_things.is_empty() && !matches!(kind, 4 | 6 | 11) {
+            for index in 0..self.things.len().min(12) {
+                let thing = &self.things[index];
+                if self.types[index] != 0 && (thing.flags & 2 != 0
+                    || (matches!(self.types[index], 4 | 11)
+                        && self.life_left.get(&index).is_some_and(|life| *life != 0.0)))
+                {
+                    self.sith_thing_free_destroyed(index);
+                }
+            }
+        }
+        let index = self.free_things.pop()?;
+        self.clear_thing_slot(index);
+        let serial = self.next_thing_serial;
+        self.next_thing_serial = self.next_thing_serial.wrapping_add(1).max(1);
+        self.signature[index] = serial;
+        self.created_serials[index] = Some(serial);
+        self.spawn_count += 1;
+        Some(index)
+    }
+
+    fn clear_thing_slot(&mut self, index: usize) {
+        self.sith_ai_free(index);
+        self.ai_view.remove(&index);
+        self.ai_move_thing.remove(&index);
+        self.ai_inst_word.retain(|(thing, _), _| *thing != index);
+        self.awareness_event_at.remove(&index);
+        self.life_left.remove(&index);
+        self.life_total.remove(&index);
+        self.air_ms.remove(&index);
+        self.mass.remove(&index);
+        self.user_data.remove(&index);
+        self.actor_weapon.remove(&index);
+        self.thing_timer.remove(&index);
+        self.thing_geomode.remove(&index);
+        self.damage_applied.remove(&index);
+        self.play_key.remove(&index);
+        self.key_base.remove(&index);
+        self.play_mode.remove(&index);
+        self.render_animation.remove(&index);
+        self.restored_animation.remove(&index);
+        self.particles.remove(&index);
+        self.backpack.remove(&index);
+        self.item_home.remove(&index);
+        self.rendered_frame.remove(&index);
+        self.encounter_shot_time.remove(&index);
+        self.last_sound.retain(|(thing, _), _| *thing != index);
+        self.weapon_mesh.remove(&index);
+        self.pov_model.remove(&index);
+        self.pov_key.remove(&index);
+        self.pov_key_loop.remove(&index);
+        self.waggle.remove(&index);
+        self.waggle_rate.remove(&index);
+        self.last_shot.remove(&index);
+        self.last_hit.remove(&index);
+        self.armed_mode.remove(&index);
+        self.major_mode.remove(&index);
+        self.movement_mode.remove(&index);
+        self.thing_class_cog.remove(&index);
+        self.thing_capture_cog.remove(&index);
+        self.thing_model.remove(&index);
+        self.saber.remove(&index);
+        self.respawned.retain(|&thing| thing != index);
+    }
+
     /// Create a thing from a template at a pose: the one constructor `CreateThing` (marker-relative)
     /// and `CreateThingAtPos` (absolute) share, so the two cannot drift apart.
     /// `sithThing_CreateThingAtPos` (0x4cd9e0) sends `created` before creating its child.
-    pub(crate) fn spawn_at(&mut self, template: String, pos: [f32; 3], sector: i32, angles: [f32; 3]) -> usize {
-        let insert = template_insert(&template);
-        let health = self.template_health.get(&template).copied().unwrap_or(1.0);
+    pub(crate) fn spawn_at(&mut self, template: String, pos: [f32; 3], sector: i32, angles: [f32; 3]) -> Option<usize> {
         let kind = self.template_types.get(&template).copied().unwrap_or(0);
-        self.things.push(ThingState {
+        let index = self.allocate_thing_slot(kind)?;
+        self.things[index] = self.template_thing_state(&template, pos, sector, angles);
+        self.templates[index] = template;
+        self.types[index] = kind;
+        self.initialize_created_thing(index);
+        self.stage_created(index, pos, sector, angles);
+        Some(index)
+    }
+
+    fn template_thing_state(&self, template: &str, pos: [f32; 3], sector: i32, angles: [f32; 3]) -> ThingState {
+        let damage = self.template_damage.get(template).copied().unwrap_or(0.0);
+        ThingState {
             pos,
-            next_touch_ms: 0,
-            insert,
-            owner: None,
+            insert: template_insert(template),
             pitch: angles[0],
             yaw: angles[1],
             roll: angles[2],
-            head_pitch: 0.0,
             sector,
-            flags: self.template_thingflags.get(&template).copied().unwrap_or(0),
-            type_flags: self.template_typeflags.get(&template).copied().unwrap_or(0),
-            health,
-            frame: 0.0,
-            target: None,
-            path: PathState::default(),
-            frames: Vec::new(),
-            destroyed: false,
-            vel: self.template_vel.get(&template).copied().unwrap_or([0.0; 3]),
-            damage: self.template_damage.get(&template).copied().unwrap_or(0.0),
+            flags: self.template_thingflags.get(template).copied().unwrap_or(0),
+            type_flags: self.template_typeflags.get(template).copied().unwrap_or(0),
+            health: self.template_health.get(template).copied().unwrap_or(1.0),
+            vel: self.template_vel.get(template).copied().unwrap_or([0.0; 3]),
+            damage,
             // A created thing starts with its template's `physflags=`: the engine copies the word, so a
             // spawned `_debris` chip keeps its gravity bit `0x1` (round 246).
-            phys_flags: self.template_phys_flags.get(&template).copied().unwrap_or(0),
-            jk_flags: 0,
-            attach: None,
-            floor_attach: None,
-            attach_offset: [0.0; 3],
-            attach_flags: 0,
-            attachment_parent: None,
-            first_child: None,
-            next_sibling: None,
-            prev_sibling: None,
-            spin: None,
-            rot_vel: self.template_angvel.get(&template).copied().unwrap_or([0.0; 3]),
-            paused: false,
-            pulse: 0.0,
-            pulse_at: 0.0,
-            light: 0.0,
-            light_end: 0.0,
-            light_rate: 0.0,
-            extra_speed: 0.0,
-            ai_target: None,
-            ai_wait: 0.0,
-            ai_burst: 0.0,
-            arrived: false,
-            min_damage: self
-                .template_min_damage
-                .get(&template)
-                .copied()
-                .unwrap_or(0.0),
-            decay: self.template_rate.get(&template).copied().unwrap_or(0.0),
-        });
-        self.templates.push(template);
-        self.types.push(kind);
-        let index = self.things.len() - 1;
+            phys_flags: self.template_phys_flags.get(template).copied().unwrap_or(0),
+            rot_vel: self.template_angvel.get(template).copied().unwrap_or([0.0; 3]),
+            min_damage: self.template_min_damage.get(template).copied().unwrap_or(0.0),
+            decay: self.template_rate.get(template).copied().unwrap_or(0.0),
+            ..Default::default()
+        }
+    }
+
+    fn initialize_created_thing(&mut self, index: usize) {
         // A created thing inherits its template's mass, exactly like `physflags` (`sithThing_CreateThing`
         // copies both), and the gravity arm is gated on it.
-        let mass = self
-            .template_mass
-            .get(&self.templates[index].to_ascii_lowercase())
-            .copied();
-        if let Some(mass) = mass {
+        if let Some(&mass) = self.template_mass.get(&self.templates[index].to_ascii_lowercase()) {
             self.mass.insert(index, mass);
         }
         self.arm_life(index);
@@ -3992,14 +4197,11 @@ impl Runtime {
         self.initialize_explosion(index, self.things[index].type_flags);
         self.sith_particle_initialize(index);
         self.register_collision_thing(index);
-        self.stage_created(index, pos, sector, angles);
-        index
     }
 
     fn stage_created(&mut self, index: usize, pos: [f32; 3], sector: i32, angles: [f32; 3]) {
         if let Some(&cog) = self.template_class_cog.get(&self.templates[index]) {
             self.thing_class_cog.insert(index, cog as i32);
-            self.thing_links.push((cog, 0, index));
             self.sync_created.push(SpawnEvent::Created { cog, thing: index });
         }
         if let Some(template) = self.template_child.get(&self.templates[index]).cloned() {
@@ -4011,6 +4213,11 @@ impl Runtime {
         let items = self.inv.iter().filter(|(_, amount)| **amount > 0.0)
             .take(16).map(|(bin, amount)| (*bin, *amount)).collect();
         self.backpack.insert(thing, items);
+    }
+    /// Serial for the current live runtime-created occupant of this slot.
+    pub fn created_thing_serial(&self, index: usize) -> Option<u32> {
+        self.created_serials.get(index).copied().flatten()
+            .filter(|_| self.things.get(index).is_some_and(|thing| !thing.destroyed))
     }
 
     /// `SetThingLight`/`ThingLight`/`ThingLightAnim`: set or ramp a thing's own light, which
@@ -4358,6 +4565,7 @@ impl Runtime {
     ) -> bool {
         let dt = pass.dt;
         let Some(flags) = self.things.get(i).map(|t| t.flags) else { return false };
+        if self.types.get(i) == Some(&0) { return false; }
         // A recycled slot (`type == 0`) is skipped; a thing with flag 2 takes the destroyed arm.
         if flags & 2 != 0 {
             if self.types.get(i).copied() != Some(0) {
@@ -4372,7 +4580,11 @@ impl Runtime {
             if *left <= 0.0 {
                 self.life_left.remove(&i);
                 self.life_total.remove(&i);
+                let was_actor = self.types.get(i) == Some(&2);
                 self.sith_thing_destroy_by_type(i, dispatch);
+                if was_actor && let Some(solids) = geometry.or(pass.stored.as_deref()) {
+                    self.corpse_find_floor(i, solids, pass.body_radius[i], dispatch);
+                }
             }
         }
         // `sithThing_Update` gates the remaining arms after processing lifetime.
@@ -4559,7 +4771,7 @@ impl Runtime {
     /// The lifetime arm's switch (`0x4cc1e0:30-55`): the type's own destroy function.
     fn sith_thing_destroy_by_type(&mut self, i: usize, dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>) {
         match self.types.get(i).copied() {
-            Some(2) => self.sith_actor_destroy_actor(i),
+            Some(2) => self.sith_actor_destroy_actor(i, dispatch),
             Some(3) => {
                 // A projectile whose `timer=` ran out never landed: a miss in the chronology.
                 self.note_shot_lost(i);
@@ -4647,14 +4859,13 @@ impl Runtime {
     /// thing flag `0x200`, its attached things detached, type 9, physflags
     /// `& 0xffffd67f | 0x51`, and 20 000 ms of life.
     ///
-    /// shortcut: the closing `sithPhysics_FindFloor(thing, 0)` is left to the next physics step's
-    /// floor search.
-    fn sith_actor_destroy_actor(&mut self, i: usize) {
+    /// The caller runs the closing `sithPhysics_FindFloor(thing, 0)` before movement continues.
+    fn sith_actor_destroy_actor(&mut self, i: usize, dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>) {
         if let Some(t) = self.things.get_mut(i) {
             t.flags |= 0x200;
         }
         while let Some(child) = self.things[i].first_child {
-            self.sith_thing_detach_thing(child);
+            self.detach_thing_with_dispatch(child, dispatch);
         }
         if let Some(kind) = self.types.get_mut(i) {
             *kind = 9;
@@ -4663,6 +4874,54 @@ impl Runtime {
             t.phys_flags = t.phys_flags & 0xffff_d67f | 0x51;
         }
         self.life_left.insert(i, 20.0);
+    }
+
+    /// The closing `sithPhysics_FindFloor(thing, 0)` of `sithActor_DestroyActor` (`0x4ed760`).
+    fn corpse_find_floor(&mut self, i: usize, solids: &crate::collide::Solids, radius: f32, dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>) {
+        let t = &self.things[i];
+        let Ok(sector) = usize::try_from(t.sector) else { return };
+        if sector >= solids.sectors.len() { return; }
+        let height = self.thing_height(Some(i), radius);
+        let mut state = crate::collide::MoveState {
+            pos: t.pos, sector, vel: t.vel, remainder: [0.0; 3],
+            phys_flags: t.phys_flags, kind: 9, move_type: 1, collide: 1, flags: t.flags,
+            attach: t.floor_attach, attach_flags: t.attach_flags, water_surface: None, owner: None,
+        };
+        let previous = state.attach;
+        solids.find_floor_for(&mut state, radius, height, self.gates(), false, Some(i), self.thing_up(i));
+        let new = state.attach;
+        let identity = |a: crate::collide::Attach| (a.surface, a.thing);
+        if previous.map(identity) == new.map(identity) { return; }
+        if previous.is_some() {
+            self.detach_thing_with_dispatch(i, dispatch);
+        }
+        let Some(attach) = new else { return };
+        let anchor = attach.thing.and_then(|target| self.floor_local_anchor(target.thing, self.things[i].pos));
+        let velocity = self.floor_velocity(attach);
+        let thing = &mut self.things[i];
+        thing.floor_attach = Some(attach);
+        thing.attach_flags = state.attach_flags;
+        thing.phys_flags &= !0x100;
+        thing.vel = (Vec3::from(thing.vel) - velocity).to_array();
+        if let Some(anchor) = anchor { thing.attach_offset = anchor; }
+        if let Some(target) = attach.thing {
+            self.link_attachment(i, target.thing);
+        }
+        let start = self.pending_messages.len();
+        self.sith_thing_attach_thing_to_surface(previous.and_then(|a| a.surface), attach.surface, self.things[i].flags, Some(i));
+        if let Some(target) = attach.thing
+            && self.things[i].flags & 0x80100 == 0
+            && self.things.get(target.thing).is_some_and(|t| t.flags & 0x400 != 0)
+        {
+            self.sith_cog_thing_send_message(target.thing, Some(i), "entered");
+        }
+        self.dispatch_pending_since(start, dispatch);
+        if previous.is_none() {
+            state.pos = self.things[i].pos;
+            state.vel = self.things[i].vel;
+            state.phys_flags = self.things[i].phys_flags;
+            self.floor_landing(i, &state, attach);
+        }
     }
 
     /// `sithWeapon_DestroyWeapon` (`0x4d5160`): a weapon with typeflag `0x100` creates its
@@ -4705,16 +4964,30 @@ impl Runtime {
     /// `sithThing_DetachThing` (`0x4ce380`): drop the thing's floor seat or parent, carrying the
     /// support's velocity and sending `exited` as [`Self::detach_support`] does.
     fn sith_thing_detach_thing(&mut self, i: usize) {
+        self.detach_thing_with_dispatch(i, &mut None);
+    }
+
+    fn dispatch_pending_since(&mut self, start: usize, dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>) {
+        let Some(dispatch) = dispatch.as_deref_mut() else { return };
+        let events = self.pending_messages.drain(start..).map(|(instance, label, params, sender, identity)| {
+            SpawnEvent::Message { instance, label, params, sender, identity }
+        }).collect::<Vec<_>>();
+        if !events.is_empty() { dispatch(self, events); }
+    }
+
+    fn detach_thing_with_dispatch(&mut self, i: usize, dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>) {
         let Some(t) = self.things.get(i) else { return };
         let (seat, parent, flags, mut vel) = (t.floor_attach, t.attach.or(t.attachment_parent), t.flags, t.vel);
         if seat.is_none() && parent.is_none() {
             return;
         }
         let support = parent.or(seat.and_then(|a| a.thing.map(|hit| hit.thing)));
+        let start = self.pending_messages.len();
         self.detach_support(Some(i), seat.and_then(|a| a.surface), support, flags, Some(&mut vel));
+        self.things[i].vel = vel;
+        self.dispatch_pending_since(start, dispatch);
         self.unlink_attachment(i);
         let t = &mut self.things[i];
-        t.vel = vel;
         t.floor_attach = None;
         t.attach = None;
         t.attach_flags = 0;
@@ -4724,9 +4997,6 @@ impl Runtime {
     /// sector (`exited` to a cog-linked sector, `sithThing_ExitSector` `0x4cd220`), free the AI
     /// (`sithAI_Free`, `0x4e9d80`) and the puppet (`sithPuppet_Free`, `0x4e3d70`), and recycle the
     /// slot (type 0, the free-index stack).
-    ///
-    /// shortcut: the port's creation appends a new slot instead of popping the free stack
-    /// (`sithThing_CreateThingAtPos`, `0x4cd9e0`); upgrade when thing indices must match retail's.
     fn sith_thing_free_destroyed(&mut self, i: usize) {
         self.with_collision_things(|things| crate::collide::Solids::remove_thing_in(things, i));
         self.sith_thing_detach_thing(i);
@@ -4742,12 +5012,17 @@ impl Runtime {
         }
         self.play_key.remove(&i);
         self.key_base.remove(&i);
+        self.render_animation.remove(&i);
+        self.restored_animation.remove(&i);
         self.sith_sound_mixer_free_thing(i);
         self.particles.remove(&i);
         self.air_ms.remove(&i);
+        if let Some(serial) = self.created_serials.get_mut(i) { *serial = None; }
+        if let Some(signature) = self.signature.get_mut(i) { *signature = 0; }
         if let Some(kind) = self.types.get_mut(i) {
             *kind = 0;
         }
+        self.things[i].destroyed = true;
         self.free_things.push(i);
     }
 
@@ -4767,6 +5042,8 @@ impl Runtime {
         self.ai_look.remove(&i);
         self.ai_last_seen.remove(&i);
         self.ai_last_seen_at.remove(&i);
+        self.ai_watched_seen.remove(&i);
+        self.ai_watched_seen_at.remove(&i);
         self.ai_detected.remove(&i);
         self.ai_cleared.remove(&i);
         self.ai_detect_at.remove(&i);
@@ -6697,8 +6974,8 @@ impl Runtime {
                 false
             }
             // `follow` (`0x5093f0`, accept 2 reject 0x800): the scheduler's event-0 arm — the
-            // standoff ring around the fire target. Its event arms live in `emit_ai_event_from`.
-            "follow" => self.sith_ai_cmd_follow(index, slot, instinct, ctx.eye),
+            // standoff ring around the move target. Its event arms live in `emit_ai_event_from`.
+            "follow" => self.sith_ai_cmd_follow(index, slot, instinct),
             // `withdraw` (`0x50b150`, accept 0x800): walk away from the remembered target.
             "withdraw" => self.sith_ai_cmd_withdraw(index, slot, instinct, 0),
             // `flee` (`0x50aeb0`, accept 0x800): the event-0 pass keeps the flee clock and the
@@ -6891,27 +7168,27 @@ impl Runtime {
         (0, dir, dist)
     }
 
-    /// `sithAI_sub_4EAF40` (`0x4eaf40`): refresh, once per tick, what the actor watches. No fire
+    /// `sithAI_sub_4EAF40` (`0x4eaf40`): refresh, once per tick, what the actor watches. No move
     /// target (`ai + 0x85`): the goal is its own move position, judged by
-    /// [`Self::sith_ai_sub_4eb300`]. With one: `sithAI_CheckSightThing` from the eye, and — when
+    /// [`Self::sith_ai_sub_4eb300`]. With one: `sithAI_CheckSightThing` from the body, and — when
     /// the target or the watcher carries the cloak-ish typeflags (`0x80`/`0x800`) — the
     /// `CanDetectSightThing` roll decides; a visible target's position becomes the last-known one.
     /// The engine stamps `ai + 0x89` with the render frame; the port stamps the tick.
-    fn sith_ai_sub_4eaf40(&mut self, index: usize, eye: [f32; 3]) {
+    fn sith_ai_sub_4eaf40(&mut self, index: usize) {
         if self.ai_view.get(&index).is_some_and(|view| view.at == self.time) {
             return;
         }
         let Some(class) = self.ai.get(&index).cloned() else { return };
         let Some(pos) = self.things.get(index).map(|t| t.pos) else { return };
-        let target = self.ai_fire_target.get(&index).copied();
+        let target = self.ai_move_thing.get(&index).copied();
         match target {
             None => {
                 let goal = self.ai_move.get(&index).copied().unwrap_or(pos);
                 let (code, dir, dist) = self.sith_ai_sub_4eb300(index, pos, goal, class.sightdist);
                 self.ai_view.insert(index, AiView { dir, dist, sight: code, at: self.time });
                 if code == 0 {
-                    self.ai_last_seen.insert(index, goal);
-                    self.ai_last_seen_at.insert(index, self.time);
+                    self.ai_watched_seen.insert(index, goal);
+                    self.ai_watched_seen_at.insert(index, self.time);
                 }
             }
             Some(target) => {
@@ -6924,8 +7201,8 @@ impl Runtime {
                 }
                 let mut sight =
                     // The engine passes `_DAT_00523064` = -1.0: no cone, range and line only.
-                    self.check_sight_thing(index, eye, target, -1.0, class.sightdist) as u32;
-                let mut dir = [tpos[0] - eye[0], tpos[1] - eye[1], tpos[2] - eye[2]];
+                    self.check_sight_thing(index, pos, target, -1.0, class.sightdist) as u32;
+                let mut dir = [tpos[0] - pos[0], tpos[1] - pos[1], tpos[2] - pos[2]];
                 let dist = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
                 if dist > 0.0 {
                     dir = dir.map(|v| v / dist);
@@ -6934,8 +7211,8 @@ impl Runtime {
                     if preset && !self.can_detect(index, target) {
                         sight = 3;
                     } else {
-                        self.ai_last_seen.insert(index, tpos);
-                        self.ai_last_seen_at.insert(index, self.time);
+                        self.ai_watched_seen.insert(index, tpos);
+                        self.ai_watched_seen_at.insert(index, self.time);
                     }
                 }
                 self.ai_view.insert(index, AiView { dir, dist, sight, at: self.time });
@@ -6956,21 +7233,20 @@ impl Runtime {
         index: usize,
         slot: usize,
         instinct: &crate::ai::Instinct,
-        eye: [f32; 3],
     ) -> bool {
-        let Some(target) = self.ai_fire_target.get(&index).copied() else { return false };
+        let Some(target) = self.ai_move_thing.get(&index).copied() else { return false };
         let Some(tpos) = self.things.get(target).map(|t| t.pos) else { return false };
         self.ai_rearm(index, slot, self.time + 1.0);
-        self.sith_ai_sub_4eaf40(index, eye);
+        self.sith_ai_sub_4eaf40(index);
         let view = self.ai_view.get(&index).copied().unwrap_or_default();
         let word = self.ai_inst_word.entry((index, slot)).or_insert(0.0);
         if view.sight != 0 && view.sight != 2 {
-            let target_typeflags = self.things.get(target).map_or(0, |t| t.type_flags);
-            if target_typeflags & 0x800 != 0 || *word != 0.0 {
+            let actor_typeflags = self.things.get(index).map_or(0, |t| t.type_flags);
+            if actor_typeflags & 0x800 != 0 || *word != 0.0 {
                 return false;
             }
             *word = 1.0;
-            let last = self.ai_last_seen.get(&index).copied().unwrap_or(tpos);
+            let last = self.ai_watched_seen.get(&index).copied().unwrap_or(tpos);
             self.ai_set_move_thing(index, last, 2.0);
             self.ai_set_look_frame(index, last);
             return false;
@@ -7057,10 +7333,9 @@ impl Runtime {
                     return false;
                 }
                 let yaw = (crate::cog::pseudo_random() as f32 - 0.5) * 90.0;
-                let eye = self.ai_eye(index);
                 let look = self.ai_look.get(&index).copied().unwrap_or(pos);
                 let base = if crate::cog::pseudo_random() >= 0.5 {
-                    self.sith_ai_sub_4eaf40(index, eye);
+                    self.sith_ai_sub_4eaf40(index);
                     self.ai_view.get(&index).copied().unwrap_or_default().dir
                 } else {
                     [look[0] - pos[0], look[1] - pos[1], 0.0]
@@ -7239,8 +7514,7 @@ impl Runtime {
         self.ai_rearm(index, slot, self.time + instinct.weight / 1000.0);
         let Some(&center) = self.ai_move_thing.get(&index) else { return false };
         let Some(cpos) = self.things.get(center).map(|t| t.pos) else { return false };
-        let eye = self.ai_eye(index);
-        self.sith_ai_sub_4eaf40(index, eye);
+        self.sith_ai_sub_4eaf40(index);
         let Some(view) = self.ai_view.get(&index).copied() else { return false };
         let angle = instinct.args.first().copied().unwrap_or(0.0);
         let range = instinct.args.get(1).copied().unwrap_or(0.0);
@@ -10488,7 +10762,6 @@ impl Runtime {
     ) -> Option<usize> {
         // Every shot the runtime spawns, counted where it is actually spawned. A check that samples
         // live things misses a bolt that dies between two frames, and at 10 fps that is most of them.
-        self.shots_fired += 1;
         let template = template.to_ascii_lowercase();
         let src = self.thing(shooter)?;
         let (pos, yaw, sector) = (src.pos, src.yaw, src.sector);
@@ -10536,15 +10809,6 @@ impl Runtime {
         let kind = self.template_types.get(&template).copied().unwrap_or(3);
         // The shot starts at full damage and loses it in flight when the weapon decays.
         let damage = self.template_damage.get(&template).copied().unwrap_or(0.0);
-        if self.encounter_events_enabled {
-            self.encounter_events.push(EncounterEvent::Shot {
-                t: self.time,
-                owner: usize::try_from(shooter).unwrap_or(usize::MAX),
-                template: template.clone(),
-                pos,
-                target,
-            });
-        }
         if std::env::var_os("BK_HIT_TRACE").is_some() {
             // The shooter's body and the shot's heading, so a trace can say who hit whom: a bolt's
             // origin alone cannot tell a point-blank friendly hit from a wide shot.
@@ -10604,7 +10868,18 @@ impl Runtime {
                 ],
             }
         };
-        self.things.push(ThingState {
+        let index = self.allocate_thing_slot(kind)?;
+        if self.encounter_events_enabled {
+            self.encounter_events.push(EncounterEvent::Shot {
+                t: self.time,
+                owner: usize::try_from(shooter).unwrap_or(usize::MAX),
+                template: template.clone(),
+                pos,
+                target,
+            });
+        }
+        self.shots_fired += 1;
+        self.things[index] = ThingState {
             pos,
             next_touch_ms: 0,
             insert: [0.0; 3],
@@ -10652,20 +10927,21 @@ impl Runtime {
             arrived: false,
             min_damage: self.template_min_damage.get(&key).copied().unwrap_or(damage),
             decay: self.template_rate.get(&key).copied().unwrap_or(0.0),
-        });
-        self.templates.push(template);
-        self.types.push(kind);
-        let index = self.things.len() - 1;
+        };
+        self.templates[index] = template;
+        self.types[index] = kind;
+        if let Some(&mass) = self.template_mass.get(&key) { self.mass.insert(index, mass); }
         if self.encounter_events_enabled {
             // The projectile's own index now exists; the hit or miss that ends it reports this
             // launch time and target.
             self.encounter_shot_time.insert(index, (self.time, target));
         }
         self.arm_life(index);
+        self.sith_item_initialize(index);
         self.initialize_explosion(index, self.things[index].type_flags);
         self.sith_particle_initialize(index);
+        self.stage_created(index, pos, sector, [0.0, yaw, 0.0]);
         if let Some(dispatch) = dispatch {
-            self.stage_created(index, pos, sector, [0.0, yaw, 0.0]);
             let events = std::mem::take(&mut self.sync_created);
             if !events.is_empty() {
                 self.register_collision_thing(index);
@@ -11279,13 +11555,14 @@ impl Runtime {
     /// without running the app: `--hit` drives it directly. Placed things are targets too — the
     /// old version skipped everything below `first_created`, which made every actor the level
     /// placed immune and left only run-time `CreateThing` actors killable.
-    pub fn impacts(&self, first_created: usize, dt: f32) -> Vec<(usize, usize, f32)> {
+    pub fn impacts(&self, _first_created: usize, dt: f32) -> Vec<(usize, usize, f32)> {
         let mut impacts = Vec::new();
         let player_thing = self
             .templates
             .iter()
             .position(|t| t.eq_ignore_ascii_case("walkplayer"));
-        for index in first_created..self.things.len() {
+        for index in 0..self.things.len() {
+            if self.created_thing_serial(index).is_none() { continue; }
             let shot = &self.things[index];
             // Typeflag-`0x2000`/`0x10000` weapons never travel: `sithWeapon_Update` resolves them.
             if shot.destroyed || shot.damage <= 0.0 || shot.type_flags & 0x12000 != 0 {
@@ -11723,6 +12000,11 @@ impl Runtime {
             .filter(|(_, _, target)| *target == thing)
             .map(|(instance, _, _)| *instance)
             .collect();
+        if let Some(instance) = self.thing_class_cog.get(&thing).map(|i| *i as usize)
+            && !out.contains(&instance)
+        {
+            out.push(instance);
+        }
         if let Some(instance) = self.thing_capture_cog.get(&thing).map(|i| *i as usize)
             && !out.contains(&instance)
         {
@@ -12354,7 +12636,8 @@ impl Runtime {
         let health = self.template_health.get(&explode).copied().unwrap_or(1.0);
         let damage = self.template_damage.get(&explode).copied().unwrap_or(0.0);
         let kind = self.template_types.get(&explode).copied().unwrap_or(3);
-        self.things.push(ThingState {
+        let index = self.allocate_thing_slot(kind)?;
+        self.things[index] = ThingState {
             pos: at,
             next_touch_ms: 0,
             insert: [0.0; 3],
@@ -12400,16 +12683,17 @@ impl Runtime {
             ai_wait: 0.0,
             ai_burst: 0.0,
             arrived: false,
-        });
-        let index = self.things.len() - 1;
-        self.templates.push(explode.clone());
-        self.types.push(kind);
+        };
+        self.templates[index] = explode.clone();
+        self.types[index] = kind;
+        if let Some(&mass) = self.template_mass.get(&explode) { self.mass.insert(index, mass); }
         self.arm_life(index);
+        self.sith_item_initialize(index);
         self.initialize_explosion(index, self.things[index].type_flags);
         self.sith_particle_initialize(index);
         self.register_collision_thing(index);
+        self.stage_created(index, at, sector, [0.0; 3]);
         if let Some(dispatch) = dispatch {
-            self.stage_created(index, at, sector, [0.0; 3]);
             let events = std::mem::take(&mut self.sync_created);
             if !events.is_empty() && !dispatch(self, events) {
                 return None;
@@ -12675,6 +12959,10 @@ impl Runtime {
     /// a thing index, or 0 for "the world did it" (falls, scripts).
     pub fn damage_typed_from(&mut self, target: i64, amount: f32, kind: u32, source: i64) -> f32 {
         let Ok(index) = usize::try_from(target) else { return 0.0 };
+        // `sithThing_DamageThing` (`0x4cc7d0`) rejects dead, destroyed, and disabled things.
+        if let Some(thing) = self.things.get(index) && thing.flags & 0x80202 != 0 {
+            return thing.health;
+        }
         if self.invulnerable(index, kind) {
             return self.things.get(index).map(|t| t.health).unwrap_or(0.0);
         }
@@ -13113,6 +13401,9 @@ impl Runtime {
                     frame: thing.frame,
                     path: (self.floor_parent_move(index) == 2)
                         .then(|| (thing.path.clone(), thing.target, thing.paused, thing.spin.clone())),
+                    frames: Some(thing.frames.clone()),
+                    velocity: (self.floor_parent_move(index) == 1).then_some(thing.vel),
+                    head_pitch: matches!(self.types.get(index), Some(2 | 9 | 10)).then_some(thing.head_pitch),
                 })
                 .collect(),
             inv: self.inv.clone(),
@@ -13121,6 +13412,7 @@ impl Runtime {
             saber: self.saber.get(&self.player_thing()).cloned(),
             adjoin_flags: self.adjoin_flags.clone(),
             sector_light: self.sectors.iter().map(|s| s.light).collect(),
+            slot_pool: Some((self.free_things.clone(), self.created_serials.iter().map(Option::is_some).collect(), self.types.clone())),
             attachments: Some(self.things.iter().enumerate().filter_map(|(child, thing)| {
                 if thing.attach_flags == 0 || (thing.attach_flags & 8 == 0 && self.floor_parent_move(child) == 1) {
                     return None;
@@ -13136,6 +13428,8 @@ impl Runtime {
                 saved
             }).collect()),
             cog_states: None,
+            ai_state: Some(crate::save_ai::capture(self)),
+            puppet_state: Some(crate::save_puppet::capture(self)),
         }
     }
 
@@ -13144,6 +13438,7 @@ impl Runtime {
     /// length.
     pub fn restore(&mut self, save: &Snapshot) {
         self.time = save.time;
+        self.ai_view.clear();
         self.game_clock = std::time::Duration::try_from_secs_f32(save.time).unwrap_or_default();
         let now_ms = self.game_clock.as_millis() as u32;
         self.cog_timer_events = save.cog_timer_events.as_deref().unwrap_or_default().iter().map(|event| {
@@ -13151,7 +13446,63 @@ impl Runtime {
             restored.deadline = restored.deadline.wrapping_add(now_ms);
             restored
         }).collect();
+        let free_mask = save.slot_pool.as_ref().and_then(|(free, created, types)| {
+            let len = self.things.len();
+            if save.things.len() != len || created.len() != len || types.len() != len {
+                return None;
+            }
+            let mut mask = vec![false; len];
+            for &index in free {
+                if index >= len || mask[index] || created[index] || types[index] != 0 {
+                    return None;
+                }
+                mask[index] = true;
+            }
+            Some(mask)
+        });
+        let mut replaced_slots = Vec::new();
+        if let (Some((free, created, types)), Some(mask)) = (&save.slot_pool, &free_mask) {
+            for index in 0..self.things.len() {
+                self.unlink_attachment(index);
+            }
+            for (index, saved) in save.things.iter().enumerate() {
+                let empty = mask[index];
+                let replace = empty || created[index] || self.created_serials[index].is_some()
+                    || self.templates[index] != saved.template || self.types[index] != types[index];
+                if replace {
+                    self.with_collision_things(|things| crate::collide::Solids::remove_thing_in(things, index));
+                    self.clear_thing_slot(index);
+                    self.things[index] = if empty {
+                        ThingState { destroyed: true, sector: -1, ..Default::default() }
+                    } else if !created[index] {
+                        self.placed_things.get(index).and_then(Option::as_ref).cloned()
+                            .unwrap_or_else(|| self.template_thing_state(&saved.template, saved.pos, saved.sector, saved.angles))
+                    } else {
+                        self.template_thing_state(&saved.template, saved.pos, saved.sector, saved.angles)
+                    };
+                    if !empty { replaced_slots.push(index); }
+                }
+                self.templates[index] = saved.template.clone();
+                self.types[index] = types[index];
+                self.created_serials[index] = if created[index] {
+                    let serial = self.next_thing_serial;
+                    self.next_thing_serial = self.next_thing_serial.wrapping_add(1).max(1);
+                    self.signature[index] = serial;
+                    Some(serial)
+                } else {
+                    if empty {
+                        self.signature[index] = 0;
+                    } else if replace {
+                        self.signature[index] = self.next_thing_serial;
+                        self.next_thing_serial = self.next_thing_serial.wrapping_add(1).max(1);
+                    }
+                    None
+                };
+            }
+            self.free_things.clone_from(free);
+        }
         for (index, saved) in save.things.iter().enumerate() {
+            if free_mask.as_ref().is_some_and(|mask| mask.get(index).copied().unwrap_or(false)) { continue; }
             let Some(thing) = self.things.get_mut(index) else { break };
             thing.pos = saved.pos;
             thing.pitch = saved.angles[0];
@@ -13172,6 +13523,20 @@ impl Runtime {
                 thing.target = *target;
                 thing.paused = *paused;
                 thing.spin = spin.clone();
+            }
+            if let Some(frames) = &saved.frames { thing.frames.clone_from(frames); }
+            if let Some(velocity) = saved.velocity { thing.vel = velocity; }
+            if let Some(head_pitch) = saved.head_pitch { thing.head_pitch = head_pitch; }
+        }
+        for index in replaced_slots {
+            if let Some(&cog) = self.template_class_cog.get(&self.templates[index]) {
+                self.thing_class_cog.insert(index, cog as i32);
+            }
+            self.initialize_created_thing(index);
+            if self.created_serials[index].is_none() && self.types[index] == 5
+                && let Some(placed) = self.placed_things.get(index).and_then(Option::as_ref)
+            {
+                self.item_home.insert(index, (placed.pos, placed.sector));
             }
         }
         for index in 0..self.things.len() {
@@ -13221,6 +13586,10 @@ impl Runtime {
                 thing.attach_flags = saved.flags;
                 thing.attach_offset = saved.offset;
             }
+        }
+        if save.things.len() == self.things.len() {
+            if let Some(state) = &save.ai_state { crate::save_ai::restore(self, state); }
+            if let Some(state) = &save.puppet_state { crate::save_puppet::restore(self, state); }
         }
         self.inv = save.inv.clone();
         self.weapon = save.weapon.clone();
@@ -13902,7 +14271,7 @@ impl Runtime {
                 let sector = idx(1) as i32;
                 let pos = args.get(2).map(vec3).unwrap_or([0.0; 3]);
                 let angles = args.get(3).map(vec3).unwrap_or([0.0; 3]);
-                Value::Num(self.spawn_at(template, pos, sector, angles) as f64)
+                Value::Num(self.spawn_at(template, pos, sector, angles).map_or(-1.0, |index| index as f64))
             }
             // `TeleportThing(thing, to)`: `sithCogFunctionThing_TeleportThing` detaches the thing, then
             // copies the target's **whole pose** — orientation as well as position — re-homes it in the
@@ -15315,7 +15684,7 @@ impl Runtime {
                 let moved = rotate_by_angles(delta, src_pitch, src_yaw, src_roll);
                 let pos = [src_pos[0] + moved[0], src_pos[1] + moved[1], src_pos[2] + moved[2]];
                 let sector = src_sector;
-                Value::Num(self.spawn_at(template, pos, sector, [src_pitch, src_yaw, src_roll]) as f64)
+                Value::Num(self.spawn_at(template, pos, sector, [src_pitch, src_yaw, src_roll]).map_or(-1.0, |index| index as f64))
             }
             // `CreateThingAtPosNR(template, sector, pos, angles)` — the general spawner behind the force
             // scripts' cones and spheres (`force_absorb`'s `cone_tpl`, `force_grip`'s `sphere_tpl`,
@@ -15329,7 +15698,7 @@ impl Runtime {
                 let sector = idx(1) as i32;
                 let pos = args.get(2).map(vec3).unwrap_or([0.0; 3]);
                 let angles = args.get(3).map(vec3).unwrap_or([0.0; 3]);
-                Value::Num(self.spawn_at(template, pos, sector, angles) as f64)
+                Value::Num(self.spawn_at(template, pos, sector, angles).map_or(-1.0, |index| index as f64))
             }
             // `CreateThingNR(template, source)`: the source thing's position and sector with no
             // orientation — `creatething` without the marker's rotation carried across.
@@ -15341,7 +15710,7 @@ impl Runtime {
                 let source = idx(1);
                 let Some(src) = self.thing(source) else { return Value::Num(-1.0) };
                 let (pos, sector) = (src.pos, src.sector);
-                Value::Num(self.spawn_at(template, pos, sector, [0.0, 0.0, 0.0]) as f64)
+                Value::Num(self.spawn_at(template, pos, sector, [0.0, 0.0, 0.0]).map_or(-1.0, |index| index as f64))
             }
             // `sithInventory_CreateBackpack` (`0x4d2740`): a `+backpack` thing at the player's own pose
             // carrying the inventory, at most `0x10` bins, each kept when its amount is above
@@ -15352,7 +15721,7 @@ impl Runtime {
                 let player = idx(0);
                 let Some(p) = self.thing(player) else { return Value::Num(0.0) };
                 let (pos, sector) = (p.pos, p.sector);
-                let thing = self.spawn_at("+backpack".into(), pos, sector, [0.0, 0.0, 0.0]);
+                let Some(thing) = self.spawn_at("+backpack".into(), pos, sector, [0.0, 0.0, 0.0]) else { return Value::Num(-1.0) };
                 if self.sync_created.is_empty() {
                     self.fill_backpack(thing);
                 } else {
@@ -15985,7 +16354,7 @@ fn closest_segment_parameters(p0: [f32; 3], p1: [f32; 3], q0: [f32; 3], q1: [f32
 
 /// `sithAI_sub_4EAF40`'s view record (`ai + 0x8a..0x92`): the direction and distance to what the
 /// actor watches, the last sight code, and the tick it was refreshed. The last-known position
-/// itself is `Runtime::ai_last_seen`.
+/// itself is `Runtime::ai_watched_seen`.
 #[derive(Clone, Copy, Default)]
 pub struct AiView {
     pub dir: [f32; 3],
@@ -16047,6 +16416,199 @@ fn vector(args: &[Value], op: fn(f64, f64) -> f64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn add_spawn_slots(rt: &mut Runtime, count: usize) {
+        let start = rt.things.len();
+        let end = start + count;
+        rt.templates.resize_with(start, String::new);
+        rt.types.resize(start, 0);
+        rt.signature.resize(start, 0);
+        rt.created_serials.resize(start, None);
+        rt.things.resize_with(end, || ThingState { destroyed: true, sector: -1, ..Default::default() });
+        rt.templates.resize_with(end, String::new);
+        rt.types.resize(end, 0);
+        rt.signature.resize(end, 0);
+        rt.created_serials.resize(end, None);
+        rt.free_things.extend((start..end).rev());
+    }
+
+    fn pool_level(capacity: usize) -> Level {
+        let mut level = Level { thing_capacity: capacity, ..Default::default() };
+        for (name, kind) in [("actor", "actor"), ("bolt", "weapon"), ("blast", "explosion"), ("dust", "particle"), ("debris", "debris")] {
+            level.templates.push(crate::jkl::Template {
+                name: name.into(), base: None, params: vec![("type".into(), kind.into())],
+                model3d: None, sprite: None,
+            });
+        }
+        level
+    }
+
+    #[test]
+    fn slot_pool_reuses_excluded_and_placed_slots_and_respects_capacity() {
+        let mut level = pool_level(3);
+        level.things.push(crate::jkl::Thing { template: "actor".into(), sector: 0, ..Default::default() });
+        level.things.push(crate::jkl::Thing { template: "actor".into(), flags: TF_NOT_MEDIUM, ..Default::default() });
+        let mut rt = Runtime::new(&level);
+        assert_eq!(rt.free_things, vec![2, 1]);
+        assert_eq!(rt.created_thing_serial(0), None);
+        let first = rt.spawn_at("actor".into(), [0.0; 3], 0, [0.0; 3]).unwrap();
+        let second = rt.spawn_at("actor".into(), [0.0; 3], 0, [0.0; 3]).unwrap();
+        assert_eq!((first, second), (1, 2));
+        assert!(rt.spawn_at("actor".into(), [0.0; 3], 0, [0.0; 3]).is_none());
+        rt.sith_thing_destroy_thing(0);
+        assert!(rt.spawn_at("blast".into(), [0.0; 3], 0, [0.0; 3]).is_none());
+        assert_eq!(rt.spawn_at("actor".into(), [0.0; 3], 0, [0.0; 3]), Some(0));
+        assert!(rt.created_thing_serial(0).is_some());
+        assert_eq!(rt.spawn_count, 3);
+        assert_eq!(rt.things.len(), 3);
+    }
+
+    #[test]
+    fn slot_pool_reclamation_cleans_slot_state_and_keeps_world_links() {
+        let mut rt = Runtime::new(&pool_level(2));
+        rt.template_class_cog.insert("actor".into(), 17);
+        let first = rt.spawn_at("actor".into(), [0.0; 3], 0, [0.0; 3]).unwrap();
+        let second = rt.spawn_at("actor".into(), [0.0; 3], 0, [0.0; 3]).unwrap();
+        let old = rt.created_thing_serial(second).unwrap();
+        rt.thing_links.push((33, 9, second));
+        rt.user_data.insert(second, 42.0);
+        rt.thing_timer.insert(second, 100.0);
+        rt.sith_thing_destroy_thing(first);
+        rt.sith_thing_destroy_thing(second);
+        let reused = rt.spawn_at("bolt".into(), [3.0; 3], 0, [0.0; 3]).unwrap();
+        assert_eq!(reused, second);
+        assert_ne!(rt.created_thing_serial(reused), Some(old));
+        assert!(!rt.user_data.contains_key(&reused));
+        assert!(!rt.thing_timer.contains_key(&reused));
+        assert!(!rt.thing_class_cog.contains_key(&reused));
+        assert!(rt.thing_links.contains(&(33, 9, reused)));
+        assert_eq!(rt.free_things, vec![first]);
+    }
+
+    #[test]
+    fn slot_pool_snapshot_restores_order_types_and_fresh_serials() {
+        let mut rt = Runtime::new(&pool_level(3));
+        let first = rt.spawn_at("actor".into(), [0.0; 3], 0, [0.0; 3]).unwrap();
+        let second = rt.spawn_at("bolt".into(), [1.0; 3], 0, [0.0; 3]).unwrap();
+        rt.sith_thing_destroy_thing(first);
+        rt.sith_thing_free_destroyed(first);
+        let snapshot = Snapshot::from_bytes(&rt.snapshot().to_bytes()).unwrap();
+        let old_serial = rt.created_thing_serial(second).unwrap();
+        assert_eq!(rt.spawn_at("actor".into(), [2.0; 3], 0, [0.0; 3]), Some(first));
+        rt.restore(&snapshot);
+        assert_eq!(rt.types[second], 3);
+        assert_ne!(rt.created_thing_serial(second), Some(old_serial));
+        assert_eq!(rt.created_thing_serial(first), None);
+        assert_eq!(rt.spawn_at("actor".into(), [0.0; 3], 0, [0.0; 3]), Some(first));
+        assert_eq!(rt.spawn_at("actor".into(), [0.0; 3], 0, [0.0; 3]), Some(2));
+    }
+
+    #[test]
+    fn slot_pool_zero_capacity_cannot_allocate() {
+        let mut rt = Runtime::new(&pool_level(0));
+        assert_eq!(rt.spawn_at("actor".into(), [0.0; 3], 0, [0.0; 3]), None);
+        assert_eq!(rt.spawn_count, 0);
+        assert!(rt.things.is_empty());
+    }
+
+    #[test]
+    fn slot_pool_restore_reinstates_a_replaced_placed_thing() {
+        let mut level = pool_level(1);
+        level.things.push(crate::jkl::Thing {
+            template: "actor".into(), sector: 0, vel: [2.0, 3.0, 4.0],
+            frames: vec![[9.0; 6]], ..Default::default()
+        });
+        let mut rt = Runtime::new(&level);
+        rt.template_class_cog.insert("actor".into(), 7);
+        rt.thing_class_cog.insert(0, 7);
+        rt.things[0].frames = vec![[0.0; 6], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]];
+        rt.template_move.insert("actor".into(), "physics".into());
+        rt.things[0].vel = [7.0, 8.0, 9.0];
+        rt.things[0].head_pitch = 25.0;
+        rt.ai.insert(0, crate::ai::parse("alignment=-1\nJump 2, 3"));
+        rt.ai_flags.insert(0, 0x1234);
+        rt.armed_mode.insert(0, 2);
+        let save = Snapshot::from_bytes(&rt.snapshot().to_bytes()).unwrap();
+        rt.sith_thing_free_destroyed(0);
+        assert_eq!(rt.spawn_at("bolt".into(), [1.0; 3], 0, [0.0; 3]), Some(0));
+        let reused_signature = rt.signature[0];
+
+        rt.restore(&save);
+        assert_eq!(rt.created_thing_serial(0), None);
+        assert_ne!(rt.signature[0], reused_signature);
+        assert_eq!(rt.templates[0], "actor");
+        assert_eq!(rt.types[0], 2);
+        assert_eq!(rt.things[0].vel, [7.0, 8.0, 9.0]);
+        assert_eq!(rt.things[0].head_pitch, 25.0);
+        assert_eq!(rt.things[0].frames, vec![[0.0; 6], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]]);
+        assert_eq!(rt.thing_class_cog.get(&0), Some(&7));
+        assert_eq!(rt.ai_flags.get(&0), Some(&0x1234));
+        assert!(rt.ai.contains_key(&0));
+        assert_eq!(rt.armed_mode.get(&0), Some(&2));
+        assert!(rt.free_things.is_empty());
+    }
+
+    #[test]
+    fn slot_pool_restore_reinitializes_created_particle() {
+        let mut rt = Runtime::new(&pool_level(1));
+        rt.template_particle.insert("dust".into(), ParticleParams {
+            material: "dust.mat".into(), count: 0, elementsize: 0.005, maxthrust: 0.0,
+            minsize: 0.0, range: 0.04, pitchrange: 0.0, yawrange: 0.0, rate: 0.0,
+        });
+        assert_eq!(rt.spawn_at("dust".into(), [0.0; 3], 0, [0.0; 3]), Some(0));
+        let original_serial = rt.created_thing_serial(0).unwrap();
+        let save = Snapshot::from_bytes(&rt.snapshot().to_bytes()).unwrap();
+        rt.sith_thing_free_destroyed(0);
+        assert_eq!(rt.spawn_at("actor".into(), [0.0; 3], 0, [0.0; 3]), Some(0));
+        assert!(!rt.particles.contains_key(&0));
+
+        rt.restore(&save);
+        assert_eq!(rt.types[0], 11);
+        assert!(rt.particles.contains_key(&0));
+        assert_ne!(rt.created_thing_serial(0), Some(original_serial));
+    }
+
+    #[test]
+    fn slot_pool_reclaims_only_eligible_first_twelve_in_scan_order() {
+        let mut rt = Runtime::new(&pool_level(13));
+        for expected in 0..13 {
+            assert_eq!(rt.spawn_at("actor".into(), [0.0; 3], 0, [0.0; 3]), Some(expected));
+        }
+        rt.types[1] = 11;
+        rt.life_left.insert(1, 1.0);
+        rt.types[3] = 11;
+        rt.life_left.insert(3, 0.0);
+        rt.things[5].flags |= 2;
+        rt.types[11] = 4;
+        rt.life_left.insert(11, 1.0);
+        rt.types[12] = 4;
+        rt.life_left.insert(12, 1.0);
+
+        assert_eq!(rt.spawn_at("dust".into(), [0.0; 3], 0, [0.0; 3]), None);
+        assert_eq!(rt.spawn_at("debris".into(), [0.0; 3], 0, [0.0; 3]), None);
+        assert_eq!(rt.spawn_at("blast".into(), [0.0; 3], 0, [0.0; 3]), None);
+        assert_eq!(rt.spawn_at("actor".into(), [0.0; 3], 0, [0.0; 3]), Some(11));
+        assert_eq!(rt.free_things, vec![1, 5]);
+        assert!(rt.created_thing_serial(3).is_some());
+        assert!(rt.created_thing_serial(12).is_some());
+    }
+
+    #[test]
+    fn slot_pool_fire_and_explosion_reuse_freed_slots() {
+        let mut level = pool_level(3);
+        level.things.push(crate::jkl::Thing { template: "actor".into(), sector: 0, ..Default::default() });
+        let mut rt = Runtime::new(&level);
+        rt.template_explode.insert("bolt".into(), "blast".into());
+        let shot = rt.fire(0, "bolt").unwrap();
+        assert_eq!(shot, 1);
+        let blast = rt.explode(shot).unwrap();
+        assert_eq!(blast, 2);
+        rt.sith_thing_destroy_thing(shot);
+        rt.sith_thing_free_destroyed(shot);
+        let next = rt.fire(0, "bolt").unwrap();
+        assert_eq!(next, shot);
+        assert!(rt.explode(next).is_none());
+    }
 
     fn sound_row(wav: &str, volume: f32) -> std::sync::Arc<SoundClassRow> {
         std::sync::Arc::new(SoundClassRow {
@@ -16118,6 +16680,7 @@ mod tests {
     #[test]
     fn spawning_at_a_position_uses_the_given_pose() {
         let mut rt = door_runtime();
+        add_spawn_slots(&mut rt, 2);
         rt.things[0].pos = [1.0, 2.0, 3.0];
         rt.things[0].sector = 7;
         let at = rt
@@ -16180,12 +16743,14 @@ mod tests {
         };
         level.things.push(placed([0.0; 3], 0));
         level.things.push(placed([2.0, 0.0, 0.0], TF_NOT_MEDIUM));
+        level.thing_capacity = 2;
         let mut rt = Runtime::new(&level);
         assert_eq!(rt.types, vec![2, 0], "the medium-excluded placement was still an actor");
         assert!(rt.things[1].destroyed, "the medium-excluded placement was not left empty");
         let spawned = rt
             .call("CreateThing", &[Value::Str("enemy".into()), Value::Num(0.0)])
             .num() as usize;
+        assert_eq!(spawned, 1);
         assert_eq!(rt.types[spawned], 2);
         rt.caller_cog = 7;
         rt.call("CaptureThing", &[Value::Num(spawned as f64)]);
@@ -16276,6 +16841,7 @@ mod tests {
         level.things.push(at(0));
         // A placement word replaces the template's outright.
         level.things.push(at(0x4));
+        level.thing_capacity = 2;
         let rt = Runtime::new(&level);
         assert_eq!(rt.things[0].flags, 0x100, "the template's thingflags never reached the runtime word");
         assert_eq!(rt.things[1].flags, 0x4, "the placement word did not replace the template's");
@@ -16321,6 +16887,7 @@ mod tests {
             cogs: Vec::new(),
         };
         level.things.extend([placement(None), placement(Some(0))]);
+        level.thing_capacity = 2;
         let rt = Runtime::new(&level);
         assert_eq!(rt.things[0].type_flags, 0x80);
         assert_eq!(rt.things[1].type_flags, 0);
@@ -16347,6 +16914,7 @@ mod tests {
                 cogs: Vec::new(),
             });
         }
+        level.thing_capacity = level.things.len();
         let mut rt = Runtime::new(&level);
         for (index, expected) in [0x86, 0x96, 0x42, 0x20, 0x22, 0x22, 0x22].into_iter().enumerate() {
             assert_eq!(rt.call("GetExplosionFlags", &[Value::Num(index as f64)]), Value::Num(expected as f64));
@@ -16818,6 +17386,7 @@ mod tests {
     #[test]
     fn a_backpack_carries_the_inventory_and_gives_it_back() {
         let mut rt = door_runtime();
+        add_spawn_slots(&mut rt, 1);
         rt.set_bin(60, 25.0);
         rt.set_bin(14, 300.0);
         rt.set_bin(71, 0.0);
@@ -16929,6 +17498,9 @@ mod tests {
             }];
         rt.templates = vec!["walkplayer".into()];
         rt.types = vec![10];
+        rt.signature = vec![1];
+        rt.created_serials = vec![None];
+        rt.next_thing_serial = 2;
         rt.template_types = BTreeMap::from([("walkplayer".to_string(), 10)]);
         rt.template_health = BTreeMap::from([("walkplayer".to_string(), 100.0)]);
         rt.gravity = 4.0;
@@ -17052,7 +17624,8 @@ mod tests {
         rt.things = vec![lift.clone(), rt.things[0].clone(), lift];
         rt.templates = vec!["lift".into(), "walkplayer".into(), "lift".into()];
         rt.template_move.insert("lift".into(), "path".into());
-        rt.types = vec![0, 10, 0];
+        // A slot's type 0 means free (`sithThing_Update` skips it), so the lifts carry a live type.
+        rt.types = vec![7, 10, 7];
         let world = World::new(rt);
         let mut seen = None;
         Runtime::sith_thing_update(&world, None, 0.1, |player| {
@@ -17425,6 +17998,24 @@ mod tests {
         let attach = rt.things[0].floor_attach.expect("the actor attached to the slab");
         assert_eq!(attach.thing.map(|hit| hit.thing), Some(1));
         assert_eq!(rt.things[0].vel[2], 0.0, "the flat contact removes persistent normal velocity");
+
+        rt.sith_thing_detach_thing(0);
+        rt.things[0].pos[2] = 1.0123 + 0.06;
+        rt.things[0].vel = [0.0, 0.0, -3.0];
+        rt.things[0].health = 100.0;
+        rt.things[0].flags |= 0x80000;
+        rt.life_left.insert(0, 0.01);
+        rt.step(None, 0.02);
+        assert_eq!(rt.things[0].health, 100.0, "a corpse must not take landing damage");
+        rt.things[0].flags &= !0x80000;
+        rt.damage_typed_from(0, 20.0, DAMAGE_FALL, 0);
+        assert_eq!(rt.things[0].health, 100.0, "dead flag must also prevent damage");
+        assert_eq!(rt.types[0], 9);
+        assert_eq!(
+            rt.things[0].floor_attach.and_then(|floor| floor.thing).map(|hit| hit.thing),
+            Some(1),
+            "the corpse did not attach to the slab before the disabled movement step",
+        );
     }
 
     /// `sithPlayer_KillPlayer` (`0x4c91e0`): the pit death deals no damage; the head pitch resets
@@ -17526,6 +18117,7 @@ mod tests {
     #[test]
     fn a_rangeless_blast_only_throws_debris() {
         let mut rt = blast_runtime(0.0);
+        add_spawn_slots(&mut rt, 1);
         rt.template_explosion.get_mut("+grenade_exp").unwrap().debris = vec!["chip".into()];
         rt.life_left.insert(2, 0.7);
         crate::cog::set_random_seed(0);
@@ -17545,6 +18137,7 @@ mod tests {
     #[test]
     fn an_impact_weapon_hits_the_first_thing_along_its_look_row() {
         let mut rt = blast_runtime(0.45);
+        add_spawn_slots(&mut rt, 1);
         rt.templates[2] = "+punch".into();
         rt.types[2] = 3;
         rt.things[2].type_flags = 0x200d;
@@ -17573,6 +18166,7 @@ mod tests {
     #[test]
     fn a_beam_lays_its_chain_up_to_the_hit() {
         let mut rt = blast_runtime(0.45);
+        add_spawn_slots(&mut rt, 32);
         rt.templates[2] = "+force_lightning".into();
         rt.types[2] = 3;
         rt.things[2].type_flags = 0x1840d;
@@ -17605,6 +18199,7 @@ mod tests {
     #[test]
     fn a_particle_cloud_draws_the_engine_stream() {
         let mut rt = door_runtime();
+        add_spawn_slots(&mut rt, 1);
         rt.template_types.insert("sparks".into(), 11);
         rt.template_typeflags.insert("sparks".into(), 0x25);
         rt.template_particle.insert("sparks".into(), ParticleParams {
@@ -17612,7 +18207,7 @@ mod tests {
             minsize: 0.0, range: 0.04, pitchrange: 0.0, yawrange: 0.0, rate: 0.0,
         });
         rt.particle_cels.insert("sparky.mat".into(), 4);
-        let index = rt.spawn_at("sparks".into(), [0.0; 3], 0, [0.0; 3]);
+        let index = rt.spawn_at("sparks".into(), [0.0; 3], 0, [0.0; 3]).unwrap();
         rt.particles.get_mut(&index).unwrap().elements.resize(8, crate::par::Vertex::default());
         rt.things[index].type_flags |= 8;
         rt.template_particle.get_mut("sparks").unwrap().rate = 32.0;
@@ -17627,6 +18222,7 @@ mod tests {
         assert!(rt.things[index].destroyed, "three left and three to shed: the cloud is destroyed");
 
         let mut rt = door_runtime();
+        add_spawn_slots(&mut rt, 1);
         rt.template_types.insert("sparks".into(), 11);
         rt.template_typeflags.insert("sparks".into(), 0x25);
         rt.template_particle.insert("sparks".into(), ParticleParams {
@@ -17640,7 +18236,7 @@ mod tests {
         }
         let after_creation = crate::cog::random_state();
         crate::cog::set_random_seed(0);
-        let index = rt.spawn_at("sparks".into(), [0.0; 3], 0, [0.0; 3]);
+        let index = rt.spawn_at("sparks".into(), [0.0; 3], 0, [0.0; 3]).unwrap();
         assert_eq!(crate::cog::random_state(), after_creation, "two elements take four draws each");
         assert_eq!(rt.particles[&index].elements.len(), 2);
 
@@ -17843,6 +18439,7 @@ mod tests {
     #[test]
     fn a_projectiles_damage_decays_in_flight() {
         let mut rt = door_runtime();
+        add_spawn_slots(&mut rt, 2);
         let bolt = "+bryarbolt".to_string();
         rt.template_vel.insert(bolt.clone(), [0.0, 4.0, 0.0]);
         rt.template_damage.insert(bolt.clone(), 30.0);
@@ -17873,6 +18470,7 @@ mod tests {
     #[test]
     fn weapon_damage_rate_can_be_negative_or_zero() {
         let mut rt = door_runtime();
+        add_spawn_slots(&mut rt, 1);
         let bolt = "+rate".to_string();
         rt.template_damage.insert(bolt.clone(), 30.0);
         rt.template_min_damage.insert(bolt.clone(), 10.0);
@@ -17898,6 +18496,7 @@ mod tests {
     #[test]
     fn a_shot_follows_the_shooters_aim() {
         let mut rt = door_runtime();
+        add_spawn_slots(&mut rt, 3);
         let bolt = "+bryarbolt".to_string();
         rt.template_vel.insert(bolt.clone(), [0.0, 4.0, 0.0]);
         rt.template_damage.insert(bolt.clone(), 1.0);
@@ -17937,6 +18536,7 @@ mod tests {
         rt.things = vec![player, gunner];
         rt.templates = vec!["walkplayer".into(), "reeyeesgun".into()];
         rt.types = vec![10, 2];
+        add_spawn_slots(&mut rt, 1);
         rt.template_weapon.insert("reeyeesgun".into(), "+elaser".into());
         rt.ai.insert(
             1,
@@ -18023,6 +18623,7 @@ mod tests {
     #[test]
     fn encounter_telemetry_queues_each_shot_with_its_shooter_and_clock() {
         let mut rt = door_runtime();
+        add_spawn_slots(&mut rt, 2);
         let bolt = "+bryarbolt".to_string();
         rt.template_vel.insert(bolt.clone(), [0.0, 4.0, 0.0]);
         rt.template_damage.insert(bolt.clone(), 12.0);
@@ -18052,6 +18653,7 @@ mod tests {
     #[test]
     fn encounter_telemetry_tells_a_landed_shot_from_a_miss_with_the_shooters_target() {
         let mut rt = door_runtime();
+        add_spawn_slots(&mut rt, 2);
         let bolt = "+bryarbolt".to_string();
         rt.template_vel.insert(bolt.clone(), [0.0, 4.0, 0.0]);
         rt.template_damage.insert(bolt.clone(), 12.0);
@@ -18087,6 +18689,7 @@ mod tests {
     #[test]
     fn a_bolt_that_times_out_is_reported_as_a_miss() {
         let mut rt = door_runtime();
+        add_spawn_slots(&mut rt, 1);
         let bolt = "+bryarbolt".to_string();
         rt.template_vel.insert(bolt.clone(), [0.0, 4.0, 0.0]);
         rt.template_damage.insert(bolt.clone(), 12.0);
@@ -18226,6 +18829,7 @@ mod tests {
     #[test]
     fn a_fired_projectile_flies_and_its_damage_lands() {
         let mut rt = door_runtime();
+        add_spawn_slots(&mut rt, 1);
         // The template tables the level would carry: a bolt that flies down +Y at 4 u/s
         // for 30 damage, and an actor with 50 health.
         let bolt = "+bryarbolt".to_string();
@@ -18346,6 +18950,33 @@ mod tests {
         assert_ne!(rt.things[corpse].flags & 2, 0, "an unseen corpse was kept");
     }
 
+    #[test]
+    fn an_expiring_actor_rechecks_its_floor_before_movement() {
+        let mut rt = door_runtime();
+        rt.types[0] = 2;
+        rt.things[0].sector = 0;
+        rt.things[0].flags = 0x80000;
+        rt.things[0].floor_attach = Some(crate::collide::Attach {
+            normal: [0.0, 0.0, 1.0], point: [0.0; 3], surface: Some(0), thing: None, friction: 0.0,
+        });
+        rt.things[0].attach_flags = 1;
+        rt.surface_flags = vec![2];
+        rt.surface_links = vec![(0, 0, 0)];
+        rt.link_masks.insert((SURFACE_SOURCE, 0, 0, 0), 1 << 9);
+        rt.seated_load = true;
+        rt.life_left.insert(0, 0.01);
+        let solids = crate::collide::Solids {
+            sectors: vec![Vec::new()],
+            hull: vec![Vec::new()],
+            portals: vec![Vec::new()],
+            ..Default::default()
+        };
+        rt.step(Some(&solids), 0.02);
+        assert_eq!(rt.types[0], 9);
+        assert!(rt.things[0].floor_attach.is_none(), "the corpse retained a missing floor");
+        assert!(rt.pending_messages.iter().any(|(_, label, _, _, _)| *label == "exited"), "headless exit must remain queued");
+    }
+
     /// `ActivateBin` (`0x4d1ce0`), `sithInventory_SendFire` (`0x4d3020`) and `DeactivateBin`
     /// (`0x4d1da0`): activation stores the delay; the next player update sends the bin's Cog `fire`
     /// (next fire starts at -1) and every delay after; deactivation answers the hold and stops it.
@@ -18420,6 +19051,7 @@ mod tests {
     #[test]
     fn a_sprite_explosion_walks_its_cels_over_its_life() {
         let mut rt = door_runtime();
+        add_spawn_slots(&mut rt, 1);
         // A spark like `+laserhit`: `typeflags=0x1` animates the sprite, `timer=0.5` bounds it.
         rt.template_timer.insert("walkplayer".to_string(), 0.5);
         rt.template_sprite_anim.insert("walkplayer".to_string());
@@ -18571,6 +19203,7 @@ mod tests {
         assert_eq!(rt.call("FirstThingInSector", &[Value::Num(7.0)]), Value::Num(0.0));
         assert_eq!(rt.call("NextThingInSector", &[Value::Num(7.0), Value::Num(0.0)]), Value::Num(-1.0));
         // `CreateThing` spawns at its source thing, with the template's health and type.
+        add_spawn_slots(&mut rt, 1);
         let created = rt.call("CreateThing", &[Value::Str("walkplayer".into()), Value::Num(0.0)]);
         assert_eq!(created, Value::Num(1.0));
         assert_eq!(rt.things.len(), 2);
@@ -18817,6 +19450,13 @@ mod tests {
         rt.things[0].destroyed = true;
         rt.things[0].jk_flags = 3;
         rt.things[0].type_flags = 0x80000008;
+        rt.things[0].ai_wait = 1.25;
+        rt.things[0].ai_burst = 2.0;
+        rt.ai_look.insert(0, [1.0, 2.0, 3.0]);
+        rt.ai_detected.insert(0);
+        rt.ai_cleared.insert(0);
+        rt.ai_flee.insert(0, 0);
+        rt.ai_flee_until.insert(0, 45.0);
         let save = rt.snapshot();
         let bytes = save.to_bytes();
         let back = Snapshot::from_bytes(&bytes).expect("the snapshot did not parse");
@@ -18833,6 +19473,12 @@ mod tests {
         assert_eq!(fresh.things[0].pos, [1.5, -2.5, 3.5]);
         assert_eq!(fresh.things[0].jk_flags, 3);
         assert_eq!(fresh.things[0].type_flags, 0x80000008);
+        assert_eq!((fresh.things[0].ai_wait, fresh.things[0].ai_burst), (1.25, 2.0));
+        assert_eq!(fresh.ai_look.get(&0), Some(&[1.0, 2.0, 3.0]));
+        assert!(fresh.ai_detected.contains(&0));
+        assert!(fresh.ai_cleared.contains(&0));
+        assert_eq!(fresh.ai_flee.get(&0), Some(&0));
+        assert_eq!(fresh.ai_flee_until.get(&0), Some(&45.0));
         assert_eq!(fresh.inv.get(&2).copied(), Some(3.0));
     }
 
@@ -18844,6 +19490,11 @@ mod tests {
         let path_start = extension_start + 13;
         let attachment_start = bytes.windows(4).rposition(|window| window == b"BKA1").unwrap();
         let event_start = bytes.windows(4).rposition(|window| window == b"BKE1").unwrap();
+        let pool_start = bytes.windows(4).rposition(|window| window == b"BKS1").unwrap();
+        let frames_start = bytes.windows(4).rposition(|window| window == b"BKF1").unwrap();
+        let motion_start = bytes.windows(4).rposition(|window| window == b"BKM1").unwrap();
+        let ai_start = bytes.windows(4).rposition(|window| window == b"BKAI").unwrap();
+        let puppet_start = bytes.windows(4).rposition(|window| window == b"BKPU").unwrap();
         assert_eq!(&bytes[extension_start..extension_start + 4], b"BKT1");
 
         let current = Snapshot::from_bytes(&bytes).unwrap();
@@ -18866,7 +19517,7 @@ mod tests {
         assert_eq!(item.things[0].type_flags, 0x80);
 
         for end in extension_start + 1..bytes.len() {
-            if end != path_start && end != attachment_start && end != event_start {
+            if ![path_start, attachment_start, event_start, pool_start, frames_start, motion_start, ai_start, puppet_start].contains(&end) {
                 assert!(Snapshot::from_bytes(&bytes[..end]).is_none(), "accepted truncated extension at {end}");
             }
         }
@@ -18898,6 +19549,11 @@ mod tests {
         let path_start = bytes.windows(4).position(|window| window == b"BKP1").unwrap();
         let attachment_start = bytes.windows(4).rposition(|window| window == b"BKA1").unwrap();
         let event_start = bytes.windows(4).rposition(|window| window == b"BKE1").unwrap();
+        let pool_start = bytes.windows(4).rposition(|window| window == b"BKS1").unwrap();
+        let frames_start = bytes.windows(4).rposition(|window| window == b"BKF1").unwrap();
+        let motion_start = bytes.windows(4).rposition(|window| window == b"BKM1").unwrap();
+        let ai_start = bytes.windows(4).rposition(|window| window == b"BKAI").unwrap();
+        let puppet_start = bytes.windows(4).rposition(|window| window == b"BKPU").unwrap();
         let old = Snapshot::from_bytes(&bytes[..path_start]).unwrap();
         restored.things[0].path.remaining = 99.0;
         restored.things[0].target = None;
@@ -18907,7 +19563,9 @@ mod tests {
         assert_eq!(restored.things[0].target, None);
         assert!(!restored.things[0].paused);
         for end in path_start + 1..bytes.len() {
-            if end != attachment_start && end != event_start { assert!(Snapshot::from_bytes(&bytes[..end]).is_none()); }
+            if ![attachment_start, event_start, pool_start, frames_start, motion_start, ai_start, puppet_start].contains(&end) {
+                assert!(Snapshot::from_bytes(&bytes[..end]).is_none());
+            }
         }
         let mut malformed = bytes.clone();
         malformed[path_start + 8] = 2;
@@ -19145,6 +19803,7 @@ mod tests {
         rt.things.push(rt.things[0].clone());
         rt.templates.push("remoteplayer".into());
         rt.types.push(10);
+        add_spawn_slots(&mut rt, 1);
         rt.fire_wait = 1.0;
         rt.call("ChangeFireRate", &[Value::Num(1.0), Value::Num(4.0)]);
         rt.call("ChangeFireRate", &[Value::Num(0.0), Value::Num(0.0)]);
@@ -19208,6 +19867,7 @@ mod tests {
         // re-arms from the shot itself, which is what `nextFire = now + wait` means.
         rt.call("SetFireWait", &[Value::Num(0.0), Value::Num(0.5)]);
         assert_eq!(rt.next_fire, 0.5);
+        add_spawn_slots(&mut rt, 1);
         assert!(rt.player_fire(0, "+bryarbolt").is_none());
         rt.time = 0.6;
         assert!(rt.player_fire(0, "+bryarbolt").is_some());
@@ -19640,6 +20300,7 @@ mod tests {
         rt.things = vec![player, actor];
         rt.templates = vec!["walkplayer".into(), "tuskan".into()];
         rt.types = vec![10, 2];
+        add_spawn_slots(&mut rt, 16);
         rt.template_speed.insert("tuskan".into(), 1.0);
         rt.template_weapon.insert("tuskan".into(), "blaster".into());
         rt.ai.insert(
@@ -19687,6 +20348,7 @@ mod tests {
         rt.things = vec![player, actor];
         rt.templates = vec!["walkplayer".into(), "tuskan".into()];
         rt.types = vec![10, 2];
+        add_spawn_slots(&mut rt, 16);
         rt.template_speed.insert("tuskan".into(), 1.0);
         rt.template_weapon.insert("tuskan".into(), "blaster".into());
         rt.ai.insert(
@@ -19806,6 +20468,7 @@ mod tests {
         );
         rt.template_vel.insert("+ebolt".into(), [0.0, 6.0, 0.0]);
         rt.template_damage.insert("+ebolt".into(), 12.0);
+        add_spawn_slots(&mut rt, 2);
         assert!(rt.fire_spread(1, "+ebolt", 0.0).is_some(), "the shot spawned");
         assert_eq!(rt.sounds.len(), 1, "the shot made no sound");
         assert_eq!(rt.sounds[0].name, "pistol-1.wav");
@@ -19936,6 +20599,7 @@ mod tests {
         rt.things = vec![player, gunner];
         rt.templates = vec!["walkplayer".into(), "tuskan".into()];
         rt.types = vec![10, 2];
+        add_spawn_slots(&mut rt, 1);
         rt.template_weapon.insert("tuskan".into(), "+elaser".into());
         rt.ai.insert(
             1,
@@ -20577,6 +21241,7 @@ mod tests {
                  Dodge 0.3, 0.2\n"
             )),
         );
+        add_spawn_slots(&mut rt, 1);
         rt
     }
 
@@ -21266,6 +21931,7 @@ mod tests {
             aiclass: None,
             cogs: Vec::new(),
         });
+        level.thing_capacity = 1;
         let mut rt = Runtime::new(&level);
         assert_eq!(rt.things[0].rot_vel, [0.0, 90.0, 0.0], "the template's angvel did not seed rot_vel");
         // `step`'s return says whether the thing *moved*, which a pure spin does not: it feeds the
@@ -21280,7 +21946,7 @@ mod tests {
         level.templates.push(crate::jkl::Template {
             name: "fan1".into(),
             base: None,
-            params: vec![("angvel".into(), "(0.000000/90.000000/0.000000)".into())],
+            params: vec![("type".into(), "cog".into()), ("angvel".into(), "(0.000000/90.000000/0.000000)".into())],
             model3d: Some("fan1.3do".into()),
             sprite: None,
         });
@@ -21299,6 +21965,7 @@ mod tests {
             aiclass: None,
             cogs: Vec::new(),
         });
+        level.thing_capacity = 1;
         let mut rt = Runtime::new(&level);
         let motion = rt.step(None, 1.0);
         assert_eq!(motion.turned, vec![0], "a spinning prop was not reported as turned");
@@ -21498,6 +22165,7 @@ mod tests {
             aiclass: None,
             cogs: Vec::new(),
         });
+        level.thing_capacity = 1;
         Runtime::new(&level)
     }
 
@@ -21613,6 +22281,8 @@ mod tests {
 
         let solids = crate::collide::test_room();
         let mut rt = player_runtime();
+        add_spawn_slots(&mut rt, 1);
+        rt.template_types.insert("blocker".into(), 7);
         rt.collision_templates.insert("blocker".into(), ThingSolid {
             index: 0, centre: [0.0; 3], origin: [0.0; 3], radius: 0.2,
             z_min: -0.2, z_max: 0.2, sector: 0, half: None, yaw: 0.0, angles: [0.0; 3],
@@ -22092,6 +22762,7 @@ mod tests {
         rt.things = vec![player, actor];
         rt.templates = vec!["walkplayer".into(), "tuskan".into()];
         rt.types = vec![10, 2];
+        add_spawn_slots(&mut rt, 16);
         rt.template_move.insert("walkplayer".into(), "physics".into());
         rt.template_weapon.insert("tuskan".into(), "blaster".into());
         rt.template_vel.insert("blaster".into(), [0.0, 7.0, 0.0]);
@@ -22185,6 +22856,7 @@ mod tests {
         rt.things = vec![player, actor];
         rt.templates = vec!["walkplayer".into(), "turret".into()];
         rt.types = vec![10, 2];
+        add_spawn_slots(&mut rt, 16);
         // Even at a walking speed a turret must not move.
         rt.template_speed.insert("turret".into(), 1.0);
         rt.template_weapon.insert("turret".into(), "blaster".into());
@@ -22227,6 +22899,7 @@ mod tests {
         rt.things = vec![player, actor];
         rt.templates = vec!["walkplayer".into(), "turret".into()];
         rt.types = vec![10, 2];
+        add_spawn_slots(&mut rt, 32);
         rt.template_health.insert("turret".into(), 100.0);
         rt.template_max_health.insert("turret".into(), 100.0);
         rt.template_weapon.insert("turret".into(), "blaster".into());
@@ -22519,6 +23192,7 @@ mod tests {
                  PrimaryFire 750.0, 0.8, 4.0, 0.0, 0.0, 500.0, 0.0, 0.0, 1.0, 0.0\n",
             ),
         );
+        add_spawn_slots(&mut rt, 1);
         let fired = rt.ai_tick(0, 1.0 / 60.0);
         assert_eq!(fired, 1, "an actor already facing the player did not fire");
         assert!(
@@ -22559,6 +23233,7 @@ mod tests {
         );
         // It remembers the body three units ahead — out of sight, inside the blind reach.
         rt.ai_last_seen.insert(1, [3.0, 0.0, 0.0]);
+        add_spawn_slots(&mut rt, 1);
 
         let fired = rt.ai_tick(0, 0.1);
         assert_eq!(fired, 1, "the actor did not blind-fire at the remembered position");
@@ -23379,7 +24054,7 @@ mod tests {
                 crate::ai::parse("alignment=-1.0, rank=0.5, sightdist=10.0\n\nFollow 0.5, 0.75\n"),
             );
             rt.ai_flags.insert(1, 0x2); // `follow`'s accept word
-            rt.ai_fire_target.insert(1, 0);
+            rt.ai_move_thing.insert(1, 0);
             rt
         };
         let mut rt = follower([0.0, 0.0, 0.0]);
@@ -23398,7 +24073,7 @@ mod tests {
             1,
             crate::ai::parse("alignment=-1.0, rank=0.5, sightdist=2.0\n\nFollow 0.5, 0.75\n"),
         );
-        lost.ai_last_seen.insert(1, [-5.0, 0.0, 0.0]);
+        lost.ai_watched_seen.insert(1, [-5.0, 0.0, 0.0]);
         lost.ai_tick(0, 1.0 / 30.0);
         assert_eq!(lost.ai_move.get(&1), Some(&[-5.0, 0.0, 0.0]), "not the last-known position");
         assert_eq!(lost.ai_move_speed.get(&1), Some(&2.0));
@@ -23538,8 +24213,8 @@ mod tests {
         rt.ai_flags.insert(1, 0x2);
         rt.ai_inst.insert(1, vec![0.0]);
         // The player faces +y (yaw 0), so the actor at +x is on its right: the facing gate passes.
-        // The view the orbit describes is the fire target's (the engine's own arm when one is
-        // set); without it `0x4eaf40` would judge the unset move position at distance 0.
+        // The view the orbit describes is the move target's (`ai[0x85]`); without it
+        // `0x4eaf40` would judge the unset move position at distance 0.
         rt.ai_fire_target.insert(1, 0);
         rt.ai_move_thing.insert(1, 0);
         rt.ai_tick(0, 1.0 / 30.0);
@@ -23683,8 +24358,9 @@ mod tests {
             rt.templates[1] = "+grenade".into();
             rt.things[1].type_flags = 0x100;
             rt.template_explode.insert("+grenade".into(), "+boom".into());
+            add_spawn_slots(rt, 1);
         });
-        assert_eq!(weapon.things.len(), 3, "the expired grenade left no explosion");
+        assert!(weapon.created_thing_serial(2).is_some(), "the expired grenade left no explosion");
         assert_ne!(weapon.things[1].flags & 2, 0, "the grenade was not destroyed");
 
         let corpse = expire(9, &|_| {});
@@ -23851,6 +24527,54 @@ mod tests {
             quiet.pending_messages
         );
     }
+    #[test]
+    fn watched_target_refresh_does_not_replace_sight_memory() {
+        let mut rt = door_runtime();
+        rt.ai.insert(0, crate::ai::parse("sightdist=10\n"));
+        rt.ai_last_seen.insert(0, [1.0, 2.0, 3.0]);
+        rt.ai_last_seen_at.insert(0, 2.0);
+        rt.ai_move.insert(0, [4.0, 5.0, 6.0]);
+        rt.time = 5.0;
+        rt.sith_ai_sub_4eaf40(0);
+        assert_eq!(rt.ai_last_seen.get(&0), Some(&[1.0, 2.0, 3.0]));
+        assert_eq!(rt.ai_last_seen_at.get(&0), Some(&2.0));
+        assert_eq!(rt.ai_watched_seen.get(&0), Some(&[4.0, 5.0, 6.0]));
+        assert_eq!(rt.ai_watched_seen_at.get(&0), Some(&5.0));
+    }
+
+    #[test]
+    fn watched_view_uses_move_target_instead_of_fire_target() {
+        let mut rt = door_runtime();
+        rt.things = vec![ThingState::default(); 3];
+        rt.things[0].pos = [1.0, 0.0, 0.0];
+        rt.things[1].pos = [2.0, 0.0, 0.0];
+        rt.things[2].pos = [1.0, 3.0, 0.0];
+        rt.ai.insert(0, crate::ai::parse("sightdist=3\n"));
+        rt.ai_fire_target.insert(0, 1);
+        rt.ai_move_thing.insert(0, 2);
+        rt.time = 1.0;
+        rt.sith_ai_sub_4eaf40(0);
+        assert_eq!(rt.ai_watched_seen.get(&0), Some(&[1.0, 3.0, 0.0]));
+        assert_eq!(rt.ai_view.get(&0).unwrap().dir, [0.0, 1.0, 0.0]);
+        assert_eq!(rt.ai_view.get(&0).unwrap().dist, 3.0);
+    }
+
+    #[test]
+    fn restoring_at_the_same_time_recomputes_watched_view() {
+        let mut rt = door_runtime();
+        rt.things[0].pos = [0.0; 3];
+        rt.ai.insert(0, crate::ai::parse("sightdist=10\n"));
+        rt.ai_move.insert(0, [0.0, 3.0, 0.0]);
+        rt.time = 1.0;
+        let saved = rt.snapshot();
+        rt.ai_move.insert(0, [3.0, 0.0, 0.0]);
+        rt.sith_ai_sub_4eaf40(0);
+        assert_eq!(rt.ai_view[&0].dir, [1.0, 0.0, 0.0]);
+        rt.restore(&saved);
+        rt.sith_ai_sub_4eaf40(0);
+        assert_eq!(rt.ai_view[&0].dir, [0.0, 1.0, 0.0]);
+    }
+
 
     /// `LookForTarget` scans the class's **view cone**, not just its range. The engine's recovered
     /// handler (round 210: `sithAICmd_Startup` registers 0x50aa80) scans through
@@ -24143,6 +24867,7 @@ mod tests {
         rt.ai.insert(1, crate::ai::parse(class));
         rt.ai_detected.insert(1);
         rt.time = 1.0;
+        add_spawn_slots(&mut rt, 1);
         rt
     }
 
@@ -24380,7 +25105,9 @@ mod tests {
         bolt.damage = 10.0;
         rt.things = vec![base, bolt];
         rt.templates = vec!["walkplayer".into(), "+bolt".into()];
-        rt.types = vec![10, 0];
+        rt.types = vec![10, 3];
+        // Only a runtime-created thing (`CreateThing`) is a shot.
+        rt.created_serials = vec![None, Some(1)];
         rt.template_hit.insert("+bolt".into(), (0.05, 0.1));
         let hits = rt.impacts(1, 0.1);
         assert!(!hits.is_empty(), "the falling bolt tunneled through the body's z-band");

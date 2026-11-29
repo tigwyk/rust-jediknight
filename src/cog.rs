@@ -1019,6 +1019,10 @@ pub const WAITING: &str = "waiting on an engine event";
 
 pub trait CogDispatch {
     fn created(&mut self, rt: &mut crate::runtime::Runtime, active: Option<&mut Vm>, target: usize, thing: usize);
+    fn message(
+        &mut self, rt: &mut crate::runtime::Runtime, target: usize, label: &'static str,
+        params: [f64; 2], sender: Option<i64>, identity: Option<crate::runtime::SourceSender>,
+    );
     /// `sithCog_SendMessageEx` (`0x4dedc0`) as the weapon code calls it: run `label` on Cog `cog`
     /// now, with `GetSenderRef()` = `sender_ref` and `GetSourceRef()` = `source`, and answer the
     /// handler's `ReturnEx`, or [`crate::runtime::COG_NO_ANSWER`] when nothing stored one.
@@ -1705,12 +1709,19 @@ impl Vm {
                     if !events.is_empty() {
                         Self::dispatch_spawn_events(active.as_deref_mut(), rt, host, events)?;
                     }
-                    if rt.things[parent].flags & 0x100 != 0 {
+                    if let Some(child) = child.filter(|_| rt.things[parent].flags & 0x100 != 0) {
                         rt.things[child].flags |= 0x100;
                     }
                 }
                 crate::runtime::SpawnEvent::Backpack { thing } => {
                     rt.fill_backpack(thing);
+                }
+                crate::runtime::SpawnEvent::Message { instance, label, params, sender, identity } => {
+                    if let Some(host) = host.as_deref_mut() {
+                        host.message(rt, instance, label, params, sender, identity);
+                    } else {
+                        rt.pending_messages.push((instance, label, params, sender, identity));
+                    }
                 }
             }
         }

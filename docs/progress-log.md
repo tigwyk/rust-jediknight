@@ -9255,3 +9255,76 @@ All 537 tests pass. The headless `--die`, `--save`, `--weapons`, `--items`, `--u
 `--pickup` and `--force speed` checks pass. The route gate (85 of 1,204) and the audio gate read as
 before. The encounter gate, which compares the bars against retail's door fixture, is windowed and
 was not run.
+
+## Actor destruction floor search
+
+`sithActor_DestroyActor` (`0x4ed760`) calls `sithPhysics_FindFloor(thing, 0)` after changing an
+expired actor into a corpse. The runtime now searches immediately when collision geometry is
+available, before the remainder of the thing update. The search applies attachment transitions and
+landing effects. Without collision geometry, the search cannot run.
+
+`cargo test an_expiring_actor_rechecks_its_floor_before_movement -- --nocapture` passed. The test
+checks that an expired, disabled actor detaches from a missing floor without a later movement step.
+Route, audio, and windowed encounter gates were not run.
+`cargo test floor -- --nocapture` passed 21 tests, including a corpse that immediately attaches to
+a model face within the unforced search reach.
+
+`sithThing_DamageThing` (`0x4cc7d0`) rejects things with flags `0x80202`. The shared damage
+path now applies that guard, so the corpse's landing does not damage it. The model-face test
+checks both a fast landing and damage against the dead flag. `cargo test damage -- --nocapture`
+passed 11 tests; `cargo test floor -- --nocapture` passed 21 tests.
+
+Hosted actor destruction now delivers child-detach and floor-contact Cog messages at the engine's
+send points. `exited` runs before the old attachment is cleared; `entered` runs after the new
+attachment is installed and before landing effects. Handler velocity changes survive. A standalone
+runtime without a Cog host still queues these messages.
+
+`cargo test expiring_actor_delivers_detach_and_floor_messages_before_landing -- --nocapture` passed.
+`cargo test floor -- --nocapture` passed 22 tests; `cargo test damage -- --nocapture` passed 11.
+Route, audio, and windowed encounter gates were not run.
+
+## Thing slot reuse
+
+The `WORLD THINGS` count is the fixed slot capacity, not the number of placement rows.
+`FUN_004ce710` reads each placement by its explicit index; `sithThing_LoadPostProcess`
+(`0x4cce60`) seeds free indices in descending order, and `sithThing_CreateThingAtPos`
+(`0x4cd9e0`) allocates from that stack. The loader, dynamic constructors, per-slot state,
+rendering, and save extensions now handle reused slots, including formerly placed slots.
+
+The focused slot-pool, sparse parsing, rendering, spawn, save, restore, floor, and damage tests
+passed. `sithDSSThing_FullDescription` (`0x4f4210`) saves physics velocity and actor head pitch;
+snapshots now restore both after slot reuse. The slot-pool, save, and restore tests passed again.
+Snapshots also retain mapped AI state, its parsed class, and the port's puppet key, armed, and
+movement state. The renderer now saves and restores its single visible track's key and phase.
+`cargo test save_puppet`, `restored_actor_phase`, `slot_pool_`, `save`, and `restore` passed.
+The engine saves four puppet tracks; the port still renders only one. The engine's sight memory
+(`ai[0x7e..0x81]`) and watched-target memory (`ai[0x8f..0x92]`) are now separate and saved.
+`cargo test watched_target_refresh`, `follow`, `save_ai`, `save`, and `restore` passed.
+The watched view and `follow` now use the move target (`ai[0x85]`), not the distinct fire target
+(`ai[0x74]`). The blocked-follow cloak guard reads the actor's type flags. `cargo test watched_`,
+`follow`, `circlestrafe`, `save_ai`, and `restore` passed.
+`sithAI_sub_4EAF40` casts its watched-target ray from the actor body (`thing + 0xb8`), not its
+raised acquisition eye. The port now uses the body for the ray, direction, and distance.
+`cargo test watched_`, `follow`, `circlestrafe`, and `ai_event` passed.
+AI snapshots now preserve the withdrawal source and the port's optional break-off deadline.
+The `AI02` payload retains `AI01` reading; old snapshots clear withdrawal state.
+`cargo test save_ai`, `withdraw`, and `restore` passed.
+The `AI03` snapshot also preserves the port's active shot delay and burst count; `AI01` and
+`AI02` remain readable without inventing firing state. `cargo test save_ai`, `restore`, the
+snapshot byte round trip, the AI fire-delay test, and the instinct firing-interval test passed.
+`AI04` also preserves the port's scripted look point, detected-target latch, and cleared-AI
+state. Earlier AI payloads remain readable. `cargo test save_ai`, `restore`, the snapshot byte
+round trip, scripted engagement, and switched-off actor tests passed.
+Restoring a snapshot invalidates the transient watched-view cache so a same-time restore cannot
+reuse the later world's direction. The same-time restore, `watched_`, `follow`, and `restore` tests passed.
+`AI05` also preserves a scripted `AIFlee`: the thing the actor flees and the deadline the class's
+`Flee` instinct duration set, both in the runtime clock the snapshot restores. An `AI04` payload
+leaves any flee already in progress untouched. `cargo test save_ai`, `previous_`, `flee`,
+`restore`, and `snapshot` passed.
+
+Six older tests built their things by hand and still ran on a world with no free slot or with a
+type-0 "live" thing, so the slot pool left them without a projectile: the player-slot ordering,
+the falling bolt, the shot sound, the timed grenade, the fire-rate cadence, and the verb router
+check. Each now takes its slots from `add_spawn_slots`, and the bolt and the lifts carry live
+types (`sithThing_Update` skips a type-0 slot). The full `cargo test` run passed (563 tests).
+Route, audio, and windowed encounter gates were not run.

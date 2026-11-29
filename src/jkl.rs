@@ -104,6 +104,8 @@ pub struct Level {
     pub colormaps: Vec<String>,
     pub sectors: Vec<Sector>,
     pub things: Vec<Thing>,
+    /// `World things` allocates this many slots, independent of the number of rows.
+    pub thing_capacity: usize,
     pub templates: Vec<Template>,
     pub assets: Vec<Asset>,
     /// Placed script instances: which `.cog` and the symbol values bound to it.
@@ -184,6 +186,7 @@ pub enum ThingArg {
     Flags(u32),
 }
 
+#[derive(Default)]
 pub struct Thing {
     pub template: String,
     pub pos: [f32; 3],
@@ -428,10 +431,14 @@ pub fn parse(text: &str) -> Level {
         // ---- things ----------------------------------------------------------
         else if lower.starts_with("world things") {
             let n = nth_f32(line, 2).unwrap_or(0.0) as usize;
+            level.thing_capacity = n;
             i += 1;
-            for row in read_rows(&lines, &mut i, n) {
-                if let Some(t) = parse_thing(row) {
-                    level.things.push(t);
+            for row in read_rows(&lines, &mut i, usize::MAX) {
+                let Some(index) = row.split_once(':').and_then(|(index, _)| index.trim().parse::<usize>().ok()) else { continue };
+                if index >= n { continue; }
+                if let Some(thing) = parse_thing(row) {
+                    level.things.resize_with(level.things.len().max(index + 1), Thing::default);
+                    level.things[index] = thing;
                 }
             }
             continue;
@@ -818,6 +825,16 @@ mod tests {
         assert_eq!(parse_thing(&format!("{row} typeflags=0X80000000")).unwrap().type_flags, Some(0x80000000));
         assert_eq!(parse_thing(&format!("{row} typeflags=bad!")).unwrap().type_flags, None);
         assert_eq!(parse_thing(&format!("{row} actorflags=0x20")).unwrap().type_flags, None);
+    }
+
+    #[test]
+    fn world_things_capacity_and_sparse_indices() {
+        let level = parse("WORLD THINGS 5\n3: enemy name 1 2 3 0 0 0 1\n1: enemy name 4 5 6 0 0 0 1\nend\n");
+        assert_eq!(level.thing_capacity, 5);
+        assert_eq!(level.things.len(), 4);
+        assert!(level.things[0].template.is_empty());
+        assert_eq!(level.things[1].pos, [4.0, 5.0, 6.0]);
+        assert_eq!(level.things[3].pos, [1.0, 2.0, 3.0]);
     }
 
     /// A placement can override its template's `aiclass=`; the engine loads the placement's. Level
