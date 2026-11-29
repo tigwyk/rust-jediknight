@@ -7161,23 +7161,25 @@ impl Runtime {
             return (1, dir, dist);
         }
         // The cone arm runs for a caller that passes a limit: `BlindFire` (`0x509b30`) passes
-        // `fltArg[3]`, 0.8 shipped. `fVar2` is `uvec . dir` and `fVar1` is `lvec . dir`, read off
-        // the mover's own basis (`+0x88..+0x90` and `+0x94..+0x9c`). A limit of 0 or more wants
-        // the goal in front and no steeper than `|uvec . dir| <= 1 - limit`; a negative one
-        // refuses a goal behind and that flat.
+        // `fltArg[3]`, 0.8 shipped. The engine dots `dir` with two rows of the mover's own matrix,
+        // the one `sithAI_sub_4EA630` turns and the one it crosses from it: `fVar1` is `lvec . dir`
+        // (`+0x94..+0x9c`) and `fVar2` is `rvec . dir` (`+0x88..+0x90`). A limit of 0 or more
+        // refuses a goal behind the mover or farther off its facing axis than
+        // `|rvec . dir| <= 1 - limit`; a negative one refuses only a goal that is behind and that
+        // flat.
         if cone > -1.0 {
             let (pitch, yaw) = self.things.get(mover).map_or((0.0, 0.0), |t| (t.pitch, t.yaw));
             let (s, c) = yaw.to_radians().sin_cos();
             let (sp, cp) = pitch.to_radians().sin_cos();
             let lvec = [-s * cp, c * cp, sp];
-            let uvec = [s * sp, -c * sp, cp];
-            let up = (uvec[0] * dir[0] + uvec[1] * dir[1] + uvec[2] * dir[2]).abs();
-            let fwd = lvec[0] * dir[0] + lvec[1] * dir[1] + lvec[2] * dir[2];
+            let rvec = [c, s, 0.0];
+            let forward = lvec[0] * dir[0] + lvec[1] * dir[1] + lvec[2] * dir[2];
+            let sideways = (rvec[0] * dir[0] + rvec[1] * dir[1] + rvec[2] * dir[2]).abs();
             if cone >= 0.0 {
-                if fwd < 0.0 || 1.0 - cone < up {
+                if forward < 0.0 || 1.0 - cone < sideways {
                     return (2, dir, dist);
                 }
-            } else if fwd < 0.0 && up < cone + 1.0 {
+            } else if forward < 0.0 && sideways < cone + 1.0 {
                 return (2, dir, dist);
             }
         }
@@ -8949,9 +8951,9 @@ impl Runtime {
                 continue;
             }
             // `BlindFire` then asks `sithAI_sub_4EB300` for the remembered point: within the fixed
-            // 10 units, in front and no steeper than `|uvec . dir| <= 1 - fltArg[3]`, and a clear
-            // `0x2102` sweep of the weapon's radius. Anything but code 0 ends the call without a
-            // shot, at the instinct's own cadence.
+            // 10 units, in front and no farther off the facing axis than `|rvec . dir| <=
+            // 1 - fltArg[3]`, and a clear `0x2102` sweep of the weapon's radius. Anything but
+            // code 0 ends the call without a shot, at the instinct's own cadence.
             if blind {
                 let radius = self
                     .templates
@@ -8959,7 +8961,15 @@ impl Runtime {
                     .and_then(|name| self.template_weapon.get(&name.to_ascii_lowercase()))
                     .and_then(|weapon| self.template_hit.get(weapon))
                     .map_or(0.0, |(radius, _)| *radius);
-                if self.sith_ai_sub_4eb300(index, from, shooting_at, max_dist, arg(3), radius).0 != 0 {
+                let (code, dir, dist) = self.sith_ai_sub_4eb300(index, from, shooting_at, max_dist, arg(3), radius);
+                if fire_trace {
+                    let yaw = self.things.get(index).map_or(0.0, |t| t.yaw);
+                    eprintln!(
+                        "ai: {index} blind reach at ({:.2},{:.2}) code {code} dist {dist:.2} yaw {yaw:.1} dir ({:.2},{:.2},{:.2})",
+                        shooting_at[0], shooting_at[1], dir[0], dir[1], dir[2]
+                    );
+                }
+                if code != 0 {
                     if let Some(thing) = self.things.get_mut(index) {
                         thing.ai_wait = delay_ms / 1000.0;
                     }
@@ -23322,7 +23332,7 @@ mod tests {
         let base = rt.things[0].clone();
         let mut actor = base.clone();
         actor.pos = [0.0, 0.0, 0.0];
-        actor.yaw = 0.0;
+        actor.yaw = -90.0;
         let mut player = base.clone();
         // Behind the actor and out of its 2-unit sight: it cannot see the body any more.
         player.pos = [-5.0, 0.0, 0.0];
@@ -23338,7 +23348,9 @@ mod tests {
                  BlindFire 750.0, 1.0, 0, 0.8, 0.0, 0.30\n",
             ),
         );
-        // It remembers the body three units ahead — out of sight, inside the blind reach.
+        // It remembers the body three units ahead, out of sight and inside the blind reach. The
+        // reach test takes the point only in front of the body: yaw -90 faces +x, so the point
+        // is on the facing axis; abreast of the body it is code 2 and no shot.
         rt.ai_last_seen.insert(1, [3.0, 0.0, 0.0]);
         rt.ai_flags.insert(1, 0x232); // the word acquisition writes: engaged and searching
         add_spawn_slots(&mut rt, 1);
@@ -24193,17 +24205,19 @@ mod tests {
             3,
             "a goal through the floor"
         );
-        // The cone arm (`BlindFire` passes 0.8): the mover faces +Y, so a goal level and ahead or
-        // abreast passes, a goal behind it or steeper than `|uvec . dir| <= 0.2` is code 2, and a
-        // negative limit refuses only a goal that is behind and flat.
+        // The cone arm (`BlindFire` passes 0.8): the mover faces +Y, so a goal level and ahead,
+        // or above and ahead, passes; a goal behind it or farther off its facing axis than
+        // `|rvec . dir| <= 0.2` is code 2; a negative limit refuses only a goal that is behind
+        // and that flat.
         let reach = |from: [f32; 3], goal: [f32; 3], cone: f32| {
             rt.sith_ai_sub_4eb300(1, from, goal, 10.0, cone, 0.0).0
         };
-        assert_eq!(reach([-1.0, 0.0, -0.93], [1.0, 0.0, -0.93], 0.8), 0, "abreast and level");
         assert_eq!(reach([-1.0, 0.0, -0.93], [-1.0, 1.0, -0.93], 0.8), 0, "ahead and level");
+        assert_eq!(reach([-1.0, 0.0, -0.93], [-1.0, 0.447, 0.0], 0.8), 0, "ahead and above");
+        assert_eq!(reach([-1.0, 0.0, -0.93], [1.0, 0.0, -0.93], 0.8), 2, "abreast");
         assert_eq!(reach([-1.0, 0.0, -0.93], [-1.0, -1.0, -0.93], 0.8), 2, "behind");
-        assert_eq!(reach([-1.0, 0.0, -0.93], [-1.0, 0.447, 0.0], 0.8), 2, "too steep");
         assert_eq!(reach([-1.0, 0.0, -0.93], [-1.0, -1.0, -0.93], -0.5), 2, "behind and flat under a negative limit");
+        assert_eq!(reach([-1.0, 0.0, -0.93], [-1.4, -0.3, -0.93], -0.5), 0, "behind and to the side under a negative limit");
         assert_eq!(reach([-1.0, 0.0, -0.93], [-1.0, 1.0, -0.93], -0.5), 0, "ahead under a negative limit");
     }
 
