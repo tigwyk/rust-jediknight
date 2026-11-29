@@ -1607,6 +1607,9 @@ fn add_dynamic_tint(tint: &mut [f32; 3], add: [f32; 3]) {
     }
 }
 
+/// `SITHBIN_SHIELDS`: the inventory bin that holds the player's shield bar.
+pub const SHIELDS_BIN: i32 = 60;
+
 /// [`Runtime::carry`]: the player's own state, which survives a level change.
 #[derive(Clone, Debug, Default)]
 pub struct CarryOver {
@@ -1615,9 +1618,9 @@ pub struct CarryOver {
     pub cur_bin: i32,
     pub saber: Option<SaberInfo>,
     pub jk_flags: u32,
-    /// Health and the shield bar are `jkPlayer_*` state too, so a level change keeps them.
+    /// Health is `jkPlayer_*` state too, so a level change keeps it. The shield bar is inventory
+    /// bin 60 and travels in `inv`.
     pub health: f32,
-    pub shields: f32,
 }
 
 /// `jkSetSaberInfo`'s blade, as `jkSaber_InitializeSaberInfo` stores it: the two blade materials,
@@ -2171,8 +2174,8 @@ pub struct Runtime {
     /// `SetThingTimer`'s deadline per thing, on the world clock: the engine's `pThing->timer` plus
     /// `SITH_TF_TIMERSET`. When it passes, the thing's own scripts get the `timer` message.
     pub thing_timer: BTreeMap<usize, f32>,
-    /// The player's shield bar (`SITHBIN_SHIELDS`, 0..=200) and whether health has reached 0.
-    pub player_shields: f32,
+    /// Whether the local player's health has reached 0. The shield bar is inventory bin 60
+    /// ([`Self::player_shields`]).
     pub player_dead: bool,
     /// `sithPlayer_KillPlayer`'s single-player `sithGamesave_Restore`: the app restores the last
     /// save, else the level's `_JKAUTO_` save, and clears this.
@@ -3437,7 +3440,6 @@ impl Runtime {
             sound_rng: 0x9E37_79B9_7F4A_7C15,
             last_sound: BTreeMap::new(),
             thing_timer: BTreeMap::new(),
-            player_shields: 100.0,
             player_dead: false,
             restore_requested: false,
             death_prompt_at: None,
@@ -12438,25 +12440,25 @@ impl Runtime {
                 );
             }
             return (
-                self.player_shields,
+                self.player_shields(),
                 self.things.get(player).map(|t| t.health).unwrap_or(0.0),
             );
         }
         // `sithActor_DamageActor` tints the local player's palette on damage that lands, before the
         // shields are spent: its call is `sithPlayer_AddDynamicTint(damage * 0.04, 0, 0)`.
         add_dynamic_tint(&mut self.tint, [amount * DAMAGE_TINT, 0.0, 0.0]);
-        let before_shields = self.player_shields;
+        let before_shields = self.player_shields();
         let before_health = self.things.get(player).map(|t| t.health).unwrap_or(0.0);
         let before = before_shields + before_health;
         // `item_shields.cog` has branches for energy (2), fire (4) and saber (16) only; any other
         // kind reaches health with the bar untouched, exactly as the script does.
         let mut left = amount;
-        if self.player_shields > 0.0
+        if before_shields > 0.0
             && matches!(kind, DAMAGE_ENERGY | DAMAGE_FIRE | DAMAGE_SABER)
         {
             let (health_part, shields_left) =
-                Self::shield_script(kind, self.player_shields, amount);
-            self.player_shields = shields_left;
+                Self::shield_script(kind, before_shields, amount);
+            self.set_player_shields(shields_left);
             left = health_part;
         }
         let was_dead = self.things.get(player).is_some_and(|t| t.flags & 0x200 != 0);
@@ -12475,17 +12477,17 @@ impl Runtime {
             // The retail capture writes the amount the bars actually lost, net of a recharge, so
             // the row is the same number on both sides. The split is what one hit took from each
             // bar; health clamps at zero, so the delta is measured against the clamped value.
-            let amount = before - (self.player_shields + health);
+            let amount = before - (self.player_shields() + health);
             self.encounter_events.push(EncounterEvent::Hit {
                 t: self.time,
                 amount,
-                shields: self.player_shields,
+                shields: self.player_shields(),
                 health,
                 health_lost: before_health - health,
-                shields_lost: before_shields - self.player_shields,
+                shields_lost: before_shields - self.player_shields(),
             });
         }
-        (self.player_shields, self.things.get(player).map(|t| t.health).unwrap_or(0.0))
+        (self.player_shields(), self.things.get(player).map(|t| t.health).unwrap_or(0.0))
     }
 
     /// `item_shields.cog`'s `damaged` arithmetic for one protected hit: `(health damage, bar after)`.
@@ -13370,6 +13372,18 @@ impl Runtime {
         self.inv.get(&0x12).copied().unwrap_or(0.0).floor() as i32
     }
 
+    /// The shield bar: inventory bin 60 (`SITHBIN_SHIELDS`, `items.dat` `shields 60 0 200`).
+    /// `kyle.cog`'s `init_kyle` raises it to 100 at each level start; saves and level changes carry
+    /// it with the rest of the inventory.
+    pub fn player_shields(&self) -> f32 {
+        self.inv.get(&SHIELDS_BIN).copied().unwrap_or(0.0)
+    }
+
+    /// `SetInv(player, 60, value)`, with the bin's `items.dat` clamp.
+    pub fn set_player_shields(&mut self, value: f32) {
+        self.set_bin(SHIELDS_BIN, value);
+    }
+
     pub fn carry(&self) -> CarryOver {
         let player = self.player_thing();
         CarryOver {
@@ -13379,7 +13393,6 @@ impl Runtime {
             saber: self.saber.get(&player).cloned(),
             jk_flags: self.things.get(player).map(|t| t.jk_flags).unwrap_or(0),
             health: self.things.get(player).map(|t| t.health).unwrap_or(0.0),
-            shields: self.player_shields,
         }
     }
 
@@ -13415,8 +13428,6 @@ impl Runtime {
             // level was carrying instead, but never above this level's own maximum.
             thing.health = carry.health.clamp(0.0, ceiling);
         }
-        // `SITHBIN_SHIELDS` caps the bar at 200.
-        self.player_shields = carry.shields.clamp(0.0, 200.0);
     }
 
     /// The thing the view follows, when a script has pointed a camera away from the player.
@@ -16928,6 +16939,13 @@ mod tests {
         rt
     }
 
+    /// [`door_runtime`] after `kyle.cog`'s `init_kyle`, which starts each level's bar at 100 at least.
+    fn shielded_runtime() -> Runtime {
+        let mut rt = door_runtime();
+        rt.set_player_shields(100.0);
+        rt
+    }
+
     fn walk_body(pos: Vec3) -> PlayerBody {
         PlayerBody {
             pos,
@@ -18093,7 +18111,7 @@ mod tests {
     /// energy bolts. The expected bars are the fixture's literals, not a recomputation.
     #[test]
     fn the_door_fixtures_player_bars_come_out_of_the_shields_script_per_hit() {
-        let mut rt = door_runtime();
+        let mut rt = shielded_runtime();
         // (shields, health) after each of the fixture's thirteen hits.
         let fixture = [
             (88.6, 100.0),
@@ -18130,15 +18148,15 @@ mod tests {
     /// reaches health untouched, bar and all.
     #[test]
     fn only_energy_fire_and_saber_hits_meet_the_shield_script() {
-        let mut rt = door_runtime();
+        let mut rt = shielded_runtime();
         assert_eq!(rt.damage_player(30.0, DAMAGE_IMPACT), (100.0, 70.0), "impact bypasses the bar");
 
-        let mut rt = door_runtime();
+        let mut rt = shielded_runtime();
         let (shields, health) = rt.damage_player(11.3, DAMAGE_FIRE);
         assert!((shields - 88.7).abs() < 1e-3, "fire: shields {shields}");
         assert_eq!(health, 100.0, "fire behind a full bar must not reach health");
 
-        let mut rt = door_runtime();
+        let mut rt = shielded_runtime();
         // Half of 20 is 10; the bar takes 10 and health the same 10 (`damage + halfdamage`).
         assert_eq!(rt.damage_player(20.0, DAMAGE_SABER), (90.0, 90.0), "saber half protection");
     }
@@ -18149,7 +18167,7 @@ mod tests {
     fn encounter_telemetry_queues_landed_player_hits_with_the_bar_after() {
         let mut rt = door_runtime();
         rt.encounter_events_enabled = true;
-        rt.player_shields = 50.0;
+        rt.set_player_shields(50.0);
         rt.time = 3.0;
         rt.damage_player(11.3, DAMAGE_ENERGY);
         rt.time = 3.5;
@@ -19324,18 +19342,18 @@ mod tests {
     fn health_and_shields_cross_a_level_change() {
         let mut old = door_runtime();
         old.things[0].health = 41.0;
-        old.player_shields = 73.0;
+        old.set_player_shields(73.0);
         let carried = old.carry();
         assert_eq!(carried.health, 41.0);
-        assert_eq!(carried.shields, 73.0);
+        assert_eq!(carried.inv.get(&SHIELDS_BIN), Some(&73.0));
 
         // A fresh level starts the player at its own full values (100 health, 100 shields here).
         let mut next = door_runtime();
         next.things[0].health = 100.0;
-        next.player_shields = 100.0;
+        next.set_player_shields(100.0);
         next.adopt(&carried);
         assert_eq!(next.things[0].health, 41.0, "the carried health was not restored");
-        assert_eq!(next.player_shields, 73.0, "the carried shields were not restored");
+        assert_eq!(next.player_shields(), 73.0, "the carried shields were not restored");
     }
 
     /// `hitandrun` (`0x50bb90`): fire at the target for the instinct's first argument, then break off

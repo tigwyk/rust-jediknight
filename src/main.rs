@@ -6739,7 +6739,9 @@ fn main() {
             .position(|t| t.eq_ignore_ascii_case("walkplayer"))
             .expect("a level has a walkplayer");
         let saved = rt.snapshot();
-        let (health, shields) = (rt.things[player].health, rt.player_shields);
+        // `kyle.cog`'s `init_kyle` raises the bar to 100 at level start; this runtime runs no Cog.
+        rt.set_player_shields(100.0);
+        let (health, shields) = (rt.things[player].health, rt.player_shields());
         println!("die: player starts with {health:.0} health and {shields:.0} shields");
         let (shields, health) = rt.damage_player(30.0, runtime::DAMAGE_ENERGY);
         println!("die: 30 energy damage -> {shields:.0} shield(s), {health:.0} health");
@@ -9097,7 +9099,7 @@ fn main() {
             Some((index, _, carried)) => {
                 // A bolt on the walkplayer goes through the player's own damage path, which is where
                 // the shield bar stands (`item_shields.cog`'s split), not the generic thing path.
-                let shields_before = rt.player_shields;
+                let shields_before = rt.player_shields();
                 let kind = rt.shot_damage_kind(index);
                 let (shields, left) = rt.damage_player(carried, kind);
                 rt.things[index].destroyed = true;
@@ -10871,7 +10873,7 @@ fn main() {
             rt.inv.insert(14, 37.0);
             rt.weapon = Some("saber".to_string());
             rt.cur_bin = 5;
-            rt.player_shields = 120.0;
+            rt.set_player_shields(120.0);
             let player = rt.player_thing();
             if let Some(thing) = rt.things.get_mut(player) {
                 thing.health = 42.0;
@@ -10894,14 +10896,14 @@ fn main() {
             rt.inv.get(&14),
             rt.weapon,
             rt.cur_bin,
-            rt.player_shields,
+            rt.player_shields(),
             health,
             flags
         );
         assert_eq!(rt.inv.get(&14).copied(), Some(37.0), "an inventory bin was lost");
         assert_eq!(rt.weapon.as_deref(), Some("saber"), "the armed weapon was lost");
         assert_eq!(rt.cur_bin, 5, "the armed bin was lost");
-        assert_eq!(rt.player_shields, 120.0, "the shield bar was lost");
+        assert_eq!(rt.player_shields(), 120.0, "the shield bar was lost");
         assert_eq!(flags, 0x2000, "the player's jkFlags were lost");
         assert!(
             health >= 42.0 && health <= 100.1,
@@ -13629,9 +13631,8 @@ fn carry_from_save(path: &std::path::Path) -> Result<runtime::CarryOver, String>
         cur_bin: 0,
         saber: None,
         jk_flags: 0,
-        // The bin table is the part the autosave format keeps; the bars match retail's autosaves.
+        // The bin table is the part the autosave format keeps; health matches retail's autosaves.
         health: 100.0,
-        shields: 100.0,
     })
 }
 
@@ -16779,7 +16780,7 @@ fn write_route_trace_row(
             let index = rt.player_thing();
             (
                 rt.things.get(index).map(|thing| f64::from(thing.health)),
-                Some(f64::from(rt.player_shields)),
+                Some(f64::from(rt.player_shields())),
             )
         })
         .unwrap_or((None, None));
@@ -25334,7 +25335,7 @@ fn health_follows_damage(
         return;
     };
     let health = rt.things[index].health;
-    let shields = rt.player_shields;
+    let shields = rt.player_shields();
     // The status bar's ammo readout is the weapon's own bin (`--ammo` resolves which), so it runs out
     // when the weapon does. `-999` is the engine's "no ammo" marker, drawn as `:::`.
     // The readout follows the bin the player has armed; `AmmoBin` is only the level's default.
@@ -25451,9 +25452,7 @@ fn things_follow_geomode(
 ///
 /// Both paths restore the last save (`DAT_008bbc80`), else the level's `_JKAUTO_` save.
 ///
-/// shortcut: `sithSoundMixer_ResumeMusic(1)` is not ported, and the shield bar
-/// (`Runtime::player_shields`, not bin 60) is not in the snapshot, so a restore keeps the bar the
-/// player died with; upgrade when the bar becomes the inventory bin.
+/// shortcut: `sithSoundMixer_ResumeMusic(1)` is not ported.
 #[allow(clippy::too_many_arguments)]
 fn sith_player_restore(
     keys: Res<ButtonInput<KeyCode>>,
@@ -27046,9 +27045,9 @@ fn projectile_hits(
         let left = if Some(target) == player_index {
             // Retail's fixture observes a shot through its impact; report this shot's launch only
             // when the hit actually landed (an invulnerable player produces no retail row).
-            let before = rt.player_shields + rt.things[target].health;
+            let before = rt.player_shields() + rt.things[target].health;
             let (shields, health) = rt.damage_player(damage, kind);
-            if rt.player_shields + health < before - 1e-4 {
+            if rt.player_shields() + health < before - 1e-4 {
                 rt.note_shot_landed(shot);
             } else {
                 // A shot the player's invulnerability swallowed landed no damage; it is not a hit
@@ -27740,7 +27739,7 @@ impl EncounterTrace {
                 body.pos[2],
                 body.yaw,
                 body.health,
-                rt.player_shields
+                rt.player_shields()
             );
             for (index, thing) in rt.things.iter().enumerate() {
                 if index == player
@@ -28229,7 +28228,7 @@ fn setup(
             carried.weapon,
             carried.saber.is_some(),
             carried.health,
-            carried.shields
+            carried.inv.get(&runtime::SHIELDS_BIN).copied().unwrap_or(0.0)
         );
     }
     // `GetKeyLen` (`0x506950`) answers `numFrames / fps` in seconds, and 0 for a key with no rate.
@@ -30935,7 +30934,7 @@ fn place_camera(
                     .iter()
                     .position(|name| name.eq_ignore_ascii_case("walkplayer"))
                     .and_then(|at| rt.things.get(at))
-                    .map(|thing| (thing.health, rt.player_shields))
+                    .map(|thing| (thing.health, rt.player_shields()))
                     .unwrap_or((0.0, 0.0))
             })
             .unwrap_or((0.0, 0.0));

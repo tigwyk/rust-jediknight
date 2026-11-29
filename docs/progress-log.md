@@ -9233,3 +9233,25 @@ New test: `a_dead_player_restores_the_level_autosave_on_the_activate_key`.
 headless `--die`, `--save`, `--weapons`, `--items`, `--use-item`, `--pickup` and `--force speed`
 checks pass. The route gate (85 of 1,204) and the audio gate read as before. The windowed checks
 were not run.
+
+## The shield bar is inventory bin 60
+
+The port kept the shield bar in its own field, `Runtime::player_shields`, which started at 100.
+The engine keeps it in inventory bin 60 (`items.dat`: `shields 60 0 200`, `item_shields.cog`).
+`kyle.cog`'s `init_kyle` raises the bin to 100 at least at each level start, and saves and level
+changes carry it with the rest of the inventory. Two effects of the separate field were wrong:
+
+- A save did not carry the bar, so a restore (the new death restore, or F9) kept the bar the player
+  had at that moment.
+- `init_kyle`'s `SetInv(player, 60, 100)` wrote a bin nothing read. After a level change the bar
+  stayed at the carried value, where the engine raises it to 100.
+
+The field is gone. `Runtime::player_shields()` reads bin 60, and `set_player_shields` writes it
+through `set_bin`, with the `items.dat` clamp. `CarryOver::shields` is gone because `inv` carries
+the bin. A runtime that runs no `kyle.cog` (the `--die` check, and the shield unit tests through
+the new `shielded_runtime` helper) sets the bar to 100 itself.
+
+All 537 tests pass. The headless `--die`, `--save`, `--weapons`, `--items`, `--use-item`,
+`--pickup` and `--force speed` checks pass. The route gate (85 of 1,204) and the audio gate read as
+before. The encounter gate, which compares the bars against retail's door fixture, is windowed and
+was not run.
