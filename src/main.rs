@@ -5856,6 +5856,10 @@ fn main() {
         // unit checks, so a one-tick, 3-unit probe would otherwise fail most of the time. Mark the
         // actor as already engaged.
         rt.ai_detected.insert(actor);
+        // `PrimaryFire` (accept 2) fires only for a searching actor, and the sight preamble reads
+        // only an awake or engaged one (`lookfortarget`'s accept word `0x204`): the word an
+        // acquisition writes.
+        *rt.ai_flags.entry(actor).or_insert(0) |= 0x232;
         // Face +X (the engine's `(-sin yaw, cos yaw)`, so yaw -90), then put the player at 3 units
         // (inside sightdist 5), 8 units (outside) and behind (outside the firing cone).
         rt.things[actor].yaw = -90.0;
@@ -5991,9 +5995,11 @@ fn main() {
                 d
             };
             // A scripted look is a **standing** turn: drop the order and switch the actor's own
-            // looking off for the verb.
-            *rt.ai_flags.entry(actor).or_insert(0) &= !0x1;
-            rt.ai_cleared.insert(actor);
+            // looking off for the verb - the awake bit clear, the word that stops `lookfortarget`,
+            // `randomturn` and `roam` (their registry accept word is 4) while the scheduler still
+            // turns the body to the scripted look.
+            let saved_mode = rt.ai_flags.get(&actor).copied().unwrap_or(0);
+            rt.ai_flags.insert(actor, saved_mode & !(0x1 | 0x4));
             let look_from = rt.things[actor].yaw;
             for _ in 0..600 {
                 frame(&mut rt, 1.0 / 30.0);
@@ -6001,7 +6007,7 @@ fn main() {
                     break;
                 }
             }
-            rt.ai_cleared.remove(&actor);
+            rt.ai_flags.insert(actor, saved_mode);
             let facing = rt.things[actor].yaw;
             println!("  scripted: AISetLookPos -> now facing {facing:.0} deg (the engine's yaw 0 is +Y)");
             assert!(
@@ -9854,7 +9860,8 @@ fn main() {
         // The parent's own instincts turn it toward whatever it can see, which overwrote the scripted
         // yaw on level 3 (the child ended at 10.8 deg instead of the offset). Kinematics needs a body
         // that does not steer itself.
-        let steered = rt.ai_cleared.insert(actor);
+        let steered = rt.ai_flags.get(&actor).copied().unwrap_or(0) & 0x2000 == 0;
+        *rt.ai_flags.entry(actor).or_insert(0) |= 0x2000;
         rt.things[actor].pos = [0.0, 0.0, 0.0];
         rt.things[actor].yaw = 0.0;
         rt.things[child].pos = [1.0, 0.0, 0.5];
@@ -9928,7 +9935,7 @@ fn main() {
             "a detached thing still followed its parent: {left:?}"
         );
         if steered {
-            rt.ai_cleared.remove(&actor);
+            *rt.ai_flags.entry(actor).or_insert(0) &= !0x2000;
         }
         rt.things[actor].phys_flags = saved_physics.0;
         rt.things[child].phys_flags = saved_physics.1;
@@ -31950,11 +31957,17 @@ mod registration_tests {
         fn fresh_sim(level: &jkl::Level) -> Sim {
             let world = runtime::Runtime::handle(level);
             // The level's scripts attach the actor's instinct class; this fixture has no archives,
-            // so the class goes on directly. `fov=180` keeps the cone out of the test.
-            world
-                .borrow_mut()
-                .ai
-                .insert(1, ai::parse("alignment=-1.0, rank=0.5, fov=180, sightdist=5.0\n"));
+            // so the class goes on directly. `fov=180` keeps the cone out of the test. Only
+            // `LookForTarget` acquires, and only for an awake actor: the word the seed leaves once
+            // the awareness sweep's event 2 cleared its latch.
+            {
+                let mut world = world.borrow_mut();
+                world.ai.insert(
+                    1,
+                    ai::parse("alignment=-1.0, rank=0.5, fov=180, sightdist=5.0\n\nLookForTarget 500.0, 30000.0\n"),
+                );
+                world.ai_flags.insert(1, 0x4);
+            }
             Sim {
                 world,
                 instances: Vec::new(),
@@ -33137,6 +33150,7 @@ mod registration_tests {
             rt.template_vel.insert("bolt".into(), [0.0, 4.0, 0.0]);
             rt.ai.insert(0, ai::parse("alignment=-1.0, rank=0.5, fov=360, sightdist=9.0, accuracy=1.0\n\nPrimaryFire 750.0, 0.8, 9.0, 0.0, 0.0, 500.0, 0.0, 0.0, 0.0, 0.0\n"));
             rt.ai_detected.insert(0);
+            rt.ai_flags.insert(0, 0x232); // the word acquisition writes: engaged and searching
             rt.time = 1.0;
         }
         let handle = sim.world.clone();

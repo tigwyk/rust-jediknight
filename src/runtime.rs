@@ -2738,11 +2738,6 @@ pub struct Runtime {
     /// The inventory a created `+backpack` thing carries (`sithInventory_CreateBackpack`,
     /// `0x4d2740`), keyed by that thing.
     pub backpack: BTreeMap<usize, Vec<(i32, f32)>>,
-    /// Actors a script switched the AI **off** for: `AIClearMode(actor, 0x606)` at level 1's
-    /// intro — the shot below shows `01_initialry.cog` calling it on the first enemy before
-    /// `AISetMovePos` walks it into the bar. An off actor still follows its scripted moves; it
-    /// does not look, acquire, chase or shoot.
-    pub ai_cleared: std::collections::BTreeSet<usize>,
     /// When each actor may next roll its sight detection. The engine rolls once per **instinct pass**
     /// (`sithAI_InstinctUpdate` sets the instinct's own `next` to `now + 1000` before calling it), so a
     /// 50 % chance at 2 units takes seconds to latch there. Rolling every frame latched it in one or
@@ -3810,7 +3805,6 @@ impl Runtime {
             ai_watched_seen_at: BTreeMap::new(),
             ai_detected: std::collections::BTreeSet::new(),
             backpack: BTreeMap::new(),
-            ai_cleared: std::collections::BTreeSet::new(),
             ai_detect_at: std::collections::BTreeMap::new(),
             ai_inst: BTreeMap::new(),
             ai_next_due: BTreeMap::new(),
@@ -5052,7 +5046,6 @@ impl Runtime {
         self.ai_watched_seen.remove(&i);
         self.ai_watched_seen_at.remove(&i);
         self.ai_detected.remove(&i);
-        self.ai_cleared.remove(&i);
         self.ai_detect_at.remove(&i);
         self.ai_inst.remove(&i);
         self.ai_next_due.remove(&i);
@@ -8475,7 +8468,14 @@ impl Runtime {
             // range (the target's radius removed twice), the class's sideways-component cone, and
             // the collision ray — where the port's old pair tested `Ai::sees` from the body origin
             // and only then the two segment tests.
-            let ai_on = !self.ai_cleared.contains(&index);
+            // The mode word gates it as `sithAI_InstinctUpdate` (`0x4e9e90`) gates the instincts
+            // that read it: `lookfortarget` and `sensedanger` accept `0x204`, awake or engaged, so
+            // a script's `AIClearMode(actor, 0x606)` switches the sight off until `AISetMode(actor,
+            // 0x4)` — level 1's `01_initialry.cog` does exactly that to the intro Ry — and only a
+            // class that carries `LookForTarget` (`0x50aa80`) acquires a target.
+            let mode = self.ai_flags.get(&index).copied().unwrap_or(0);
+            let ai_on = mode & 0x204 != 0;
+            let looks = ai.as_ref().is_some_and(|class| class.instinct("LookForTarget").is_some());
             let sighted = ai_on
                 && ai.as_ref().is_some_and(|ai| {
                     self.check_sight_thing(index, eye, player, ai.fovcos(), ai.sightdist) == 0
@@ -8486,7 +8486,7 @@ impl Runtime {
             // an actor cannot lose a target it has already engaged (ledger). A target inside two units
             // (or one with `thingflags & 0x4`) passes at 1.0, so this only delays ranged acquisition.
             let mut sighted = sighted;
-            if sighted && !self.ai_detected.contains(&index) {
+            if sighted && looks && !self.ai_detected.contains(&index) {
                 // One roll per instinct pass, not per frame: the engine's `sithAI_InstinctUpdate`
                 // (`0x4e9e90`) arms each instinct's own clock at `now + 1000` before calling it, and
                 // the sight refresh lives inside an instinct. A per-frame roll turned a 50 % chance
@@ -8507,12 +8507,7 @@ impl Runtime {
                         // broadcasts `CreateTransmittingEvent(player->sector, actor->pos, kind 0,
                         // 3.0, player)`. The engaged bit makes it once per acquisition, not per frame.
                         let flags = self.ai_flags.entry(index).or_insert(0);
-                        // Only a class that owns the instinct runs its handler, so only those alert
-                        // the neighbourhood; the sight refresh for everyone else stays silent.
-                        let broadcasts = ai
-                            .as_ref()
-                            .is_some_and(|class| class.instinct("LookForTarget").is_some());
-                        if broadcasts && *flags & 0x200 == 0 {
+                        if *flags & 0x200 == 0 {
                             *flags = (*flags & 0xffff_fffb) | 0x232;
                             if let Some(sector) = self.things.get(player).map(|t| t.sector) {
                                 self.transmit_awareness(
@@ -8820,6 +8815,25 @@ impl Runtime {
             // the reach, no facing gate and no burst — the ±160-degree head sweep the handler applies
             // is a joint articulation the port cannot reproduce, so that is on the ledger, not hidden.
             let turret_shot = instinct == "TurretFire";
+            // The registry words gate the arm as `sithAI_InstinctUpdate` (`0x4e9e90`) gates the
+            // handler that owns it: `primaryfire` accepts `2`, `blindfire` accepts `2` and rejects
+            // `0xc00`, `turretfire` accepts `2` and rejects `0x800`. A script that cleared the
+            // searching bit switched the shot off with it. The blind shot is the port's stand-in
+            // for an out-of-sight actor, and the engine's `PrimaryFire` (`0x509e40`, reject word 0,
+            // no line test of its own) runs first for a class that has it, so its words are the
+            // blind shot's; `BlindFire`'s own `0xc00` binds a class without `PrimaryFire`.
+            let words = if blind && ai.as_ref().is_some_and(|class| class.instinct("PrimaryFire").is_some()) {
+                "PrimaryFire"
+            } else {
+                instinct
+            };
+            let (accept, reject, _) = Self::instinct_registry(words);
+            if mode & accept == 0 || mode & reject != 0 {
+                if fire_trace {
+                    eprintln!("ai: {index} `{ai_template}`: mode {mode:#x} does not accept {instinct}");
+                }
+                continue;
+            }
             // A damaged turret's head sweep, applied to the shot's direction below (`FUN_0050a0f0`
             // re-rolls ±arg2/±arg3 on every handler call and fires along that offset).
             let mut turret_sweep: Option<(f32, f32)> = None;
@@ -14807,7 +14821,6 @@ impl Runtime {
                 // script that starts an enemy engaged must latch the target for it. Four sites in the
                 // 215 shipped cogs use it (`0x202`: `00_aipatrol` x2, `00_aisleep`; `0x200`: `00_aisleep`).
                 if mode & 0x200 != 0 {
-                    self.ai_cleared.remove(&actor);
                     self.ai_detected.insert(actor);
                 }
                 if old != (old | mode) {
@@ -14838,22 +14851,11 @@ impl Runtime {
                 let mode = idx(1) as u32;
                 let old = *self.ai_flags.entry(actor).or_insert(0);
                 *self.ai_flags.entry(actor).or_insert(0) &= !mode;
-                // `01_initialry.cog` starts with `AIClearMode(joery, 0x606)`: the level's first
-                // enemy is walked in by its script and must not acquire or shoot on the way. The
-                // engine's tick is switched off by these bits; the port runs the AI regardless,
-                // which is why level 1's intro Ry fired at 0.13 s where retail's series shows no
-                // shot for its whole 7.4 s (round 307).
-                // The seed itself (`0x1004`) now precedes every Cog's `loading`/`startup`, so this
-                // clear lands on it and leaves the latch `0x1000`. What the set still adds: the
-                // script's later `AISetMode(joery, 0x4)` lets the engine's `lookfortarget` (accept
-                // `0x204`) run again, and the port's sight preamble and fire arm are not gated by
-                // the mode word, so the set keeps such an actor off until a `0x200` mode write.
-                if mode & 0x606 == 0x606 {
-                    self.ai_cleared.insert(actor);
-                    if std::env::var_os("BK_AI_TRACE").is_some() {
-                        eprintln!("ai: AIClearMode switched thing {actor} off (mask {mode:#x}, flags {old:#x} -> {:#x})", old & !mode);
-                    }
-                }
+                // The word this leaves is the engine's own switch: the registry's accept words
+                // gate `lookfortarget` and the sight on it (`0x204`) and the fire arms on `2`, so
+                // level 1's `AIClearMode(joery, 0x606)` on the seeded `0x1004` leaves the awake
+                // bit clear and the `0x1000` latch set - no sight and no shot until the script's
+                // `AISetMode(joery, 0x4)` and the awareness sweep's event 2.
                 if old != (old & !mode) {
                     let _ = self.emit_ai_event_from(actor, 0x100, None, old);
                 }
@@ -19482,7 +19484,6 @@ mod tests {
         rt.things[0].ai_burst = 2.0;
         rt.ai_look.insert(0, [1.0, 2.0, 3.0]);
         rt.ai_detected.insert(0);
-        rt.ai_cleared.insert(0);
         rt.ai_flee.insert(0, 0);
         rt.ai_flee_until.insert(0, 45.0);
         let save = rt.snapshot();
@@ -19504,7 +19505,6 @@ mod tests {
         assert_eq!((fresh.things[0].ai_wait, fresh.things[0].ai_burst), (1.25, 2.0));
         assert_eq!(fresh.ai_look.get(&0), Some(&[1.0, 2.0, 3.0]));
         assert!(fresh.ai_detected.contains(&0));
-        assert!(fresh.ai_cleared.contains(&0));
         assert_eq!(fresh.ai_flee.get(&0), Some(&0));
         assert_eq!(fresh.ai_flee_until.get(&0), Some(&45.0));
         assert_eq!(fresh.inv.get(&2).copied(), Some(3.0));
@@ -20335,6 +20335,7 @@ mod tests {
             1,
             crate::ai::parse(
                 "alignment=-1.0, rank=0.5, fov=180, sightdist=5.0\n\n\
+                 LookForTarget 500.0, 30000.0\n\
                  PrimaryFire 100.0, 0.0, 5.0, 0.0, 0.0, 500.0, 0.0, 0.0, 1.0, 0.0\n\
                  Follow 0.0, 0.5\n",
             ),
@@ -20350,7 +20351,7 @@ mod tests {
         assert_eq!(rt.things[1].pos, asleep_at, "a switched-off actor walked");
 
         // `aiclearmode(0x2000)`: back to normal.
-        rt.ai_flags.insert(1, 0);
+        rt.ai_flags.insert(1, 0x4); // awake: the seed's word once the sweep's event 2 cleared the latch
         for _ in 0..30 {
             rt.time += 1.0 / 30.0;
             rt.ai_tick(0, 1.0 / 30.0);
@@ -20364,6 +20365,8 @@ mod tests {
     /// `aisetmode(actor, 0x200)` is the shipped way to place an actor "engaged" (839 call sites in the
     /// 215 cogs: 209 `0x200`, 630 `0x202`). The bit is the same word `sithAI_CheckSightThing` writes,
     /// so it must latch the target — otherwise a script-started enemy stands until it rolls sight.
+    /// `PrimaryFire` accepts `2`: the 630 `0x202` sites fire at once, and a bare `0x200` engages
+    /// without searching, so it fires only once `AISetMode(actor, 0x2)` or an acquisition adds the bit.
     #[test]
     fn a_script_engaging_an_actor_latches_the_target() {
         let mut rt = door_runtime();
@@ -20383,6 +20386,7 @@ mod tests {
             1,
             crate::ai::parse(
                 "alignment=-1.0, rank=0.5, fov=180, sightdist=5.0\n\n\
+                 LookForTarget 500.0, 30000.0\n\
                  PrimaryFire 100.0, 0.0, 5.0, 0.0, 0.0, 500.0, 0.0, 0.0, 1.0, 0.0\n\
                  Follow 0.0, 0.5\n",
             ),
@@ -20391,6 +20395,13 @@ mod tests {
         rt.call("aisetmode", &[Value::Num(1.0), Value::Num(0x200 as f64)]);
         assert_eq!(rt.ai_flags.get(&1).copied(), Some(0x200));
         assert!(rt.ai_detected.contains(&1), "aisetmode(0x200) did not engage the actor");
+        for _ in 0..30 {
+            rt.time += 1.0 / 30.0;
+            rt.ai_tick(0, 1.0 / 30.0);
+        }
+        // Engaged without the searching bit: `PrimaryFire` (accept 2) does not run.
+        assert_eq!(rt.shots_fired, 0, "a bare 0x200 fired");
+        rt.call("aisetmode", &[Value::Num(1.0), Value::Num(0x2 as f64)]);
         for _ in 0..30 {
             rt.time += 1.0 / 30.0;
             rt.ai_tick(0, 1.0 / 30.0);
@@ -20636,7 +20647,7 @@ mod tests {
                  LobFire 2000.0, 0.8, 0.5, 4.0, 0.20, 0\n",
             ),
         );
-        rt.ai_flags.insert(1, 0x2); // the registry word: searching
+        rt.ai_flags.insert(1, 0x232); // the word acquisition writes: engaged and searching
         rt.ai_detected.insert(1);
         rt.time = 1.0;
         rt.ai_tick(0, 1.0 / 30.0);
@@ -21416,6 +21427,7 @@ mod tests {
             },
         );
         rt.ai_detected.insert(1);
+        rt.ai_flags.insert(1, 0x4); // awake: the sight preamble's word
         rt.ai_tick(0, 1.0 / 30.0);
         let queued: Vec<_> = rt
             .pending_messages
@@ -21482,6 +21494,7 @@ mod tests {
             },
         );
         rt.ai_detected.insert(1);
+        rt.ai_flags.insert(1, 0x4); // awake: the sight preamble's word
         let before = rt.things[0].health;
         rt.ai_tick(0, 1.0 / 30.0);
         assert!(rt.things[0].health < before, "the saber did not hit the target");
@@ -22776,8 +22789,9 @@ mod tests {
         assert!((chance(true) - 1.0).abs() < 1e-5, "a lit saber did not make the body obvious");
     }
 
-    /// The roll is on **acquisition**: an actor 8 units away with the player standing still has a 0.2
-    /// chance a check, so it does not snap to the player instantly — but it does acquire, and after
+    /// The roll is on **acquisition**: an awake actor 8 units away with the player standing still has
+    /// a 0.1 chance a check (the engine's 0.5 for a watcher not yet engaged, the range falloff and the
+    /// still-body term), so it does not snap to the player instantly — but it does acquire, and after
     /// that the port keeps the deterministic line test (the engine re-rolls on refresh; ledger).
     #[test]
     fn a_ranged_actor_acquires_the_player_with_a_roll() {
@@ -22794,19 +22808,20 @@ mod tests {
         rt.template_move.insert("walkplayer".into(), "physics".into());
         rt.template_weapon.insert("tuskan".into(), "blaster".into());
         rt.template_vel.insert("blaster".into(), [0.0, 7.0, 0.0]);
-        rt.ai_flags.insert(1, 0x200);
+        rt.ai_flags.insert(1, 0x4); // awake: the seed's word once the sweep's event 2 cleared the latch
         rt.ai.insert(
             1,
             crate::ai::parse(
                 "alignment=-1.0, rank=0.5, fov=180, sightdist=20.0\n\n\
+                 LookForTarget 500.0, 30000.0\n\
                  PrimaryFire 100.0, 0.0, 5.0, 0.0, 0.0, 500.0, 0.0, 0.0, 1.0, 0.0\n\
                  Follow 0.0, 0.5\n",
             ),
         );
-        assert!((rt.detect_chance(1, 0) - 0.2).abs() < 1e-5, "the setup is not a 0.2 roll");
+        assert!((rt.detect_chance(1, 0) - 0.1).abs() < 1e-5, "the setup is not a 0.1 roll");
         assert!(!rt.ai_detected.contains(&1), "the actor detected the player before ticking");
         let mut acquired = false;
-        for _ in 0..200 {
+        for _ in 0..1800 {
             rt.time += 1.0 / 30.0;
             rt.ai_tick(0, 1.0 / 30.0);
             if rt.ai_detected.contains(&1) {
@@ -22839,17 +22854,18 @@ mod tests {
         rt.templates = vec!["walkplayer".into(), "tuskan".into()];
         rt.types = vec![10, 2];
         rt.template_move.insert("walkplayer".into(), "physics".into());
-        rt.ai_flags.insert(1, 0x200);
+        rt.ai_flags.insert(1, 0x4); // awake: the seed's word once the sweep's event 2 cleared the latch
         rt.ai.insert(
             1,
             crate::ai::parse(
                 "alignment=-1.0, rank=0.5, fov=180, sightdist=20.0\n\n\
+                 LookForTarget 500.0, 30000.0\n\
                  PrimaryFire 100.0, 0.0, 5.0, 0.0, 0.0, 500.0, 0.0, 0.0, 1.0, 0.0\n\
                  Follow 0.0, 0.5\n",
             ),
         );
         rt.things[0].pos = [8.0, 0.0, 0.0];
-        assert!((rt.detect_chance(1, 0) - 0.2).abs() < 1e-5, "the setup is not a 0.2 roll");
+        assert!((rt.detect_chance(1, 0) - 0.1).abs() < 1e-5, "the setup is not a 0.1 roll");
         rt.time += 1.0 / 30.0;
         rt.ai_tick(0, 1.0 / 30.0);
         if rt.ai_detected.contains(&1) {
@@ -22898,6 +22914,7 @@ mod tests {
         // Acquisition is a separate roll (`sithAI_CanDetectSightThing`) with the engine's one-per-second
         // cadence; this test is about the TurretFire path, so start it already engaged.
         rt.ai_detected.insert(1);
+        rt.ai_flags.insert(1, 0x232); // the word acquisition writes: engaged and searching
         rt.sector_adjoins = vec![Vec::new(); 8];
         let emplaced = rt.things[1].pos;
         for _ in 0..30 {
@@ -22939,6 +22956,7 @@ mod tests {
             ),
         );
         rt.ai_detected.insert(1);
+        rt.ai_flags.insert(1, 0x232); // the word acquisition writes: engaged and searching
         rt.sector_adjoins = vec![Vec::new(); 8];
         // Three seconds: the turret fires on the damaged cadence and is still alive.
         for _ in 0..90 {
@@ -22979,6 +22997,7 @@ mod tests {
             ),
         );
         healthy.ai_detected.insert(1);
+        healthy.ai_flags.insert(1, 0x232); // the word acquisition writes: engaged and searching
         for _ in 0..420 {
             healthy.time += 1.0 / 30.0;
             healthy.ai_tick(0, 1.0 / 30.0);
@@ -23104,10 +23123,12 @@ mod tests {
         assert_eq!(healthy.things[1].pos[0], 0.0, "a healthy actor walked away");
     }
 
-    /// A script's `AIClearMode(actor, 0x606)` switches the actor's instincts **off**: no sight,
-    /// no acquisition, no shot, even with a clear line inside `sightdist` - exactly level 1's intro
+    /// A script's `AIClearMode(actor, 0x606)` switches the actor's sight **off** through the mode
+    /// word, the way `sithAI_InstinctUpdate` gates `lookfortarget` (accept `0x204`): no
+    /// acquisition and no shot, even with a clear line inside `sightdist` - exactly level 1's intro
     /// Ry, whose `01_initialry.cog` starts with that call before it walks the body into the bar.
-    /// `AISetMode(actor, 0x200)` (the bit `00_aisleep.cog` wakes with) turns them back on.
+    /// `AISetMode(actor, 0x4)` - the same script's last act - turns it back on, and the fire arm
+    /// reads the word too: `AIClearMode(actor, 0x2)` silences an actor that still sees.
     #[test]
     fn a_script_that_clears_the_ai_modes_stops_acquiring_and_the_wake_mode_restores_it() {
         let mut rt = door_runtime();
@@ -23125,12 +23146,21 @@ mod tests {
             1,
             crate::ai::parse(
                 "alignment=-1.0, rank=0.5, fov=180, sightdist=20.0\n\n\
+                 LookForTarget 500.0, 30000.0\n\
                  PrimaryFire 100.0, 0.0, 5.0, 0.0, 0.0, 500.0, 0.0, 0.0, 1.0, 0.0\n\
                  Follow 0.0, 0.5\n",
             ),
         );
         rt.ai_home.insert(1, [0.0, 0.0, 0.0]);
+        rt.template_weapon.insert("tuskan".into(), "blaster".into());
+        rt.template_vel.insert("blaster".into(), [0.0, 7.0, 0.0]);
+        add_spawn_slots(&mut rt, 16);
         rt.call("AIClearMode", &[Value::Num(1.0), Value::Num(0x606 as f64)]);
+        assert_eq!(rt.ai_flags.get(&1), Some(&0x1000), "the clear did not land on the seed");
+        // The awareness sweep's event 2 clears the `0x1000` latch, as it does for every placed
+        // actor. The word it leaves has no awake bit, so the sight stays off.
+        let _ = rt.emit_ai_event(1, 2, None);
+        assert_eq!(rt.ai_flags.get(&1), Some(&0));
         let mut acquired = false;
         for _ in 0..200 {
             rt.time += 1.0 / 30.0;
@@ -23139,7 +23169,7 @@ mod tests {
         }
         assert!(!acquired, "a script-disabled actor acquired the player");
         assert_eq!(rt.shots_fired, 0, "a script-disabled actor fired");
-        rt.call("AISetMode", &[Value::Num(1.0), Value::Num(0x200 as f64)]);
+        rt.call("AISetMode", &[Value::Num(1.0), Value::Num(0x4 as f64)]);
         for _ in 0..200 {
             rt.time += 1.0 / 30.0;
             rt.ai_tick(0, 1.0 / 30.0);
@@ -23149,6 +23179,22 @@ mod tests {
             }
         }
         assert!(acquired, "the wake mode did not re-enable the AI");
+        assert_eq!(rt.ai_flags.get(&1).copied().unwrap_or(0) & 0x232, 0x232);
+        // Inside `PrimaryFire`'s range the acquired actor shoots.
+        rt.things[0].pos = [4.0, 0.0, 0.0];
+        for _ in 0..120 {
+            rt.time += 1.0 / 30.0;
+            rt.ai_tick(0, 1.0 / 30.0);
+        }
+        assert!(rt.shots_fired > 0, "the woken actor never fired");
+        // `PrimaryFire` accepts `2`: with the searching bit cleared the sight alone fires nothing.
+        rt.call("AIClearMode", &[Value::Num(1.0), Value::Num(0x2 as f64)]);
+        let shots = rt.shots_fired;
+        for _ in 0..120 {
+            rt.time += 1.0 / 30.0;
+            rt.ai_tick(0, 1.0 / 30.0);
+        }
+        assert_eq!(rt.shots_fired, shots, "an actor without the searching bit fired");
     }
 
     /// `returnhome` (`0x50bd70`) event `0x100`: an actor that just woke (awake bit set, clear in
@@ -23212,11 +23258,12 @@ mod tests {
         rt.template_weapon.insert("reeyeesgun".into(), "blaster".into());
         rt.template_vel.insert("blaster".into(), [0.0, 8.0, 0.0]);
         rt.template_damage.insert("blaster".into(), 10.0);
-        rt.ai_flags.insert(1, 0x200);
+        rt.ai_flags.insert(1, 0x232); // the word acquisition writes: engaged and searching
         rt.ai.insert(
             1,
             crate::ai::parse(
                 "alignment=-1.0, rank=0.5, fov=180, sightdist=5.0\n\n\
+                 LookForTarget 500.0, 30000.0\n\
                  PrimaryFire 750.0, 0.8, 4.0, 0.0, 0.0, 500.0, 0.0, 0.0, 1.0, 0.0\n",
             ),
         );
@@ -23261,6 +23308,7 @@ mod tests {
         );
         // It remembers the body three units ahead — out of sight, inside the blind reach.
         rt.ai_last_seen.insert(1, [3.0, 0.0, 0.0]);
+        rt.ai_flags.insert(1, 0x232); // the word acquisition writes: engaged and searching
         add_spawn_slots(&mut rt, 1);
 
         let fired = rt.ai_tick(0, 0.1);
@@ -23288,6 +23336,7 @@ mod tests {
             ),
         );
         miss.ai_last_seen.insert(1, [3.0, 0.0, 0.0]);
+        miss.ai_flags.insert(1, 0x232); // the word acquisition writes: engaged and searching
         assert_eq!(miss.ai_tick(0, 0.1), 0, "a zero-chance blind fire still fired");
         assert!(
             (miss.things[1].ai_wait - 1.0).abs() < 1e-4,
@@ -23315,6 +23364,7 @@ mod tests {
             ),
         );
         quiet.ai_last_seen.insert(1, [3.0, 0.0, 0.0]);
+        quiet.ai_flags.insert(1, 0x232); // the word acquisition writes: engaged and searching
         assert_eq!(quiet.ai_tick(0, 0.1), 0, "an actor without `BlindFire` fired");
     }
 
@@ -24945,6 +24995,7 @@ mod tests {
         rt.template_vel.insert("+elaser".into(), [0.0, 4.0, 0.0]);
         rt.ai.insert(1, crate::ai::parse(class));
         rt.ai_detected.insert(1);
+        rt.ai_flags.insert(1, 0x232); // the word acquisition writes: engaged and searching
         rt.time = 1.0;
         add_spawn_slots(&mut rt, 1);
         rt

@@ -9377,3 +9377,42 @@ before `885deae` preserved scripted radii; the replay reads 0.110 at 2.2 units, 
 port oracle, the one-shot oracle with its re-derivation and window check, every self-check, the
 door oracle and fade; retail drift is reported (one state difference). The full `cargo test` run
 passed (564 tests). The windowed encounter gate was not run.
+
+## The mode word gates the sight and the fire arm
+
+`Runtime::ai_cleared` is gone. The sight preamble and the fire arm now read the AI mode word the
+way `sithAI_InstinctUpdate` (`0x4e9e90`) gates the instinct handlers: the preamble's sight needs
+`lookfortarget`'s registry accept word `0x204` (awake or engaged) and only a class that carries
+`LookForTarget` acquires, and `PrimaryFire`, `BlindFire` and `TurretFire` fire only under their own
+accept and reject words (`2`; `2` and `0xc00`; `2` and `0x800`). So level 1's
+`AIClearMode(joery, 0x606)` switches the intro Ry off through the word itself, and the script's
+`AISetMode(joery, 0x4)` switches it back on exactly where the engine's `lookfortarget` runs again;
+the shortcut that kept such an actor off until a `0x200` write is deleted with its set. A bare
+`AISetMode(enemy, 0x200)` engages without searching: `PrimaryFire` accepts `2`, so `00_aisleep.cog`'s
+woken enemy does not fire until `AISetMode(enemy, 0x2)` or an acquisition adds the bit, and
+`00_aipatrol`'s `0x202` is the word that fires at once. The port's blind shot (the remembered
+position, for an actor out of sight) runs under `PrimaryFire`'s words when the class has it, because
+the engine's `PrimaryFire` (`0x509e40`) has no line test of its own; `BlindFire`'s `0xc00` binds a
+class without `PrimaryFire`.
+
+The AI save state is `AI06`, without the retired set; `AI04` and `AI05` blobs still parse (the
+reader skips their second set), and the two harnesses that steered an actor through the set use the
+engine's words: the attach check the `0x2000` sleep word, the `--ai` look probe the awake bit clear
+and its fire probe the acquisition word `0x232`. The unit tests that seeded `ai_detected` without
+the word now carry it: `0x4` for an acquiring actor (its roll is the engine's 0.5 for a watcher not
+yet engaged, 0.1 at 8 units with the still-body term) and `0x232` for an acquired one.
+`a_script_that_clears_the_ai_modes_stops_acquiring_and_the_wake_mode_restores_it` walks the Ry's
+whole story (the clear lands on the seed, event 2 lifts the latch, no acquisition, `0x4` acquires
+and fires, `AIClearMode(0x2)` silences); `a_script_engaging_an_actor_latches_the_target` holds a
+bare `0x200` to no shot and `0x2` to one. The full `cargo test` run passed (564 tests).
+
+Gates: `--weapons`, `--items`, `--save`, `--use-item`, `--pickup`, `--ai` and the five `--force`
+powers pass headless, and the route gate reads 85 of 1,204 as before. The audio replay moved with
+the random stream: the Ry and the classes without `LookForTarget` (16 of the 97 shipped classes,
+every pedestrian and droid) no longer draw detection rolls, so the corridor guards' first shot moved
+from tick 247 to 248 and the replay has four shots where it had five (the second one in the 5.3 s
+window is gone: that guard remembers the body 0.06 units away, inside `BlindFire`'s 0.8 minimum).
+`level1-audio-port.tsv` and `level1-audio-schedule.tsv` were regenerated from it and the audio gate
+passes end to end; retail's first shot is at 3.6 s. `--attach` fails the same way at `6462ce9`
+("the attached thing did not follow its parent"), so it is not this change's. The windowed
+encounter gate was not run.
