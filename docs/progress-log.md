@@ -9328,3 +9328,18 @@ the falling bolt, the shot sound, the timed grenade, the fire-rate cadence, and 
 check. Each now takes its slots from `add_spawn_slots`, and the bolt and the lifts carry live
 types (`sithThing_Update` skips a type-0 slot). The full `cargo test` run passed (563 tests).
 Route, audio, and windowed encounter gates were not run.
+
+## Move-arm arrival sound
+
+`sithAI_idk_msgarrived_target`'s arrival arm (`0x4ea890`) runs `sithSoundClass_StopMode(thing, 5)`
+between clearing the moving flag and sending `arrived`. The engine's sound-mode table (read from the
+retail `JK.EXE`'s `.rdata`) names mode 5 `moving`, the mode `sithAI_SetMoveThing` plays through
+`PlayModeFirst`. `Runtime::sith_sound_class_stop_mode` queues `(thing, "moving")` when the thing's
+class carries the mode; `SoundRequest::thing` carries the channel's bound thing, and
+`play_requested_sounds` drops the one-shots it started for that thing and mode. Shipped `moving`
+rows: 24 classes in `Res1hi.gob` and `Res2.gob`, doors and elevators with the loop flag and the
+mousebot, R2, remote and WeeGee droids without it. `an_arriving_actor_releases_its_moving_sound`
+covers the play, the stop at arrival, and a class without the mode; the app's `play_requested_sounds`
+system test queues a bound mode row, then a matching stop and two non-matching ones, and counts one
+player gone. The full `cargo test` run passed
+(564 tests). Route, audio, and windowed encounter gates were not run.

@@ -23045,6 +23045,7 @@ fn play_menu_wav(name: &str, sim: &Option<Res<Sim>>, bank: &Option<Res<SoundBank
             pos: None,
             radii: None,
             class_row: None,
+            thing: None,
             channel,
             pitch: 1.0,
             source: "GUI sound -> sithSoundMixer_PlaySound (0x4db4f0)",
@@ -27402,18 +27403,32 @@ fn play_requested_sounds(
     schedule: Option<Res<AudioScheduleOut>>,
     mut schedule_started: Local<bool>,
     mut log: Option<ResMut<AudioLog>>,
+    entities: &bevy::ecs::entity::Entities,
+    mut mode_players: Local<Vec<((usize, String), Entity)>>,
 ) {
     let (Some(sim), Some(player), Some(bank)) = (sim, player, bank) else { return };
-    let (requests, channel_volume, channel_pitch_of) = {
+    let (requests, stops, channel_volume, channel_pitch_of) = {
         let mut rt = sim.world.borrow_mut();
         (
             std::mem::take(&mut rt.sounds),
+            std::mem::take(&mut rt.sound_stops),
             rt.sound_volume.clone(),
             rt.sound_pitch.clone(),
         )
     };
-    if requests.is_empty() {
+    if requests.is_empty() && stops.is_empty() {
         return;
+    }
+    // `sithSoundClass_StopMode`: the one-shots a mode started on a thing end when it releases them.
+    for (thing, mode) in stops {
+        mode_players.retain(|((at, name), entity)| {
+            if *at == thing && *name == mode {
+                commands.entity(*entity).despawn();
+                false
+            } else {
+                entities.contains(*entity)
+            }
+        });
     }
     let eye = [player.body.pos.x, player.body.pos.y, player.body.pos.z];
     let yaw = player.body.yaw.to_radians();
@@ -27451,15 +27466,20 @@ fn play_requested_sounds(
         // channel's own volume and rate — which is what `sithSoundMixer_FadeVolume`/`SetPitch` leave
         // behind for the next play.
         let channel_pitch = channel_pitch_of.get(request.channel).copied().unwrap_or(1.0);
-        commands.spawn((
-            AudioPlayer::new(clip.clone()),
-            PlaybackSettings {
-                mode: PlaybackMode::Despawn,
-                volume: Volume::Linear(gain * sound_gain()),
-                speed: channel_pitch.clamp(0.01, 4.0),
-                ..default()
-            },
-        ));
+        let entity = commands
+            .spawn((
+                AudioPlayer::new(clip.clone()),
+                PlaybackSettings {
+                    mode: PlaybackMode::Despawn,
+                    volume: Volume::Linear(gain * sound_gain()),
+                    speed: channel_pitch.clamp(0.01, 4.0),
+                    ..default()
+                },
+            ))
+            .id();
+        if let (Some(thing), Some(row)) = (request.thing, request.class_row.as_ref()) {
+            mode_players.push(((thing, row.event.clone()), entity));
+        }
         played += 1;
         // The replay's tick, not wall time: a trace is a function of the script. `route_replay`
         // has already advanced the cursor for this frame, so the frame's own tick is one back.
@@ -32454,6 +32474,46 @@ mod registration_tests {
         let played = &app.world().resource::<AudioLog>().played;
         assert_eq!(played.len(), 1);
         assert_eq!(played[0].wav, "static.wav");
+        // `sithSoundClass_StopMode`: the one-shot a mode started on a thing ends when the thing
+        // releases that mode, and nothing else does.
+        let row = std::sync::Arc::new(runtime::SoundClassRow {
+            wav: "static.wav".into(),
+            class: "probe.snd".into(),
+            event: "moving".into(),
+            min: 0.0,
+            max: 0.0,
+            volume: 1.0,
+        });
+        app.world_mut().resource_scope(|_, mut sim: Mut<Sim>| {
+            let mut rt = sim.world.borrow_mut();
+            let channel = rt.sound_volume.len();
+            rt.sound_volume.push(1.0);
+            rt.sound_pitch.push(1.0);
+            rt.sounds.push(runtime::SoundRequest {
+                name: "static.wav".into(),
+                volume: 1.0,
+                pos: None,
+                radii: None,
+                class_row: Some(row),
+                thing: Some(0),
+                channel,
+                pitch: 1.0,
+                source: "sithSoundClass_PlayModeFirst (0x4e6b30)",
+            });
+        });
+        app.world_mut().run_system(play).unwrap();
+        app.world_mut().flush();
+        let before = app.world_mut().query::<&PlaybackSettings>().iter(app.world()).count();
+        app.world_mut().resource_scope(|_, mut sim: Mut<Sim>| {
+            let mut rt = sim.world.borrow_mut();
+            rt.sound_stops.push((0, "moving".into()));
+            rt.sound_stops.push((0, "idle".into()));
+            rt.sound_stops.push((1, "moving".into()));
+        });
+        app.world_mut().run_system(play).unwrap();
+        app.world_mut().flush();
+        let after = app.world_mut().query::<&PlaybackSettings>().iter(app.world()).count();
+        assert_eq!(after, before - 1, "the released mode one-shot kept playing");
         app.insert_resource(AudioLog::default());
         app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
             let index = sim.instances.iter().position(|(name, _)| name == "localvolume.cog").unwrap();

@@ -412,6 +412,9 @@ pub struct SoundRequest {
     pub pos: Option<[f32; 3]>,
     pub radii: Option<(f32, f32)>,
     pub class_row: Option<std::sync::Arc<SoundClassRow>>,
+    /// The thing the channel is bound to (`PlaySoundThing`'s `channel + 0x3c`, the `0x80` flag),
+    /// which is what `sithSoundClass_StopMode` releases.
+    pub thing: Option<usize>,
     /// The channel `PlaySound*` answered with: what `ChangeSoundVol`/`ChangeSoundPitch` name
     /// (`sithSoundMixer_GetChannelHandle`).
     pub channel: usize,
@@ -2674,6 +2677,9 @@ pub struct Runtime {
     /// Script-started loop channels (`PlaySound*` with the loop/ambient flag), one entry per
     /// name+place: a timer that repeats the same request every 0.5 s refreshes it, it does not stack.
     pub sound_loops: Vec<SoundLoop>,
+    /// `(thing, sound-class mode)` pairs whose playing channels `sithSoundClass_StopMode` released
+    /// this frame; the mixer drops the one-shots it started for them.
+    pub sound_stops: Vec<(usize, String)>,
     /// Pending timers, summed — enough to show scripts driving a clock.
     pub timers: f32,
     pub inv: BTreeMap<i32, f32>,
@@ -3728,6 +3734,7 @@ impl Runtime {
             surface_touched_ms: BTreeMap::new(),
             sounds: Vec::new(),
             sound_loops: Vec::new(),
+            sound_stops: Vec::new(),
             timers: 0.0,
             inv: BTreeMap::new(),
             inv_available: BTreeMap::new(),
@@ -6270,7 +6277,21 @@ impl Runtime {
             channel,
             pitch: 1.0,
             source,
+            thing: Some(index),
         });
+    }
+
+    /// `sithSoundClass_StopMode` (`0x4e6ca0`): a thing whose sound class carries the mode releases
+    /// every channel that mode's entry plays on it (`sithSoundClass_StopSound`, `0x4dd080`). Mode 5
+    /// is `moving`, the sixth name of the engine's sound-mode table.
+    fn sith_sound_class_stop_mode(&mut self, thing: usize, mode: &str) {
+        let has_mode = self.templates.get(thing)
+            .and_then(|name| self.template_soundclass.get(&name.to_ascii_lowercase()))
+            .and_then(|class| self.sound_classes.get(class))
+            .is_some_and(|modes| modes.contains_key(mode));
+        if has_mode {
+            self.sound_stops.push((thing, mode.to_string()));
+        }
     }
     /// `dodge`'s damage path (`0x50b360`, event 1): an actor whose class carries the instinct and is
     /// not already walking (AI flag bit `0x1` clear) steps a little **away** from whoever hit it.
@@ -6509,9 +6530,9 @@ impl Runtime {
     ///   (`sithCollision_FindSectorInRadius`) is underwater, or always under thingflag
     ///   `0x2000000`; the stop then subtracts `_DAT_0052305c` (-0.5) from the z velocity.
     /// - Arrival is the distance to the move position, taken before the push, at or under
-    ///   `moveSize` (`+0x2c`): zero velocity, clear AI flag `0x1`, cog message `0xb` (`arrived`)
-    ///   and AI event `0x800`. shortcut: `sithSoundClass_StopMode(thing, 5)` has no port — the
-    ///   sound pipeline cannot stop a playing class mode yet.
+    ///   `moveSize` (`+0x2c`): zero velocity, clear AI flag `0x1`, `sithSoundClass_StopMode(thing, 5)`
+    ///   (the `moving` sound `sithAI_SetMoveThing` played), cog message `0xb` (`arrived`) and AI
+    ///   event `0x800`.
     fn sith_ai_msgarrived_target(&mut self, index: usize, dt: f32, solids: Option<&crate::collide::Solids>) {
         let flags = self.ai_flags.get(&index).copied().unwrap_or(0);
         let template = self.templates.get(index).map(|n| n.to_ascii_lowercase()).unwrap_or_default();
@@ -6562,6 +6583,7 @@ impl Runtime {
             vel = [0.0; 3];
             *self.ai_flags.entry(index).or_insert(0) &= !0x1;
             self.things[index].vel = vel;
+            self.sith_sound_class_stop_mode(index, "moving");
             self.sith_cog_thing_send_message(index, None, "arrived");
             let _ = self.emit_ai_event(index, 0x800, None);
             return;
@@ -11017,6 +11039,7 @@ impl Runtime {
             channel,
             pitch: 1.0,
             source: "sithWeapon_WeaponFireProjectile (0x4d45a0) -> sithSoundMixer_PlaySoundThing (0x4dba60)",
+            thing: usize::try_from(shooter).ok(),
         });
     }
 
@@ -16051,7 +16074,7 @@ impl Runtime {
                         }
                     } else {
                         let radii = pos.map(|_| (min_radius, max_radius));
-                        self.sounds.push(SoundRequest { name, volume, pos, radii, class_row: None, channel, pitch: 1.0, source });
+                        self.sounds.push(SoundRequest { name, volume, pos, radii, class_row: None, thing: lower.contains("thing").then(|| idx(1) as usize), channel, pitch: 1.0, source });
                     }
                     Value::Num(channel as f64)
                 } else {
@@ -23883,6 +23906,57 @@ mod tests {
             "arrival did not send `arrived` to the thing's cog"
         );
         assert_eq!(rt.ai_look_dir.get(&1), Some(&[0.0, 1.0]), "event 0x800 did not reach `returnhome`");
+        assert!(rt.sound_stops.is_empty(), "a class without `moving` released something");
+    }
+
+    /// Arrival (`0x4ea890:107`) also runs `sithSoundClass_StopMode(thing, 5)`: the `moving` sound
+    /// `sithAI_SetMoveThing` played on the mover is released, and a class without the mode releases
+    /// nothing.
+    #[test]
+    fn an_arriving_actor_releases_its_moving_sound() {
+        let goal = [-0.5, 0.0, -0.93];
+        let arrive = |rt: &mut Runtime, solids: &crate::collide::Solids| {
+            rt.call("AISetMovePos", &[Value::Num(1.0), Value::Vec(goal.map(f64::from))]);
+            for _ in 0..120 {
+                if rt.ai_flags[&1] & 0x1 == 0 {
+                    break;
+                }
+                rt.step(Some(solids), 1.0 / 30.0);
+            }
+            assert_eq!(rt.ai_flags[&1] & 0x1, 0, "the actor never arrived");
+        };
+        let (mut rt, solids) = ai_walker_runtime(-1.0, "alignment=-1.0, rank=0.5\n\nReturnHome\n");
+        rt.template_soundclass.insert("_humanactor".into(), "walker.snd".into());
+        rt.sound_classes.insert(
+            "walker.snd".into(),
+            std::collections::BTreeMap::from([(
+                "moving".to_string(),
+                vec![std::sync::Arc::new(SoundClassRow {
+                    wav: "step.wav".into(),
+                    class: "walker.snd".into(),
+                    event: "moving".into(),
+                    min: 0.0,
+                    max: 0.0,
+                    volume: 1.0,
+                })],
+            )]),
+        );
+        rt.call("AISetMovePos", &[Value::Num(1.0), Value::Vec(goal.map(f64::from))]);
+        let played: Vec<_> = rt.sounds.iter().filter(|s| s.class_row.is_some())
+            .map(|s| (s.thing, s.class_row.as_ref().unwrap().event.clone())).collect();
+        assert_eq!(played, [(Some(1), "moving".to_string())], "the move did not play mode 5 on the mover");
+        assert!(rt.sound_stops.is_empty(), "the sound was released before arrival");
+        for _ in 0..120 {
+            if rt.ai_flags[&1] & 0x1 == 0 {
+                break;
+            }
+            rt.step(Some(&solids), 1.0 / 30.0);
+        }
+        assert_eq!(rt.sound_stops, [(1, "moving".to_string())], "arrival did not release mode 5");
+        // A mover whose class has no `moving` row releases nothing.
+        let (mut rt, solids) = ai_walker_runtime(-1.0, "alignment=-1.0, rank=0.5\n\nReturnHome\n");
+        arrive(&mut rt, &solids);
+        assert!(rt.sound_stops.is_empty());
     }
 
     /// `sithAI_CanWalk` (`0x4eb4b0`): `FindSectorInRadius` to the step's point, then a
