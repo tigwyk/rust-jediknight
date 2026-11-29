@@ -14717,7 +14717,10 @@ fn palette_tint_pass(
 ) {
     let Some(sim) = sim else { return };
     let Ok(camera) = camera.single() else { return };
-    let mut tint = sim.world.borrow().tint;
+    let (mut tint, add) = {
+        let rt = sim.world.borrow();
+        (rt.tint, rt.dynamic_add)
+    };
     // `BK_TINT=r,g,b`: paint the palette at this value, to measure the pass without waiting for a
     // room to shoot the body. Debug only.
     if let Ok(text) = std::env::var("BK_TINT") {
@@ -14726,7 +14729,7 @@ fn palette_tint_pass(
             tint = [v[0], v[1], v[2]];
         }
     }
-    let pass = palette::PaletteTint::from_tint(tint);
+    let pass = palette::PaletteTint::from_effect(tint, add);
 
     if pass.is_identity() {
         if !attached.is_empty() {
@@ -26814,8 +26817,10 @@ fn cycle_particle_cels(
 }
 
 /// `sithParticle_Update`'s grow arm scales the cloud (`thing + 0x158`); every element's offset
-/// scales with it about the owning thing. Elements a typeflag-8 cloud has shed
-/// (`sithParticle_DestroyParticle`) are hidden.
+/// scales with it about the owning thing. The sprites keep their size: `rdParticle_Draw`
+/// (`0x46c750`) builds each quad from the unscaled half-size (`rdParticle + 0x34`) around the
+/// transformed point. Elements a typeflag-8 cloud has shed (`sithParticle_DestroyParticle`) are
+/// hidden.
 fn grow_particles(sim: Option<Res<Sim>>, mut elements: Query<(&mut Transform, &mut Visibility, &ParticleGrow)>) {
     let Some(sim) = sim else { return };
     let rt = sim.world.borrow();
@@ -26827,7 +26832,6 @@ fn grow_particles(sim: Option<Res<Sim>>, mut elements: Query<(&mut Transform, &m
         }
         let scale = cloud.map_or(1.0, |cloud| cloud.size);
         transform.translation = Vec3::from(thing.pos) + grow.offset * scale;
-        transform.scale = Vec3::splat(scale);
     }
 }
 

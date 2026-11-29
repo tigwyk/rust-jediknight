@@ -2722,6 +2722,9 @@ pub struct Runtime {
     /// `AddDynamicTint`'s player palette tint: the damage flash adds to it and `sithPlayer_Update`
     /// decays it 0.4/s. Scripts share the same channels (`force_seeing`, powerup flashes).
     pub tint: [f32; 3],
+    /// `AddDynamicAdd`'s player palette add bytes (effect `+0x18..+0x20`, 0..255):
+    /// `sithPlayer_Update` lowers each by `ftol(dt * 256 + 0.5)`.
+    pub dynamic_add: [i32; 3],
     /// `NewColorEffect`'s live screen effects, keyed by the handle the verb answered. Each carries the
     /// engine's three channels — a per-channel `filter`, a `tint` and an additive `add` — plus the fade
     /// in seconds after which it expires (`stdPalEffects_*`).
@@ -3686,6 +3689,7 @@ impl Runtime {
                 .collect(),
             last_hold: 0.0,
             tint: [0.0; 3],
+            dynamic_add: [0; 3],
             color_effects: BTreeMap::new(),
             next_color_effect: 1,
             thing_model: BTreeMap::new(),
@@ -4443,18 +4447,21 @@ impl Runtime {
     }
 
     /// `sithPlayer_Update`'s (`0x4c89d0`) slot for the local player: the palette effect's tint
-    /// decay, plus the port's force mana regeneration (which the engine runs from `jkPlayer`, not
-    /// here).
+    /// and add-light decay, plus the port's force mana regeneration (which the engine runs from
+    /// `jkPlayer`, not here).
     ///
-    /// shortcut: `sithPlayer_Update` also decays the effect's three add-light bytes (by the
-    /// truncated `dt × 0.4`, so 0 at frame rates), runs `sithWeapon_UpdateActorWeaponState` and
-    /// `sithInventory_SendFire` for the player (the port's bin cadence runs in
-    /// `sith_update_head`), and the pit-fall arm (sector flag `0x40`, unattached, `vel.z < -3.0`:
-    /// typeflag `0x400000`, thing flag `0x200`, the camera focus, and `KillPlayer` when the effect's
-    /// `+0x24` clock, falling by `dt × 0.7`, reaches 0). None of these is ported; upgrade when a
-    /// level with a pit sector is tested.
+    /// shortcut: `sithWeapon_UpdateActorWeaponState` and `sithInventory_SendFire` for the player
+    /// are not called here (the port's bin cadence runs in `sith_update_head`); the pit-fall arm
+    /// runs in the body's move, where the falling velocity is live.
     fn sith_player_update(&mut self, dt: f32) {
         self.decay_dynamic_tint(dt);
+        // `ftol(dt * _DAT_00522e3c (256.0) - _DAT_00522e40 (-0.5))`: a rounded byte step.
+        let step = (f64::from(dt) * 256.0 + 0.5) as i64 as i32;
+        for channel in &mut self.dynamic_add {
+            if *channel != 0 {
+                *channel = (*channel - step).clamp(0, 0xff);
+            }
+        }
         // Force mana regenerates — but only for a Jedi that has a pool. `kyle.cog`'s class script
         // carries the rule (`Set Mana to full`: `SetInv(player, 14, GetInv(player, 20) * 50)`), so a
         // rank-0 player has no mana to regenerate; retail's level-2 save carries no bin 14 for exactly
@@ -5554,6 +5561,7 @@ impl Runtime {
                 | "setinvavailable"
                 | "adddynamictint"
                 | "addtint"
+                | "adddynamicadd"
                 | "selectweapon"
                 | "setcurinvweapon"
                 | "getcurinvweapon"
@@ -15426,6 +15434,17 @@ impl Runtime {
                 add_dynamic_tint(&mut self.tint, [num(1) as f32, num(2) as f32, num(3) as f32]);
                 Value::Nil
             }
+            // `AddDynamicAdd(player, r, g, b)` (`0x5075f0`) reaches `sithPlayer_AddDyamicAdd`
+            // (`0x4c8cd0`) only for the local player: each byte adds unsigned and caps at 0xff.
+            "adddynamicadd" => {
+                if self.local_player() == usize::try_from(idx(0)).ok() && self.types.get(idx(0) as usize) == Some(&10) {
+                    for (channel, at) in self.dynamic_add.iter_mut().zip(1..) {
+                        let sum = (*channel as u32).wrapping_add(idx(at) as i32 as u32);
+                        *channel = sum.min(0xff) as i32;
+                    }
+                }
+                Value::Nil
+            }
             // `NewColorEffect(filterR, filterG, filterB, tintR, tintG, tintB, addR, addG, addB, fade)`:
             // ten arguments, answered with a handle. The engine's `stdPalEffects` table applies the
             // filter/tint/add to the palette and fades it out over `fade` seconds; this build keeps
@@ -17345,7 +17364,7 @@ mod tests {
             "setinvactivated", "isinvactivated", "setbinwait", "getattachflags",
             "getphysicsflags", "setphysicsflags", "clearphysicsflags", "detachthing",
             "setpulse", "jkgetflags", "jksetflags", "jksetpersuasioninfo", "getsoundlen",
-            "sendmessage", "takeitem", "getinvmax", "setinvavailable", "adddynamictint",
+            "sendmessage", "takeitem", "getinvmax", "setinvavailable", "adddynamictint", "adddynamicadd",
             "selectweapon", "setcurinvweapon", "getcurinvweapon", "assignweapon",
             "firstthinginview", "nextthinginview", "haslos", "thingviewdot", "applyforce",
             "setactorflags", "clearactorflags", "getactorflags", "getthingsignature", "bittest",
@@ -17893,6 +17912,25 @@ mod tests {
         assert!((rt.tint[0] - 0.8).abs() < 1e-4, "tint after half a second {:?}", rt.tint);
         rt.step(None, 10.0);
         assert_eq!(rt.tint, [0.0; 3], "the tint did not decay away");
+    }
+
+    /// `AddDynamicAdd` (`0x5075f0` -> `sithPlayer_AddDyamicAdd` `0x4c8cd0`) adds unsigned bytes
+    /// capped at 255 (a negative argument wraps to the cap), and `sithPlayer_Update` lowers each
+    /// by `ftol(dt * 256 + 0.5)`: 9 at 30 frames a second.
+    #[test]
+    fn the_dynamic_add_caps_and_decays_by_rounded_bytes() {
+        let mut rt = door_runtime();
+        let player = rt.local_player().expect("door_runtime has a player");
+        rt.types[player] = 10;
+        let add = |rt: &mut Runtime, rgb: [f64; 3]| {
+            rt.call("AddDynamicAdd", &[Value::Num(player as f64), Value::Num(rgb[0]), Value::Num(rgb[1]), Value::Num(rgb[2])]);
+        };
+        add(&mut rt, [100.0, 0.0, -1.0]);
+        assert_eq!(rt.dynamic_add, [100, 0, 255]);
+        rt.step(None, 1.0 / 30.0);
+        assert_eq!(rt.dynamic_add, [91, 0, 246]);
+        add(&mut rt, [200.0, 0.0, 0.0]);
+        assert_eq!(rt.dynamic_add[0], 255);
     }
 
     #[test]

@@ -8963,3 +8963,23 @@ position they were requested at, so the unbind branch needs no work.
 
 All 529 tests pass, including `freeing_a_thing_stops_its_bound_loops`. The audio gate (the
 tick-180 ambient difference) and the encounter gate (one health drift) read as before.
+
+## AddDynamicAdd and sithPlayer_Update's add-light decay
+
+The `AddDynamicAdd(player, r, g, b)` verb (0x5075f0) is ported. It reaches
+`sithPlayer_AddDyamicAdd` (0x4c8cd0) only for the local player, which must be a type-10 thing.
+Each palette add byte (`Runtime::dynamic_add`) gains the argument as an unsigned add, capped at
+255. A negative argument therefore wraps around and lands on the cap. `sithPlayer_Update`
+lowers each non-zero byte by `ftol(dt * 256 + 0.5)` and clamps it to 0..255. The old shortcut
+comment misread this step as a truncated `dt * 0.4`. The true step is 9 per frame at 30 frames a
+second. The palette pass (`palette.rs`, `palette.wesl`) now applies the add bytes after the tint,
+in byte space, with the clamp of `stdPalEffects_UpdatePalette`. The
+explosion flash in `sithRender_RenderThing` also feeds these bytes. It is not ported, because
+the runtime does not know what was drawn.
+
+A rendering correction came with this change. The app scaled each particle sprite by the
+cloud's grow size, but `rdParticle_Draw` (0x46c750) builds each quad from the unscaled half-size
+(`rdParticle + 0x34`) around the scaled point. Only the element offsets grow now. A screenshot
+with `BK_TINT=0.5,0,0` showed the tinted pass compiling and drawing.
+
+All 530 tests pass, including `the_dynamic_add_caps_and_decays_by_rounded_bytes`.
