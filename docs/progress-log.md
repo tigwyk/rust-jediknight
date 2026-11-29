@@ -8983,3 +8983,42 @@ cloud's grow size, but `rdParticle_Draw` (0x46c750) builds each quad from the un
 with `BK_TINT=0.5,0,0` showed the tinted pass compiling and drawing.
 
 All 530 tests pass, including `the_dynamic_add_caps_and_decays_by_rounded_bytes`.
+
+## The player's trigger: sithWeapon_ProcessWeaponControls, ActivateWeapon, UpdateActorWeaponState
+
+The player's weapon trigger now follows the engine. Before this change, the port armed every
+weapon cog at acquisition by running its `activated:` label once. A click then sent `fire`,
+gated by an invented `weapon_ready` clock. The engine works differently:
+
+- The control callback `sithWeapon_ProcessWeaponControls` (0x4d5830; Ghidra had no function
+  there, so it was made) reads the two fire keys every frame before `sithUpdate`. A newly
+  pressed key sends the current weapon's cog `activated(mode)`, after `deactivated` for the
+  other mode if that key is down. A released key sends `deactivated(mode)` and re-activates the
+  other mode if it is still held. Nothing runs during the mount wait. A player with typeflag
+  `0x200000` releases every held key.
+- The cog's `activated:` calls `ActivateWeapon` (`FUN_00507870` -> 0x4d5650). It stores the
+  rate and the mode and stamps the mode's activation time. A rate of 0 or less clears
+  `nextFire`. If a shot is already due, it sends `fire` to the calling cog at once.
+- `sithWeapon_UpdateActorWeaponState` (0x4d54c0) runs from `sithPlayer_Update` after the
+  palette decay. It sends `fire(mode)` whenever the rate is positive and `nextFire` is due. A
+  weapon switch leaves a re-activation request, which re-sends `activated` once the mount wait
+  is over.
+- `DeactivateWeapon` (`FUN_005078d0` -> 0x4d5700) answers the hold time. It starts a mount wait
+  of the rate, zeroes the rate, and clears the mode when no fire key is down.
+- `ChangeFireRate` sets only the rate (`sithWeapon_SetFireRate`). `fire_wait` and `next_fire`
+  start at -1 (`sithWeapon_StartupEntry`).
+
+The weapon messages carry the mode as `GetSenderRef()` and the player as `GetSourceRef()`, as
+`sithCog_SendMessage(cog, msg, 1, mode, 3, player)` does. The ones the fire keys send run at
+once, like the engine's synchronous send. `select_bin` now sends `deselected` and `deactivated`
+(for each active mode) to the outgoing weapon, then `selected` to the incoming one. It no
+longer sends `activated`. The incoming weapon must carry the `items.dat` weapon flag `0x4`
+(`Runtime::item_flags`). The switch itself is still immediate. The engine's pending selection,
+its mount gating and its `autoselect` query remain a shortcut at `select_bin`, as do the
+selection keys of the same callback. Mouse left is mode 0 and mouse right mode 1. A `--replay`
+`fire` row holds mode 0 for its tick.
+
+All 531 tests pass, including `the_trigger_activates_fires_on_its_rate_and_deactivates`. The
+level-1 `--live-play` check passes and fires the bryar. The route gate (96 of 1,204), the
+encounter gate (one health drift) and the audio gate (the tick-180 ambient difference) read as
+before.

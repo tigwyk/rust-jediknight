@@ -4740,10 +4740,13 @@ fn main() {
             // The script checks its own ammo first, so give the player rounds the way a pickup would;
             // otherwise `fire:` correctly refuses and no shot can happen.
             sim_world.borrow_mut().set_bin(11, 50.0);
-            vm.sender_ref = player as i64;
+            // The weapon messages carry the mode as the sender ref and the player as the source
+            // (`sithWeapon_ProcessWeaponControls`, `0x4d5830`): mode 0 is the primary trigger.
+            vm.sender_ref = 0;
             vm.sender = player as i64;
+            vm.source = player as i64;
             // `selected:` is where a weapon cog sets its first-person model and mesh (`jkSetPOVModel`,
-            // `jkSetWeaponMesh`); `activated:` is the draw that arms it.
+            // `jkSetWeaponMesh`); `activated:` is the pressed trigger that arms it.
             for label in ["selected", "activated", "fire"] {
                 let outcome = script
                     .label(label)
@@ -4753,33 +4756,15 @@ fn main() {
                     println!("weapons: `{label}` did not run: {e:?}");
                 }
             }
-            // The trigger: the weapon's own rate gates it, the way `binWait` does in the engine.
-            let (first, second, third) = {
-                let mut rt = sim_world.borrow_mut();
-                rt.time = 10.0;
-                rt.weapon_ready = 10.0;
-                rt.weapon_cog = Some((0, 0.5, 0));
-                let first = rt.try_fire_weapon(player);
-                let second = rt.try_fire_weapon(player);
-                rt.time = 10.6;
-                let third = rt.try_fire_weapon(player);
-                rt.messages.clear();
-                (first, second, third)
-            };
-            println!(
-                "weapons: trigger at t=10 fires {first}, again immediately {second}, and at t=10.6 {third} (rate 0.5 s)"
-            );
-            assert!(first, "the first pull did not fire");
-            assert!(!second, "a mashed trigger got past the weapon rate");
-            assert!(third, "the weapon never became ready again");
             let rt = sim_world.borrow();
             let spawned = rt.things.len().saturating_sub(world.level.things.len());
             println!(
-                "weapons: the bryar's own `activated:` armed it ({:?}), and its `fire:` spawned {spawned} thing(s) with {:.0} round(s) left in bin 11",
-                rt.weapon_cog.map(|c| c.0),
+                "weapons: the bryar's own `activated:` armed mode {} at rate {:.2}, and its `fire:` spawned {spawned} thing(s) with {:.0} round(s) left in bin 11",
+                rt.weapon_mode,
+                rt.fire_wait,
                 rt.inv.get(&11).copied().unwrap_or(0.0)
             );
-            assert!(rt.weapon_cog.is_some(), "`activated:` did not arm the weapon cog");
+            assert_eq!(rt.weapon_mode, 0, "`activated:` did not arm the trigger");
             assert!(spawned > 0, "the bryar's `fire:` spawned nothing");
             // The first-person model the cog named has to resolve to real geometry, or
             // `draw_viewmodel` has nothing to draw. The engine's own name is `bryv.3do`, from the
@@ -12766,6 +12751,8 @@ fn main() {
                     deliver_cog_messages.after(sith_update),
                     use_key,
                     (live_play_drive.before(read_controls), read_controls.before(sith_update), place_camera.after(sith_update)),
+                    // `sithControl_Update`'s weapon callback runs before `sithUpdate` (`0x4d5830`).
+                    fire_player.after(demo_aim).after(read_controls).before(sith_update),
                     cull_sectors,
                     rebuild_surfaces,
                     sky_follows_camera,
@@ -12773,7 +12760,7 @@ fn main() {
                     play_exit,
                 )
                     .run_if(no_screen_open),
-                (demo_aim, health_follows_damage, infrared_follows_force, fire_player, sprite_demo, draw_created, grow_particles, cycle_particle_cels, projectile_hits, respawn_on_death)
+                (demo_aim, health_follows_damage, infrared_follows_force, sprite_demo, draw_created, grow_particles, cycle_particle_cels, projectile_hits, respawn_on_death)
                     .chain()
                     .run_if(no_screen_open),
                 (
@@ -23517,35 +23504,7 @@ fn pump_cog_messages(cogs: &HashMap<String, cog::Cog>, sim: &mut Sim) -> usize {
     // Taken into a local first: a `handle.borrow_mut()` in the `for` header lives for the whole loop,
     // and the `last_params` write inside it would borrow again on the same thread.
     let pending = std::mem::take(&mut handle.borrow_mut().pending_messages);
-    for (instance, label, params, source, identity) in pending {
-        let Some((name, _)) = sim.instances.get(instance) else { continue };
-        let Some(script) = cogs.get(name) else { continue };
-        // A **message name** resolves through the message-id table (`activate` is `activated`, id 1):
-        // `script.label(label)` alone dropped the use action for every door/switch script (round 201).
-        let Some(resolved) = script.label_for_name(label) else { continue };
-        handle.borrow_mut().last_params = params.to_vec();
-        // The sender id rides with the message: `activated` handlers branch on `GetSenderId()`
-        // (`00_doorswitch.cog` opens only for its switch-surface link id 2), and this bus never set it,
-        // so every `activate` arrived with sender 0 and the door stayed shut (round 201). The queued
-        // `SourceSender` is the engine's identity — `GetSenderRef()`/`GetSenderType()` the object the
-        // link names, `GetSourceRef()` the body that caused it — and it is restored after the handler.
-        let own_sender = sim.instances[instance].1.set_message_sender(source, identity.as_ref());
-        match run_cog(cogs, sim, instance, &resolved) {
-            Ok(_) => {
-                fired += 1;
-                if std::env::var_os("BK_TRIGGER_TRACE").is_some() {
-                    println!("sighted: `{}` ran `{label}`", sim.instances[instance].0);
-                }
-            }
-                // `::sleeping` is the sleep unwind, not a failure: the handler is suspended and
-                // resumes on its own clock (`00_doorswitch.cog`'s `arrived` sleeps 2 s before closing).
-                Err(error) if error == cog::SLEEPING => {
-                    fired += 1;
-                }
-                Err(error) => println!("sighted: `{}`'s `{label}` failed: {error}", sim.instances[instance].0),
-        }
-        sim.instances[instance].1.restore_message_sender(own_sender);
-    }
+    fired += deliver_pending_messages(cogs, sim, pending);
     // A script may answer with another message, so drain until quiet. Bounded, because two scripts
     // that greet each other forever must not wedge a frame.
     for _round in 0..8 {
@@ -23580,6 +23539,47 @@ fn pump_cog_messages(cogs: &HashMap<String, cog::Cog>, sim: &mut Sim) -> usize {
     }
     if fired > 0 && std::env::var_os("BK_TRIGGER_TRACE").is_some() {
         println!("trigger: {fired} script message(s) delivered");
+    }
+    fired
+}
+
+/// Run each queued `(instance, label, params, source, identity)` message on its instance, with the
+/// sender fields the message names, and answer how many handlers ran.
+fn deliver_pending_messages(
+    cogs: &HashMap<String, cog::Cog>,
+    sim: &mut Sim,
+    pending: Vec<(usize, &'static str, [f64; 2], Option<i64>, Option<runtime::SourceSender>)>,
+) -> usize {
+    let handle = sim.world.clone();
+    let mut fired = 0usize;
+    for (instance, label, params, source, identity) in pending {
+        let Some((name, _)) = sim.instances.get(instance) else { continue };
+        let Some(script) = cogs.get(name) else { continue };
+        // A **message name** resolves through the message-id table (`activate` is `activated`, id 1):
+        // `script.label(label)` alone dropped the use action for every door/switch script (round 201).
+        let Some(resolved) = script.label_for_name(label) else { continue };
+        handle.borrow_mut().last_params = params.to_vec();
+        // The sender id rides with the message: `activated` handlers branch on `GetSenderId()`
+        // (`00_doorswitch.cog` opens only for its switch-surface link id 2), and this bus never set it,
+        // so every `activate` arrived with sender 0 and the door stayed shut (round 201). The queued
+        // `SourceSender` is the engine's identity — `GetSenderRef()`/`GetSenderType()` the object the
+        // link names, `GetSourceRef()` the body that caused it — and it is restored after the handler.
+        let own_sender = sim.instances[instance].1.set_message_sender(source, identity.as_ref());
+        match run_cog(cogs, sim, instance, &resolved) {
+            Ok(_) => {
+                fired += 1;
+                if std::env::var_os("BK_TRIGGER_TRACE").is_some() {
+                    println!("sighted: `{}` ran `{label}`", sim.instances[instance].0);
+                }
+            }
+                // `::sleeping` is the sleep unwind, not a failure: the handler is suspended and
+                // resumes on its own clock (`00_doorswitch.cog`'s `arrived` sleeps 2 s before closing).
+                Err(error) if error == cog::SLEEPING => {
+                    fired += 1;
+                }
+                Err(error) => println!("sighted: `{}`'s `{label}` failed: {error}", sim.instances[instance].0),
+        }
+        sim.instances[instance].1.restore_message_sender(own_sender);
     }
     fired
 }
@@ -25124,7 +25124,7 @@ fn live_play_drive(
             let rounds = bin
                 .map(|bin| rt.inv.get(&bin).copied().unwrap_or(0.0))
                 .unwrap_or(0.0);
-            rt.weapon_cog.is_none() && rounds <= 0.0
+            rt.bin_cog_index.get(&rt.cur_bin).is_none() && rounds <= 0.0
         })
         .unwrap_or(false);
     if fired == 0 && !nothing_to_fire {
@@ -25635,7 +25635,13 @@ fn demo_aim(
     }
 }
 
-/// Left mouse button: fire the player's weapon from the camera's aim.
+/// The fire buttons: left is the primary trigger (mode 0), right the secondary (mode 1).
+///
+/// With a weapon cog on the current bin, the buttons' held state goes to the fire-key arm of
+/// `sithWeapon_ProcessWeaponControls` (`0x4d5830`) every frame, before `sithUpdate`, and the
+/// messages it sends run at once, as the engine's `sithCog_SendMessage` does; the cog's
+/// `ActivateWeapon` and `sithWeapon_UpdateActorWeaponState` then own the cadence. Without one, a
+/// press fires the port's direct shot.
 fn fire_player(
     buttons: Res<ButtonInput<MouseButton>>,
     overview: Option<Res<Overview>>,
@@ -25655,11 +25661,12 @@ fn fire_player(
     // A capture takes no live input: a click delivered during a headless run fired a bolt into every
     // `--shot` frame it was in, which is a different picture on every run.
     let capture = overview.as_deref().is_some_and(|o| o.capture);
-    // `--replay`: a `fire` row presses the trigger on its tick, through the same path as a click.
+    // `--replay`: a `fire` row holds the trigger on its tick, through the same path as a click.
     let routed = route_now.as_deref().and_then(|now| now.0).is_some_and(|i| i.fire);
-    if (!buttons.just_pressed(MouseButton::Left) || capture) && !demo_shot && !routed {
-        return;
-    }
+    let held = [
+        (!capture && buttons.pressed(MouseButton::Left)) || demo_shot || routed,
+        !capture && buttons.pressed(MouseButton::Right),
+    ];
     let (Some(player), Some(gun), Some(mut sim)) = (player, gun, sim) else { return };
     let handle = sim.world.clone();
     let mut rt = handle.borrow_mut();
@@ -25671,30 +25678,34 @@ fn fire_player(
     // changes what fires.
     rt.things[index].yaw = player.body.yaw.to_degrees();
     rt.things[index].pitch = player.body.pitch.to_degrees();
+    if rt.bin_cog_index.contains_key(&rt.cur_bin) {
+        let before = rt.pending_messages.len();
+        rt.sith_weapon_process_fire_keys(held);
+        drop(rt);
+        let Some(world) = world.as_deref() else { return };
+        // What the handlers send in turn (`ActivateWeapon`'s due `fire`) runs at once too; bounded
+        // like the bus.
+        for _round in 0..8 {
+            let at = before.min(handle.borrow().pending_messages.len());
+            let sent = handle.borrow_mut().pending_messages.split_off(at);
+            if sent.is_empty() {
+                break;
+            }
+            deliver_pending_messages(&world.cogs, &mut sim, sent);
+        }
+        return;
+    }
+    if (!buttons.just_pressed(MouseButton::Left) || capture) && !demo_shot && !routed {
+        return;
+    }
     let weapon = rt.current_weapon();
     let _ = &gun.0;
     // A scripted `SetFireWait` locks the trigger until its cooldown runs out. Checked before the ammo
     // is spent, so a refused shot costs nothing.
     if std::env::var_os("BK_FIRE_TRACE").is_some() {
-        eprintln!(
-            "fire trace: click reached rt, time {:.2} next_fire {:.2} weapon_cog {:?} weapon {weapon}",
-            rt.time, rt.next_fire, rt.weapon_cog.map(|(c, _, _)| c)
-        );
+        eprintln!("fire trace: click reached rt, time {:.2} next_fire {:.2} weapon {weapon}", rt.time, rt.next_fire);
     }
     if rt.time < rt.next_fire {
-        return;
-    }
-    // A weapon cog the script armed (`ActivateWeapon` from its own `activated:`) owns the shot: send
-    // it `fire` and let its policy spend the ammo and call `FireProjectile`, which is the engine's
-    // split — the cog is the policy, the verb is the mechanism. Firing here as well would double it.
-    if let Some((cog, rate, _)) = rt.weapon_cog {
-        // The weapon's own cadence: `ActivateWeapon`'s rate (a cog computes `fireWait / powerBoost`
-        // and `ChangeFireRate` updates it), so a held or mashed trigger cannot outpace the script.
-        // The engine gates this with the bin's `activationDelaySecs`/`binWait` — the same idea.
-        if rt.time >= rt.weapon_ready {
-            rt.messages.push(("fire".to_string(), Some(index), Some(cog), [0.0; 2]));
-            rt.weapon_ready = rt.time + rate.max(0.0);
-        }
         return;
     }
     // The saber is not a projectile: a swing traces the blade and spends no ammo. `jkSetSaberInfo`
@@ -25853,28 +25864,6 @@ fn load_item_cogs(
             .filter(|(_, script_name)| script_name.eq_ignore_ascii_case(&name))
             .map(|(bin, _)| *bin)
             .collect();
-        // `items.dat`'s flag word marks a weapon with **bit 0x4** — fists `0x024`, bryar `0x0a4`,
-        // the force powers `0x108`, the field light `0x122` — which is the engine's own
-        // classification, so no name guessing is needed here.
-        let is_weapon = world.item_defs.iter().any(|def| {
-            bins.contains(&def.id)
-                && u32::from_str_radix(def.flags.trim_start_matches("0x"), 16)
-                    .is_ok_and(|word| word & 0x4 != 0)
-        });
-        // `activated:` is the *use* label for an item and the *draw* label for a weapon: the field
-        // light's `activated:` switches the light on and arms its power pulse (which then spends bin
-        // 13 every 1.5 s), so sending it to **every** acquired bin switched the light on at level
-        // start and burned the first charge — which retail leaves at 100. Only a weapon bin is armed
-        // here, because only a weapon is "drawn" by having been acquired.
-        let mut armed = false;
-        if is_weapon && script.label("activated").is_some() {
-            let player = i64::try_from(sim.world.borrow().player_thing());
-            if let Ok(player) = player {
-                sim.instances[index].1.sender = player;
-                sim.instances[index].1.sender_ref = player;
-            }
-            armed = run_cog(&world.cogs, sim, index, "activated").is_ok();
-        }
         // The level's own start selects the weapon (`kyle.cog` startup is
         // `SelectWeapon(player, 1); SelectWeapon(player, AutoSelectWeapon(player, 1));`) **before**
         // the item cogs exist, so both `selected:` messages went nowhere and the label never ran.
@@ -25884,24 +25873,20 @@ fn load_item_cogs(
         let is_current = bins.contains(&sim.world.borrow().cur_bin);
         let mut held = false;
         if is_current && script.label("selected").is_some() {
+            // `sithWeapon_UpdateActorWeaponState`'s `selected`: the sender ref is the selection's
+            // flag (0 here), the source the player.
             let player = i64::try_from(sim.world.borrow().player_thing());
             if let Ok(player) = player {
                 sim.instances[index].1.sender = player;
-                sim.instances[index].1.sender_ref = player;
+                sim.instances[index].1.sender_ref = 0;
+                sim.instances[index].1.source = player;
             }
             held = run_cog(&world.cogs, sim, index, "selected").is_ok();
         }
         println!(
-            "items: started `{name}` for the player (cog {}, startup {}, activated {}, selected {})",
+            "items: started `{name}` for the player (cog {}, startup {}, selected {})",
             sim.instances[index].1.cog_index,
             if started { "ran" } else { "has none" },
-            if armed {
-                "ran"
-            } else if is_weapon {
-                "none"
-            } else {
-                "not a weapon"
-            },
             if held { "ran" } else { "none" }
         );
         {
@@ -28335,6 +28320,12 @@ fn setup(
         world.item_defs.iter().map(|def| (def.id, def.max as f32)).collect();
     sim.world.borrow_mut().item_min =
         world.item_defs.iter().map(|def| (def.id, def.min as f32)).collect();
+    // The flag word: `sithWeapon_UpdateActorWeaponState` messages only a weapon bin (`0x4`).
+    sim.world.borrow_mut().item_flags = world
+        .item_defs
+        .iter()
+        .filter_map(|def| u32::from_str_radix(def.flags.trim_start_matches("0x"), 16).ok().map(|flags| (def.id, flags)))
+        .collect();
     // `talk` picks a mood sound from the actor's own `.snd` class. The runtime has no file access, so
     // the loader's parsed classes come over the same way the inventory tables do.
     sim.world.borrow_mut().sound_classes = world.sound_classes.clone();

@@ -2340,15 +2340,15 @@ pub struct Runtime {
     /// `LoadSound`'s table: the sound paths scripts have asked for, in order, so the verb can answer a
     /// stable id the way the engine answers `sithSound->id`.
     pub loaded_sounds: Vec<String>,
-    /// The weapon cog armed for the player: `ActivateWeapon(thing, cog, fireRate, mode)` stores it and
-    /// the engine's weapon controls send that cog `fire`/`autofire` while the trigger is held. The
-    /// runtime records it; the app delivers the message, since the VMs live there.
-    pub weapon_cog: Option<(i32, f32, i32)>,
-    /// `ActivateWeapon`'s fire rate, which `ChangeFireRate` replaces and the trigger reads.
-    pub weapon_rate: f32,
-    /// The level time the armed weapon may fire again: `ActivateWeapon`'s rate, which
-    /// `ChangeFireRate` updates — the engine's `binWait`/`activationDelaySecs` pair.
-    pub weapon_ready: f32,
+    /// `sithWeapon`'s local-player trigger state (`sithWeapon_StartupEntry`, `0x4d5270`): which fire
+    /// keys are down (`0x8bd030`), the activated mode (`0x8bd064`, -1 for none), when each mode was
+    /// activated (`0x8bd0a0`, -1 for not), and the re-activate request a weapon switch leaves
+    /// (`0x8bd05c`). The fire rate and the next shot are [`Self::fire_wait`]/[`Self::next_fire`],
+    /// the mount wait [`Self::mount_wait_until`].
+    pub weapon_key_held: [bool; 2],
+    pub weapon_mode: i32,
+    pub weapon_activated_at: [f32; 2],
+    pub weapon_reactivate: bool,
     /// `SetAutoSwitch`/`GetAutoSwitch`: the player's weapon-auto-switch bit field.
     pub auto_switch: u32,
     /// `SetAutoPickup`/`GetAutoPickup`: the same, for items.
@@ -2417,6 +2417,9 @@ pub struct Runtime {
     /// The same table's `min` column. `sithInventory_ChangeInventory` and `SetInventory` clamp a bin to
     /// `[min, max]`, which is why retail's mana never reads above 100 however often a powerup lands.
     pub item_min: BTreeMap<i32, f32>,
+    /// The same table's flag word: bit `0x4` marks a weapon, which `sithWeapon_UpdateActorWeaponState`
+    /// requires before it messages the bin's cog.
+    pub item_flags: BTreeMap<i32, u32>,
     /// Inventory bin -> the `cog_index` of the VM running that bin's script, filled by the loader when
     /// it starts one. `UseBin` needs it: the engine sends the bin's message to *its own cog*, and the
     /// runtime cannot see the app's instance list.
@@ -2518,8 +2521,9 @@ pub struct Runtime {
     /// The millisecond game clock (`0x836c14`) sampled by the item collision handler.
     game_clock: std::time::Duration,
     pub(crate) cog_timer_events: VecDeque<CogTimerEvent>,
-    /// `SetFireWait`: the player's weapon cooldown, and the level time the next shot is allowed at.
-    /// `sithWeapon_SetFireWait` arms `nextFire = now + wait`, and exactly -1 clears both.
+    /// `sithWeapon`'s fire rate (`0x8bd0ac`) and the level time the next shot is due (`0x8bd0a8`).
+    /// `sithWeapon_SetFireWait` arms `nextFire = now + wait`, and exactly -1 clears both; both
+    /// start at -1.
     pub fire_wait: f32,
     pub next_fire: f32,
     /// `SetMasterCog`/`GetMasterCog`: the engine keeps one global master cog index
@@ -3272,9 +3276,10 @@ impl Runtime {
             hud_message: None,
             string_buffer: String::new(),
             loaded_sounds: Vec::new(),
-            weapon_cog: None,
-            weapon_rate: 0.0,
-            weapon_ready: 0.0,
+            weapon_key_held: [false; 2],
+            weapon_mode: -1,
+            weapon_activated_at: [-1.0; 2],
+            weapon_reactivate: false,
             auto_switch: 1,
             auto_pickup: 1,
             super_flags: 0,
@@ -3309,6 +3314,7 @@ impl Runtime {
             item_cog: BTreeMap::new(),
             item_max: BTreeMap::new(),
             item_min: BTreeMap::new(),
+            item_flags: BTreeMap::new(),
             bin_cog_index: BTreeMap::new(),
             pending_cogs: Vec::new(),
             spawned_cogs: std::collections::BTreeSet::new(),
@@ -3547,8 +3553,8 @@ impl Runtime {
             update_frame: 0,
             game_clock: std::time::Duration::ZERO,
             cog_timer_events: VecDeque::new(),
-            fire_wait: 0.0,
-            next_fire: 0.0,
+            fire_wait: -1.0,
+            next_fire: -1.0,
             master_cog: None,
             multi_mode_flags: 0,
             play_key: BTreeMap::new(),
@@ -4447,12 +4453,12 @@ impl Runtime {
     }
 
     /// `sithPlayer_Update`'s (`0x4c89d0`) slot for the local player: the palette effect's tint
-    /// and add-light decay, plus the port's force mana regeneration (which the engine runs from
-    /// `jkPlayer`, not here).
+    /// and add-light decay, then `sithWeapon_UpdateActorWeaponState`, plus the port's force mana
+    /// regeneration (which the engine runs from `jkPlayer`, not here).
     ///
-    /// shortcut: `sithWeapon_UpdateActorWeaponState` and `sithInventory_SendFire` for the player
-    /// are not called here (the port's bin cadence runs in `sith_update_head`); the pit-fall arm
-    /// runs in the body's move, where the falling velocity is live.
+    /// shortcut: `sithInventory_SendFire` for the player is not called here (the port's bin
+    /// cadence runs in `sith_update_head`); the pit-fall arm runs in the body's move, where the
+    /// falling velocity is live.
     fn sith_player_update(&mut self, dt: f32) {
         self.decay_dynamic_tint(dt);
         // `ftol(dt * _DAT_00522e3c (256.0) - _DAT_00522e40 (-0.5))`: a rounded byte step.
@@ -4462,6 +4468,7 @@ impl Runtime {
                 *channel = (*channel - step).clamp(0, 0xff);
             }
         }
+        self.sith_weapon_update_actor_weapon_state();
         // Force mana regenerates — but only for a Jedi that has a pool. `kyle.cog`'s class script
         // carries the rule (`Set Mana to full`: `SetInv(player, 14, GetInv(player, 20) * 50)`), so a
         // rank-0 player has no mana to regenerate; retail's level-2 save carries no bin 14 for exactly
@@ -10927,16 +10934,24 @@ impl Runtime {
         if !(0..=26).contains(&bin) {
             return false;
         }
-        // Arming is a pair of messages, not a field: the engine's `sithInventory_ActivateBin` sends
-        // `activated` to the bin's item cog, and the weapon cog's own `activated:` label is what
-        // calls `ActivateWeapon` (`cog_weap_bryar.cog:105`). Nothing in this build did that, so
-        // `weapon_cog` stayed None after a switch and the trigger did nothing.
+        // `sithWeapon_SelectWeapon` (`0x4d52d0`) tells the outgoing weapon's cog `deselected` and
+        // `deactivated` for each mode still activated; `sithWeapon_UpdateActorWeaponState`
+        // (`0x4d54c0`) then tells the incoming one `selected` and asks for a re-activation, which
+        // re-sends `activated` when a trigger is still held.
+        // shortcut: the switch is immediate. The engine's pending selection waits for the mount
+        // (`SetMountWait`) before `selected`, refuses a bin that is empty or unavailable, and first
+        // asks the incoming cog `autoselect`; upgrade with the selection keys of `0x4d5830`.
         let previous = self.cur_bin;
+        let player = self.player_thing();
         if previous != bin
             && let Some(cog) = self.bin_cog_index.get(&previous).copied()
         {
-            self.messages
-                .push(("deactivated".to_string(), Some(self.player_thing()), Some(cog), [0.0; 2]));
+            self.sith_weapon_send(cog, "deselected", -1, player);
+            for mode in 0..2 {
+                if self.weapon_activated_at[mode] != -1.0 {
+                    self.sith_weapon_send(cog, "deactivated", mode as i32, player);
+                }
+            }
         }
         self.cur_bin = bin;
         if let Some(weapon) = self.weapon_for_bin(bin) {
@@ -10944,16 +10959,101 @@ impl Runtime {
         }
         if previous != bin
             && let Some(cog) = self.bin_cog_index.get(&bin).copied()
+            && self.item_flags.get(&bin).is_some_and(|flags| flags & 4 != 0)
         {
-            let player = self.player_thing();
-            // `selected:` runs the mount animation and sets the first-person model; `activated:`
-            // arms the trigger.
-            for message in ["selected", "activated"] {
-                self.messages
-                    .push((message.to_string(), Some(player), Some(cog), [0.0; 2]));
-            }
+            self.sith_weapon_send(cog, "selected", 0, player);
+            self.weapon_reactivate = true;
         }
         true
+    }
+
+    /// `sithCog_SendMessage(cog, msg, 1, senderRef, 3, player, 0)` as the weapon code sends it: the
+    /// handler reads the mode from `GetSenderRef()` and the player from `GetSourceRef()`. The port's
+    /// item cogs run at instance index == cog index.
+    fn sith_weapon_send(&mut self, cog: i32, msg: &'static str, sender_ref: i32, player: usize) {
+        let Ok(instance) = usize::try_from(cog) else { return };
+        let identity = SourceSender { source_type: 1, source: sender_ref, sender_type: THING_SOURCE, sender: player as i32 };
+        self.pending_messages.push((instance, msg, [0.0; 2], None, Some(identity)));
+    }
+
+    /// The fire-key arm of `sithWeapon_ProcessWeaponControls` (`0x4d5830`, the control callback
+    /// registered at `0x402860`). For mode 1 and then mode 0: a released key sends the current
+    /// weapon's cog `deactivated(mode)` and re-activates the other mode if its key is still down; a
+    /// newly pressed key deactivates the other mode first and then sends `activated(mode)`. A
+    /// player with typeflag `0x200000` releases every held key instead, and nothing runs during the
+    /// mount wait.
+    ///
+    /// shortcut: the weapon selection keys of the same callback stay in the app.
+    pub fn sith_weapon_process_fire_keys(&mut self, pressed: [bool; 2]) {
+        let Some(player) = self.local_player() else { return };
+        if self.types.get(player) != Some(&10) || self.things[player].flags & 0x200 != 0 {
+            return;
+        }
+        let cog = self.bin_cog_index.get(&self.cur_bin).copied();
+        if self.things[player].type_flags & 0x20_0000 != 0 {
+            for mode in 0..2 {
+                if self.weapon_key_held[mode] {
+                    self.weapon_key_held[mode] = false;
+                    if let Some(cog) = cog {
+                        self.sith_weapon_send(cog, "deactivated", mode as i32, player);
+                    }
+                }
+            }
+            return;
+        }
+        if self.mount_wait_until > self.time {
+            return;
+        }
+        for mode in [1usize, 0] {
+            let other = 1 - mode;
+            if !pressed[mode] {
+                if self.weapon_key_held[mode] {
+                    self.weapon_key_held[mode] = false;
+                    if let Some(cog) = cog {
+                        self.sith_weapon_send(cog, "deactivated", mode as i32, player);
+                        if self.weapon_key_held[other] {
+                            self.sith_weapon_send(cog, "activated", other as i32, player);
+                        }
+                    }
+                }
+            } else if !self.weapon_key_held[mode] {
+                self.weapon_key_held[mode] = true;
+                if let Some(cog) = cog {
+                    if self.weapon_key_held[other] {
+                        self.sith_weapon_send(cog, "deactivated", other as i32, player);
+                    }
+                    self.sith_weapon_send(cog, "activated", mode as i32, player);
+                }
+            }
+        }
+    }
+
+    /// `sithWeapon_UpdateActorWeaponState` (`0x4d54c0`) for the local player, without the pending
+    /// selection arm ([`Self::select_bin`] switches at once). After a switch, the re-activation
+    /// request re-sends `activated` for the activated mode once the mount wait is over; otherwise
+    /// an activated mode with a positive fire rate sends `fire` whenever `nextFire` comes due.
+    fn sith_weapon_update_actor_weapon_state(&mut self) {
+        let player = self.player_thing();
+        let bin = self.cur_bin;
+        let cog = self.bin_cog_index.get(&bin).copied()
+            .filter(|_| self.item_flags.get(&bin).is_some_and(|flags| flags & 4 != 0));
+        if self.weapon_reactivate && self.mount_wait_until <= self.time {
+            if let Some(cog) = cog
+                && self.weapon_mode != -1
+            {
+                self.sith_weapon_send(cog, "activated", self.weapon_mode, player);
+            }
+            self.weapon_reactivate = false;
+            return;
+        }
+        if self.weapon_mode != -1
+            && self.fire_wait > 0.0
+            && self.next_fire <= self.time
+            && let Some(cog) = cog
+        {
+            self.next_fire = self.fire_wait + self.time;
+            self.sith_weapon_send(cog, "fire", self.weapon_mode, player);
+        }
     }
 
 
@@ -12921,13 +13021,6 @@ impl Runtime {
         }
     }
 
-    /// Pull the trigger on the armed weapon cog, honouring its own rate.
-    ///
-    /// The engine's player firing is `sithInventory_ActivateBin`: the bin's `activationDelaySecs`
-    /// (the `fireWait / powerBoost` a cog passes to `ActivateWeapon`) becomes `binWait`, and the
-    /// `fire` message only goes out when the clock has passed it. A mashed or held trigger
-    /// therefore cannot outpace the script that owns the weapon. Returns whether a message
-    /// was queued.
     /// `UseBin(bin)`: switch an inventory item on, which is `sithInventory_ActivateBin`'s message —
     /// the bin's own cog gets `activated` with the player as the source, and *it* decides what the
     /// item does (`cog_item_bacta.cog` heals 30 and spends one). Returns whether a message went out.
@@ -12943,16 +13036,6 @@ impl Runtime {
         let player = self.player_thing();
         self.messages
             .push(("activated".to_string(), Some(player), Some(cog), [0.0; 2]));
-        true
-    }
-
-    pub fn try_fire_weapon(&mut self, player: usize) -> bool {
-        let Some((cog, rate, _)) = self.weapon_cog else { return false };
-        if self.time < self.weapon_ready {
-            return false;
-        }
-        self.messages.push(("fire".to_string(), Some(player), Some(cog), [0.0; 2]));
-        self.weapon_ready = self.time + rate.max(0.0);
         true
     }
 
@@ -14593,45 +14676,59 @@ impl Runtime {
             }
             // `SetThingRotVel(thing, vector)`: `sithCogFunctionThing_SetThingRotVel` stores the vector as
             // `physicsParams.angularVelocity`, and only for a physics thing.
-            // The weapon mechanism half of the item scripts: `ActivateWeapon(thing, cog, rate, mode)`
-            // arms a weapon cog (`sithWeapon_ActivateWeapon`), `DeactivateWeapon` clears it, and
-            // `ChangeFireRate` replaces the rate `fire:` computes from `fireWait / powerBoost`.
+            // `ActivateWeapon(thing, rate, mode)` (`FUN_00507870` -> `sithWeapon_ActivateWeapon`,
+            // `0x4d5650`): the calling cog's weapon takes the rate and the mode, and fires at once if
+            // its next shot is already due. The cog is not an argument: the engine passes the caller.
             "activateweapon" => {
-                // `ActivateWeapon(player, rate, mode)` — **three** arguments, and the cog is not one of
-                // them: the engine arms the script that called it (`sithWeapon_ActivateWeapon` takes
-                // the caller). Reading `idx(1)` as a cog made every weapon arm cog **0**, so the
-                // `fire:` message went to an unrelated script and the player's trigger produced
-                // nothing on every level (`cog_weap_bryar.cog` calls exactly this three-argument form).
                 let cog = self.caller_cog;
                 let rate = num(1) as f32;
                 let mode = idx(2) as i32;
-                // `FUN_00507870` (`0x507870`) requires a non-free thing and a nonnegative rate.
+                // `FUN_00507870` requires a non-free thing, a nonnegative rate and mode 0 or 1.
                 if self.things.get(ti(0)).is_some()
                     && self.types.get(ti(0)).is_some_and(|kind| *kind != 0)
                     && rate >= 0.0
                     && (0..2).contains(&mode)
                 {
-                    self.weapon_cog = Some((cog, rate, mode));
-                    self.weapon_rate = rate;
-                    // `sithInventory_ActivateBin` starts the delay when the bin is armed.
-                    self.weapon_ready = self.time + rate.max(0.0);
+                    self.fire_wait = rate;
+                    self.weapon_mode = mode;
+                    self.weapon_activated_at[mode as usize] = self.time;
+                    if rate <= 0.0 {
+                        self.next_fire = -1.0;
+                    }
+                    if self.next_fire != -1.0 && self.next_fire <= self.time {
+                        self.sith_weapon_send(cog, "fire", mode, ti(0));
+                        self.next_fire = self.fire_wait + self.time;
+                    }
                 }
                 Value::Nil
             }
+            // `DeactivateWeapon(thing, mode)` (`FUN_005078d0` -> `sithWeapon_DeactivateWeapon`,
+            // `0x4d5700`): answers how long the mode was held (0 if it was not), starts a mount wait
+            // of the fire rate, zeroes the rate, and clears the mode when no fire key is down.
             "deactivateweapon" => {
-                self.weapon_cog = None;
-                Value::Nil
+                let mode = idx(1) as i32;
+                if self.things.get(ti(0)).is_some() && (0..2).contains(&mode) {
+                    let m = mode as usize;
+                    let held = if self.weapon_activated_at[m] == -1.0 { 0.0 } else { self.time - self.weapon_activated_at[m] };
+                    self.weapon_activated_at[m] = -1.0;
+                    if self.fire_wait > 0.0 {
+                        self.mount_wait_until = self.fire_wait + self.time;
+                    }
+                    self.fire_wait = 0.0;
+                    if !self.weapon_key_held.contains(&true) {
+                        self.weapon_mode = -1;
+                    }
+                    Value::Num(f64::from(held))
+                } else {
+                    Value::Num(-1.0)
+                }
             }
             // `FUN_00507df0` and `sithWeapon_SetFireRate` (`0x4d6830`) change the local
-            // player's interval only when it is positive, without changing the current deadline.
+            // player's rate only when it is positive, without changing the current deadline.
             "changefirerate" => {
                 let rate = num(1) as f32;
                 if self.local_player() == Some(ti(0)) && rate > 0.0 {
-                    self.weapon_rate = rate;
                     self.fire_wait = rate;
-                    if let Some((_, interval, _)) = &mut self.weapon_cog {
-                        *interval = rate;
-                    }
                 }
                 Value::Nil
             }
@@ -18220,9 +18317,11 @@ mod tests {
         rt.inv.insert(2, 1.0);
         rt.inv.insert(3, 1.0);
         rt.inv.insert(5, 1.0);
-        // The item cogs the app's loader would have recorded, so arming has somewhere to go.
+        // The item cogs the app's loader would have recorded, and their `items.dat` weapon flag.
         rt.bin_cog_index.insert(2, 7);
         rt.bin_cog_index.insert(3, 8);
+        rt.item_flags.insert(2, 0xa4);
+        rt.item_flags.insert(3, 0xa4);
         for name in ["bryarblaster", "stlaser"] {
             rt.template_types.insert(name.to_string(), 3);
             rt.template_damage.insert(name.to_string(), 20.0);
@@ -18230,44 +18329,14 @@ mod tests {
         rt.select_bin(2);
         assert_eq!(rt.cycle_weapon(1), 3, "next went the wrong way");
         assert_eq!(rt.cur_bin, 3);
-        // Arming is a message pair: the old bin's cog is told `deactivated`, the new one gets
-        // `selected` and `activated` — and `activated:` is where the weapon cog calls
-        // `ActivateWeapon`, so without these the trigger stays dead after a switch.
-        let queued: Vec<&str> = rt
-            .messages
-            .iter()
-            .map(|(message, _, _, _)| message.as_str())
-            .collect();
-        assert!(
-            queued.contains(&"activated"),
-            "nothing was told to arm the newly selected bin: {queued:?}"
-        );
-        assert!(
-            queued.contains(&"selected"),
-            "the mount animation was never asked for: {queued:?}"
-        );
-        // And the trigger works once the cog has armed it: this is what the weapon cog's own
-        // `activated:` does with `ActivateWeapon`, so the trigger path is exercised end to end
-        // without needing the app's message pump.
-        rt.messages.clear();
-        rt.weapon_cog = None;
-        // `ActivateWeapon(player, rate, mode)` arms the **calling** cog, so a direct `call` has to
-        // say who is calling — the VM sets this before every verb (`cog.rs` does it) and the
-        // trigger message is addressed to that instance.
-        rt.caller_cog = 5;
-        assert!(!rt.try_fire_weapon(rt.player_thing()), "an unarmed trigger fired");
-        rt.call(
-            "ActivateWeapon",
-            &[
-                Value::Num(rt.player_thing() as f64),
-                Value::Num(0.5),
-                Value::Num(0.0),
-            ],
-        );
-        // The rate is the weapon&#39;s real one now (`ActivateWeapon`'s second argument), and arming
-        // waits that long before the first shot is accepted.
-        rt.time += 1.0;
-        assert!(rt.try_fire_weapon(rt.player_thing()), "the armed trigger refused to fire");
+        // `sithWeapon_SelectWeapon` tells the old bin's cog `deselected`; the new one gets
+        // `selected` (the mount animation and the first-person model). Activation is the
+        // trigger's job, not the switch's.
+        let queued: Vec<(usize, &str)> =
+            rt.pending_messages.iter().map(|(instance, message, ..)| (*instance, *message)).collect();
+        assert!(queued.contains(&(7, "deselected")), "the old weapon was not told: {queued:?}");
+        assert!(queued.contains(&(8, "selected")), "the mount animation was never asked for: {queued:?}");
+        assert!(!queued.iter().any(|(_, message)| *message == "activated"), "a switch armed the trigger: {queued:?}");
         // The point of switching: what fires next is the new gun's shot.
         assert_eq!(rt.current_weapon(), "stlaser", "the armed weapon did not change");
         assert_eq!(rt.cycle_weapon(1), 2, "cycling did not wrap");
@@ -18534,6 +18603,8 @@ mod tests {
         assert_eq!(rt.call("IsThingVisible", &[t]), Value::Num(0.0));
     }
 
+    /// `ActivateWeapon` (`FUN_00507870`) refuses a free thing, a negative rate and a mode outside
+    /// 0..2; a valid call takes the rate and the mode.
     #[test]
     fn activate_weapon_rejects_invalid_thing_rate_and_mode() {
         let mut rt = door_runtime();
@@ -18549,33 +18620,97 @@ mod tests {
             (0.0, 1.0, 2.0),
         ] {
             rt.call("ActivateWeapon", &[Value::Num(thing), Value::Num(rate), Value::Num(mode)]);
-            rt.time += 2.0;
-            assert!(!rt.try_fire_weapon(0), "invalid activation: {thing}, {rate}, {mode}");
+            assert_eq!(rt.weapon_mode, -1, "invalid activation: {thing}, {rate}, {mode}");
         }
         rt.call("ActivateWeapon", &[Value::Num(2.0), Value::Num(0.0), Value::Num(1.0)]);
-        assert!(rt.try_fire_weapon(2));
+        assert_eq!((rt.weapon_mode, rt.fire_wait, rt.next_fire), (1, 0.0, -1.0));
     }
 
+    /// The trigger path of `sithWeapon_ProcessWeaponControls` (`0x4d5830`),
+    /// `sithWeapon_ActivateWeapon`, `sithWeapon_UpdateActorWeaponState` and
+    /// `sithWeapon_DeactivateWeapon`: a press sends `activated(mode)`, the cog's `ActivateWeapon`
+    /// sets the rate, each due `nextFire` sends `fire(mode)` (an immediate one when a shot is
+    /// already due), `ChangeFireRate` changes the rate without moving the deadline, and the
+    /// release sends `deactivated`, whose `DeactivateWeapon` answers the hold time and starts a
+    /// mount wait of the rate.
+    #[test]
+    fn the_trigger_activates_fires_on_its_rate_and_deactivates() {
+        let mut rt = door_runtime();
+        let player = rt.local_player().expect("door_runtime has a player");
+        rt.types[player] = 10;
+        rt.cur_bin = 2;
+        rt.bin_cog_index.insert(2, 7);
+        rt.item_flags.insert(2, 0xa4);
+        let sent = |rt: &mut Runtime| -> Vec<(&'static str, i32)> {
+            std::mem::take(&mut rt.pending_messages)
+                .into_iter()
+                .map(|(instance, message, _, _, identity)| {
+                    assert_eq!(instance, 7);
+                    let identity = identity.expect("weapon messages carry their sender");
+                    assert_eq!(identity.sender, player as i32, "the source is the player");
+                    (message, identity.source)
+                })
+                .collect()
+        };
+        rt.time = 10.0;
+        rt.sith_weapon_process_fire_keys([true, false]);
+        assert_eq!(sent(&mut rt), [("activated", 0)]);
+        // Held: no second `activated`.
+        rt.sith_weapon_process_fire_keys([true, false]);
+        assert!(sent(&mut rt).is_empty());
+        // The cog's `activated:` handler arms the weapon. `nextFire` starts at -1, so the first
+        // shot waits for the next `sithPlayer_Update`.
+        rt.caller_cog = 7;
+        rt.call("ActivateWeapon", &[Value::Num(player as f64), Value::Num(0.5), Value::Num(0.0)]);
+        assert!(sent(&mut rt).is_empty());
+        rt.sith_weapon_update_actor_weapon_state();
+        assert_eq!(sent(&mut rt), [("fire", 0)]);
+        assert_eq!(rt.next_fire, 10.5);
+        rt.time = 10.25;
+        rt.sith_weapon_update_actor_weapon_state();
+        assert!(sent(&mut rt).is_empty(), "fired inside the rate");
+        rt.call("ChangeFireRate", &[Value::Num(player as f64), Value::Num(0.25)]);
+        assert_eq!(rt.next_fire, 10.5, "ChangeFireRate moved the deadline");
+        rt.time = 10.5;
+        rt.sith_weapon_update_actor_weapon_state();
+        assert_eq!(sent(&mut rt), [("fire", 0)]);
+        assert_eq!(rt.next_fire, 10.75);
+        // A re-activation with the shot already due fires at once.
+        rt.time = 11.0;
+        rt.call("ActivateWeapon", &[Value::Num(player as f64), Value::Num(0.5), Value::Num(0.0)]);
+        assert_eq!(sent(&mut rt), [("fire", 0)]);
+        // Release: `deactivated(0)`, and the handler's `DeactivateWeapon` answers the hold time.
+        rt.time = 12.0;
+        rt.sith_weapon_process_fire_keys([false, false]);
+        assert_eq!(sent(&mut rt), [("deactivated", 0)]);
+        let held = rt.call("DeactivateWeapon", &[Value::Num(player as f64), Value::Num(0.0)]);
+        assert_eq!(held, Value::Num(1.0));
+        assert_eq!((rt.weapon_mode, rt.fire_wait, rt.mount_wait_until), (-1, 0.0, 12.5));
+        // The mount wait holds the keys: a press inside it does nothing.
+        rt.sith_weapon_process_fire_keys([true, false]);
+        assert!(sent(&mut rt).is_empty());
+        rt.time = 12.5;
+        rt.sith_weapon_process_fire_keys([false, true]);
+        assert_eq!(sent(&mut rt), [("activated", 1)]);
+        // The other key while one is held: deactivate that mode first, then activate this one.
+        rt.sith_weapon_process_fire_keys([true, true]);
+        assert_eq!(sent(&mut rt), [("deactivated", 1), ("activated", 0)]);
+    }
+
+    /// `FUN_00507df0` passes only the local player's positive rate to `sithWeapon_SetFireRate`.
     #[test]
     fn change_fire_rate_updates_weapon_cadence_for_local_player() {
         let mut rt = door_runtime();
         rt.things.push(rt.things[0].clone());
         rt.templates.push("remoteplayer".into());
         rt.types.push(10);
-        rt.weapon_cog = Some((3, 1.0, 0));
-        rt.weapon_ready = 11.0;
-        rt.time = 10.0;
-        rt.call("ChangeFireRate", &[Value::Num(0.0), Value::Num(0.25)]);
+        rt.fire_wait = 1.0;
         rt.call("ChangeFireRate", &[Value::Num(1.0), Value::Num(4.0)]);
         rt.call("ChangeFireRate", &[Value::Num(0.0), Value::Num(0.0)]);
         rt.call("ChangeFireRate", &[Value::Num(0.0), Value::Num(-1.0)]);
-        assert!(!rt.try_fire_weapon(0));
-        rt.time = 11.0;
-        assert!(rt.try_fire_weapon(0));
-        rt.time = 11.125;
-        assert!(!rt.try_fire_weapon(0));
-        rt.time = 11.25;
-        assert!(rt.try_fire_weapon(0));
+        assert_eq!(rt.fire_wait, 1.0);
+        rt.call("ChangeFireRate", &[Value::Num(0.0), Value::Num(0.25)]);
+        assert_eq!(rt.fire_wait, 0.25);
 
         rt.time = 20.0;
         assert!(rt.player_fire(0, "+bryarbolt").is_some());
