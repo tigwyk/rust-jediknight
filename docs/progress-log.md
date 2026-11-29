@@ -9462,3 +9462,20 @@ other guard's at 4.67 s (retail's first shot is in the 3.6 s window). `level1-au
 `level1-audio-schedule.tsv` were regenerated (four shots, the first at tick 280 instead of 248) and
 the audio gate passes end to end with the one retail drift at tick 180 as before; the door fixture is
 unchanged. The windowed encounter gate was not run.
+
+## PrimaryFire ends the fight on a dead target
+
+`sithAICmd_PrimaryFire` (`0x509e40`) begins with a check the port did not have: a target whose thing
+flags carry `0x202` (dead or disabled) ends the fight before any roll or gate. An actor whose word
+still carries `0x400`, a shot owed, plays its `flee` sound (`sithSoundClass_PlayModeRandom`, mode
+`0x52`) and its victory track (`sithPuppet_PlayMode`, mode `0x25`; the port records it in `play_mode`
+and no port puppet plays it), the burst counter returns to its start, and the word becomes
+`(flags & !0x622) | 4`: the firing, engaged and acquired bits go and the searching bit stays. The
+arm runs for an actor that has a target whether or not it sees it, which is why it sits ahead of the
+port's sight gate; `LobFire` (`0x509cd0`) already carried the same arm, and `BlindFire` only checks
+that a target exists.
+
+`an_actor_whose_target_dies_stops_fighting` holds an actor to it with and without an owed shot. The
+full `cargo test` run passed (565 tests); `--weapons` and `--ai` pass headless, the route gate reads
+85 of 1,204 and the audio gate passes with its fixtures unchanged (the replay's player never dies).
+The windowed encounter gate was not run.

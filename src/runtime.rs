@@ -8744,6 +8744,35 @@ impl Runtime {
             if fleeing.is_some() {
                 continue;
             }
+            // `sithAICmd_PrimaryFire` (`0x509e40`) runs for an actor that has a target, sight or
+            // not, and its first arm ends the fight on a target that is dead (`0x200`) or disabled
+            // (`0x2`): an actor that still owed a shot (`0x400`) plays its `flee` sound
+            // (`PlayModeRandom 0x52`) and its victory track (`PlayMode 0x25`, recorded; no port
+            // puppet plays it), the burst counter starts over, and the word drops `0x622` for the
+            // searching bit `4`. `LobFire` (`0x509cd0`) runs the same arm without the counter;
+            // `BlindFire` only checks for a target.
+            if (sighted && engaged || remembered || aim.is_some())
+                && ai.as_ref().is_some_and(|class| class.instinct("PrimaryFire").is_some())
+            {
+                let (accept, reject, _) = Self::instinct_registry("PrimaryFire");
+                let flags = self.ai_flags.get(&index).copied().unwrap_or(0);
+                let target_thing = self.ai_fire_target.get(&index).copied().unwrap_or(player);
+                let target_gone = !self
+                    .things
+                    .get(target_thing)
+                    .is_some_and(|t| t.flags & 0x202 == 0 && !t.destroyed);
+                if target_gone && flags & accept != 0 && flags & reject == 0 {
+                    if flags & 0x400 != 0 {
+                        self.queue_mode_sound(index, "flee", from);
+                        self.play_mode.insert(index, 0x25);
+                    }
+                    self.ai_flags.insert(index, (flags & 0xffff_f9dd) | 0x4);
+                    if let Some(thing) = self.things.get_mut(index) {
+                        thing.ai_burst = 0.0;
+                    }
+                    continue;
+                }
+            }
             if let Some(thing) = self.things.get_mut(index) {
                 thing.ai_target = scripted;
             }
@@ -8984,6 +9013,9 @@ impl Runtime {
             if aim.is_some() {
                 self.ai_set_look_frame(index, shooting_at);
             }
+            // What the shot is aimed at: the scripted `AISetFireTarget` thing when one is named,
+            // otherwise the player. That is the engine's own target, not the aim point.
+            let target_thing = self.ai_fire_target.get(&index).copied().unwrap_or(player);
             // `sithAICmd_PrimaryFire` (`0x509e40`) rolls `fltArg[6]` for the lead flag and
             // `fltArg[7]` for the second weapon, in that order and each only when its argument is
             // non-zero, before `sithAI_FireWeapon` runs (which draws the accuracy gate next).
@@ -9006,9 +9038,6 @@ impl Runtime {
                     self.time
                 );
             }
-            // What the shot is aimed at: the scripted `AISetFireTarget` thing when one is named,
-            // otherwise the player. That is the engine's own target, not the aim point.
-            let target_thing = self.ai_fire_target.get(&index).copied().unwrap_or(player);
             // `BlindFire`'s inline path (`0x509b30`) scales `fltArg[5]` by the remembered
             // distance before `RandomFireVector`, and has no accuracy gate of its own.
             let err = if blind {
@@ -23322,9 +23351,70 @@ mod tests {
         assert!(shot.vel[0].abs() < 1e-3, "the shot left off the +Y axis: {:?}", shot.vel);
     }
 
+    /// `sithAICmd_PrimaryFire` (`0x509e40`) ends the fight on a target that is dead (`0x200`) or
+    /// disabled (`0x2`): no shot, the `flee` sound and the victory track (`0x25`) when a shot was
+    /// still owed (`0x400`), the burst counter back at its start, and the word
+    /// `(flags & !0x622) | 4`.
+    #[test]
+    fn an_actor_whose_target_dies_stops_fighting() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut actor = base.clone();
+        actor.pos = [0.0, 0.0, 0.0];
+        actor.yaw = 0.0;
+        let mut player = base.clone();
+        player.pos = [0.0, 1.0, 0.0];
+        player.flags |= 0x200; // dead
+        rt.things = vec![player, actor];
+        rt.templates = vec!["walkplayer".into(), "tuskan".into()];
+        rt.types = vec![10, 2];
+        rt.template_weapon.insert("tuskan".into(), "blaster".into());
+        rt.ai.insert(
+            1,
+            crate::ai::parse(
+                "alignment=-1.0, rank=0.5, fov=180, maxstep=0.3, sightdist=4.0, heardist=2.0, accuracy=0.15\n\n\
+                 PrimaryFire 1500.0, 0.8, 4.0, 0.20, 0.0, 500.0, 0.00, 0.20, 0.00, 0.00\n",
+            ),
+        );
+        // It remembers the body a unit ahead and still owes it a shot.
+        rt.ai_last_seen.insert(1, [0.0, 1.0, 0.0]);
+        rt.ai_flags.insert(1, 0x232 | 0x400);
+        add_spawn_slots(&mut rt, 1);
+
+        assert_eq!(rt.ai_tick(0, 0.1), 0, "the actor fired at a dead target");
+        assert_eq!(rt.ai_flags.get(&1), Some(&0x14), "the word did not drop the fight");
+        assert_eq!(rt.play_mode.get(&1), Some(&0x25), "the victory track was not played");
+        assert_eq!(rt.things[1].ai_burst, 0.0, "the burst counter did not start over");
+
+        // Without an owed shot the arm is silent: only the word changes.
+        let mut quiet = door_runtime();
+        let base = quiet.things[0].clone();
+        let mut actor = base.clone();
+        actor.pos = [0.0, 0.0, 0.0];
+        let mut player = base.clone();
+        player.pos = [0.0, 1.0, 0.0];
+        player.flags |= 0x200;
+        quiet.things = vec![player, actor];
+        quiet.templates = vec!["walkplayer".into(), "tuskan".into()];
+        quiet.types = vec![10, 2];
+        quiet.template_weapon.insert("tuskan".into(), "blaster".into());
+        quiet.ai.insert(
+            1,
+            crate::ai::parse(
+                "alignment=-1.0, rank=0.5, fov=180, maxstep=0.3, sightdist=4.0, heardist=2.0, accuracy=0.15\n\n\
+                 PrimaryFire 1500.0, 0.8, 4.0, 0.20, 0.0, 500.0, 0.00, 0.20, 0.00, 0.00\n",
+            ),
+        );
+        quiet.ai_last_seen.insert(1, [0.0, 1.0, 0.0]);
+        quiet.ai_flags.insert(1, 0x232);
+        assert_eq!(quiet.ai_tick(0, 0.1), 0, "the actor fired at a dead target");
+        assert_eq!(quiet.ai_flags.get(&1), Some(&0x14));
+        assert!(quiet.play_mode.get(&1).is_none(), "a victory track played with no shot owed");
+    }
+
     /// `blindfire` (`0x509b30`) fires at the **remembered** position when the body is out of sight:
-    /// the engine tests that spot against the class's cos limit and a fixed 10-unit reach, rolls the
-    /// instinct's chance and fires with its spread. The shipped line is
+    /// the engine tests that spot against the line's cone limit and a fixed 10-unit reach, then its
+    /// minimum distance, rolls the instinct's chance and fires with its spread. The shipped line is
     /// `750, 0.80, 0, 0.8, 0.0, 0.30` — delay, chance, -, cos limit, minimum distance, spread.
     #[test]
     fn an_actor_that_lost_sight_fires_at_the_remembered_position() {
