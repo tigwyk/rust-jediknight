@@ -264,6 +264,37 @@ impl ExplosionParams {
     }
 }
 
+/// A weapon template's `sithWeapon_ParseArg` (`0x4d4290`) values the impact arm reads.
+#[derive(Debug, Clone, Default)]
+pub struct WeaponImpact {
+    /// `range=` (`+0x168`).
+    pub range: f32,
+    /// `force=` (`+0x16c`).
+    pub force: f32,
+    /// `size=` (`thing + 0x2c`), the search radius.
+    pub size: f32,
+    /// `elementsize=` (`+0x158`): the trail spacing.
+    pub step: f32,
+    /// `trailthing=` (`+0x154`).
+    pub trail: Option<String>,
+}
+
+impl WeaponImpact {
+    fn parse(level: &Level, name: &str) -> Option<Self> {
+        if !level.template_param(name, "type").is_some_and(|t| t.trim().eq_ignore_ascii_case("weapon")) {
+            return None;
+        }
+        let number = |key| level.template_f32(name, key).unwrap_or(0.0);
+        Some(Self {
+            range: number("range"),
+            force: number("force"),
+            size: number("size"),
+            step: number("elementsize"),
+            trail: level.template_param(name, "trailthing").map(|t| t.trim().to_ascii_lowercase()),
+        })
+    }
+}
+
 /// A generated particle template's `sithParticle_ParseArg` (`0x4f1a60`) values.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParticleParams {
@@ -2045,6 +2076,8 @@ pub struct Runtime {
     pub template_damageclass: BTreeMap<String, u32>,
     /// `sithExplosion_ParseArg` (`0x4fbbd0`) values of each explosion template.
     pub template_explosion: BTreeMap<String, ExplosionParams>,
+    /// `sithWeapon_ParseArg` (`0x4d4290`) values of each weapon template, for the impact arm.
+    pub template_weapon_impact: BTreeMap<String, WeaponImpact>,
     /// `sithParticle_ParseArg` (`0x4f1a60`) values of each generated (`type=particle`) template.
     pub template_particle: BTreeMap<String, ParticleParams>,
     /// Cel count of each particle material (`rdMaterial + 100`); the loader has the files.
@@ -3033,6 +3066,11 @@ impl Runtime {
             .map(|t| (t.name.to_ascii_lowercase(), ExplosionParams::parse(level, &t.name)))
             .filter(|(_, params)| *params != ExplosionParams::default())
             .collect();
+        let template_weapon_impact: BTreeMap<String, WeaponImpact> = level
+            .templates
+            .iter()
+            .filter_map(|t| Some((t.name.to_ascii_lowercase(), WeaponImpact::parse(level, &t.name)?)))
+            .collect();
         let template_particle: BTreeMap<String, ParticleParams> = level
             .templates
             .iter()
@@ -3312,6 +3350,7 @@ impl Runtime {
             template_typeflags,
             template_damageclass,
             template_explosion,
+            template_weapon_impact,
             template_particle,
             particle_cels: Default::default(),
             particles: Default::default(),
@@ -4337,7 +4376,7 @@ impl Runtime {
         // `sithPlayer_Update` and then the same actor arm.
         let ms = (dt * 1000.0).round() as u32;
         match self.types.get(i).copied() {
-            Some(3) => self.sith_weapon_update(i, dt),
+            Some(3) => self.sith_weapon_update(i, dt, dispatch),
             Some(2) => self.sith_actor_update(i, ms),
             Some(10) => {
                 if Some(i) == pass.player_at {
@@ -4352,14 +4391,24 @@ impl Runtime {
         true
     }
 
-    /// `sithWeapon_Update` (`0x4d3530`): damage decay and staggered weapon awareness.
-    /// shortcut: the `0x2000` impact and `0x10000` beam arms need their collision chains.
-    fn sith_weapon_update(&mut self, index: usize, dt: f32) {
-        let Some(thing) = self.things.get_mut(index) else { return };
-        let flags = thing.type_flags;
-        if flags & 0x12000 != 0 {
+    /// `sithWeapon_Update` (`0x4d3530`): the impact arm, damage decay and staggered weapon
+    /// awareness. shortcut: the `0x10000` beam arm (`sithWeapon_sub_4D3920`, `+force_lightning`)
+    /// is not ported; such a weapon does nothing until its timer ends.
+    fn sith_weapon_update(
+        &mut self,
+        index: usize,
+        dt: f32,
+        dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
+    ) {
+        let Some(flags) = self.things.get(index).map(|t| t.type_flags) else { return };
+        if flags & 0x2000 != 0 {
+            self.sith_weapon_handle_impact(index, dispatch);
             return;
         }
+        if flags & 0x10000 != 0 {
+            return;
+        }
+        let thing = &mut self.things[index];
         if flags & 0x4000 != 0 && thing.damage > thing.min_damage {
             let damage = thing.damage - thing.decay * dt;
             thing.damage = if damage <= thing.min_damage { thing.min_damage } else { damage };
@@ -10853,7 +10902,8 @@ impl Runtime {
             .position(|t| t.eq_ignore_ascii_case("walkplayer"));
         for index in first_created..self.things.len() {
             let shot = &self.things[index];
-            if shot.destroyed || shot.damage <= 0.0 {
+            // A typeflag-`0x2000` weapon never travels: `sithWeapon_HandleImpact` resolves it.
+            if shot.destroyed || shot.damage <= 0.0 || shot.type_flags & 0x2000 != 0 {
                 continue;
             }
             for (other, thing) in self.things.iter().enumerate() {
@@ -11564,14 +11614,7 @@ impl Runtime {
                     scale = 1.0;
                 }
                 let Some(contact) = hit.thing else {
-                    // `sithSurface_HandleThingImpact` (`0x4e61f0`): a cog-linked surface hears
-                    // `damaged` (10) with the amount and the class.
-                    if self.surface_flags.get(hit.surface).is_some_and(|f| f & SITH_SURFACE_COG_LINKED != 0) {
-                        self.sith_cog_send_message_ex(
-                            SURFACE_SOURCE, hit.surface, Some(index), "damaged",
-                            [f64::from(scale * damage), f64::from(class)],
-                        );
-                    }
+                    self.sith_surface_handle_thing_impact(hit.surface, index, scale * damage, class);
                     continue;
                 };
                 let target = contact.thing;
@@ -11582,29 +11625,12 @@ impl Runtime {
                 if !self.sith_collision_has_los(index, target, true) {
                     continue;
                 }
-                let physics = self.templates.get(target)
-                    .and_then(|name| self.template_move.get(&name.to_ascii_lowercase()))
-                    .is_some_and(|movement| movement == "physics");
-                if force != 0.0 && physics && self.things[target].phys_flags & 0x4000 != 0 {
+                if force != 0.0 && self.moves_by_physics(target) && self.things[target].phys_flags & 0x4000 != 0 {
                     let push = -(scale * force);
-                    let kick = hit.normal.map(|axis| axis * push);
-                    let mass = self.mass.get(&target).copied().unwrap_or(0.0);
-                    let mut vel = self.things[target].vel;
-                    let mut flags = 0;
-                    Self::sith_physics_apply_force(mass, kick, &mut vel, &mut flags, |vel| {
-                        self.sith_thing_detach_thing(target);
-                        *vel = self.things[target].vel;
-                    });
-                    self.things[target].vel = vel;
-                    self.things[target].phys_flags |= flags;
+                    self.sith_thing_apply_force(target, hit.normal.map(|axis| axis * push));
                 }
                 if damage != 0.0 {
-                    if target == self.player_thing() {
-                        self.damage_player(scale * damage, class);
-                    } else {
-                        let source = self.thing_parent(index) as i64;
-                        self.damage_typed_from(target as i64, scale * damage, class, source);
-                    }
+                    self.sith_thing_damage_thing(target, index, scale * damage, class);
                 }
             }
         }
@@ -11643,6 +11669,148 @@ impl Runtime {
             }
         }
         true
+    }
+
+    /// `sithSurface_HandleThingImpact` (`0x4e61f0`) in single player: a cog-linked surface hears
+    /// `damaged` (10) with the amount and the class.
+    fn sith_surface_handle_thing_impact(&mut self, surface: usize, sender: usize, amount: f32, class: u32) {
+        if self.surface_flags.get(surface).is_some_and(|f| f & SITH_SURFACE_COG_LINKED != 0) {
+            self.sith_cog_send_message_ex(
+                SURFACE_SOURCE, surface, Some(sender), "damaged", [f64::from(amount), f64::from(class)],
+            );
+        }
+    }
+
+    /// `sithThing_DamageThing(target, sender, amount, class)`: the player takes it through the
+    /// shield script, anything else through the actor path with the sender's parent as attacker.
+    fn sith_thing_damage_thing(&mut self, target: usize, sender: usize, amount: f32, class: u32) {
+        if target == self.player_thing() {
+            self.damage_player(amount, class);
+        } else {
+            let source = self.thing_parent(sender) as i64;
+            self.damage_typed_from(target as i64, amount, class, source);
+        }
+    }
+
+    /// Whether a thing's move type is physics (`thing + 0x10 == 1`).
+    fn moves_by_physics(&self, index: usize) -> bool {
+        self.templates.get(index)
+            .and_then(|name| self.template_move.get(&name.to_ascii_lowercase()))
+            .is_some_and(|movement| movement == "physics")
+    }
+
+    /// `sithPhysics_ApplyForce` on a thing.
+    fn sith_thing_apply_force(&mut self, target: usize, force: [f32; 3]) {
+        let mass = self.mass.get(&target).copied().unwrap_or(0.0);
+        let mut vel = self.things[target].vel;
+        let mut flags = 0;
+        Self::sith_physics_apply_force(mass, force, &mut vel, &mut flags, |vel| {
+            self.sith_thing_detach_thing(target);
+            *vel = self.things[target].vel;
+        });
+        self.things[target].vel = vel;
+        self.things[target].phys_flags |= flags;
+    }
+
+    /// `sithWeapon_HandleImpact` (`0x4d35e0`), the typeflag-`0x2000` arm of `sithWeapon_Update`:
+    /// an instant-hit weapon searches `range` along its look row and stops at the first thing or
+    /// surface. It damages that, pushes a physics thing by `force`, and creates its `explode=`
+    /// there. Typeflag `0x8000` lays `trailthing=` every `elementsize` up to the hit (or the
+    /// range), and typeflag `0x4000` takes `rate` per unit of distance off the damage. Then the
+    /// weapon is destroyed.
+    fn sith_weapon_handle_impact(
+        &mut self,
+        i: usize,
+        dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
+    ) {
+        let template = self.templates.get(i).map(|t| t.to_ascii_lowercase()).unwrap_or_default();
+        let params = self.template_weapon_impact.get(&template).cloned().unwrap_or_default();
+        let class = self.template_damageclass.get(&template).copied().unwrap_or(0);
+        let explode = self.template_explode.get(&template).cloned();
+        let thing = &self.things[i];
+        let (pos, angles, typeflags) = (thing.pos, [thing.pitch, thing.yaw, thing.roll], thing.type_flags);
+        let (mut damage, rate, min_damage) = (thing.damage, thing.decay, thing.min_damage);
+        let mut sector = thing.sector;
+        let [fx, fy] = forward_of_yaw(thing.yaw);
+        let (sp, cp) = thing.pitch.to_radians().sin_cos();
+        let dir = [fx * cp, fy * cp, sp];
+        let mut records = Vec::new();
+        if let Some(solids) = self.solids.clone()
+            && let Ok(here) = usize::try_from(sector)
+            && here < solids.sectors.len()
+        {
+            let mover = crate::collide::MoveState {
+                pos, sector: here, vel: thing.vel, remainder: [0.0; 3], phys_flags: thing.phys_flags,
+                kind: 3, move_type: 1, collide: self.template_collide.get(&template).copied().unwrap_or(0),
+                flags: thing.flags, attach: None, attach_flags: 0, owner: thing.owner, water_surface: None,
+            };
+            let mut search = crate::collide::CollisionSearch::new();
+            search.exclude_thing(i);
+            let flags = mover.search_flags(0);
+            solids.search_for_collisions(here, Some(&mover), pos, dir, params.range, params.size, self.gates(), flags, &mut search);
+            while let Some(record) = search.pop() {
+                records.push(record);
+            }
+        }
+        let trail = params.trail.filter(|_| typeflags & 0x8000 != 0);
+        let mut along = params.step;
+        // shortcut: a zero `elementsize` would never advance the engine's trail loop; the port
+        // lays no trail instead of hanging.
+        let mut lay_trail = |rt: &mut Self, until: f32, sector: i32| {
+            let Some(trail) = trail.as_ref().filter(|_| params.step > 0.0) else { return };
+            while along < until {
+                let at = [pos[0] + along * dir[0], pos[1] + along * dir[1], pos[2] + along * dir[2]];
+                rt.spawn_at(trail.clone(), at, sector, angles);
+                along += params.step;
+            }
+        };
+        let mut hit = false;
+        for record in records {
+            match record {
+                crate::collide::CollisionRecord::Crossing { distance, sector: next, .. } => {
+                    lay_trail(self, distance, sector);
+                    sector = next as i32;
+                }
+                crate::collide::CollisionRecord::Adjoin { .. } => {}
+                crate::collide::CollisionRecord::Solid(contact) => {
+                    lay_trail(self, contact.distance, sector);
+                    if typeflags & 0x4000 != 0 {
+                        damage -= rate * contact.distance;
+                        if damage < min_damage {
+                            damage = min_damage;
+                        }
+                    }
+                    match contact.thing {
+                        Some(target) => {
+                            let target = target.thing;
+                            self.sith_thing_damage_thing(target, i, damage, class);
+                            // `_DAT_00522eb0` is 0.0.
+                            if params.force != 0.0 && self.moves_by_physics(target) {
+                                self.sith_thing_apply_force(target, dir.map(|axis| axis * params.force));
+                            }
+                        }
+                        None => self.sith_surface_handle_thing_impact(contact.surface, i, damage, class),
+                    }
+                    if let Some(explode) = &explode {
+                        let d = contact.distance;
+                        let at = [pos[0] + d * dir[0], pos[1] + d * dir[1], pos[2] + d * dir[2]];
+                        self.spawn_at(explode.clone(), at, sector, [0.0; 3]);
+                    }
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        if !hit {
+            lay_trail(self, params.range, sector);
+        }
+        if let Some(dispatch) = dispatch {
+            let events = std::mem::take(&mut self.sync_created);
+            if !events.is_empty() {
+                dispatch(self, events);
+            }
+        }
+        self.sith_thing_destroy_thing(i);
     }
 
     /// The cel a sprite thing draws, out of `cels`.
@@ -16829,6 +16997,33 @@ mod tests {
         let chip = rt.things.len() - 1;
         assert_eq!(rt.templates[chip], "chip");
         assert_eq!([rt.things[chip].pitch, rt.things[chip].yaw, rt.things[chip].roll], [draws[0], draws[1], draws[2]]);
+    }
+
+    /// `sithWeapon_HandleImpact` (`0x4d35e0`): a typeflag-`0x2000` punch searches along its look
+    /// row, damages and pushes the first thing, leaves its `explode=` at the hit and is destroyed.
+    #[test]
+    fn an_impact_weapon_hits_the_first_thing_along_its_look_row() {
+        let mut rt = blast_runtime(0.45);
+        rt.templates[2] = "+punch".into();
+        rt.types[2] = 3;
+        rt.things[2].type_flags = 0x200d;
+        rt.things[2].damage = 20.0;
+        rt.things[2].yaw = -90.0;
+        rt.template_weapon_impact.insert(
+            "+punch".into(),
+            WeaponImpact { range: 0.5, force: 50.0, size: 0.001, step: 0.0, trail: None },
+        );
+        rt.template_explode.insert("+punch".into(), "+punch_exp".into());
+        rt.template_damageclass.insert("+punch".into(), 1);
+        // `_weapon` ships `collide=1`; a non-colliding weapon would search surfaces only.
+        rt.template_collide.insert("+punch".into(), 1);
+        rt.sith_weapon_update(2, 1.0 / 60.0, &mut None);
+        assert_eq!(rt.things[1].health, 80.0, "the punch must land its 20");
+        assert!(rt.things[1].vel[0] > 0.0, "the punch must push along +x: {:?}", rt.things[1].vel);
+        assert!(rt.things[2].destroyed, "the impact arm destroys the weapon");
+        let spark = rt.things.len() - 1;
+        assert_eq!(rt.templates[spark], "+punch_exp");
+        assert!((0.05..0.15).contains(&rt.things[spark].pos[0]), "explode at the hit: {:?}", rt.things[spark].pos);
     }
 
     /// `sithParticle_Initalize` (`0x4f1da0`) and `sithParticle_Update` (`0x4f1c30`) draw from the

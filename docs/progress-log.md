@@ -8883,3 +8883,26 @@ it. The port now refuses on the other two gates. The port has no console, so it 
 All 524 tests pass, including `an_actor_that_cannot_shoot_underwater_holds_fire`. The route
 gate (96 of 1,204), the encounter gate (one health drift) and the schedule comparison (three
 mistimed trooper shots) read as before.
+
+## sithWeapon_HandleImpact
+
+`sithWeapon_Update` (0x4d3530) now runs its typeflag-0x2000 arm, `sithWeapon_HandleImpact`
+(0x4d35e0). The shipped users are `+punch`, `+gamaxe` and `+concblast2`. The weapon searches
+`range` along its look row with its `size` radius, stepping into the next sector at each
+crossing, and stops at the first thing or surface. Under typeflag 0x4000, the damage loses
+`rate` per unit of distance, down to `mindamage`. A thing takes `sithThing_DamageThing` and, if
+it moves by physics, a push of `force` along the row. A surface takes
+`sithSurface_HandleThingImpact`. The `explode=` template is created at the hit with no parent.
+Typeflag 0x8000 lays `trailthing=` every `elementsize` up to the hit, or up to the range when
+nothing is hit. The weapon is then destroyed. The parameter ids come from
+`sithWeapon_ParseArg` (0x4d4290) and the image's name table.
+
+The app's per-frame projectile sweep now skips typeflag-0x2000 weapons, which never travel.
+Before this change, the runtime ran no arm for such a weapon.
+
+Shortcuts: a zero `elementsize` lays no trail instead of looping forever. The 0x10000 beam arm
+(`sithWeapon_sub_4D3920`, `+force_lightning`) is still not ported.
+
+All 525 tests pass, including `an_impact_weapon_hits_the_first_thing_along_its_look_row`. The
+route gate (96 of 1,204), the encounter gate (one health drift) and the audio gate read as
+before.
