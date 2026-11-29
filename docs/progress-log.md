@@ -9131,3 +9131,34 @@ scan) and `a_corpse_drawn_last_frame_waits_three_seconds`. All 534 tests pass. T
 `--weapons`, `--items`, `--save` and `--use-item` checks pass. The route gate now has 85 mismatches
 of 1,204, down from 96. The audio gate reads as before (the tick-180 ambient difference). The
 windowed checks were not run.
+
+## The item lifecycle: TakeItem, sithItem_SetItemTaken and sithItem_DestroyItem's respawn
+
+The port's `TakeItem` set `destroyed` and pushed respawning powerups onto an invented `respawning`
+queue. That queue counted down in the update head and restored health. This change replaces both with
+the engine's single-player path:
+
+- `TakeItem` (`0x505020`) needs two things and an item of type 5. It calls `sithItem_SetItemTaken`
+  (`0x4fbea0`), which sends `taken` when the local player takes the item. An item without typeflag 2
+  is then destroyed (`sithThing_DestroyThing`). An item with typeflag 2 gets thing flag `0x80000`
+  (disabled), and its life becomes `ftol(respawn * 1000)` ms. A life of 0 is never counted down, so
+  that item stays disabled.
+- When the life runs out, `sithItem_DestroyItem` (`0x4fbf30`) brings back an item that has a respawn
+  sector and typeflag 2. Its velocity is zeroed, it moves to the position and sector that
+  `sithItem_Initialize` (`0x4fbe70`) recorded when it entered the world (`Runtime::item_home`), its
+  life and `0x80000` clear, and it sends itself `respawn` (message `0x17`). Any other item takes the
+  drawn-last-frame deferral from the previous change.
+- The app hides a disabled thing (`show_taken`), as `sithRender_RenderThings` skips flag `0x80000`.
+  Collision and the item touch already skipped `0x80002`.
+
+The `--pickup` check had three blocks that tested removed behaviour:
+
+- The `AutoSelectWeapon` block asserted the damage ranking that the weapon-selection change replaced
+  with the Cogs' `autoselect` answers. It has failed since `38efa3d8f2` and is deleted.
+- The spin check reused the taken shield pickup, which is now destroyed, so it creates a fresh copy.
+- The respawn check now takes the item through `TakeItem` and steps the world. Level 1 places no
+  typeflag-2 powerup with `respawn=`, so in single player it reports that and moves on.
+
+New test: `a_respawning_item_is_disabled_then_returns_home`. All 535 tests pass. The headless
+`--weapons`, `--items`, `--save`, `--use-item` and `--pickup` checks pass. The route gate (85 of
+1,204) and the audio gate read as after the previous change. The windowed checks were not run.

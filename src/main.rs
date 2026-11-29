@@ -6657,90 +6657,32 @@ fn main() {
             blade.saber_sparks, "+saberspark",
             "the spark templates landed in the wrong slots"
         );
-        // `AutoSelectWeapon(player, kind)`: arm the best carried weapon. The engine asks every weapon
-        // cog for a score; with no item cogs this build ranks by the weapon's own `damage=`, which is
-        // the order the shipped cogs' constants produce. The check compares against that rule on two
-        // bins this level actually has templates for, not against a hardcoded bin number.
-        {
-            let nothing = rt.call(
-                "AutoSelectWeapon",
-                &[cog::Value::Num(player as f64), cog::Value::Num(0.0)],
-            );
-            assert_eq!(nothing, cog::Value::Num(-1.0), "nothing carried should answer -1");
-            let armed_bins: Vec<(i32, f32)> = (1..=10)
-                .filter_map(|bin| {
-                    let template = rt.weapon_for_bin(bin)?;
-                    let damage = rt
-                        .template_damage
-                        .get(&template.to_ascii_lowercase())
-                        .copied()?;
-                    Some((bin, damage))
-                })
-                .collect();
-            let mut sorted = armed_bins.clone();
-            sorted.sort_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((weak_bin, weak)) = sorted.first().copied()
-                && let Some((strong_bin, strong)) = sorted.last().copied()
-                && weak_bin != strong_bin
-                && strong > weak
-            {
-                for bin in [weak_bin, strong_bin] {
-                    rt.call(
-                        "SetInv",
-                        &[
-                            cog::Value::Num(player as f64),
-                            cog::Value::Num(bin as f64),
-                            cog::Value::Num(1.0),
-                        ],
-                    );
-                }
-                let chosen = rt.call(
-                    "AutoSelectWeapon",
-                    &[cog::Value::Num(player as f64), cog::Value::Num(0.0)],
-                );
-                println!(
-                    "pickup: `AutoSelectWeapon` picks bin {chosen:?} of {weak_bin} ({weak:.1} damage) and {strong_bin} ({strong:.1}), and arms bin {}",
-                    rt.cur_bin
-                );
-                assert_eq!(
-                    chosen,
-                    cog::Value::Num(strong_bin as f64),
-                    "the weaker weapon was auto-selected"
-                );
-                assert_eq!(rt.cur_bin, strong_bin, "the chosen bin was not armed");
-                for bin in [weak_bin, strong_bin] {
-                    rt.call(
-                        "SetInv",
-                        &[
-                            cog::Value::Num(player as f64),
-                            cog::Value::Num(bin as f64),
-                            cog::Value::Num(0.0),
-                        ],
-                    );
-                }
-            } else {
-                println!("pickup: this level has no second weapon to rank `AutoSelectWeapon` against");
-            }
-        }
         // `SetThingRotVel(thing, vector)`: the engine integrates `angularVelocity` every physics step.
         // One second at 90 deg/s has to be 90 degrees, and the angle wraps rather than growing.
         {
-            rt.things[item].rot_vel = [0.0; 3];
-            rt.things[item].yaw = 0.0;
+            // The pickup above took the item (`sithItem_SetItemTaken` destroys it), so the spin runs
+            // on a fresh copy created where it stood.
+            let template = rt.templates[item].clone();
+            let cog::Value::Num(spin) = rt.call("CreateThing", &[cog::Value::Str(template), cog::Value::Num(item as f64)]) else {
+                panic!("CreateThing returned no thing for the spin check");
+            };
+            let spin = spin as usize;
+            rt.things[spin].rot_vel = [0.0; 3];
+            rt.things[spin].yaw = 0.0;
             rt.call(
                 "SetThingRotVel",
-                &[cog::Value::Num(item as f64), cog::Value::Vec([0.0, 90.0, 0.0])],
+                &[cog::Value::Num(spin as f64), cog::Value::Vec([0.0, 90.0, 0.0])],
             );
             for _ in 0..30 {
                 rt.step(None, 1.0 / 30.0);
             }
-            let turned = rt.things[item].yaw;
+            let turned = rt.things[spin].yaw;
             // Four more seconds at 90 deg/s: 450 degrees, so the angle wraps to 90, and a spin that
             // never wrapped would read 450.
             for _ in 0..120 {
                 rt.step(None, 1.0 / 30.0);
             }
-            let wrapped = rt.things[item].yaw;
+            let wrapped = rt.things[spin].yaw;
             println!(
                 "pickup: `SetThingRotVel` 90 deg/s turns a thing {turned:.1} deg in a second and wraps ({wrapped:.1} after five)"
             );
@@ -6750,7 +6692,7 @@ fn main() {
                 (wrapped - 90.0).abs() < 2.0,
                 "five seconds of spin did not wrap to 90 deg ({wrapped:.1})"
             );
-            rt.things[item].rot_vel = [0.0; 3];
+            rt.things[spin].rot_vel = [0.0; 3];
         }
         // `NewColorEffect` answers a handle and keeps the request; the fade is measured from the level
         // clock, which is what `FreeColorEffect` and a future screen pass read.
@@ -6784,13 +6726,15 @@ fn main() {
             assert_eq!(freed, cog::Value::Num(1.0), "FreeColorEffect did not free it");
             assert_eq!(again, cog::Value::Num(0.0), "a freed effect was freed twice");
         }
-        // Respawn: a powerup with `respawn=` comes back after its countdown.
+        // Respawn: in single player `sithItem_SetItemTaken` disables an item with typeflag 2 for its
+        // `respawn=` seconds, and `sithItem_DestroyItem` brings it back when that life runs out.
         let respawn_item = rt
             .things
             .iter()
             .enumerate()
             .find(|(i, t)| {
                 !t.destroyed
+                    && t.type_flags & 2 != 0
                     && rt.types.get(*i).copied() == Some(5)
                     && rt
                         .template_respawn
@@ -6801,13 +6745,15 @@ fn main() {
             Some(index) => {
                 let template = rt.templates[index].clone();
                 let secs = rt.template_respawn[&template.to_ascii_lowercase()];
-                rt.take_item(index as i64, player as i64);
-                assert!(rt.things[index].destroyed, "`{template}` did not leave");
-                rt.step(None, secs + 0.5);
-                assert!(!rt.things[index].destroyed, "`{template}` did not respawn after {secs} s");
+                rt.call("TakeItem", &[cog::Value::Num(index as f64), cog::Value::Num(player as f64)]);
+                assert_ne!(rt.things[index].flags & 0x80000, 0, "`{template}` was not disabled");
+                for _ in 0..((secs + 0.5) * 30.0) as usize {
+                    rt.step(None, 1.0 / 30.0);
+                }
+                assert_eq!(rt.things[index].flags & 0x80000, 0, "`{template}` did not respawn after {secs} s");
                 println!("respawn: `{template}` came back after {secs} s");
             }
-            None => println!("respawn: this level places no powerup with a `respawn=` timer"),
+            None => println!("respawn: this level places no typeflag-2 powerup with a `respawn=` timer"),
         }
         println!("--- pickup check passed ---");
         return;
@@ -15790,7 +15736,8 @@ fn take_item_with_script(
     // (its own `if (amount < GetInvMax(...))` guard failed) must not run it. Running both labels
     // unconditionally made `pow_shields.cog` add its +20 every frame the body stood on the pickup:
     // level 1's level-start inventory read bin 60 = 680 before this, against retail's 100.
-    let taken = sim_world.borrow().things.get(item).map(|t| t.destroyed).unwrap_or(false);
+    // `sithItem_SetItemTaken` destroys the item, or disables it (`0x80000`) until it respawns.
+    let taken = sim_world.borrow().things.get(item).is_some_and(|t| t.destroyed || t.flags & 0x80000 != 0);
     if taken {
         let _ = vm.run_label(script, "taken");
     }
@@ -27087,7 +27034,8 @@ fn show_taken(
     // the boom parks the camera inside it, and this sweep used to write `Visible` over both.
     let body: std::collections::HashSet<Entity> = body_parts.iter().collect();
     for (index, entities) in &sim.entities {
-        let alive = rt.things.get(*index).is_none_or(|t| !t.destroyed);
+        // `sithRender_RenderThings` skips a disabled thing (`0x80000`): a taken item waiting to respawn.
+        let alive = rt.things.get(*index).is_none_or(|t| !t.destroyed && t.flags & 0x80000 == 0);
         let want = if alive { Visibility::Visible } else { Visibility::Hidden };
         for entity in entities {
             if body.contains(entity) {

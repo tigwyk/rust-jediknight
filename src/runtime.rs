@@ -2780,9 +2780,11 @@ pub struct Runtime {
     /// The weapon the level starts the player with (its `walkplayer` template's `weapon=`,
     /// else the first projectile template).
     pub default_weapon: String,
-    /// Powerups taken and counting down to respawn: `(thing index, seconds left)`.
-    pub respawning: Vec<(usize, f32)>,
-    /// Powerups the events slot brought back this frame, for the thing loop's `moved`.
+    /// `sithItem_Initialize` (`0x4fbe70`): each item's respawn position (`+0x134`) and sector
+    /// (`+0x140`), where it was when it entered the world.
+    item_home: BTreeMap<usize, ([f32; 3], i32)>,
+    /// Things moved outside the physics step this frame (an item's respawn), for the thing loop's
+    /// `moved`.
     respawned: Vec<usize>,
     player_eye: f32,
     player_radius: f32,
@@ -3742,7 +3744,7 @@ impl Runtime {
                         .map(str::to_string)
                 })
                 .unwrap_or_else(|| "+bryarbolt".to_string()),
-            respawning: Vec::new(),
+            item_home: BTreeMap::new(),
             respawned: Vec::new(),
             player_eye: crate::PLAYER_EYE,
             player_radius: 0.065,
@@ -3750,6 +3752,7 @@ impl Runtime {
             things_moved: 0,
         };
         for (index, thing) in level.things.iter().enumerate() {
+            runtime.sith_item_initialize(index);
             if runtime.things[index].destroyed || runtime.types[index] != 6 {
                 continue;
             }
@@ -3965,6 +3968,7 @@ impl Runtime {
             self.mass.insert(index, mass);
         }
         self.arm_life(index);
+        self.sith_item_initialize(index);
         self.initialize_explosion(index, self.things[index].type_flags);
         self.sith_particle_initialize(index);
         self.register_collision_thing(index);
@@ -4185,28 +4189,6 @@ impl Runtime {
                 }
             }
             self.bin_due = still;
-        }
-        // Powerups with `respawn=` come back. The countdown runs in the same step as
-        // everything else; a thing restored this way is alive and full-health again.
-        if !self.respawning.is_empty() {
-            let mut back: Vec<usize> = Vec::new();
-            self.respawning.retain_mut(|(index, left)| {
-                *left -= dt;
-                if *left <= 0.0 {
-                    back.push(*index);
-                    false
-                } else {
-                    true
-                }
-            });
-            for index in back {
-                if let Some(thing) = self.things.get_mut(index) {
-                    thing.destroyed = false;
-                    let template = self.templates.get(index).cloned().unwrap_or_default();
-                    thing.health = self.template_health.get(&template).copied().unwrap_or(1.0);
-                }
-                self.respawned.push(index);
-            }
         }
         self.decay_shake(dt);
     }
@@ -4567,11 +4549,8 @@ impl Runtime {
                 self.note_shot_lost(i);
                 self.sith_weapon_destroy_weapon(i, dispatch);
             }
-            // `sithItem_DestroyItem` (`0x4fbf30`) and `sithActor_DestroyCorpse` (`0x4ed7b0`)
-            // end in `DestroyThing`.
-            // shortcut: `sithItem_DestroyItem`'s respawn branch (a respawn sector with typeflag 2)
-            // is the port's `respawning` queue, which handles taken items instead.
-            Some(5 | 9) => self.sith_actor_destroy_corpse(i),
+            Some(5) => self.sith_item_destroy_item(i),
+            Some(9) => self.sith_actor_destroy_corpse(i),
             Some(11) => self.sith_particle_destroy_particle(i),
             Some(10) => {}
             _ => self.sith_thing_destroy_thing(i),
@@ -4587,6 +4566,65 @@ impl Runtime {
             return;
         }
         self.sith_thing_destroy_thing(i);
+    }
+
+    /// `sithItem_Initialize` (`0x4fbe70`): an item respawns where it entered the world.
+    fn sith_item_initialize(&mut self, index: usize) {
+        if self.types.get(index) == Some(&5)
+            && let Some(thing) = self.things.get(index)
+        {
+            self.item_home.insert(index, (thing.pos, thing.sector));
+        }
+    }
+
+    /// `sithItem_SetItemTaken` (`0x4fbea0`) in single player. The local player's take sends the item
+    /// `taken` (message `0x1a`). An item without typeflag 2 is destroyed; one with it is disabled
+    /// (thing flag `0x80000`) and its life is set to `respawn=` seconds, as `ftol(respawn * 1000)`
+    /// milliseconds, after which [`Self::sith_item_destroy_item`] brings it back.
+    fn sith_item_set_item_taken(&mut self, item: usize, player: usize) {
+        if self.local_player() == Some(player) {
+            self.sith_cog_item_send_message(item, player, "taken");
+        }
+        if self.things[item].type_flags & 2 == 0 {
+            self.sith_thing_destroy_thing(item);
+            return;
+        }
+        self.things[item].flags |= 0x80000;
+        self.sync_script_collider(item);
+        let respawn = self.templates.get(item)
+            .and_then(|template| self.template_respawn.get(&template.to_ascii_lowercase()))
+            .copied()
+            .unwrap_or(0.0);
+        // `sithThing_Update` skips a life of 0, so such an item stays disabled.
+        match (f64::from(respawn) * 1000.0) as i32 {
+            ms if ms > 0 => self.life_left.insert(item, ms as f32 / 1000.0),
+            _ => self.life_left.remove(&item),
+        };
+    }
+
+    /// `sithItem_DestroyItem` (`0x4fbf30`) in single player. An item with a respawn sector and
+    /// typeflag 2 comes back: velocity zeroed, moved to its respawn position and sector, life
+    /// cleared, flag `0x80000` cleared, and `respawn` (message `0x17`) sent from itself. The sector
+    /// change sends nothing, because the item is still disabled when it leaves and enters. Any other
+    /// item takes the corpse's deferral arm.
+    fn sith_item_destroy_item(&mut self, i: usize) {
+        let Some(&(pos, sector)) = self.item_home.get(&i) else {
+            return self.sith_actor_destroy_corpse(i);
+        };
+        if sector < 0 || self.things[i].type_flags & 2 == 0 {
+            return self.sith_actor_destroy_corpse(i);
+        }
+        let t = &mut self.things[i];
+        t.vel = [0.0; 3];
+        t.pos = pos;
+        t.sector = sector;
+        t.flags &= !0x80000;
+        self.life_left.remove(&i);
+        self.sync_script_collider(i);
+        if !self.respawned.contains(&i) {
+            self.respawned.push(i);
+        }
+        self.sith_cog_thing_send_message(i, Some(i), "respawn");
     }
 
     /// `sithActor_DestroyActor` (`0x4ed760`): an actor whose life runs out becomes a corpse —
@@ -10687,8 +10725,7 @@ impl Runtime {
         Some((bin, count))
     }
 
-    /// Bookkeeping after a thing leaves the world: a weapon becomes the player's, and a
-    /// powerup with `respawn=` starts counting down.
+    /// Bookkeeping after the checks' `take_item` removes a thing: a weapon becomes the player's.
     fn note_taken(&mut self, index: usize, template: &str) {
         // A weapon becomes the player's when its template is a **projectile** (one with `damage=`):
         // a pistol item like `+bryarpistol` fires `+bryarbolt`, so equipping the item itself would
@@ -10700,14 +10737,6 @@ impl Runtime {
                 || self.template_damage.contains_key(bare))
         {
             self.weapon = Some(template.to_string());
-        }
-        if let Some(secs) = self
-            .template_respawn
-            .get(template)
-            .or_else(|| self.template_respawn.get(bare))
-            .copied()
-        {
-            self.respawning.push((index, secs));
         }
     }
 
@@ -15087,22 +15116,15 @@ impl Runtime {
             "getcurinvweapon" => Value::Num(if self.thing(idx(0)).is_some_and(|thing| !thing.destroyed) { f64::from(self.cur_bin) } else { -1.0 }),
             // `GetCurWeapon(player)` (`FUN_00507b90`): a player's current weapon, else -1.
             "getcurweapon" => Value::Num(if self.types.get(ti(0)) == Some(&10) { f64::from(self.cur_bin) } else { -1.0 }),
-            // `sithItem_SetItemTaken` (`0x4fbea0`) sends `taken` for the local player;
-            // the item's COG owns the inventory effect, not the collision handler.
+            // `TakeItem(item, player)` (`0x505020`): with both things live and the item of type 5,
+            // `sithItem_SetItemTaken(item, player, 0)`. The item's Cog owns the inventory effect.
             "takeitem" => {
-                let item = idx(0);
-                let index = usize::try_from(item).unwrap_or(usize::MAX);
-                let template = self.templates.get(index).cloned().unwrap_or_default();
-                if let Some(player) = self.local_player()
-                    && idx(1) == player as i64
-                    && self.types.get(index) == Some(&5)
-                    && self.things.get(index).is_some_and(|thing| !thing.destroyed)
+                if let (Ok(item), Ok(player)) = (usize::try_from(idx(0)), usize::try_from(idx(1)))
+                    && item < self.things.len()
+                    && player < self.things.len()
+                    && self.types.get(item) == Some(&5)
                 {
-                    self.sith_cog_item_send_message(index, player, "taken");
-                }
-                if let Some(thing) = self.thing_mut(item) {
-                    thing.destroyed = true;
-                    self.note_taken(index, &template);
+                    self.sith_item_set_item_taken(item, player);
                 }
                 Value::Nil
             }
@@ -18272,6 +18294,38 @@ mod tests {
         rt.update_frame = 43;
         rt.sith_thing_destroy_by_type(corpse, &mut None);
         assert_ne!(rt.things[corpse].flags & 2, 0, "an unseen corpse was kept");
+    }
+
+    /// `sithItem_SetItemTaken` (`0x4fbea0`) and `sithItem_DestroyItem` (`0x4fbf30`): an item with
+    /// typeflag 2 is disabled for `respawn=` seconds, then comes back where it started; one without
+    /// it is destroyed.
+    #[test]
+    fn a_respawning_item_is_disabled_then_returns_home() {
+        let mut rt = door_runtime();
+        let player = rt.local_player().expect("door_runtime has a player");
+        let item = rt.things.len();
+        rt.things.push(rt.things[0].clone());
+        rt.types.push(5);
+        rt.templates.push("+shieldrecharge".into());
+        rt.things[item].flags = 0;
+        rt.things[item].type_flags = 2;
+        rt.things[item].sector = 0;
+        rt.template_respawn.insert("+shieldrecharge".into(), 30.0);
+        rt.sith_item_initialize(item);
+        let home = rt.things[item].pos;
+        rt.call("TakeItem", &[Value::Num(item as f64), Value::Num(player as f64)]);
+        assert_ne!(rt.things[item].flags & 0x80000, 0, "the taken item was not disabled");
+        assert!(!rt.things[item].destroyed);
+        assert_eq!(rt.life_left.get(&item), Some(&30.0));
+        rt.things[item].pos[0] += 1.0;
+        rt.sith_thing_destroy_by_type(item, &mut None);
+        assert_eq!(rt.things[item].flags & 0x80000, 0, "the item did not come back");
+        assert_eq!(rt.things[item].pos, home);
+        assert!(!rt.life_left.contains_key(&item));
+        // Without typeflag 2 the take destroys it.
+        rt.things[item].type_flags = 0;
+        rt.call("TakeItem", &[Value::Num(item as f64), Value::Num(player as f64)]);
+        assert!(rt.things[item].destroyed);
     }
 
     #[test]
