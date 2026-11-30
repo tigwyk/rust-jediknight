@@ -10027,5 +10027,13 @@ the body` on this branch, on `main` (`3adf2ce`) and on `22c4728` (`3adf2ce^`, a 
 two differently hashed binaries), so it predates both the push/crush port and this spec; it is not
 touched here. The windowed encounter gate was not run. Roadmap rows 207, 208 and 210 name what the
 spec closed and what it recorded: row 210's producer gates outside the row (AI fire's event, the
-sound strength, `listen`'s instinct word, the production `0x1004` seed), and row 207's remaining
+sound strength, `listen`'s instinct word, the `0x1004` seed of actors created after load), and row 207's remaining
 limits.
+
+## Row 210's seed clause named the wrong actors
+
+Row 210's remainder cell said placed actors do not get `sithAI_Create`'s `0x1004` seed. They do: level
+setup writes it for every placed class actor before any Cog's `loading`/`startup` (the round "Seed AI modes
+before Cog startup"). The gap is an actor created after load, through `CreateThing` with an aiclass or
+through `AISetClass`. The cell says so now and points at #164; spec #158's Further Notes carried the same
+wrong claim and is corrected by a comment there.
