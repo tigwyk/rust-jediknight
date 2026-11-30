@@ -239,11 +239,11 @@ pub enum Stmt {
     Block(Vec<Stmt>),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Cog {
-    pub symbols: Vec<Symbol>,
+    pub symbols: std::sync::Arc<Vec<Symbol>>,
     /// Entry points and subroutines, in file order.
-    pub labels: Vec<(String, Vec<Stmt>)>,
+    pub labels: std::sync::Arc<Vec<(String, Vec<Stmt>)>>,
 }
 
 impl Cog {
@@ -344,12 +344,12 @@ impl Cog {
     /// unbound.
     pub fn bind(&self, vm: &mut Vm, values: &[String]) {
         let mut next = values.iter();
-        for sym in &self.symbols {
+        for sym in self.symbols.iter() {
             // Locals keep their own state; messages are entry points, not data.
             if sym.local || sym.kind == SymKind::Message {
                 continue;
             }
-            let Some(raw) = next.next() else { break };
+            let Some(raw) = next.next().or(sym.init.as_ref()) else { continue };
             let value = match sym.kind {
                 SymKind::Thing | SymKind::Sector | SymKind::Surface | SymKind::Cog => {
                     Value::Num(raw.parse().unwrap_or(-1.0))
@@ -369,7 +369,7 @@ impl Cog {
         // `sound locked0=i00ky73t.wav local` is a filename, and a vector literal is
         // single-quoted (`'0.0 1.0 0.0'`). Parsing them as numbers silently turned
         // every sound name into 0.
-        for sym in &self.symbols {
+        for sym in self.symbols.iter() {
             if !sym.local {
                 continue;
             }
@@ -468,7 +468,7 @@ pub fn parse(text: &str) -> Result<Cog, String> {
     while i < tokens.len() {
         if let (Some(Tok::Word(name)), Some(Tok::Punct(':'))) = (tokens.get(i), tokens.get(i + 1)) {
             if let Some((n, body)) = current.take() {
-                cog.labels.push((n, body));
+                std::sync::Arc::make_mut(&mut cog.labels).push((n, body));
             }
             // COG is case-insensitive, and the shipped scripts are inconsistent about
             // it (`Startup:` vs `startup:`), so labels are held lowercase.
@@ -480,7 +480,7 @@ pub fn parse(text: &str) -> Result<Cog, String> {
         body.1.push(parse_stmt(&tokens, &mut i)?);
     }
     if let Some((n, body)) = current.take() {
-        cog.labels.push((n, body));
+        std::sync::Arc::make_mut(&mut cog.labels).push((n, body));
     }
     if cog.labels.is_empty() {
         return Err("no code labels".into());
@@ -519,7 +519,7 @@ fn parse_symbol_line(line: &str, cog: &mut Cog) -> Result<(), String> {
     let linkid = flag("linkid=").and_then(|v| v.parse().ok());
     let nolink = ext.iter().any(|p| p.eq_ignore_ascii_case("nolink"));
     let mask = flag("mask=").and_then(scanf_hex).unwrap_or(0x401);
-    cog.symbols.push(Symbol { kind, name: name.to_ascii_lowercase(), init, local, linkid, mask, nolink });
+    std::sync::Arc::make_mut(&mut cog.symbols).push(Symbol { kind, name: name.to_ascii_lowercase(), init, local, linkid, mask, nolink });
     Ok(())
 }
 
@@ -1017,6 +1017,37 @@ pub static STMTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// Marker for "this script is waiting on the engine", not broken.
 pub const WAITING: &str = "waiting on an engine event";
 
+pub trait CogDispatch {
+    fn created(&mut self, rt: &mut crate::runtime::Runtime, active: Option<&mut Vm>, target: usize, thing: usize);
+    fn message(
+        &mut self, rt: &mut crate::runtime::Runtime, target: usize, label: &'static str,
+        params: [f64; 2], sender: Option<i64>, identity: Option<crate::runtime::SourceSender>,
+    );
+    /// `sithCog_SendMessageEx` (`0x4dedc0`) as the weapon code calls it: run `label` on Cog `cog`
+    /// now, with `GetSenderRef()` = `sender_ref` and `GetSourceRef()` = `source`, and answer the
+    /// handler's `ReturnEx`, or [`crate::runtime::COG_NO_ANSWER`] when nothing stored one.
+    fn send(
+        &mut self, rt: &mut crate::runtime::Runtime, active: Option<&mut Vm>, cog: i32, label: &str,
+        sender_ref: i32, source: usize,
+    ) -> f32;
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct VmState {
+    pub name: String,
+    pub id: i32,
+    pub vars: HashMap<String, Value>,
+    pub sender: i64,
+    pub sender_ref: i64,
+    pub sender_type: i64,
+    pub source: i64,
+    pub pulse: Option<(f32, f32)>,
+    pub timer: Option<f32>,
+    pub now: f32,
+    pub sleep_until: f32,
+    pub resume: Option<(String, Vec<(u32, u8)>, f32)>,
+}
+
 /// A COG running against a verb table.
 pub struct Vm {
     vars: HashMap<String, Value>,
@@ -1058,15 +1089,6 @@ pub struct Vm {
     /// message 4 with no sender id or parameters. A later `SetTimer` overwrites it. Scripts that need
     /// an id or parameters use `SetTimerEx`, which queues an event instead.
     pub timer: Option<f32>,
-    /// This cog's one-shot timers (`SITH_COG_TIMER_SET`), each firing the `timer` message once when
-    /// due. `SetTimerEx(seconds, id, val, val2)` also stores the id the handler reads back through
-    /// `GetSenderId()` and the two parameter words — the shipped actor scripts branch on exactly
-    /// that id (`timer:` in `actor_<class>.cog`: id 0 resets a count, id 1 credits the level's
-    /// population bin). A **list**, not one slot: `kyle.cog`'s `init_kyle` arms the 1.5 s respawn
-    /// invulnerability clear (id 1) and its `startup` then arms the bubbles timer (id 2) in the same
-    /// frame, and with one slot the overwrite left the player `SetActorFlags(player, 0x8)` frozen for
-    /// the whole level (the door capture swallowed every bolt).
-    pub timers: Vec<(f32, i64, [f64; 2])>,
     /// Seconds this cog has been running, which is what pulse and timer deadlines are measured against.
     pub now: f32,
     /// When a `sleep` in the interrupted label may continue.
@@ -1109,9 +1131,34 @@ fn block_of(stmt: &Stmt) -> &[Stmt] {
     }
 }
 
-
-
 impl Vm {
+    pub(crate) fn snapshot(&self) -> VmState {
+        VmState {
+            name: self.script_name.clone(), id: self.cog_index, vars: self.vars.clone(),
+            sender: self.sender, sender_ref: self.sender_ref, sender_type: self.sender_type,
+            source: self.source, pulse: self.pulse, timer: self.timer, now: self.now,
+            sleep_until: self.sleep_until, resume: self.resume.clone(),
+        }
+    }
+
+    pub(crate) fn restore(&mut self, state: &VmState) {
+        self.script_name.clone_from(&state.name);
+        self.cog_index = state.id;
+        self.vars.clone_from(&state.vars);
+        self.sender = state.sender;
+        self.sender_ref = state.sender_ref;
+        self.sender_type = state.sender_type;
+        self.source = state.source;
+        self.pulse = state.pulse;
+        self.timer = state.timer;
+        self.now = state.now;
+        self.sleep_until = state.sleep_until;
+        self.resume.clone_from(&state.resume);
+        self.path.clear();
+        self.suspended = false;
+        self.sleep_skip = false;
+    }
+
     pub fn new() -> Self {
         // `sithCog_Startup` registers every message name as a **keyword** with its id, so a script can
         // say `SendMessage(cog, user0)` without declaring anything: `user0` is 27 before any `.cog` text
@@ -1120,8 +1167,12 @@ impl Vm {
             .iter()
             .map(|(name, id)| ((*name).to_string(), Value::Num(*id as f64)))
             .collect();
+        Self { vars, ..Self::parked() }
+    }
+
+    pub fn parked() -> Self {
         Self {
-            vars,
+            vars: HashMap::new(),
             trace: Trace::default(),
             ret: None,
             depth: 0,
@@ -1135,7 +1186,6 @@ impl Vm {
             script_name: String::new(),
             pulse: None,
             timer: None,
-            timers: Vec::new(),
             now: 0.0,
             sleep_until: 0.0,
             resume: None,
@@ -1150,6 +1200,10 @@ impl Vm {
     /// how the parser and language are tested in isolation).
     pub fn with_world(world: crate::runtime::World) -> Self {
         Self { world: Some(world), ..Self::new() }
+    }
+
+    pub fn rebind_world(&mut self, world: crate::runtime::World) {
+        self.world = Some(world);
     }
 
     /// A script variable, or else one of `sithCog_Startup`'s global message keywords (`user0` is 27):
@@ -1177,31 +1231,14 @@ impl Vm {
         self.resume.as_ref().map(|(name, _, _)| name.as_str())
     }
 
-    /// Run one label to completion. Errors are returned rather than panicking: a
-    /// single bad script must not take the whole level down.
-    /// Take every timer that is due at `now`, earliest first, and leave the rest armed.
-    ///
-    /// A cog may hold more than one timer (`kyle.cog` arms its 1.5 s respawn-invulnerability clear and
-    /// its bubbles timer in the same frame), so the slot is a list and a due batch is collected in
-    /// deadline order -- a handler that re-arms sees the later timers still pending.
-    pub fn take_due_timers(&mut self) -> Vec<(i64, [f64; 2])> {
-        let now = self.now;
-        let mut due: Vec<(f32, i64, [f64; 2])> = Vec::new();
-        // `SetTimer`'s single slot fires with no sender id or parameters
-        // (`sithCog_ProcessCog` sends `SendMessage(cog, 4, 0, 0, 0, 0, 0)`), so a handler that reads
-        // `GetSenderId()` sees 0 — `actor_fn.cog`'s `timer:` takes its id-0 branch and credits nothing.
-        if let Some(at) = self.timer
-            && now >= at
-        {
-            due.push((at, 0, [0.0; 2]));
+    /// Take the cog's due single-slot `SetTimer` event.
+    pub fn take_due_timers(&mut self) -> Option<(i64, [f64; 2])> {
+        if self.timer.is_some_and(|at| self.now >= at) {
             self.timer = None;
+            Some((0, [0.0; 2]))
+        } else {
+            None
         }
-        let (fired, pending): (Vec<_>, Vec<_>) =
-            self.timers.drain(..).partition(|(at, _, _)| now >= *at);
-        self.timers = pending;
-        due.extend(fired);
-        due.sort_by(|a, b| a.0.total_cmp(&b.0));
-        due.into_iter().map(|(_, id, params)| (id, params)).collect()
     }
 
     /// Write the message's sender onto this VM, as `sithCog_SendMessageEx` (`0x4dedc0`) does when it
@@ -1232,7 +1269,19 @@ impl Vm {
         (self.sender, self.sender_ref, self.sender_type, self.source) = own;
     }
 
+    /// Run one label to completion. Errors are returned rather than panicking: a
+    /// single bad script must not take the whole level down.
     pub fn run_label(&mut self, cog: &Cog, label: &str) -> Result<Value, String> {
+        let world = self.world.clone();
+        let mut guard = world.as_ref().map(|world| world.borrow_mut());
+        self.run_label_inner(cog, label, &mut guard.as_deref_mut(), &mut None)
+    }
+
+    pub fn run_label_rt(&mut self, cog: &Cog, label: &str, rt: &mut crate::runtime::Runtime, host: &mut dyn CogDispatch) -> Result<Value, String> {
+        self.run_label_inner(cog, label, &mut Some(rt), &mut Some(host))
+    }
+
+    fn run_label_inner(&mut self, cog: &Cog, label: &str, rt: &mut Option<&mut crate::runtime::Runtime>, host: &mut Option<&mut dyn CogDispatch>) -> Result<Value, String> {
         let Some(body) = cog.label(label) else {
             return Err(format!("no label `{label}`"));
         };
@@ -1285,8 +1334,8 @@ impl Vm {
         // caller's descent would prefix the callee's resume point and send it to the wrong statement.
         let outer = std::mem::take(&mut self.path);
         let run = match resume_path {
-            Some(path) => self.run_path(cog, body, &path),
-            None => self.run_from(cog, body, 0),
+            Some(path) => self.run_path(cog, body, &path, rt, host),
+            None => self.run_from(cog, body, 0, rt, host),
         };
         match run {
             Ok(Flow::Return(v)) => result = Ok(v),
@@ -1326,10 +1375,10 @@ impl Vm {
     /// wait inside an `if` continues with the statement after it, while recording only the enclosing
     /// top-level statement used to re-run everything before the wait. Statements that are not blocks
     /// (`if (x) Sleep(1);`) still resume at the enclosing statement — its condition has to run.
-    fn run_from(&mut self, cog: &Cog, body: &[Stmt], start: usize) -> Result<Flow, String> {
+    fn run_from(&mut self, cog: &Cog, body: &[Stmt], start: usize, rt: &mut Option<&mut crate::runtime::Runtime>, host: &mut Option<&mut dyn CogDispatch>) -> Result<Flow, String> {
         for i in start..body.len() {
             self.path.push((i as u32, 0));
-            let run = self.exec(cog, &body[i]);
+            let run = self.exec(cog, &body[i], rt, host);
             // A sleeping statement keeps its place; every other outcome leaves the descent.
             if !matches!(&run, Err(e) if e == SLEEPING) {
                 self.path.pop();
@@ -1345,20 +1394,20 @@ impl Vm {
     /// Resume a label at the statement `path` names, descending through `if`/`else` bodies and plain
     /// blocks. A path that points into a loop restarts at the loop statement: the loop's own condition
     /// and step are part of the statement, so the walker cannot skip them.
-    fn run_path(&mut self, cog: &Cog, body: &[Stmt], path: &[(u32, u8)]) -> Result<Flow, String> {
-        let Some(&(index, branch)) = path.first() else { return self.run_from(cog, body, 0) };
+    fn run_path(&mut self, cog: &Cog, body: &[Stmt], path: &[(u32, u8)], rt: &mut Option<&mut crate::runtime::Runtime>, host: &mut Option<&mut dyn CogDispatch>) -> Result<Flow, String> {
+        let Some(&(index, branch)) = path.first() else { return self.run_from(cog, body, 0, rt, host) };
         let index = index as usize;
         if index >= body.len() {
-            return self.run_from(cog, body, 0);
+            return self.run_from(cog, body, 0, rt, host);
         }
         if path.len() == 1 {
-            return self.run_from(cog, body, index);
+            return self.run_from(cog, body, index, rt, host);
         }
         let Some(inner) = descent(&body[index], branch) else {
-            return self.run_from(cog, body, index);
+            return self.run_from(cog, body, index, rt, host);
         };
         self.path.push((index as u32, branch));
-        let run = self.run_path(cog, inner, &path[1..]);
+        let run = self.run_path(cog, inner, &path[1..], rt, host);
         if !matches!(&run, Err(e) if e == SLEEPING) {
             self.path.pop();
         }
@@ -1366,12 +1415,12 @@ impl Vm {
         // list: a `Sleep` as an arm's last statement used to end the label at the `if` itself, and
         // every statement after the enclosing `if` was skipped (#84).
         if matches!(run, Ok(Flow::Next)) {
-            return self.run_from(cog, body, index + 1);
+            return self.run_from(cog, body, index + 1, rt, host);
         }
         run
     }
 
-    fn exec(&mut self, cog: &Cog, stmt: &Stmt) -> Result<Flow, String> {
+    fn exec(&mut self, cog: &Cog, stmt: &Stmt, rt: &mut Option<&mut crate::runtime::Runtime>, host: &mut Option<&mut dyn CogDispatch>) -> Result<Flow, String> {
         if self.budget == 0 {
             return Err(WAITING.into());
         }
@@ -1383,14 +1432,14 @@ impl Vm {
             STMTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         match stmt {
-            Stmt::Block(body) => self.run_from(cog, body, 0),
+            Stmt::Block(body) => self.run_from(cog, body, 0, rt, host),
             Stmt::Assign(name, index, value) => {
-                let v = self.eval(cog, value)?;
+                let v = self.eval(cog, value, rt, host)?;
                 let v = match index {
                     // Indexed symbols select consecutive files; keep the index
                     // `door0[i] = …` writes the i-th linked symbol.
                     Some(idx) => {
-                        let i = self.eval(cog, idx)?.num() as i64;
+                        let i = self.eval(cog, idx, rt, host)?.num() as i64;
                         let target = cog
                             .indexed_name(name, i)
                             .unwrap_or_else(|| format!("{name}[{i}]"));
@@ -1403,35 +1452,35 @@ impl Vm {
                 Ok(Flow::Next)
             }
             Stmt::Call(name, args) => {
-                let vals = args.iter().map(|a| self.eval(cog, a)).collect::<Result<Vec<_>, _>>()?;
-                self.call_verb(name, vals);
+                let vals = args.iter().map(|a| self.eval(cog, a, rt, host)).collect::<Result<Vec<_>, _>>()?;
+                self.call_verb(cog, name, vals, rt, host)?;
                 if std::mem::take(&mut self.suspended) {
                     return Err(SLEEPING.into());
                 }
                 Ok(Flow::Next)
             }
             Stmt::If(cond, then, els) => {
-                let c = self.eval(cog, cond)?;
+                let c = self.eval(cog, cond, rt, host)?;
                 if c.int() != 0 {
                     if let Some(last) = self.path.last_mut() {
                         last.1 = 1;
                     }
-                    self.run_from(cog, block_of(then), 0)
+                    self.run_from(cog, block_of(then), 0, rt, host)
                 } else if let Some(e) = els {
                     if let Some(last) = self.path.last_mut() {
                         last.1 = 2;
                     }
-                    self.run_from(cog, block_of(e), 0)
+                    self.run_from(cog, block_of(e), 0, rt, host)
                 } else {
                     Ok(Flow::Next)
                 }
             }
             Stmt::While(cond, body) => {
                 for _ in 0..LOOP_BUDGET {
-                    if self.eval(cog, cond)?.int() == 0 {
+                    if self.eval(cog, cond, rt, host)?.int() == 0 {
                         return Ok(Flow::Next);
                     }
-                    match self.exec(cog, body)? {
+                    match self.exec(cog, body, rt, host)? {
                         Flow::Next => {}
                         Flow::Break => return Ok(Flow::Next),
                         done => return Ok(done),
@@ -1440,28 +1489,28 @@ impl Vm {
                 Err(WAITING.into())
             }
             Stmt::For(init, cond, step, body) => {
-                self.exec(cog, init)?;
+                self.exec(cog, init, rt, host)?;
                 for _ in 0..LOOP_BUDGET {
-                    if self.eval(cog, cond)?.int() == 0 {
+                    if self.eval(cog, cond, rt, host)?.int() == 0 {
                         return Ok(Flow::Next);
                     }
-                    match self.exec(cog, body)? {
+                    match self.exec(cog, body, rt, host)? {
                         Flow::Next => {}
                         Flow::Break => return Ok(Flow::Next),
                         done => return Ok(done),
                     }
-                    self.exec(cog, step)?;
+                    self.exec(cog, step, rt, host)?;
                 }
                 Err(WAITING.into())
             }
             Stmt::DoWhile(body, cond) => {
                 for _ in 0..LOOP_BUDGET {
-                    match self.exec(cog, body)? {
+                    match self.exec(cog, body, rt, host)? {
                         Flow::Next => {}
                         Flow::Break => return Ok(Flow::Next),
                         done => return Ok(done),
                     }
-                    if self.eval(cog, cond)?.int() == 0 {
+                    if self.eval(cog, cond, rt, host)?.int() == 0 {
                         return Ok(Flow::Next);
                     }
                 }
@@ -1469,7 +1518,7 @@ impl Vm {
             }
             Stmt::Return(v) => {
                 let v = match v {
-                    Some(e) => self.eval(cog, e)?,
+                    Some(e) => self.eval(cog, e, rt, host)?,
                     None => Value::Nil,
                 };
                 Ok(Flow::Return(v))
@@ -1480,31 +1529,31 @@ impl Vm {
                 // below 4 (`param_1[0x24] < 4`), and is skipped otherwise. This VM's `depth` counts
                 // the running label too, so the engine's stack depth is `depth - 1`.
                 if self.depth <= 4 {
-                    self.run_label(cog, label)?;
+                    self.run_label_inner(cog, label, rt, host)?;
                 }
                 Ok(Flow::Next)
             }
         }
     }
 
-    fn eval(&mut self, cog: &Cog, expr: &Expr) -> Result<Value, String> {
+    fn eval(&mut self, cog: &Cog, expr: &Expr, rt: &mut Option<&mut crate::runtime::Runtime>, host: &mut Option<&mut dyn CogDispatch>) -> Result<Value, String> {
         Ok(match expr {
             Expr::Num(n) => Value::Num(*n),
             Expr::Str(s) => Value::Str(s.clone()),
             Expr::Var(name) => self.var(name),
             Expr::Index(name, idx) => {
-                let i = self.eval(cog, idx)?.num() as i64;
+                let i = self.eval(cog, idx, rt, host)?.num() as i64;
                 match cog.indexed_name(name, i) {
                     Some(target) => self.var(&target),
                     None => Value::Nil,
                 }
             }
             Expr::Call(name, args) => {
-                let vals = args.iter().map(|a| self.eval(cog, a)).collect::<Result<Vec<_>, _>>()?;
-                self.call_verb(name, vals)
+                let vals = args.iter().map(|a| self.eval(cog, a, rt, host)).collect::<Result<Vec<_>, _>>()?;
+                self.call_verb(cog, name, vals, rt, host)?
             }
             Expr::Un(op, e) => {
-                let v = self.eval(cog, e)?;
+                let v = self.eval(cog, e, rt, host)?;
                 match op {
                     // `0x4e1f60` opcode 0xe: `-PopFlex`, a flex.
                     UnOp::Neg => Value::Num(f64::from(-v.flex())),
@@ -1515,14 +1564,14 @@ impl Vm {
                 }
             }
             Expr::Assign(name, value) => {
-                let v = self.eval(cog, value)?;
+                let v = self.eval(cog, value, rt, host)?;
                 self.set_var(name, v.clone());
                 v
             }
             Expr::Bin(op, a, b) => {
                 // Both operands are evaluated: the engine pushes both and the operator pops them.
-                let x = self.eval(cog, a)?;
-                let y = self.eval(cog, b)?;
+                let x = self.eval(cog, a, rt, host)?;
+                let y = self.eval(cog, b, rt, host)?;
                 let int = |v: bool| Value::Num(f64::from(u8::from(v)));
                 // `sithCogExec_IntererOps` (`0x4e3630`, opcodes 0x14-0x19): rounded integer operands.
                 let (i, j) = (x.int(), y.int());
@@ -1560,15 +1609,131 @@ impl Vm {
     /// debug output, so a script that runs to the point of printing has executed
     /// real game logic. The rest are either implemented (pure math, no world) or
     /// recorded and answered with 0.
-    fn call_verb(&mut self, name: &str, args: Vec<Value>) -> Value {
+    fn call_verb(&mut self, _cog: &Cog, name: &str, args: Vec<Value>, rt: &mut Option<&mut crate::runtime::Runtime>, host: &mut Option<&mut dyn CogDispatch>) -> Result<Value, String> {
+        if name.eq_ignore_ascii_case("fireprojectile") && let Some(runtime) = rt.as_deref_mut() {
+            *self.trace.calls.entry(name.to_string()).or_default() += 1;
+            runtime.caller_cog = self.cog_index;
+            runtime.caller_script.clone_from(&self.script_name);
+            let mut error = None;
+            let mut dispatch = |runtime: &mut crate::runtime::Runtime, events| {
+                match Self::dispatch_spawn_events(Some(self), runtime, host, events) {
+                    Ok(()) => true,
+                    Err(err) => { error = Some(err); false }
+                }
+            };
+            let value = runtime.fire_projectile(&args, Some(&mut dispatch));
+            return match error { Some(err) => Err(err), None => Ok(value) };
+        }
+        // The weapon selection verbs ask the weapon Cogs `autoselect` and read the answer before they
+        // return (`sithWeapon_SelectWeapon` `0x4d52d0`, `sithWeapon_AutoSelect` `0x4d57a0`), so their
+        // messages run now, through the host.
+        let lower = name.to_ascii_lowercase();
+        if matches!(lower.as_str(), "selectweapon" | "assignweapon" | "autoselectweapon" | "getweaponpriority")
+            && let Some(runtime) = rt.as_deref_mut()
+        {
+            *self.trace.calls.entry(name.to_string()).or_default() += 1;
+            runtime.caller_cog = self.cog_index;
+            runtime.caller_script.clone_from(&self.script_name);
+            let mut send = |runtime: &mut crate::runtime::Runtime, cog: i32, label: &'static str, sender_ref: i32, source: usize| {
+                Self::dispatch_send(Some(&mut *self), runtime, host, cog, label, sender_ref, source)
+            };
+            return Ok(runtime.weapon_verb(&lower, &args, &mut send));
+        }
+        let mut events = Vec::new();
+        let value = self.call_verb_inner(name, args, rt, &mut events);
+        if !events.is_empty() {
+            if let Some(runtime) = rt.as_deref_mut() {
+                Self::dispatch_spawn_events(Some(self), runtime, host, events)?;
+            }
+        }
+        Ok(value)
+    }
+
+    /// One synchronous message through the host, with the running VM's per-run state kept aside as
+    /// the `created` arm of [`Self::dispatch_spawn_events`] keeps it. Without a host the message is
+    /// queued for the frame's bus and nothing answers.
+    pub fn dispatch_send(
+        active: Option<&mut Vm>, rt: &mut crate::runtime::Runtime, host: &mut Option<&mut dyn CogDispatch>,
+        cog: i32, label: &'static str, sender_ref: i32, source: usize,
+    ) -> f32 {
+        let Some(host) = host.as_deref_mut() else {
+            rt.sith_weapon_send(cog, label, sender_ref, source);
+            return crate::runtime::COG_NO_ANSWER;
+        };
+        let Some(active) = active else { return host.send(rt, None, cog, label, sender_ref, source) };
+        let ret = active.ret.take();
+        let resume = active.resume.take();
+        let sleep_until = active.sleep_until;
+        let suspended = active.suspended;
+        let sleep_skip = active.sleep_skip;
+        let answer = host.send(rt, Some(&mut *active), cog, label, sender_ref, source);
+        active.ret = ret;
+        if resume.is_some() {
+            active.resume = resume;
+        }
+        active.sleep_until = sleep_until;
+        active.suspended = suspended;
+        active.sleep_skip = sleep_skip;
+        answer
+    }
+
+    pub fn dispatch_spawn_events(mut active: Option<&mut Vm>, rt: &mut crate::runtime::Runtime, host: &mut Option<&mut dyn CogDispatch>, events: Vec<crate::runtime::SpawnEvent>) -> Result<(), String> {
+        if host.is_none() && events.iter().any(|event| matches!(event, crate::runtime::SpawnEvent::Created { .. })) {
+            return Err("synchronous created message requires a CogDispatch host".into());
+        }
+        for event in events {
+            match event {
+                crate::runtime::SpawnEvent::Created { cog: target, thing } => {
+                    let host = host.as_deref_mut().expect("host checked above");
+                    if let Some(active) = active.as_deref_mut() {
+                        let ret = active.ret.take();
+                        let resume = active.resume.take();
+                        let sleep_until = active.sleep_until;
+                        let suspended = active.suspended;
+                        let sleep_skip = active.sleep_skip;
+                        host.created(rt, Some(active), target, thing);
+                        active.ret = ret;
+                        if resume.is_some() {
+                            active.resume = resume;
+                        }
+                        active.sleep_until = sleep_until;
+                        active.suspended = suspended;
+                        active.sleep_skip = sleep_skip;
+                    } else {
+                        host.created(rt, None, target, thing);
+                    }
+                }
+                crate::runtime::SpawnEvent::Child { parent, template, pos, sector, angles } => {
+                    let child = rt.spawn_at(template, pos, sector, angles);
+                    let events = std::mem::take(&mut rt.sync_created);
+                    if !events.is_empty() {
+                        Self::dispatch_spawn_events(active.as_deref_mut(), rt, host, events)?;
+                    }
+                    if let Some(child) = child.filter(|_| rt.things[parent].flags & 0x100 != 0) {
+                        rt.things[child].flags |= 0x100;
+                    }
+                }
+                crate::runtime::SpawnEvent::Backpack { thing } => {
+                    rt.fill_backpack(thing);
+                }
+                crate::runtime::SpawnEvent::Message { instance, label, params, sender, identity } => {
+                    if let Some(host) = host.as_deref_mut() {
+                        host.message(rt, instance, label, params, sender, identity);
+                    } else {
+                        rt.pending_messages.push((instance, label, params, sender, identity));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn call_verb_inner(&mut self, name: &str, args: Vec<Value>, rt: &mut Option<&mut crate::runtime::Runtime>, events: &mut Vec<crate::runtime::SpawnEvent>) -> Value {
         *self.trace.calls.entry(name.to_string()).or_default() += 1;
         // World-facing verbs go to the runtime first: it knows the things, sectors
         // and inventory the script is talking about. The pure builtins below run
         // when the runtime does not implement the verb.
-        // Pulse and timer state belongs to the *cog*, not the world (§16.10): `SetPulse(seconds)`
-        // arms an interval that sends this cog's `pulse` message, `SetTimer(seconds)` arms the
-        // single-slot `timer`, and `SetTimerEx` queues a timer event with an id and two parameters.
-        // `sithCogFunction.c` keeps all three on the cog struct.
+        // Pulse and `SetTimer` state belongs to the cog; `SetTimerEx` uses the world event queue.
         match name.to_ascii_lowercase().as_str() {
             "setpulse" => {
                 let value = args.first().map(|v| v.num()).unwrap_or(0.0) as f32;
@@ -1604,28 +1769,30 @@ impl Vm {
                 self.timer = (value > 0.0).then(|| self.now + value);
                 return Value::Nil;
             }
+            // `sithCogFunction_SetTimerEx` (0x5063f0) floors milliseconds and rejects negatives.
             "settimerex" => {
-                let value = args.first().map(|v| v.num()).unwrap_or(0.0) as f32;
-                let id = args.get(1).map(|v| v.num() as i64).unwrap_or(0);
-                let params = [
-                    args.get(2).map(|v| v.num()).unwrap_or(0.0),
-                    args.get(3).map(|v| v.num()).unwrap_or(0.0),
-                ];
-                if value > 0.0 {
-                    self.timers.push((self.now + value, id, params));
+                let delay = (args.first().map_or(0.0, Value::flex) * 1000.0).floor();
+                if (0.0..2_147_483_648.0).contains(&delay) && let Some(world) = rt.as_deref_mut() {
+                    let id = args.get(1).map_or(0, Value::int);
+                    let params = [
+                        f64::from(args.get(2).map_or(0.0, Value::flex)),
+                        f64::from(args.get(3).map_or(0.0, Value::flex)),
+                    ];
+                    world.queue_cog_timer(delay as u32, self.cog_index, id, params);
                 }
                 return Value::Nil;
             }
             _ => {}
         }
-        if let Some(world) = &self.world {
+        if let Some(world) = rt.as_deref_mut() {
             if crate::runtime::Runtime::handles(name) {
-                let mut world = world.borrow_mut();
                 // Engine verbs can see which cog is calling them (`pCog`): `SendMessage` records that
                 // index as the sender, and the receiver reads it back through `GetSenderID`.
                 world.caller_cog = self.cog_index;
                 world.caller_script.clone_from(&self.script_name);
-                return world.call(name, &args);
+                let result = world.call(name, &args);
+                *events = std::mem::take(&mut world.sync_created);
+                return result;
             }
         }
         match name.to_ascii_lowercase().as_str() {
@@ -1637,8 +1804,8 @@ impl Vm {
             // also what a level-wide script has. Message senders default to 0 too, so a
             // script comparing the two still matches for engine-triggered events.
             "getsourceref" => Value::Num(self.source as f64),
-            "jkgetlocalplayer" => match &self.world {
-                Some(world) => world.borrow_mut().call("getlocalplayerthing", &[]),
+            "jkgetlocalplayer" => match rt.as_deref_mut() {
+                Some(world) => world.call("getlocalplayerthing", &[]),
                 None => Value::Num(0.0),
             },
             "getsenderid" => Value::Num(self.sender as f64),
@@ -1764,23 +1931,6 @@ mod tests {
         set_random_seed(0x1234_5678);
     }
 
-    /// `kyle.cog` arms two timers in one frame — the 1.5 s respawn-invulnerability clear (id 1) and
-    /// the bubbles check (id 2) — and with a single slot the startup's write erased the clear, which
-    /// left the player `SetActorFlags(player, 0x8)` frozen for the whole level.
-    #[test]
-    fn two_timers_armed_in_one_frame_both_fire_in_due_order() {
-        let mut vm = Vm::new();
-        vm.timers.push((2.0, 2, [0.0, 0.0]));
-        vm.timers.push((1.5, 1, [7.0, 0.0]));
-        assert!(vm.take_due_timers().is_empty(), "a timer fired before it was due");
-        vm.now = 1.6;
-        assert_eq!(vm.take_due_timers(), vec![(1, [7.0, 0.0])]);
-        assert_eq!(vm.timers.len(), 1, "the later timer was dropped");
-        vm.now = 2.0;
-        assert_eq!(vm.take_due_timers(), vec![(2, [0.0, 0.0])]);
-        assert!(vm.timers.is_empty());
-    }
-
     /// `SetTimer` (`FUN_00506340`) arms the cog's one slot, not a list entry: a later call overwrites
     /// it, and `sithCog_ProcessCog` (`0x4e0300`) sends `timer` with no sender id. Level 1's two
     /// `nwoman1` actors arm `SetTimer(1.0, 1, 0, 0)` from `created:`; the engine's handler reads id 0
@@ -1788,18 +1938,18 @@ mod tests {
     #[test]
     fn set_timer_is_one_slot_and_fires_without_a_sender_id() {
         let mut vm = Vm::new();
-        vm.call_verb("SetTimer", vec![Value::Num(2.0)]);
-        vm.call_verb("SetTimer", vec![Value::Num(1.0)]);
-        assert!(vm.take_due_timers().is_empty(), "a timer fired before it was due");
+        vm.call_verb_inner("SetTimer", vec![Value::Num(2.0)], &mut None, &mut Vec::new());
+        vm.call_verb_inner("SetTimer", vec![Value::Num(1.0)], &mut None, &mut Vec::new());
+        assert!(vm.take_due_timers().is_none(), "a timer fired before it was due");
         vm.now = 1.5;
-        assert_eq!(vm.take_due_timers(), vec![(0, [0.0, 0.0])]);
+        assert_eq!(vm.take_due_timers(), Some((0, [0.0, 0.0])));
         assert!(vm.timer.is_none(), "the fired timer was not cleared");
         // A cancel and an overwrite both leave at most one slot.
-        vm.call_verb("SetTimer", vec![Value::Num(2.0)]);
-        vm.call_verb("SetTimer", vec![Value::Num(0.0)]);
+        vm.call_verb_inner("SetTimer", vec![Value::Num(2.0)], &mut None, &mut Vec::new());
+        vm.call_verb_inner("SetTimer", vec![Value::Num(0.0)], &mut None, &mut Vec::new());
         assert!(vm.timer.is_none(), "a negative time did not cancel the timer");
         vm.now = 10.0;
-        assert!(vm.take_due_timers().is_empty());
+        assert!(vm.take_due_timers().is_none());
     }
 
     /// `sithCog_SendMessageEx` (`0x4dedc0`) fills the slots the sender verbs read (bodies in `JK.EXE`):
@@ -2013,7 +2163,7 @@ end
         vm.run_label(&cog, "startup").expect("runs");
         assert_eq!(vm.trace.prints, vec!["7".to_string()]);
         // A VM nobody indexed answers -1, which is the engine's "no cog" index.
-        assert_eq!(Vm::new().call_verb("GetSelfCog", Vec::new()), Value::Num(-1.0));
+        assert_eq!(Vm::new().call_verb_inner("GetSelfCog", Vec::new(), &mut None, &mut Vec::new()), Value::Num(-1.0));
     }
 
     /// The retail keyword table (`sithCog_Startup`) gives each message name a `SITH_MESSAGE_*` id, the

@@ -62,7 +62,7 @@ pub(crate) fn pivot_pose(start: [f32; 3], offset: [f32; 3], angles: [f32; 3], pr
     (offset, extract_angles(matrix))
 }
 
-fn build_rotation([pitch, yaw, roll]: [f32; 3]) -> [[f32; 3]; 3] {
+pub(crate) fn build_rotation([pitch, yaw, roll]: [f32; 3]) -> [[f32; 3]; 3] {
     let (sx, cx) = sin_cos(pitch);
     let (sy, cy) = sin_cos(yaw);
     let (sz, cz) = sin_cos(roll);
@@ -99,7 +99,7 @@ fn sin_cos(angle: f32) -> (f32, f32) {
     (interpolate(index), interpolate(index + 0x1000))
 }
 
-fn multiply(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+pub(crate) fn multiply(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
     let mut result = [[0.0; 3]; 3];
     for row in 0..3 {
         for col in 0..3 {
@@ -109,7 +109,7 @@ fn multiply(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
     result
 }
 
-fn extract_angles(m: [[f32; 3]; 3]) -> [f32; 3] {
+pub(crate) fn extract_angles(m: [[f32; 3]; 3]) -> [f32; 3] {
     let x = m[1][0];
     let y = m[1][1];
     let z = m[1][2];
@@ -137,7 +137,40 @@ fn extract_angles(m: [[f32; 3]; 3]) -> [f32; 3] {
     angles
 }
 
-fn arc_sin3(value: f32) -> f32 {
+/// `stdMath_ArcTan4(y, x)` (`0x432e0c`): the engine's series arctangent in degrees, signed so
+/// that `rdVector_ExtractAngle` gets yaw 0 for +y and -90 for +x.
+pub(crate) fn arc_tan4(y: f32, x: f32) -> f32 {
+    if x == 0.0 && y == 0.0 {
+        return 0.0;
+    }
+    let (a, b) = (y.abs(), x.abs());
+    let ratio = if b <= a { b / a } else { a / b };
+    let r = ratio.abs();
+    let power = |n: usize| {
+        let mut result = r;
+        for _ in 1..n {
+            result *= r;
+        }
+        f64::from(result)
+    };
+    let inner = (f64::from(r) - power(3) / 3.0) as f32;
+    let inner = (power(5) / 5.0 + f64::from(inner)) as f32;
+    let inner = (f64::from(inner) - power(7) / 7.0) as f32;
+    let mut c = ((power(9) * f64::from(0.063235_f32) + f64::from(inner)) * f64::from(57.295784_f32)) as f32;
+    if b <= a {
+        c = 90.0 - c;
+    }
+    c = 90.0 - c;
+    if y < 0.0 {
+        c = 180.0 - c;
+    }
+    if 0.0 <= x {
+        c = -c;
+    }
+    c
+}
+
+pub(crate) fn arc_sin3(value: f32) -> f32 {
     let magnitude = value.abs();
     let x = if magnitude <= 0.70710677 {
         magnitude
@@ -174,6 +207,18 @@ mod tests {
         assert_eq!(sin_cos(90.0), (1.0, 0.0));
         assert_eq!(sin_cos(180.0), (0.0, -1.0));
         assert_eq!(sin_cos(270.0), (-1.0, 0.0));
+    }
+
+    /// `rdVector_ExtractAngle`'s yaw is `stdMath_ArcTan4(y, x)`: +y is yaw 0, +x is -90 (the
+    /// port's `forward_of_yaw` inverse), and -y a half turn. The diagonal reads -45.09: the
+    /// four-term series is worst at ratio 1.
+    #[test]
+    fn arc_tan4_matches_the_yaw_convention() {
+        assert_eq!(arc_tan4(1.0, 0.0), 0.0);
+        assert_eq!(arc_tan4(0.0, 1.0), -90.0);
+        assert_eq!(arc_tan4(0.0, -1.0), 90.0);
+        assert!((arc_tan4(1.0, 1.0) + 45.094).abs() < 0.001, "{}", arc_tan4(1.0, 1.0));
+        assert_eq!(arc_tan4(-1.0, 0.0).abs(), 180.0);
     }
 
 

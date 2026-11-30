@@ -15,6 +15,7 @@
 use crate::rows::{fields, floats_in, read_names, read_rows};
 
 /// A named template: `<name> <class> key=value ...`
+#[derive(Clone)]
 pub struct Template {
     pub name: String,
     /// The template this one is `Based On:`, if any: `walkplayer` derives from `_actor`,
@@ -46,6 +47,7 @@ pub enum AssetKind {
     Keyframe,
     Puppet,
     AiClass,
+    SoundClass,
     Cog,
     Sound,
 }
@@ -59,6 +61,7 @@ impl AssetKind {
             AssetKind::Keyframe => "key",
             AssetKind::Puppet => "pup",
             AssetKind::AiClass => "ai",
+            AssetKind::SoundClass => "snd",
             AssetKind::Cog => "cog",
             AssetKind::Sound => "wav",
         }
@@ -71,6 +74,7 @@ impl AssetKind {
             AssetKind::Keyframe => "keyframe",
             AssetKind::Puppet => "puppet",
             AssetKind::AiClass => "aiclass",
+            AssetKind::SoundClass => "soundclass",
             AssetKind::Cog => "cog",
             AssetKind::Sound => "sound",
         }
@@ -80,6 +84,12 @@ impl AssetKind {
 pub struct Asset {
     pub kind: AssetKind,
     pub name: String,
+}
+
+/// Cog allocations occur while each world section is read, not in a separate pass.
+pub(crate) enum CogAllocation {
+    Row(usize),
+    Template(usize),
 }
 
 #[derive(Default)]
@@ -94,10 +104,13 @@ pub struct Level {
     pub colormaps: Vec<String>,
     pub sectors: Vec<Sector>,
     pub things: Vec<Thing>,
+    /// `World things` allocates this many slots, independent of the number of rows.
+    pub thing_capacity: usize,
     pub templates: Vec<Template>,
     pub assets: Vec<Asset>,
     /// Placed script instances: which `.cog` and the symbol values bound to it.
     pub cogs: Vec<CogInstance>,
+    pub(crate) cog_allocations: Vec<CogAllocation>,
     pub gravity: f32,
     pub sky_z: f32,
     /// `Horizon Sky Offset`: the horizon sky plane's starting texel offset.
@@ -168,6 +181,12 @@ pub struct Surface {
     pub normal: [f32; 3],
 }
 
+pub enum ThingArg {
+    Cog(String),
+    Flags(u32),
+}
+
+#[derive(Default)]
 pub struct Thing {
     pub template: String,
     pub pos: [f32; 3],
@@ -195,6 +214,8 @@ pub struct Thing {
     /// `powerdroid` thing 331 with `aiclass=gonkroam.ai` over its template's `gonk.ai`, and the
     /// roaming variant is the one retail turns with (`RandomTurn`/`Roam`).
     pub aiclass: Option<String>,
+    /// Placement `cog=` and `thingflags=` declarations, in argument order.
+    pub cogs: Vec<ThingArg>,
 }
 
 impl Thing {
@@ -410,10 +431,14 @@ pub fn parse(text: &str) -> Level {
         // ---- things ----------------------------------------------------------
         else if lower.starts_with("world things") {
             let n = nth_f32(line, 2).unwrap_or(0.0) as usize;
+            level.thing_capacity = n;
             i += 1;
-            for row in read_rows(&lines, &mut i, n) {
-                if let Some(t) = parse_thing(row) {
-                    level.things.push(t);
+            for row in read_rows(&lines, &mut i, usize::MAX) {
+                let Some(index) = row.split_once(':').and_then(|(index, _)| index.trim().parse::<usize>().ok()) else { continue };
+                if index >= n { continue; }
+                if let Some(thing) = parse_thing(row) {
+                    level.things.resize_with(level.things.len().max(index + 1), Thing::default);
+                    level.things[index] = thing;
                 }
             }
             continue;
@@ -437,6 +462,7 @@ pub fn parse(text: &str) -> Level {
                 let index = head.trim().parse::<usize>().unwrap_or(0);
                 let mut it = rest.split_whitespace();
                 let Some(script) = it.next() else { continue };
+                level.cog_allocations.push(CogAllocation::Row(index));
                 rows_found.push((
                     index,
                     CogInstance {
@@ -496,6 +522,7 @@ pub fn parse(text: &str) -> Level {
                         }
                     }
                 }
+                level.cog_allocations.push(CogAllocation::Template(level.templates.len()));
                 level.templates.push(Template {
                     name: name.to_string(),
                     base,
@@ -594,6 +621,7 @@ fn asset_kind(lower: &str) -> Option<AssetKind> {
         "keyframes" => AssetKind::Keyframe,
         "puppets" => AssetKind::Puppet,
         "aiclasses" => AssetKind::AiClass,
+        "soundclasses" => AssetKind::SoundClass,
         "scripts" | "cogs" => AssetKind::Cog,
         "sounds" => AssetKind::Sound,
         _ => return None,
@@ -692,12 +720,14 @@ fn parse_thing(line: &str) -> Option<Thing> {
     let mut frames = Vec::new();
     let mut vel = [0.0; 3];
     let mut aiclass = None;
+    let mut cogs = Vec::new();
     for word in f[9..].iter() {
         if let Some((key, _)) = word.split_once('=') {
             explosion_type_flags |= explosion_argument_flags(key);
         }
         if let Some(v) = word.strip_prefix("thingflags=0x") {
             flags = u32::from_str_radix(v, 16).unwrap_or(0);
+            cogs.push(ThingArg::Flags(flags));
         } else if let Some(v) = word.strip_prefix("typeflags=") {
             let v = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")).unwrap_or(v);
             if let Ok(value) = u32::from_str_radix(v, 16) {
@@ -714,6 +744,8 @@ fn parse_thing(line: &str) -> Option<Thing> {
             if nums.len() == 3 {
                 vel = [nums[0], nums[1], nums[2]];
             }
+        } else if let Some(v) = word.strip_prefix("cog=") {
+            cogs.push(ThingArg::Cog(v.trim().to_ascii_lowercase()));
         } else if let Some(v) = word.strip_prefix("aiclass=") {
             let v = v.trim();
             if !v.is_empty() {
@@ -734,6 +766,7 @@ fn parse_thing(line: &str) -> Option<Thing> {
         frames,
         vel,
         aiclass,
+        cogs,
     })
 }
 
@@ -792,6 +825,16 @@ mod tests {
         assert_eq!(parse_thing(&format!("{row} typeflags=0X80000000")).unwrap().type_flags, Some(0x80000000));
         assert_eq!(parse_thing(&format!("{row} typeflags=bad!")).unwrap().type_flags, None);
         assert_eq!(parse_thing(&format!("{row} actorflags=0x20")).unwrap().type_flags, None);
+    }
+
+    #[test]
+    fn world_things_capacity_and_sparse_indices() {
+        let level = parse("WORLD THINGS 5\n3: enemy name 1 2 3 0 0 0 1\n1: enemy name 4 5 6 0 0 0 1\nend\n");
+        assert_eq!(level.thing_capacity, 5);
+        assert_eq!(level.things.len(), 4);
+        assert!(level.things[0].template.is_empty());
+        assert_eq!(level.things[1].pos, [4.0, 5.0, 6.0]);
+        assert_eq!(level.things[3].pos, [1.0, 2.0, 3.0]);
     }
 
     /// A placement can override its template's `aiclass=`; the engine loads the placement's. Level

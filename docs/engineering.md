@@ -283,6 +283,8 @@ is the player-facing version of this.
   been captured or gated yet.
 - **The save-slot picker is keys only** (`,`/`.` choose a slot, `F5`/`F9` save/load); retail's
   slot-list screen is not drawn.
+  Cross-level restores wait until the target level is installed; repeated loads keep their pending
+  restore resource. Port snapshots preserve Cog variables, timers and suspended execution.
 - **Cutscene palette**: 29 of 768 palette bytes still differ from libsmacker's decode.
 - **Multiplayer is out of scope**, deliberately.
 
@@ -292,6 +294,17 @@ is the player-facing version of this.
   uses and lands 25 of a bolt's 30 carried damage on a placed actor, then takes 9 off the player from
   the actor's own `+elaser`; the status bar shows the runtime's health. (Ammo and explosions landed
   later too; the force-power rows above are what is still partial.)
+- **Dynamic class Cogs run inside construction.** `sithThing_CreateThingAtPos` (`0x4cd9e0`) sends
+  `created` and creates a template's `creatething` child before returning. Scripted and native
+  projectile fire, impact explosions, and weapon expiry dispatch those events before their callers
+  continue; Cog handlers reborrow the live runtime rather than reacquiring its mutex. Standalone
+  runtime probes without a Cog host cannot execute these handlers.
+  Explosions with type flag `0x20` consume the shared RNG and post-rotate before `created`
+  (`sithExplosion_CreateThing`, `0x4fb790`), including placed things before their overrides.
+- **Static-world Cog rows** retain their encoded identities and VM state across level swaps.
+  `sithCog_Open` (`0x4de5d0`) sends static `loading` before level Cogs; startup and shutdown
+  also visit static Cogs first. Static templates remain unported.
+  Extended timers use a global, stable deadline queue and are saved relative to the game clock.
 - **Force powers run the shipped scripts, and six of them are gated.** Jump, speed, healing, seeing,
   pull and grip execute the install's own `force_*.cog` and are checked (`--force*`, `--pull`, `--mana`);
   the remaining powers have their scripts and verbs but no check that they change anything.

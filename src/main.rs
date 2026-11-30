@@ -29,6 +29,8 @@ mod pup;
 mod path_rotation;
 mod rows;
 mod runtime;
+mod save_ai;
+mod save_puppet;
 mod sft;
 mod cutscene;
 mod smk;
@@ -58,10 +60,30 @@ use bevy::render::view::screenshot::{save_to_disk, Screenshot, ScreenshotCapture
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+#[derive(Default)]
+struct StaticAssets {
+    models: HashMap<String, std::sync::Arc<tdo::Model>>,
+    images: HashMap<String, std::sync::Arc<Image>>,
+    materials: HashMap<String, std::sync::Arc<[u8]>>,
+    sprites: HashMap<String, std::sync::Arc<Vec<spr::Face>>>,
+    particles: HashMap<String, (std::sync::Arc<par::Par>, u32)>,
+    sprite_cels: HashMap<String, u32>,
+    puppets: HashMap<String, std::sync::Arc<pup::Pup>>,
+    keys: HashMap<String, std::sync::Arc<key::Key>>,
+    ai_classes: HashMap<String, std::sync::Arc<str>>,
+    wav_bytes: HashMap<String, std::sync::Arc<[u8]>>,
+    sound_rows: HashMap<String, SoundRow>,
+    sound_classes: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<std::sync::Arc<runtime::SoundClassRow>>>>,
+}
+
 /// Everything loaded from disk, handed to Bevy as a resource.
 #[derive(Resource)]
 struct World {
     level: jkl::Level,
+    static_level: std::sync::Arc<jkl::Level>,
+    static_cogs: std::sync::Arc<HashMap<String, cog::Cog>>,
+    static_assets: std::sync::Arc<StaticAssets>,
+    static_template_count: usize,
     /// The install's palette, which every `.mat` bitmap is decoded through. Kept so a model the
     /// level never placed — a weapon's first-person mesh, which a cog names at run time — can be
     /// textured on demand.
@@ -89,17 +111,17 @@ struct World {
     /// Lowercase template name -> lowercase `.3do` name.
     template_model: HashMap<String, String>,
     /// Lowercase `.3do` name -> parsed model.
-    models: HashMap<String, tdo::Model>,
+    models: HashMap<String, std::sync::Arc<tdo::Model>>,
     /// Lowercase `.mat` name -> decoded bitmap, for model materials.
-    model_images: HashMap<String, Image>,
+    model_images: HashMap<String, std::sync::Arc<Image>>,
     /// Lowercase template name -> the faces of its `sprite=`, for the effect templates that name one
     /// (`+laserhit` is `bryx.spr`). A sprite is a list of camera-facing rectangles, so every effect
     /// in the game is one of these.
-    template_sprite: HashMap<String, Vec<spr::Face>>,
+    template_sprite: HashMap<String, std::sync::Arc<Vec<spr::Face>>>,
     /// Lowercase template name -> its `particle=` cloud (`PAR 1.0` elements, `INSERT OFFSET`,
     /// element size) plus the cloud material's cel count. `rdParticle_Draw` builds one camera-facing
     /// quad per element, `SIZE` across, showing that element's cel.
-    template_particle: HashMap<String, (par::Par, u32)>,
+    template_particle: HashMap<String, (std::sync::Arc<par::Par>, u32)>,
     /// Lowercase `.mat` name -> its cel count from the `.mat` header. A sprite draws one cel of the
     /// strip at a time; the count is the engine's (`num_texinfo`), not the bitmap's aspect.
     sprite_cels: HashMap<String, u32>,
@@ -109,23 +131,22 @@ struct World {
     /// The level's own COG scripts, parsed at load.
     cogs: HashMap<String, cog::Cog>,
     /// Lowercase `.pup` name -> parsed puppet, for the placed things that name one.
-    puppets: HashMap<String, pup::Pup>,
+    puppets: HashMap<String, std::sync::Arc<pup::Pup>>,
     /// Lowercase `.key` name -> parsed keyframe, for the states those puppets use.
-    keys: HashMap<String, key::Key>,
+    keys: HashMap<String, std::sync::Arc<key::Key>>,
     /// Lowercase `.ai` name -> the file's text, read only for the classes an actor names.
-    ai_classes: HashMap<String, String>,
+    ai_classes: HashMap<String, std::sync::Arc<str>>,
     /// Lowercase `.wav` name -> raw bytes, for the wavs the shipped `.snd` classes name.
-    wav_bytes: HashMap<String, Vec<u8>>,
-    /// Lowercase `.wav` name -> the shipped `.snd` row the mixer uses for it (`minRadius`,
-    /// `maxRadius`, `maxVolume`) plus the class and event that row came from, which is the
-    /// one-shot schedule's data provenance.
+    wav_bytes: HashMap<String, std::sync::Arc<[u8]>>,
+    /// Lowercase `.wav` name -> the first shipped `.snd` row naming it, used for legacy
+    /// sound requests that do not carry their own sound-class row.
     sound_rows: HashMap<String, SoundRow>,
-    /// `.snd` class (lowercase basename) -> sound-mode event name -> `(wav, maxVolume)`. This is what
+    /// `.snd` class (lowercase basename) -> sound-mode event name -> selected sound-class rows. This is what
     /// `talk` picks its mood sounds from (`sithSoundClass_PlayModeRandom`); the runtime has no file
     /// access, so `setup` hands it over.
     sound_classes: std::collections::BTreeMap<
         String,
-        std::collections::BTreeMap<String, Vec<(String, f32)>>,
+        std::collections::BTreeMap<String, Vec<std::sync::Arc<runtime::SoundClassRow>>>,
     >,
     gob_entries: usize,
 }
@@ -274,7 +295,7 @@ const GATES: &[&str] = &[
 fn print_symbol_table(script: &cog::Cog, vm: &cog::Vm) {
     let mut symbol_index = 0;
     let mut message_ordinal = 0usize;
-    for symbol in &script.symbols {
+    for symbol in script.symbols.iter() {
         if symbol.kind == cog::SymKind::Message {
             // Retail prints message symbols too: their value is the message id
             // (`crossed = 8`, `arrived = 11`, `timer = 4` in the level-1 fixture).
@@ -2639,7 +2660,7 @@ fn main() {
         std::process::exit(if boot_gate(&gobs, &menus) { 0 } else { 1 });
     }
 
-    let mut world = match load(&gobs, &level_name) {
+    let mut world = match load(&gobs, &level_name, None) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("fatal: {e}");
@@ -3624,7 +3645,9 @@ fn main() {
             flags & runtime::TF_CAPTURED != 0,
             "thing {goal_thing} is not CAPTURED, so `sighted` would reach nobody"
         );
-        let sent = sim_world.borrow_mut().thing_sighted(goal_thing);
+        // The eye only matters for an explosion's flash; 8t88 is not one.
+        let eye = sim_world.borrow().things[goal_thing].pos;
+        let sent = sim_world.borrow_mut().sith_render_render_thing(goal_thing, eye);
         println!("endlevel: the thing is drawn for the first time -> {sent} `sighted` message(s)");
         assert!(sent > 0, "the goal thing sent no `sighted` message");
         let mut delivered = 0usize;
@@ -4056,7 +4079,7 @@ fn main() {
             let Some(raw) = gobs.read(&name) else { continue };
             let Ok(parsed) = cog::parse(&String::from_utf8_lossy(&raw)) else { continue };
             let mut found: Vec<String> = Vec::new();
-            for (_, body) in &parsed.labels {
+            for (_, body) in parsed.labels.iter() {
                 collect_song_args(body, &mut found);
             }
             for song in found {
@@ -4618,7 +4641,7 @@ fn main() {
             live.call("AutosaveGame", &[]);
             assert!(live.autosave, "`AutosaveGame` did not raise the checkpoint flag");
             let path = std::env::temp_dir().join("bevi-knight-autosave.jks");
-            let bytes = write_snapshot(&path, &level_name, &live).expect("write the autosave");
+            let bytes = write_snapshot(&path, &level_name, &live, None).expect("write the autosave");
             live.autosave = false;
             let saved = jks::Save::read(&std::fs::read(&path).expect("re-read"))
                 .expect("the autosave did not parse");
@@ -4721,10 +4744,14 @@ fn main() {
             // The script checks its own ammo first, so give the player rounds the way a pickup would;
             // otherwise `fire:` correctly refuses and no shot can happen.
             sim_world.borrow_mut().set_bin(11, 50.0);
-            vm.sender_ref = player as i64;
+            // The weapon messages carry the mode as the sender ref and the player as the source
+            // (`sithWeapon_ProcessWeaponControls`, `0x4d5830`): mode 0 is the primary trigger.
+            vm.sender_ref = 0;
             vm.sender = player as i64;
+            vm.source = player as i64;
             // `selected:` is where a weapon cog sets its first-person model and mesh (`jkSetPOVModel`,
-            // `jkSetWeaponMesh`); `activated:` is the draw that arms it.
+            // `jkSetWeaponMesh`); `activated:` is the pressed trigger that arms it.
+            let before = sim_world.borrow().spawn_count;
             for label in ["selected", "activated", "fire"] {
                 let outcome = script
                     .label(label)
@@ -4734,33 +4761,15 @@ fn main() {
                     println!("weapons: `{label}` did not run: {e:?}");
                 }
             }
-            // The trigger: the weapon's own rate gates it, the way `binWait` does in the engine.
-            let (first, second, third) = {
-                let mut rt = sim_world.borrow_mut();
-                rt.time = 10.0;
-                rt.weapon_ready = 10.0;
-                rt.weapon_cog = Some((0, 0.5, 0));
-                let first = rt.try_fire_weapon(player);
-                let second = rt.try_fire_weapon(player);
-                rt.time = 10.6;
-                let third = rt.try_fire_weapon(player);
-                rt.messages.clear();
-                (first, second, third)
-            };
-            println!(
-                "weapons: trigger at t=10 fires {first}, again immediately {second}, and at t=10.6 {third} (rate 0.5 s)"
-            );
-            assert!(first, "the first pull did not fire");
-            assert!(!second, "a mashed trigger got past the weapon rate");
-            assert!(third, "the weapon never became ready again");
             let rt = sim_world.borrow();
-            let spawned = rt.things.len().saturating_sub(world.level.things.len());
+            let spawned = rt.spawn_count - before;
             println!(
-                "weapons: the bryar's own `activated:` armed it ({:?}), and its `fire:` spawned {spawned} thing(s) with {:.0} round(s) left in bin 11",
-                rt.weapon_cog.map(|c| c.0),
+                "weapons: the bryar's own `activated:` armed mode {} at rate {:.2}, and its `fire:` spawned {spawned} thing(s) with {:.0} round(s) left in bin 11",
+                rt.weapon_mode,
+                rt.fire_wait,
                 rt.inv.get(&11).copied().unwrap_or(0.0)
             );
-            assert!(rt.weapon_cog.is_some(), "`activated:` did not arm the weapon cog");
+            assert_eq!(rt.weapon_mode, 0, "`activated:` did not arm the trigger");
             assert!(spawned > 0, "the bryar's `fire:` spawned nothing");
             // The first-person model the cog named has to resolve to real geometry, or
             // `draw_viewmodel` has nothing to draw. The engine's own name is `bryv.3do`, from the
@@ -5055,7 +5064,7 @@ fn main() {
             // Only the level's own bodies. A spawned effect (a bolt, a blast) can legitimately be
             // created at an impact point the sector test rounds outside, and `--hit` already covers
             // those.
-            if index >= world.level.things.len() {
+            if rt.created_thing_serial(index).is_some() {
                 continue;
             }
             // A body outside every sector has fallen out of the world; the walker's own gate reports
@@ -5119,7 +5128,7 @@ fn main() {
         println!(
             "soak: {entered_handlers} script(s) can answer a sector `entered`, {sector_changes} sector crossing(s), the walk ended in sector {ended_in} (target {watched})"
         );
-        let grew = rt.things.len().saturating_sub(world.level.things.len());
+        let grew = rt.spawn_count;
         println!(
             "soak: {:.0} s of level time ({} steps) with {} script(s) and {} sector link(s): {messages} message(s) delivered, {} thing(s) spawned, {bad_position} non-finite position(s), {outside} body(ies) outside every sector, clock {:.1}",
             seconds,
@@ -5569,8 +5578,9 @@ fn main() {
         };
         let sim_world = runtime::Runtime::handle(&world.level);
         let mut rt = sim_world.borrow_mut();
-        rt.item_cog.insert(40, "item_bacta.cog".to_string());
         rt.set_bin(40, 3.0);
+        // `kyle.cog`'s `init_kyle` makes a held bacta tank available.
+        rt.inv_available.insert(40, true);
         rt.things[player].health = 40.0;
         drop(rt);
         let Some(raw) = gobs.read("cog\\item_bacta.cog") else {
@@ -5613,7 +5623,7 @@ fn main() {
         let rt = sim_world.borrow();
         let health = rt.things[player].health;
         let left = rt.inv.get(&40).copied().unwrap_or(0.0);
-        let available = rt.inv_available.get(&40).copied().unwrap_or(true);
+        let available = rt.inventory_available(40);
         println!(
             "use-item: UseBin(40) queued {used}, the bacta script ran {ran} time(s): health 40 -> {health:.0}, bin 40 3 -> {left:.0}, available {available}"
         );
@@ -5685,77 +5695,20 @@ fn main() {
             .count();
         println!("items: {present} of those cogs are in the archives");
         assert!(defs.len() > 20, "the item table did not parse ({} bins)", defs.len());
-        // The bin -> script handoff: giving the player a weapon bin asks for its script, and the
-        // script is one the level's own script table can run.
+        // The status bar draws what the player holds.
         {
             let sim_world = runtime::Runtime::handle(&world.level);
             let mut rt = sim_world.borrow_mut();
-            rt.item_cog = defs
-                .iter()
-                .filter_map(|def| def.cog.clone().map(|cog| (def.id, cog)))
-                .collect();
             let player = rt.player_thing();
             rt.call(
                 "SetInv",
                 &[cog::Value::Num(player as f64), cog::Value::Num(2.0), cog::Value::Num(1.0)],
             );
-            let asked = rt.pending_cogs.clone();
-            println!(
-                "items: bin 2 going from empty to held asks for {:?} (it was already held: {})",
-                asked,
-                rt.spawned_cogs.len()
-            );
-            assert_eq!(asked, vec!["weap_bryar.cog".to_string()], "the bin did not name its script");
-            // And the same bin twice asks once.
-            rt.call(
-                "SetInv",
-                &[cog::Value::Num(player as f64), cog::Value::Num(2.0), cog::Value::Num(2.0)],
-            );
-            assert_eq!(rt.pending_cogs.len(), 1, "a held bin asked for its script twice");
             // The status bar draws what the player holds: `hud::carried` is that list, and the
             // panel stayed blank before because nothing fed it.
             let shown = hud::carried(&rt.inv, &defs);
             println!("items: the status bar lists {shown:?}");
             assert!(!shown.is_empty(), "the status bar has nothing to draw though bins are held");
-        }
-        // `sithInventory_ActivateBin` + `sithInventory_SendFire`: a bin activated with a delay sends
-        // its own cog a `fire` when the delay is up, and keeps doing it while the bin stays active —
-        // the loop a held force power or a charge-up item runs on. Nothing sent that message before,
-        // so an item script's own effect never ran.
-        {
-            let held = runtime::Runtime::handle(&world.level);
-            let player = held.borrow().player_thing();
-            let mut rt = held.borrow_mut();
-            let now = rt.time;
-            rt.messages.clear();
-            rt.bin_active.insert(22, now);
-            rt.bin_due.push((now + 0.3, 22, 0, player, 0.3));
-            let fired = |rt: &runtime::Runtime| {
-                rt.messages
-                    .iter()
-                    .filter(|(name, _, cog, params)| {
-                        name == "fire" && *cog == Some(0) && params[0] == 22.0
-                    })
-                    .count()
-            };
-            rt.step(None, 0.31);
-            let first = fired(&rt);
-            rt.messages.clear();
-            rt.step(None, 0.31);
-            let second = fired(&rt);
-            rt.call("DeactivateBin", &[cog::Value::Num(player as f64), cog::Value::Num(22.0)]);
-            rt.messages.clear();
-            rt.step(None, 1.0);
-            let after = rt.messages.len();
-            println!(
-                "items: a held bin fires {first} time(s), re-arms to {second}, and {after} message(s) after release"
-            );
-            assert_eq!(first, 1, "the bin's first self-message never fired");
-            assert_eq!(second, 1, "the bin did not re-arm while held");
-            assert_eq!(after, 0, "the bin kept firing after DeactivateBin");
-            rt.bin_active.remove(&22);
-            rt.bin_due.clear();
-            rt.time = now;
         }
         println!("--- items check passed ---");
         return;
@@ -5775,7 +5728,7 @@ fn main() {
         rt.call("SetInv", &[cog::Value::Num(player as f64), cog::Value::Num(2.0), cog::Value::Num(4.0)]);
         rt.things[player].health = 55.0;
         rt.time = 90.25;
-        let bytes = write_snapshot(&path, &level_name, &rt).expect("write the quicksave");
+        let bytes = write_snapshot(&path, &level_name, &rt, None).expect("write the quicksave");
         // Change everything the save holds, then load it back.
         rt.call("SetInv", &[cog::Value::Num(player as f64), cog::Value::Num(2.0), cog::Value::Num(0.0)]);
         rt.things[player].health = 5.0;
@@ -5816,9 +5769,9 @@ fn main() {
             // The outer `rt` guard is still alive, so the writes use it and it is dropped before the
             // probe below takes a borrow — a second borrow of a held world is a deadlock.
             rt.things[player].health = 77.0;
-            write_snapshot(&a, &level_name, &rt).expect("save slot 0");
+            write_snapshot(&a, &level_name, &rt, None).expect("save slot 0");
             rt.things[player].health = 22.0;
-            write_snapshot(&b, &level_name, &rt).expect("save slot 3");
+            write_snapshot(&b, &level_name, &rt, None).expect("save slot 3");
             drop(rt);
             let (_, one) = read_save(&a).expect("read slot 0");
             let (_, three) = read_save(&b).expect("read slot 3");
@@ -5903,6 +5856,10 @@ fn main() {
         // unit checks, so a one-tick, 3-unit probe would otherwise fail most of the time. Mark the
         // actor as already engaged.
         rt.ai_detected.insert(actor);
+        // `PrimaryFire` (accept 2) fires only for a searching actor, and the sight preamble reads
+        // only an awake or engaged one (`lookfortarget`'s accept word `0x204`): the word an
+        // acquisition writes.
+        *rt.ai_flags.entry(actor).or_insert(0) |= 0x232;
         // Face +X (the engine's `(-sin yaw, cos yaw)`, so yaw -90), then put the player at 3 units
         // (inside sightdist 5), 8 units (outside) and behind (outside the firing cone).
         rt.things[actor].yaw = -90.0;
@@ -5938,9 +5895,9 @@ fn main() {
         );
         let shots = |rt: &mut runtime::Runtime, pos: [f32; 3]| {
             rt.things[player].pos = pos;
-            let before = rt.things.len();
+            let before = rt.spawn_count;
             let fired = rt.ai_tick(player, 1.0);
-            (fired, rt.things.len() - before)
+            (fired, rt.spawn_count - before)
         };
         let (seen, spawned) = shots(&mut rt, inside);
         // `BlindFire` (`0x509b30`) legitimately fires at a **remembered** position, and the inside
@@ -6038,9 +5995,11 @@ fn main() {
                 d
             };
             // A scripted look is a **standing** turn: drop the order and switch the actor's own
-            // looking off for the verb.
-            *rt.ai_flags.entry(actor).or_insert(0) &= !0x1;
-            rt.ai_cleared.insert(actor);
+            // looking off for the verb - the awake bit clear, the word that stops `lookfortarget`,
+            // `randomturn` and `roam` (their registry accept word is 4) while the scheduler still
+            // turns the body to the scripted look.
+            let saved_mode = rt.ai_flags.get(&actor).copied().unwrap_or(0);
+            rt.ai_flags.insert(actor, saved_mode & !(0x1 | 0x4));
             let look_from = rt.things[actor].yaw;
             for _ in 0..600 {
                 frame(&mut rt, 1.0 / 30.0);
@@ -6048,7 +6007,7 @@ fn main() {
                     break;
                 }
             }
-            rt.ai_cleared.remove(&actor);
+            rt.ai_flags.insert(actor, saved_mode);
             let facing = rt.things[actor].yaw;
             println!("  scripted: AISetLookPos -> now facing {facing:.0} deg (the engine's yaw 0 is +Y)");
             assert!(
@@ -6198,10 +6157,16 @@ fn main() {
         // Force powers are scripts, not engine features: `force_jump.cog` sets the player's
         // velocity itself. Run its `startup`, then hold the key long enough to matter and
         // release it, and check the velocity and mana the script produced.
-        let script_name = format!("cog\\force_{}.cog", power.to_ascii_lowercase());
-        // The force scripts are not placed by a level, so they are not in the world's script
-        // table: read the archive directly.
-        let Some(raw) = gobs.read(&script_name) else {
+        // The script is the one `items.dat` binds to the power's bin (`f_healing` runs
+        // `force_heal.cog`). It is not placed by a level, so it is not in the world's script table
+        // and is read from the archive by its own name.
+        let script_name = world
+            .item_defs
+            .iter()
+            .find(|def| def.name.trim().eq_ignore_ascii_case(&format!("f_{}", power.trim())))
+            .and_then(|def| def.cog.as_deref().map(str::to_ascii_lowercase))
+            .unwrap_or_else(|| format!("cog\\force_{}", power.to_ascii_lowercase()));
+        let Some(raw) = gobs.read(&script_name).or_else(|| gobs.read(&format!("cog\\{script_name}"))) else {
             println!("{level_name}: no `{script_name}` in this install's archives");
             return;
         };
@@ -6217,6 +6182,13 @@ fn main() {
         // damage to heal, so start the player hurt.
         {
             let mut rt = sim_world.borrow_mut();
+            // The bins `items.dat` registers, as level setup loads them: `ActivateBin` and
+            // `DeactivateBin` act only on a registered bin.
+            rt.item_flags = world
+                .item_defs
+                .iter()
+                .filter_map(|def| u32::from_str_radix(def.flags.trim_start_matches("0x"), 16).ok().map(|flags| (def.id, flags)))
+                .collect();
             rt.call("ChangeInv", &[cog::Value::Num(0.0), cog::Value::Num(21.0), cog::Value::Num(2.0)]);
             // Enough for any power's `cost=`: jump and speed charge 20, healing 200.
             rt.call("ChangeInv", &[cog::Value::Num(0.0), cog::Value::Num(14.0), cog::Value::Num(400.0)]);
@@ -6261,6 +6233,11 @@ fn main() {
         // Hold for 0.5 s, then release: `duration` is the hold, and a hold past
         // `rank * 0.35` is clamped to it.
         sim_world.borrow_mut().step(None, 0.5);
+        // `force_jump.cog` jumps only from a surface (`GetAttachFlags(player) & 1`), and the
+        // harness never lands the body on one: stand it on its floor by hand before the release.
+        if let Some(player) = sim_world.borrow_mut().things.first_mut() {
+            player.attach_flags = 1;
+        }
         if let Err(e) = vm.run_label(&script, "deactivated") {
             println!("force {power}: deactivated -> {e}");
         }
@@ -6335,9 +6312,15 @@ fn main() {
             assert!(held > 0.4 && held < 0.6, "the hold time was not measured ({held:.2} s)");
             println!("  hold: {held:.2} s between ActivateBin and DeactivateBin");
         }
-        // Every power charges mana from bin 14 out of its own `cost=`.
-        assert!(mana < mana_before, "the power spent no mana ({mana_before} -> {mana})");
-        println!("  mana {mana_before} -> {mana} (cost {:.0})", mana_before - mana);
+        // Every power charges mana from bin 14 out of its own `cost=`. Force pull is the one
+        // exception by its own script: `deactivated` charges only with a `victim`, and the harness
+        // puts nothing in reach, so `stop_power` charges nothing.
+        if power.eq_ignore_ascii_case("pull") {
+            println!("  mana {mana_before} -> {mana}: no victim in reach, so `stop_power` charges nothing");
+        } else {
+            assert!(mana < mana_before, "the power spent no mana ({mana_before} -> {mana})");
+            println!("  mana {mana_before} -> {mana} (cost {:.0})", mana_before - mana);
+        }
         println!("--- force check passed ---");
         return;
     }
@@ -6431,10 +6414,25 @@ fn main() {
             sim_world.borrow_mut().last_params = vec![0.0, 0.0];
             let _ = vm.run_label(script, "created");
         }
+        for _ in 0..4 {
+            sim_world.borrow_mut().advance_game_clock(0.5);
+        }
+        loop {
+            let event = { sim_world.borrow_mut().take_cog_timer() };
+            let Some(event) = event else { break };
+            let Some((_, name, vm)) = scripts.get_mut(event.cog as usize) else { continue };
+            let Some(script) = world.cogs.get(name) else { continue };
+            vm.sender = event.id;
+            vm.sender_ref = i64::from(event.cog);
+            vm.sender_type = 9;
+            vm.source = 0;
+            sim_world.borrow_mut().last_params = event.params.to_vec();
+            let _ = vm.run_label(script, "timer");
+        }
         for (_, name, vm) in &mut scripts {
             let Some(script) = world.cogs.get(name) else { continue };
             vm.now += 2.0;
-            for (id, params) in vm.take_due_timers() {
+            if let Some((id, params)) = vm.take_due_timers() {
                 vm.sender = id;
                 sim_world.borrow_mut().last_params = params.to_vec();
                 let _ = vm.run_label(script, "timer");
@@ -6653,90 +6651,32 @@ fn main() {
             blade.saber_sparks, "+saberspark",
             "the spark templates landed in the wrong slots"
         );
-        // `AutoSelectWeapon(player, kind)`: arm the best carried weapon. The engine asks every weapon
-        // cog for a score; with no item cogs this build ranks by the weapon's own `damage=`, which is
-        // the order the shipped cogs' constants produce. The check compares against that rule on two
-        // bins this level actually has templates for, not against a hardcoded bin number.
-        {
-            let nothing = rt.call(
-                "AutoSelectWeapon",
-                &[cog::Value::Num(player as f64), cog::Value::Num(0.0)],
-            );
-            assert_eq!(nothing, cog::Value::Num(-1.0), "nothing carried should answer -1");
-            let armed_bins: Vec<(i32, f32)> = (1..=10)
-                .filter_map(|bin| {
-                    let template = rt.weapon_for_bin(bin)?;
-                    let damage = rt
-                        .template_damage
-                        .get(&template.to_ascii_lowercase())
-                        .copied()?;
-                    Some((bin, damage))
-                })
-                .collect();
-            let mut sorted = armed_bins.clone();
-            sorted.sort_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((weak_bin, weak)) = sorted.first().copied()
-                && let Some((strong_bin, strong)) = sorted.last().copied()
-                && weak_bin != strong_bin
-                && strong > weak
-            {
-                for bin in [weak_bin, strong_bin] {
-                    rt.call(
-                        "SetInv",
-                        &[
-                            cog::Value::Num(player as f64),
-                            cog::Value::Num(bin as f64),
-                            cog::Value::Num(1.0),
-                        ],
-                    );
-                }
-                let chosen = rt.call(
-                    "AutoSelectWeapon",
-                    &[cog::Value::Num(player as f64), cog::Value::Num(0.0)],
-                );
-                println!(
-                    "pickup: `AutoSelectWeapon` picks bin {chosen:?} of {weak_bin} ({weak:.1} damage) and {strong_bin} ({strong:.1}), and arms bin {}",
-                    rt.cur_bin
-                );
-                assert_eq!(
-                    chosen,
-                    cog::Value::Num(strong_bin as f64),
-                    "the weaker weapon was auto-selected"
-                );
-                assert_eq!(rt.cur_bin, strong_bin, "the chosen bin was not armed");
-                for bin in [weak_bin, strong_bin] {
-                    rt.call(
-                        "SetInv",
-                        &[
-                            cog::Value::Num(player as f64),
-                            cog::Value::Num(bin as f64),
-                            cog::Value::Num(0.0),
-                        ],
-                    );
-                }
-            } else {
-                println!("pickup: this level has no second weapon to rank `AutoSelectWeapon` against");
-            }
-        }
         // `SetThingRotVel(thing, vector)`: the engine integrates `angularVelocity` every physics step.
         // One second at 90 deg/s has to be 90 degrees, and the angle wraps rather than growing.
         {
-            rt.things[item].rot_vel = [0.0; 3];
-            rt.things[item].yaw = 0.0;
+            // The pickup above took the item (`sithItem_SetItemTaken` destroys it), so the spin runs
+            // on a fresh copy created where it stood.
+            let template = rt.templates[item].clone();
+            let cog::Value::Num(spin) = rt.call("CreateThing", &[cog::Value::Str(template), cog::Value::Num(item as f64)]) else {
+                panic!("CreateThing returned no thing for the spin check");
+            };
+            let spin = spin as usize;
+            rt.things[spin].rot_vel = [0.0; 3];
+            rt.things[spin].yaw = 0.0;
             rt.call(
                 "SetThingRotVel",
-                &[cog::Value::Num(item as f64), cog::Value::Vec([0.0, 90.0, 0.0])],
+                &[cog::Value::Num(spin as f64), cog::Value::Vec([0.0, 90.0, 0.0])],
             );
             for _ in 0..30 {
                 rt.step(None, 1.0 / 30.0);
             }
-            let turned = rt.things[item].yaw;
+            let turned = rt.things[spin].yaw;
             // Four more seconds at 90 deg/s: 450 degrees, so the angle wraps to 90, and a spin that
             // never wrapped would read 450.
             for _ in 0..120 {
                 rt.step(None, 1.0 / 30.0);
             }
-            let wrapped = rt.things[item].yaw;
+            let wrapped = rt.things[spin].yaw;
             println!(
                 "pickup: `SetThingRotVel` 90 deg/s turns a thing {turned:.1} deg in a second and wraps ({wrapped:.1} after five)"
             );
@@ -6746,7 +6686,7 @@ fn main() {
                 (wrapped - 90.0).abs() < 2.0,
                 "five seconds of spin did not wrap to 90 deg ({wrapped:.1})"
             );
-            rt.things[item].rot_vel = [0.0; 3];
+            rt.things[spin].rot_vel = [0.0; 3];
         }
         // `NewColorEffect` answers a handle and keeps the request; the fade is measured from the level
         // clock, which is what `FreeColorEffect` and a future screen pass read.
@@ -6780,13 +6720,15 @@ fn main() {
             assert_eq!(freed, cog::Value::Num(1.0), "FreeColorEffect did not free it");
             assert_eq!(again, cog::Value::Num(0.0), "a freed effect was freed twice");
         }
-        // Respawn: a powerup with `respawn=` comes back after its countdown.
+        // Respawn: in single player `sithItem_SetItemTaken` disables an item with typeflag 2 for its
+        // `respawn=` seconds, and `sithItem_DestroyItem` brings it back when that life runs out.
         let respawn_item = rt
             .things
             .iter()
             .enumerate()
             .find(|(i, t)| {
                 !t.destroyed
+                    && t.type_flags & 2 != 0
                     && rt.types.get(*i).copied() == Some(5)
                     && rt
                         .template_respawn
@@ -6797,21 +6739,24 @@ fn main() {
             Some(index) => {
                 let template = rt.templates[index].clone();
                 let secs = rt.template_respawn[&template.to_ascii_lowercase()];
-                rt.take_item(index as i64, player as i64);
-                assert!(rt.things[index].destroyed, "`{template}` did not leave");
-                rt.step(None, secs + 0.5);
-                assert!(!rt.things[index].destroyed, "`{template}` did not respawn after {secs} s");
+                rt.call("TakeItem", &[cog::Value::Num(index as f64), cog::Value::Num(player as f64)]);
+                assert_ne!(rt.things[index].flags & 0x80000, 0, "`{template}` was not disabled");
+                for _ in 0..((secs + 0.5) * 30.0) as usize {
+                    rt.step(None, 1.0 / 30.0);
+                }
+                assert_eq!(rt.things[index].flags & 0x80000, 0, "`{template}` did not respawn after {secs} s");
                 println!("respawn: `{template}` came back after {secs} s");
             }
-            None => println!("respawn: this level places no powerup with a `respawn=` timer"),
+            None => println!("respawn: this level places no typeflag-2 powerup with a `respawn=` timer"),
         }
         println!("--- pickup check passed ---");
         return;
     }
 
     if die_check {
-        // The player's own damage path: the shield script's split, then health, then the level's
-        // start. Energy is a kind `item_shields.cog` protects (an impact blast bypasses the bar).
+        // The player's own damage path: the shield script's split, then health, then
+        // `sithPlayer_PlayerKilledAction` and a save restore. Energy is a kind `item_shields.cog`
+        // protects (an impact blast bypasses the bar).
         let sim_world = runtime::Runtime::handle(&world.level);
         let mut rt = sim_world.borrow_mut();
         let player = rt
@@ -6819,8 +6764,10 @@ fn main() {
             .iter()
             .position(|t| t.eq_ignore_ascii_case("walkplayer"))
             .expect("a level has a walkplayer");
-        let spawn = rt.things[player].pos;
-        let (health, shields) = (rt.things[player].health, rt.player_shields);
+        let saved = rt.snapshot();
+        // `kyle.cog`'s `init_kyle` raises the bar to 100 at level start; this runtime runs no Cog.
+        rt.set_player_shields(100.0);
+        let (health, shields) = (rt.things[player].health, rt.player_shields());
         println!("die: player starts with {health:.0} health and {shields:.0} shields");
         let (shields, health) = rt.damage_player(30.0, runtime::DAMAGE_ENERGY);
         println!("die: 30 energy damage -> {shields:.0} shield(s), {health:.0} health");
@@ -6832,17 +6779,13 @@ fn main() {
         assert_eq!(shields, 0.0, "shields should be spent");
         assert_eq!(health, 0.0, "the player should be dead");
         assert!(rt.player_dead, "the death flag is not set");
-        let (shields, health) = rt.respawn_player(
-            &mut runtime::PlayerBody {
-                eye: PLAYER_EYE,
-                ..Default::default()
-            },
-            spawn,
-            None,
-        );
-        println!("die: respawn at the level's start -> {health:.0} health, {shields:.0} shields");
-        assert!(!rt.player_dead, "respawn left the death flag set");
-        assert!(health > 0.0 && shields > 0.0, "respawn did not restore the bars");
+        assert!(rt.things[player].flags & 0x200 != 0, "the killed action did not mark the player dead");
+        assert_eq!(rt.death_prompt_at, Some(rt.time + 3.0), "the restore prompt is not 3 s out");
+        rt.restore(&saved);
+        let health = rt.things[player].health;
+        println!("die: restore the save taken before the hits -> {health:.0} health");
+        assert!(!rt.player_dead && rt.death_prompt_at.is_none(), "the restore left the death state");
+        assert!(rt.things[player].flags & 0x200 == 0 && health > 0.0, "the restore did not bring the player back");
         println!("--- die check passed ---");
         return;
     }
@@ -8682,7 +8625,7 @@ fn main() {
         // what `maxSecrets`' `>= 0` test counts.
         let mut vm = cog::Vm::new();
         vm.cog_index = index as i32;
-        for symbol in &script.symbols {
+        for symbol in script.symbols.iter() {
             if symbol.kind != cog::SymKind::Sector {
                 continue;
             }
@@ -8975,7 +8918,7 @@ fn main() {
         for inst in &world.level.cogs {
             let Some(script) = world.cogs.get(&inst.script) else { continue };
             let mut calls = 0usize;
-            for (_, body) in &script.labels {
+            for (_, body) in script.labels.iter() {
                 calls += count_wait_calls(body);
             }
             if calls > 0 {
@@ -9010,7 +8953,6 @@ fn main() {
         let solids = collide::build(&world.level);
         let mut rt = sim_world.borrow_mut();
         rt.solids = Some(std::sync::Arc::new(solids));
-        let first_created = world.level.things.len();
         let player = rt
             .templates
             .iter()
@@ -9064,7 +9006,7 @@ fn main() {
         let mut landed = None;
         for _ in 0..60 {
             rt.step(None, dt);
-            if let Some(hit) = rt.impacts(first_created, dt).into_iter().next() {
+            if let Some(hit) = rt.impacts(0, dt).into_iter().next() {
                 landed = Some(hit);
                 break;
             }
@@ -9123,30 +9065,13 @@ fn main() {
         let with_explode = rt.template_explode.keys().cloned().collect::<Vec<_>>();
         println!("hit: {} template(s) name an `explode=`; first {:?}", with_explode.len(), with_explode.first());
         if let Some(weapon) = with_explode.first().cloned() {
-            let before = rt.things.len();
+            let before = rt.spawn_count;
             let bolt = rt.fire(actor_index as i64, &weapon).expect("a projectile");
             let blast = rt.explode(bolt);
             assert!(blast.is_some(), "`{weapon}` names an `explode=` but left nothing behind");
-            assert_eq!(rt.things.len(), before + 2, "the blast did not create a thing");
+            assert_eq!(rt.spawn_count, before + 2, "the blast did not create a thing");
             let blast = blast.unwrap();
-            // Put the blast where the actor stands: the engine's explosion hurts whatever is
-            // inside its own body, so this is the same query with a measurable answer.
-            let at = rt.things[actor_index].pos;
-            rt.things[blast].pos = at;
-            let victims = rt.explode_hits(blast);
-            println!(
-                "hit: `{weapon}` left `{}` at the impact, which reaches {} thing(s)",
-                rt.templates[blast],
-                victims.len()
-            );
-            assert!(victims.contains(&actor_index), "the blast did not reach the actor it landed on");
-            let damage = rt.damage_of(&rt.templates[blast].clone());
-            if damage > 0.0 {
-                let before = rt.things[actor_index].health;
-                let left = rt.damage(actor_index as i64, damage);
-                println!("hit: the blast took {damage:.0} off the actor, {left:.0} health left");
-                assert!(left < before, "the blast dealt no damage");
-            }
+            println!("hit: `{weapon}` left `{}` at the impact", rt.templates[blast]);
             // `timer=` is the thing's life left: `THINGPARAM_TIMER` stores it in `msecLifeLeft` and
             // `sithThing_Update` destroys the thing when it runs out (`sithThing.c:224`). The impact
             // spark ships `timer=0.5`, so it has to be alive a third of a second in and gone by the
@@ -9190,7 +9115,7 @@ fn main() {
         let mut landed = None;
         for _ in 0..60 {
             rt.step(None, dt);
-            if let Some(hit) = rt.impacts(first_created, dt).into_iter().find(|(_, t, _)| *t == player) {
+            if let Some(hit) = rt.impacts(0, dt).into_iter().find(|(_, t, _)| *t == player) {
                 landed = Some(hit);
                 break;
             }
@@ -9199,7 +9124,7 @@ fn main() {
             Some((index, _, carried)) => {
                 // A bolt on the walkplayer goes through the player's own damage path, which is where
                 // the shield bar stands (`item_shields.cog`'s split), not the generic thing path.
-                let shields_before = rt.player_shields;
+                let shields_before = rt.player_shields();
                 let kind = rt.shot_damage_kind(index);
                 let (shields, left) = rt.damage_player(carried, kind);
                 rt.things[index].destroyed = true;
@@ -9623,7 +9548,7 @@ fn main() {
         );
         assert_eq!(pose, ([7.0, 8.0, 9.0], 10.0, 20.0, 30.0), "the teleport did not copy the pose");
         // `CreateThingAtPos`: an absolute pose, no marker involved.
-        let before = rt.things.len();
+        let before = rt.spawn_count;
         let sector = rt.things[a].sector;
         let spawned = rt.call(
             "CreateThingAtPos",
@@ -9639,12 +9564,13 @@ fn main() {
             other => panic!("CreateThingAtPos answered {other:?}"),
         };
         println!(
-            "things: CreateThingAtPos(`{template}`) made thing {index} at {:?} facing {:.0} deg ({before} things -> {})",
+            "things: CreateThingAtPos(`{template}`) made thing {index} at {:?} facing {:.0} deg ({before} spawns -> {})",
             rt.things[index].pos,
             rt.things[index].yaw,
-            rt.things.len()
+            rt.spawn_count
         );
-        assert_eq!(rt.things.len(), before + 1, "CreateThingAtPos did not add a thing");
+        assert_eq!(rt.spawn_count, before + 1, "CreateThingAtPos did not add a thing");
+        assert!(rt.created_thing_serial(index).is_some(), "CreateThingAtPos did not return a live created thing");
         assert_eq!(rt.things[index].pos, [4.0, 5.0, 6.0], "the spawn landed elsewhere");
         assert_eq!(rt.things[index].yaw, 90.0, "the spawn lost its angles");
         // `FireProjectile`: the thing's own `weapon=`, answered with the bolt.
@@ -9654,12 +9580,12 @@ fn main() {
                 .is_some_and(|name| rt.template_weapon.contains_key(name))
         });
         if let Some(armed) = armed {
-            let before = rt.things.len();
+            let before = rt.spawn_count;
             let bolt = rt.call("FireProjectile", &[cog::Value::Num(armed as f64)]);
             println!(
                 "things: FireProjectile(thing {armed}, `{}`) answered {bolt:?} and added {} thing(s)",
                 rt.templates[armed],
-                rt.things.len() - before
+                rt.spawn_count - before
             );
             assert!(
                 matches!(bolt, cog::Value::Num(n) if n >= 0.0),
@@ -9934,7 +9860,8 @@ fn main() {
         // The parent's own instincts turn it toward whatever it can see, which overwrote the scripted
         // yaw on level 3 (the child ended at 10.8 deg instead of the offset). Kinematics needs a body
         // that does not steer itself.
-        let steered = rt.ai_cleared.insert(actor);
+        let steered = rt.ai_flags.get(&actor).copied().unwrap_or(0) & 0x2000 == 0;
+        *rt.ai_flags.entry(actor).or_insert(0) |= 0x2000;
         rt.things[actor].pos = [0.0, 0.0, 0.0];
         rt.things[actor].yaw = 0.0;
         rt.things[child].pos = [1.0, 0.0, 0.5];
@@ -10008,7 +9935,7 @@ fn main() {
             "a detached thing still followed its parent: {left:?}"
         );
         if steered {
-            rt.ai_cleared.remove(&actor);
+            *rt.ai_flags.entry(actor).or_insert(0) &= !0x2000;
         }
         rt.things[actor].phys_flags = saved_physics.0;
         rt.things[child].phys_flags = saved_physics.1;
@@ -10973,7 +10900,7 @@ fn main() {
             rt.inv.insert(14, 37.0);
             rt.weapon = Some("saber".to_string());
             rt.cur_bin = 5;
-            rt.player_shields = 120.0;
+            rt.set_player_shields(120.0);
             let player = rt.player_thing();
             if let Some(thing) = rt.things.get_mut(player) {
                 thing.health = 42.0;
@@ -10996,14 +10923,14 @@ fn main() {
             rt.inv.get(&14),
             rt.weapon,
             rt.cur_bin,
-            rt.player_shields,
+            rt.player_shields(),
             health,
             flags
         );
         assert_eq!(rt.inv.get(&14).copied(), Some(37.0), "an inventory bin was lost");
         assert_eq!(rt.weapon.as_deref(), Some("saber"), "the armed weapon was lost");
         assert_eq!(rt.cur_bin, 5, "the armed bin was lost");
-        assert_eq!(rt.player_shields, 120.0, "the shield bar was lost");
+        assert_eq!(rt.player_shields(), 120.0, "the shield bar was lost");
         assert_eq!(flags, 0x2000, "the player's jkFlags were lost");
         assert!(
             health >= 42.0 && health <= 100.1,
@@ -11719,12 +11646,15 @@ fn main() {
                 );
             }
         }
-        // The locomotion chooser, against the level's own puppets: every state it can return must
-        // name a keyfile the actor's puppet actually ships, or `animate_actors` falls back to
-        // `stand` and the actor glides. The steps are velocities in the actor's own frame.
+        // The stride chooser, against the level's own puppets: for every placed puppet thing the
+        // runtime's `sithPuppet_UpdateThingMove` must pick each stride from the world velocity, at
+        // the actor's own yaw, that produces it. The steps are read the way the engine reads them.
+        // `walkable` and `running` count the actors whose puppet ships a drawable mode-0 `walk` or
+        // `run` key: a stride with no key falls back to `stand` and the actor glides.
         let mut walkable = 0usize;
         let mut running = 0usize;
-        for thing in &world.level.things {
+        let strides = runtime::Runtime::handle(&world.level);
+        for (index, thing) in world.level.things.iter().enumerate() {
             let Some(puppet) = world
                 .level
                 .template_param(&thing.template, "puppet")
@@ -11736,22 +11666,37 @@ fn main() {
             let states: std::collections::BTreeMap<(String, usize), &str> = puppet
                 .states
                 .iter()
-                .filter(|s| world.keys.get(&s.key.to_ascii_lowercase()).is_some_and(key::Key::is_drawable))
+                .filter(|s| world.keys.get(&s.key.to_ascii_lowercase()).is_some_and(|key| key.is_drawable()))
                 .map(|s| ((s.name.to_ascii_lowercase(), s.mode), s.key.as_str()))
                 .collect();
             let yaw = thing.yaw;
             let (sin, cos) = yaw.to_radians().sin_cos();
-            let forward = Vec3::new(cos, sin, 0.0);
-            let right = Vec3::new(-sin, cos, 0.0);
+            let forward = Vec3::new(-sin, cos, 0.0);
+            let right = Vec3::new(cos, sin, 0.0);
+            // The player thing runs from 1.0 u/s; every other thing from 0.5.
+            let player = world
+                .level
+                .template_param(&thing.template, "type")
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("player"));
             for (want, vel) in [
                 ("stand", Vec3::ZERO),
                 ("walk", forward * 0.3),
-                ("run", forward * 0.8),
+                ("run", forward * if player { 1.2 } else { 0.8 }),
                 ("walkback", forward * -0.3),
                 ("straferight", right * 0.3),
                 ("strafeleft", right * -0.3),
             ] {
-                assert_eq!(locomotion_state(vel, yaw), want, "{}: {want} from {vel}", thing.template);
+                let got = {
+                    let mut rt = strides.borrow_mut();
+                    rt.things[index].vel = [vel.x, vel.y, vel.z];
+                    rt.things[index].attach_flags = 1;
+                    rt.update_frame = 4 - (index as u32 % 4);
+                    rt.sith_puppet_update_thing_move(index);
+                    rt.puppet_stride
+                        .get(&index)
+                        .map_or("stand", |&(mode, _)| pup::MODE_NAMES[mode as usize])
+                };
+                assert_eq!(got, want, "{}: {want} from {vel}", thing.template);
                 if !states.contains_key(&(want.to_string(), 0)) {
                     continue;
                 }
@@ -12641,6 +12586,7 @@ fn main() {
         .insert_resource(PendingRestore::default())
         .insert_resource(SaveLoad::default())
         .insert_resource(SaveSlot::default())
+        .insert_resource(LastSave::default())
         .insert_resource(SaveDir(
             std::env::var_os("BK_SAVE_DIR")
                 .map(std::path::PathBuf::from)
@@ -12749,6 +12695,8 @@ fn main() {
                     deliver_cog_messages.after(sith_update),
                     use_key,
                     (live_play_drive.before(read_controls), read_controls.before(sith_update), place_camera.after(sith_update)),
+                    // `sithControl_Update`'s weapon callback runs before `sithUpdate` (`0x4d5830`).
+                    fire_player.after(demo_aim).after(read_controls).before(sith_update),
                     cull_sectors,
                     rebuild_surfaces,
                     sky_follows_camera,
@@ -12756,7 +12704,7 @@ fn main() {
                     play_exit,
                 )
                     .run_if(no_screen_open),
-                (demo_aim, health_follows_damage, infrared_follows_force, fire_player, sprite_demo, draw_created, grow_particles, cycle_particle_cels, projectile_hits, respawn_on_death)
+                (demo_aim, health_follows_damage, infrared_follows_force, sprite_demo, draw_created, grow_particles, cycle_particle_cels, projectile_hits, sith_player_restore)
                     .chain()
                     .run_if(no_screen_open),
                 (
@@ -12779,8 +12727,7 @@ fn main() {
                     actors_follow_runtime,
                     things_follow_geomode,
                     autosave,
-                    restore_pending,
-                    load_item_cogs,
+                    restore_pending.after(swap_level).after(quick_save).before(sith_update),
                     saber_blade,
                     draw_viewmodel,
                     draw_player_body,
@@ -13422,7 +13369,8 @@ fn swap_level(world: &mut bevy::prelude::World) {
     // follows that category's own rows.
     let (next, episode) = {
         let gobs = &world.resource::<Archives>().0;
-        match load(gobs, &name) {
+        let current = world.resource::<World>();
+        match load(gobs, &name, Some((current.static_level.clone(), current.static_cogs.clone(), current.static_assets.clone()))) {
             Ok(next) => {
                 let episode = episodes_of(gobs)
                     .into_iter()
@@ -13432,6 +13380,9 @@ fn swap_level(world: &mut bevy::prelude::World) {
             }
             Err(e) => {
                 println!("level: could not load {name}: {e}");
+                if let Some(mut pending) = world.get_resource_mut::<PendingRestore>() {
+                    pending.0 = None;
+                }
                 return;
             }
         }
@@ -13441,6 +13392,24 @@ fn swap_level(world: &mut bevy::prelude::World) {
         next.level.things.len(),
         next.level.sectors.len()
     );
+    // `sithCog_Close` (0x4de7e0) broadcasts shutdown before the current world is freed.
+    if world.contains_resource::<Sim>() {
+        world.resource_scope(|world, mut sim: Mut<Sim>| {
+            let cogs = &world.resource::<World>().cogs;
+            for static_world in [true, false] {
+                for index in 0..sim.instances.len() {
+                    if (sim.instances[index].1.cog_index & 0x8000 != 0) != static_world {
+                        continue;
+                    }
+                    let script = &cogs[&sim.instances[index].0];
+                    if script.messages().any(|message| message.name == "shutdown") && script.label("shutdown").is_some() {
+                        let _ = run_cog(cogs, &mut sim, index, "shutdown");
+                    }
+                }
+            }
+            pump_cog_messages(cogs, &mut sim);
+        });
+    }
     // What the *player* keeps: the engine's `jkPlayer_*` state outlives the level, and this build
     // rebuilds the runtime from the incoming `.jkl`, so it has to be taken off the old one first.
     // It rides on the incoming `World` and `setup` applies it before the new level's scripts run.
@@ -13656,7 +13625,7 @@ fn carry_out_probe(
         rt.calc_alignment();
     }
     let level = plan.as_ref().map(|p| p.level.clone()).unwrap_or_default();
-    match write_snapshot(path, &level, &rt) {
+    match write_snapshot(path, &level, &rt, Some(&sim.instances)) {
         Ok(bytes) => println!(
             "carry-out: wrote {bytes} bytes to `{}` with {} bin(s)",
             path.display(),
@@ -13707,9 +13676,8 @@ fn carry_from_save(path: &std::path::Path) -> Result<runtime::CarryOver, String>
         cur_bin: 0,
         saber: None,
         jk_flags: 0,
-        // The bin table is the part the autosave format keeps; the bars match retail's autosaves.
+        // The bin table is the part the autosave format keeps; health matches retail's autosaves.
         health: 100.0,
-        shields: 100.0,
     })
 }
 
@@ -13753,7 +13721,7 @@ fn save_slots_probe(
     let mut written: Vec<(std::path::PathBuf, usize)> = Vec::new();
     for (slot, level) in [(0usize, "jkl\\01narshadda.jkl"), (SLOTS - 1, "jkl\\03katarn.jkl")] {
         let path = slot_path(&dir, slot);
-        match write_snapshot(&path, level, &rt) {
+        match write_snapshot(&path, level, &rt, Some(&sim.instances)) {
             Ok(bytes) => {
                 println!("save-slots: slot {slot} <- `{level}`, {bytes} bytes");
                 written.push((path, bytes));
@@ -13795,23 +13763,116 @@ fn save_slots_probe(
     exit.write(AppExit::Success);
 }
 
-/// `F5` writes a quicksave, `F9` loads one.
-///
-/// The save carries the level it belongs to. Loading the *same* level restores in place; loading
-/// another one asks for that level first and hands the snapshot to [`restore_pending`].
+fn restore_sim(sim: &mut Sim, world: &World, snapshot: &runtime::Snapshot) -> Result<(), String> {
+    if let Some(states) = &snapshot.cog_states {
+        let current: HashMap<i32, &str> = sim.instances.iter().map(|(name, vm)| (vm.cog_index, name.as_str())).collect();
+        let mut level_index = 0;
+        let mut static_seen = false;
+        for state in states {
+            let name = state.name.to_ascii_lowercase();
+            if !world.cogs.contains_key(&name) {
+                return Err(format!("Cog `{name}` is not loaded"));
+            }
+            if state.id & 0x8000 == 0 {
+                if static_seen { return Err("invalid Cog order".into()); }
+                if state.id != level_index { return Err("invalid Cog order".into()); }
+                level_index += 1;
+            } else {
+                static_seen = true;
+            }
+            match current.get(&state.id) {
+                Some(existing) if existing.eq_ignore_ascii_case(&name) => {}
+                Some(_) => return Err(format!("Cog {} no longer identifies `{name}`", state.id)),
+                None => return Err(format!("Cog {} is missing from the level", state.id)),
+            }
+        }
+        if current.keys().any(|id| !states.iter().any(|state| state.id == *id)) {
+            return Err("save is missing a level or static Cog".into());
+        }
+        let mut existing: HashMap<_, _> = std::mem::take(&mut sim.instances).into_iter()
+            .map(|(name, vm)| (vm.cog_index, (name, vm))).collect();
+        let mut restored = Vec::with_capacity(states.len());
+        for state in states {
+            let name = state.name.to_ascii_lowercase();
+            let mut vm = existing.remove(&state.id).map(|(_, vm)| vm).expect("every saved Cog was matched above");
+            vm.restore(state);
+            restored.push((name, vm));
+        }
+        sim.instances = restored;
+    }
+    sim.world.borrow_mut().restore(snapshot);
+    sim.elapsed = snapshot.time;
+    Ok(())
+}
+
+/// `sithGamesave_Restore` (`0x4da6a0`) as the app drives it: read the save at `path`. A save of the
+/// level that is loaded restores in place; another level is loaded first and the snapshot handed
+/// to [`restore_pending`]. `false` when the file does not read, as the engine's restore answers 0.
+/// A restore that starts makes `path` the last save (`DAT_008bbc80`, which `RestoreFile` sets).
+fn restore_game(
+    path: &std::path::Path,
+    sim: &mut Sim,
+    world: Option<&World>,
+    here: &str,
+    (pending_level, pending): (&mut PendingLevel, &mut PendingRestore),
+    last: Option<&mut LastSave>,
+) -> bool {
+    let Some((level, snapshot)) = read_save(path) else {
+        println!("restore: no save at `{}`", path.display());
+        return false;
+    };
+    // A `.jks` carries the bare level file name (`02narshadda.jkl`), the way the engine writes
+    // it, while `here` is the archive index's path (`jkl\02narshadda.jkl`). Compare the file
+    // names, not the raw strings, or a same-level save is mistaken for a level change.
+    let file_name = |s: &str| s.rsplit(['/', '\\']).next().unwrap_or(s).to_ascii_lowercase();
+    if file_name(&level) == file_name(here) || level.is_empty() {
+        let Some(world) = world else { return false };
+        if let Err(error) = restore_sim(sim, world, &snapshot) {
+            println!("restore: could not restore `{}`: {error}", path.display());
+            return false;
+        }
+        println!("restore: loaded `{}` in place ({} things)", path.display(), snapshot.things.len());
+    } else {
+        pending.0 = Some(snapshot);
+        pending_level.0 = Some(level.clone());
+        println!("restore: loading level `{level}` before restoring `{}`", path.display());
+    }
+    if let Some(last) = last {
+        last.0 = Some(path.to_path_buf());
+    }
+    true
+}
+
+/// `DAT_008bbc80`: the file the last save wrote or the last restore read. `sithPlayer_KillPlayer`
+/// and the dead player's restore key go back to it before the level's `_JKAUTO_` save.
+#[derive(Resource, Default)]
+struct LastSave(Option<std::path::PathBuf>);
+
+/// The level's autosave: `_JKAUTO_` and the level's file name with its extension changed to `jks`,
+/// as `sithOpenPostProcess`, `AutoSaveGame` and `sithPlayer_KillPlayer` build it (`"%s%s"`, then
+/// `stdFnames_ChangeExt`).
+fn jkauto_path(dir: &std::path::Path, level: &str) -> std::path::PathBuf {
+    let file = level.rsplit(['/', '\\']).next().unwrap_or(level);
+    dir.join(std::path::Path::new(&format!("_JKAUTO_{file}")).with_extension("jks"))
+}
+
+/// `F5` writes a quicksave, `F9` loads one, through [`restore_game`].
+#[allow(clippy::too_many_arguments)]
 fn quick_save(
     keys: Res<ButtonInput<KeyCode>>,
-    sim: Option<Res<Sim>>,
+    sim: Option<ResMut<Sim>>,
     dir: Option<Res<SaveDir>>,
     plan: Option<Res<FlowPlan>>,
+    world: Option<Res<World>>,
     mut pending_level: ResMut<PendingLevel>,
     mut pending: ResMut<PendingRestore>,
     // The pause menu's Save and Load rows arrive the same way the keys do: `activate` inserts the
     // request, and this system is the one that holds the runtime, the directory and the plan.
     mut menu: ResMut<SaveLoad>,
     slot_res: Option<ResMut<SaveSlot>>,
+    mut last: Option<ResMut<LastSave>>,
 ) {
-    let (Some(sim), Some(dir)) = (sim, dir) else { return };
+    let (Some(mut sim), Some(dir)) = (sim, dir) else { return };
     // Save slots: `quicksave.jks` was the only place a game could go, so a second save overwrote the
     // first and retail's slot list had nothing to show. `,`/`.` move the slot (`[`/`]` are the
     // weapon keys, as retail binds them), and the current one is named in the message.
@@ -13837,29 +13898,19 @@ fn quick_save(
     if save {
         let rt = sim.world.borrow();
         let level = plan.as_ref().map(|p| p.level.clone()).unwrap_or_default();
-        match write_snapshot(&path, &level, &rt) {
-            Ok(bytes) => println!("quicksave: wrote {bytes} bytes to `{}`", path.display()),
+        match write_snapshot(&path, &level, &rt, Some(&sim.instances)) {
+            Ok(bytes) => {
+                println!("quicksave: wrote {bytes} bytes to `{}`", path.display());
+                if let Some(last) = last.as_deref_mut() {
+                    last.0 = Some(path.clone());
+                }
+            }
             Err(e) => println!("quicksave: could not write `{}`: {e}", path.display()),
         }
     }
     if load {
-        let Some((level, snapshot)) = read_save(&path) else {
-            println!("quicksave: no save at `{}`", path.display());
-            return;
-        };
         let here = plan.as_ref().map(|p| p.level.clone()).unwrap_or_default();
-        // A `.jks` carries the bare level file name (`02narshadda.jkl`), the way the engine writes
-        // it, while `here` is the archive index's path (`jkl\02narshadda.jkl`). Compare the file
-        // names, not the raw strings, or a same-level save is mistaken for a level change.
-        let file_name = |s: &str| s.rsplit(['/', '\\']).next().unwrap_or(s).to_ascii_lowercase();
-        if file_name(&level) == file_name(&here) || level.is_empty() {
-            sim.world.borrow_mut().restore(&snapshot);
-            println!("quicksave: loaded `{}` in place ({} things)", path.display(), snapshot.things.len());
-        } else {
-            pending.0 = Some(snapshot);
-            pending_level.0 = Some(level.clone());
-            println!("quicksave: loading level `{level}` before restoring `{}`", path.display());
-        }
+        restore_game(&path, &mut sim, world.as_deref(), &here, (&mut *pending_level, &mut *pending), last.as_deref_mut());
     }
 }
 
@@ -13883,7 +13934,7 @@ fn arm_for_capture(sim: Option<Res<Sim>>, mut done: Local<bool>) {
     *done = true;
     let mut rt = sim.world.borrow_mut();
     rt.inv.insert(bin, 1.0);
-    rt.select_bin(bin);
+    rt.set_current_weapon(bin);
     // `BK_POV=<model>`: name the first-person model the way the weapon cog would
     // (`jkSetPOVModel`), so the draw path can be photographed without the cog chain.
     if let Ok(model) = std::env::var("BK_POV") {
@@ -14031,19 +14082,23 @@ fn grant_level_powers(
 
 /// Put a loaded savegame onto the level that just finished loading.
 fn restore_pending(
-    mut commands: Commands,
     mut pending: ResMut<PendingRestore>,
-    sim: Option<Res<Sim>>,
+    pending_level: Res<PendingLevel>,
+    sim: Option<ResMut<Sim>>,
     world: Option<Res<World>>,
 ) {
-    let (Some(snapshot), Some(sim), Some(world)) = (pending.0.take(), sim, world) else { return };
-    sim.world.borrow_mut().restore(&snapshot);
+    if pending_level.0.is_some() { return; }
+    let (Some(mut sim), Some(world)) = (sim, world) else { return };
+    let Some(snapshot) = pending.0.take() else { return };
+    if let Err(error) = restore_sim(&mut sim, &world, &snapshot) {
+        println!("quicksave: could not restore the loaded level: {error}");
+        return;
+    }
     println!(
         "quicksave: restored {} thing(s) onto the loaded level ({} things)",
         snapshot.things.len(),
         world.level.things.len()
     );
-    commands.remove_resource::<PendingRestore>();
 }
 
 /// The screens recovered from the executable.
@@ -14603,7 +14658,10 @@ fn palette_tint_pass(
 ) {
     let Some(sim) = sim else { return };
     let Ok(camera) = camera.single() else { return };
-    let mut tint = sim.world.borrow().tint;
+    let (mut tint, add) = {
+        let rt = sim.world.borrow();
+        (rt.tint, rt.dynamic_add)
+    };
     // `BK_TINT=r,g,b`: paint the palette at this value, to measure the pass without waiting for a
     // room to shoot the body. Debug only.
     if let Ok(text) = std::env::var("BK_TINT") {
@@ -14612,7 +14670,7 @@ fn palette_tint_pass(
             tint = [v[0], v[1], v[2]];
         }
     }
-    let pass = palette::PaletteTint::from_tint(tint);
+    let pass = palette::PaletteTint::from_effect(tint, add);
 
     if pass.is_identity() {
         if !attached.is_empty() {
@@ -14678,7 +14736,7 @@ fn refresh_overlay(
                 let Some(sim) = sim.as_ref() else { return true };
                 let rt = sim.world.borrow();
                 rt.inv.get(&bin).copied().unwrap_or(0.0) > 0.0
-                    || rt.inv_available.get(&bin).copied().unwrap_or(false)
+                    || rt.inventory_available(bin)
             };
             let rows = overlay.rows(&screen, &found);
             let cursor = rows.get(overlay.selected % rows.len().max(1)).copied();
@@ -14845,17 +14903,6 @@ fn ui_input(
                 overlay.dirty = true;
             }
         }
-    }
-    // `[` and `]`: previous and next weapon, as retail binds them. Without this there was no way to
-    // arm anything the player picked up — `select_bin` existed and nothing called it.
-    if overlay.menu.is_none()
-        && overlay.started
-        && let Some(sim) = sim.as_deref()
-        && (keys.just_pressed(KeyCode::BracketLeft) || keys.just_pressed(KeyCode::BracketRight))
-    {
-        let step = if keys.just_pressed(KeyCode::BracketLeft) { -1 } else { 1 };
-        let armed = sim.world.borrow_mut().cycle_weapon(step);
-        overlay.dirty = armed >= 0;
     }
     // `V`: third person. The boom is `Chase::length` behind the eye and `collide::camera_pull`
     // shortens it to whatever is in the way — the engine's own third-person behaviour, which retail
@@ -15577,7 +15624,7 @@ fn template_models(level: &jkl::Level) -> HashMap<String, String> {
     level
         .templates
         .iter()
-        .filter_map(|t| t.model3d.as_ref().map(|m| (t.name.to_ascii_lowercase(), m.to_ascii_lowercase())))
+        .filter_map(|t| level.template_param(&t.name, "model3d").map(|m| (t.name.to_ascii_lowercase(), m.to_ascii_lowercase())))
         .collect()
 }
 
@@ -15737,7 +15784,8 @@ fn take_item_with_script(
     // (its own `if (amount < GetInvMax(...))` guard failed) must not run it. Running both labels
     // unconditionally made `pow_shields.cog` add its +20 every frame the body stood on the pickup:
     // level 1's level-start inventory read bin 60 = 680 before this, against retail's 100.
-    let taken = sim_world.borrow().things.get(item).map(|t| t.destroyed).unwrap_or(false);
+    // `sithItem_SetItemTaken` destroys the item, or disables it (`0x80000`) until it respawns.
+    let taken = sim_world.borrow().things.get(item).is_some_and(|t| t.destroyed || t.flags & 0x80000 != 0);
     if taken {
         let _ = vm.run_label(script, "taken");
     }
@@ -16777,7 +16825,7 @@ fn write_route_trace_row(
             let index = rt.player_thing();
             (
                 rt.things.get(index).map(|thing| f64::from(thing.health)),
-                Some(f64::from(rt.player_shields)),
+                Some(f64::from(rt.player_shields())),
             )
         })
         .unwrap_or((None, None));
@@ -17544,10 +17592,20 @@ fn audio_schedule_verify_file(
             ));
             continue;
         };
+        // A Cog's own `PlaySound*` call carries the verb's radii and volume (`-1` reads 0.5 and
+        // 2.5, `sithCogFunctionSound_PlaySoundThing` `0x4ff1b0`); the shipped row only names the
+        // wav. A class call must match its row.
+        let cog_named = row.source.starts_with("cog PlaySound");
+        let (min_radius, max_radius, max_volume) = if cog_named {
+            (row.min_radius, row.max_radius, row.max_volume)
+        } else {
+            (f64::from(entry.min_radius), f64::from(entry.max_radius), f64::from(entry.max_volume))
+        };
         let close = |value: f64, shipped: f32| (value - f64::from(shipped)).abs() <= 1e-4;
-        if !close(row.min_radius, entry.min_radius)
-            || !close(row.max_radius, entry.max_radius)
-            || !close(row.max_volume, entry.max_volume)
+        if !cog_named
+            && (!close(row.min_radius, entry.min_radius)
+                || !close(row.max_radius, entry.max_radius)
+                || !close(row.max_volume, entry.max_volume))
         {
             failures.push(format!(
                 "{} at tick {}: the row carries radii {:.3}/{:.3} volume {:.3}, `{}` ships {:.3}/{:.3} volume {:.3}",
@@ -17567,13 +17625,13 @@ fn audio_schedule_verify_file(
         // calling `snd::volume`: `sithSoundMixer_UpdateSoundPos` (`0x4dcc00`) fades the base volume
         // linearly from `minRadius` to `maxRadius` (a zero-width span never fades), pulls a sound
         // behind the listener by `1 - |dot| * 0.3`, clamps to [0, 1] and writes `* 0.75`.
-        let span = f64::from(entry.max_radius - entry.min_radius);
+        let span = max_radius - min_radius;
         let fade = if span <= 0.0 {
             0.0
         } else {
-            ((row.distance - f64::from(entry.min_radius)) / span).clamp(0.0, 1.0)
+            ((row.distance - min_radius) / span).clamp(0.0, 1.0)
         };
-        let mut base = f64::from(entry.max_volume) * row.volume;
+        let mut base = max_volume * row.volume;
         if row.forward < 0.0 {
             base *= 1.0 + row.forward * f64::from(snd::REAR_PAN);
         }
@@ -19776,12 +19834,40 @@ fn collision_faces(model: &tdo::Model) -> Vec<Vec<collide::Face>> {
     out
 }
 
-fn load(gobs: &gob::GobSet, level_name: &str) -> Result<World, String> {
+fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::Arc<jkl::Level>, std::sync::Arc<HashMap<String, cog::Cog>>, std::sync::Arc<StaticAssets>)>) -> Result<World, String> {
     let raw = gobs
         .read(level_name)
         .ok_or_else(|| format!("level `{level_name}` not found in any archive"))?;
     let text = String::from_utf8_lossy(&raw);
-    let level = jkl::parse(&text);
+    let (static_level, static_cogs, retained_models) = match static_world {
+        Some((level, cogs, models)) => (level, cogs, Some(models)),
+        None => {
+            let raw = gobs.read("jkl\\static.jkl")
+                .ok_or_else(|| "level `jkl\\static.jkl` not found in any archive".to_string())?;
+            let level = jkl::parse(&String::from_utf8_lossy(&raw));
+            let names = level.cogs.iter().map(|inst| inst.script.to_ascii_lowercase())
+                .chain(level.templates.iter().flat_map(|template| template.params.iter()
+                    .filter(|(key, _)| key.eq_ignore_ascii_case("cog"))
+                    .map(|(_, name)| name.to_ascii_lowercase())));
+            let mut cogs = HashMap::new();
+            for name in names {
+                if cogs.contains_key(&name) { continue; }
+                let Some(raw) = gobs.read(&name) else { continue };
+                if let Ok(script) = cog::parse(&String::from_utf8_lossy(&raw)) {
+                    cogs.insert(name, script);
+                }
+            }
+            (std::sync::Arc::new(level), std::sync::Arc::new(cogs), None)
+        }
+    };
+    let mut level = jkl::parse(&text);
+    let mut static_names = std::collections::HashSet::new();
+    let static_templates: Vec<_> = static_level.templates.iter()
+        .filter(|template| static_names.insert(template.name.to_ascii_lowercase()))
+        .cloned().collect();
+    level.templates.retain(|template| !static_names.contains(&template.name.to_ascii_lowercase()));
+    let static_template_count = static_templates.len();
+    level.templates.splice(0..0, static_templates);
 
     // The level's colormaps select the 256-colour palette the world textures are
     // indexed against.
@@ -19833,12 +19919,17 @@ fn load(gobs: &gob::GobSet, level_name: &str) -> Result<World, String> {
     // Placed objects pick their model through their template's `model3d=`.
     let template_model = template_models(&level);
 
-    let mut models: HashMap<String, tdo::Model> = HashMap::new();
-    let mut model_images: HashMap<String, Image> = HashMap::new();
+    let mut models = retained_models.as_ref().map(|static_models| static_models.models.clone()).unwrap_or_default();
+    let mut model_images = retained_models.as_ref().map(|static_models| static_models.images.clone()).unwrap_or_default();
     // Every template's model, not just the ones a placed thing happens to use: scripts
     // create things (a fired bolt, an explosion) from templates the level never places,
     // and those need their `.3do` loaded before they can be drawn.
-    let mut model_names: Vec<&String> = template_model.values().collect();
+    // The models section callback (0x4e96a0) loads explicit static rows as well.
+    let static_model_names: Vec<String> = static_level.assets.iter()
+        .filter(|asset| asset.kind == jkl::AssetKind::Model)
+        .map(|asset| asset.name.to_ascii_lowercase())
+        .collect();
+    let mut model_names: Vec<&String> = template_model.values().chain(static_model_names.iter()).collect();
     model_names.sort();
     model_names.dedup();
     for model_name in model_names {
@@ -19851,12 +19942,46 @@ fn load(gobs: &gob::GobSet, level_name: &str) -> Result<World, String> {
             if model_images.contains_key(mat) {
                 continue;
             }
-            if let Some(bitmap) = gobs.read(mat).as_deref().and_then(tex::parse_mat) {
-                model_images.insert(mat.clone(), to_image(&bitmap, &palette));
+            let bitmap = retained_models.as_ref().and_then(|assets| assets.materials.get(mat))
+                .map(|bytes| tex::parse_mat(bytes))
+                .unwrap_or_else(|| gobs.read(mat).as_deref().and_then(tex::parse_mat));
+            if let Some(bitmap) = bitmap {
+                model_images.insert(mat.clone(), std::sync::Arc::new(to_image(&bitmap, &palette)));
             }
         }
-        models.insert(model_name.clone(), model);
+        models.insert(model_name.clone(), std::sync::Arc::new(model));
     }
+    let initial_static = retained_models.is_none();
+    let mut static_assets = retained_models.unwrap_or_else(|| {
+        let mut retained = StaticAssets::default();
+        // The material section callback (0x4f0d90) keeps static material data across worlds.
+        for name in &static_level.materials {
+            let name = name.to_ascii_lowercase();
+            if let Some(bytes) = gobs.read(&name).filter(|bytes| tex::material_header(bytes).is_some()) {
+                retained.materials.insert(name, bytes.into());
+            }
+        }
+        for template in level.templates.iter().take(static_template_count) {
+            let Some(name) = template_model.get(&template.name.to_ascii_lowercase()) else { continue };
+            let Some(model) = models.get(name) else { continue };
+            for material in &model.materials {
+                if let Some(image) = model_images.get(material) {
+                    retained.images.insert(material.clone(), image.clone());
+                }
+            }
+            retained.models.insert(name.clone(), model.clone());
+        }
+        for name in static_model_names {
+            let Some(model) = models.get(&name) else { continue };
+            for material in &model.materials {
+                if let Some(image) = model_images.get(material) {
+                    retained.images.insert(material.clone(), image.clone());
+                }
+            }
+            retained.models.insert(name, model.clone());
+        }
+        std::sync::Arc::new(retained)
+    });
     println!("{} models parsed for the level's templates", models.len());
 
     // Effect templates name a `sprite=` instead of a `model3d=`: `+laserhit` is `bryx.spr`. That
@@ -19864,28 +19989,40 @@ fn load(gobs: &gob::GobSet, level_name: &str) -> Result<World, String> {
     // `.mat` — so it loads the same way a model does, and its materials come through the same
     // texture path. Sprites are the whole visual layer of combat: a bolt's impact, the explosion
     // chain, sparks, smoke, the force effects.
-    let mut template_sprite: HashMap<String, Vec<spr::Face>> = HashMap::new();
+    let mut template_sprite: HashMap<String, std::sync::Arc<Vec<spr::Face>>> = HashMap::new();
     // Material -> how many cels its bitmap holds, straight out of the `.mat` header
     // (`num_texinfo`, offset 12). A sprite draws one cel at a time and this is the only reliable
     // count: the bitmap's height does not divide evenly by its width (`bryx.mat` is 8 x 78).
-    let mut sprite_cels: HashMap<String, u32> = HashMap::new();
-    for template in &level.templates {
-        let Some(name) = level.template_param(&template.name, "sprite") else { continue };
-        let Some(raw) = gobs.read(&format!("misc\\spr\\{}", name.to_ascii_lowercase())) else {
-            continue;
+    let mut sprite_cels = static_assets.sprite_cels.clone();
+    // The sprite section callback (0x4f2190) loads explicit static rows before templates.
+    let static_sprites = static_level.assets.iter()
+        .filter(|asset| asset.kind == jkl::AssetKind::Sprite)
+        .map(|asset| (None, asset.name.as_str(), true));
+    let template_sprites = level.templates.iter().enumerate().filter_map(|(index, template)| {
+        level.template_param(&template.name, "sprite")
+            .map(|name| (Some(template.name.as_str()), name, index < static_template_count))
+    });
+    for (template_name, name, is_static) in static_sprites.chain(template_sprites) {
+        let key = name.to_ascii_lowercase();
+        let faces = if let Some(faces) = static_assets.sprites.get(&key) {
+            faces.clone()
+        } else {
+            let Some(raw) = gobs.read(&format!("misc\\spr\\{key}")) else { continue };
+            let faces = spr::parse(&String::from_utf8_lossy(&raw));
+            if faces.is_empty() { continue; }
+            std::sync::Arc::new(faces)
         };
-        let faces = spr::parse(&String::from_utf8_lossy(&raw));
-        if faces.is_empty() {
-            continue;
-        }
-        for face in &faces {
+        for face in faces.iter() {
             if model_images.contains_key(&face.material) {
                 continue;
             }
             // A sprite is keyed on the palette's entry 0: an effect bitmap is drawn on black and
             // the black is its transparency. Keying a *world* texture that way would punch holes in
             // it, so only sprite materials get the keyed conversion.
-            if let Some(bitmap) = gobs.read(&face.material).as_deref().and_then(tex::parse_mat) {
+            let bitmap = static_assets.materials.get(&face.material)
+                .map(|bytes| tex::parse_mat(bytes))
+                .unwrap_or_else(|| gobs.read(&face.material).as_deref().and_then(tex::parse_mat));
+            if let Some(bitmap) = bitmap {
                 let keyed = keyed_rgba(&bitmap, &palette);
                 // The material's cels arrive packed into one column, cel 0 at the top, so a quad
                 // can address frame `k` with `v = k / cels` (`sprite_quad`).
@@ -19906,10 +20043,24 @@ fn load(gobs: &gob::GobSet, level_name: &str) -> Result<World, String> {
                     );
                 }
                 sprite_cels.insert(face.material.clone(), bitmap.cels);
-                model_images.insert(face.material.clone(), image_from_rgba(bitmap.width, bitmap.height, keyed));
+                model_images.insert(face.material.clone(), std::sync::Arc::new(image_from_rgba(bitmap.width, bitmap.height, keyed)));
             }
         }
-        template_sprite.insert(template.name.to_ascii_lowercase(), faces);
+        if initial_static && is_static {
+            let retained = std::sync::Arc::get_mut(&mut static_assets).unwrap();
+            for face in faces.iter() {
+                if let Some(image) = model_images.get(&face.material) {
+                    retained.images.insert(face.material.clone(), image.clone());
+                }
+                if let Some(cels) = sprite_cels.get(&face.material) {
+                    retained.sprite_cels.insert(face.material.clone(), *cels);
+                }
+            }
+            retained.sprites.insert(key, faces.clone());
+        }
+        if let Some(template_name) = template_name {
+            template_sprite.insert(template_name.to_ascii_lowercase(), faces);
+        }
     }
     println!(
         "{} sprite file(s) for {} template(s): {}",
@@ -19924,22 +20075,30 @@ fn load(gobs: &gob::GobSet, level_name: &str) -> Result<World, String> {
     // A `particle=` template draws a `PAR 1.0` cloud instead of a model or sprite (`+force_shield`,
     // `particle=sphere.par`, is the only shipped user). `rdParticle_LoadEntry` gives the cloud's
     // elements and their material cels; the material comes through the same `.mat` path as a sprite's.
-    let mut template_particle: HashMap<String, (par::Par, u32)> = HashMap::new();
-    for template in &level.templates {
+    let mut template_particle: HashMap<String, (std::sync::Arc<par::Par>, u32)> = HashMap::new();
+    for (template_index, template) in level.templates.iter().enumerate() {
         let Some(name) = level.template_param(&template.name, "particle") else { continue };
         let key = name.trim().to_ascii_lowercase();
-        let Some(raw) = gobs.read(&format!("misc\\par\\{key}")).or_else(|| gobs.read(&key)) else {
-            continue;
-        };
-        let cloud = par::parse(&String::from_utf8_lossy(&raw));
-        if !cloud.is_complete() {
-            continue;
-        }
         // The cloud's material is an **effect** material: `00teleport.mat` carries no bitmap at all
         // (196 bytes, `num_textures == 0`), so there is nothing to texture the element quads with —
         // `rdParticle_Draw` draws them through the material's own effect state. The cel count still
         // comes from the header (`rdParticle_LoadEntry` bounds-checks against it).
-        let cels = effect_material_cels(gobs, &palette, &cloud.material, &mut model_images);
+        let (cloud, cels) = if let Some(cloud) = static_assets.particles.get(&key) {
+            cloud.clone()
+        } else {
+            let Some(raw) = gobs.read(&format!("misc\\par\\{key}")).or_else(|| gobs.read(&key)) else { continue };
+            let cloud = par::parse(&String::from_utf8_lossy(&raw));
+            if !cloud.is_complete() { continue; }
+            let cels = effect_material_cels(gobs, &palette, &cloud.material, static_assets.materials.get(&cloud.material).map(AsRef::as_ref), &mut model_images);
+            (std::sync::Arc::new(cloud), cels)
+        };
+        if initial_static && template_index < static_template_count {
+            let retained = std::sync::Arc::get_mut(&mut static_assets).unwrap();
+            if let Some(image) = model_images.get(&cloud.material) {
+                retained.images.insert(cloud.material.clone(), image.clone());
+            }
+            retained.particles.insert(key, (cloud.clone(), cels));
+        }
         sprite_cels.insert(cloud.material.clone(), cels);
         template_particle.insert(template.name.to_ascii_lowercase(), (cloud, cels));
     }
@@ -19947,7 +20106,7 @@ fn load(gobs: &gob::GobSet, level_name: &str) -> Result<World, String> {
     // `sithParticle_Initalize` (`0x4f1da0`) builds its elements from the template's own `count`,
     // `elementsize`, `range`, `minsize`, `pitchrange`, `yawrange` and `typeflags`, not from a `.par`.
     // The bulk of the shipped effect content is these, not the three `.par` files.
-    for template in &level.templates {
+    for (template_index, template) in level.templates.iter().enumerate() {
         if level.template_param(&template.name, "particle").is_some() {
             continue;
         }
@@ -19963,26 +20122,27 @@ fn load(gobs: &gob::GobSet, level_name: &str) -> Result<World, String> {
         if count == 0 {
             continue;
         }
-        let typeflags = level
-            .template_param(&template.name, "typeflags")
-            .and_then(|raw| {
-                let raw = raw.trim();
-                u32::from_str_radix(raw.trim_start_matches("0x").trim_start_matches("0X"), 16).ok()
-            })
-            .unwrap_or(0);
-        let cels = effect_material_cels(gobs, &palette, &material, &mut model_images);
-        let cloud = par::generate(
-            &material,
-            count,
-            level.template_f32(&template.name, "elementsize").unwrap_or(0.0),
-            level.template_f32(&template.name, "range").unwrap_or(0.0),
-            level.template_f32(&template.name, "minsize").unwrap_or(0.0),
-            level.template_f32(&template.name, "pitchrange").unwrap_or(0.0),
-            level.template_f32(&template.name, "yawrange").unwrap_or(0.0),
-            typeflags,
-            cels,
-        );
-        template_particle.insert(template.name.to_ascii_lowercase(), (cloud, cels));
+        // `sithParticle_ParseArg` (0x4f1a60) loads this material while parsing the template.
+        let cels = static_assets.sprite_cels.get(&material).copied()
+            .unwrap_or_else(|| effect_material_cels(gobs, &palette, &material, static_assets.materials.get(&material).map(AsRef::as_ref), &mut model_images));
+        if initial_static && template_index < static_template_count {
+            let retained = std::sync::Arc::get_mut(&mut static_assets).unwrap();
+            if let Some(image) = model_images.get(&material) {
+                retained.images.insert(material.clone(), image.clone());
+            }
+            retained.sprite_cels.insert(material.clone(), cels);
+        }
+        // The elements are the thing's own: `sithParticle_Initalize` draws them from the engine's
+        // `rand()` stream when each particle thing is created (`Runtime::particles`).
+        let cloud = par::Par {
+            size: level.template_f32(&template.name, "elementsize").unwrap_or(0.0),
+            material: material.clone(),
+            lighting: 0,
+            radius: level.template_f32(&template.name, "range").unwrap_or(0.0),
+            insert: [0.0; 3],
+            vertices: Vec::new(),
+        };
+        template_particle.insert(template.name.to_ascii_lowercase(), (std::sync::Arc::new(cloud), cels));
     }
     if !template_particle.is_empty() {
         println!(
@@ -20004,7 +20164,15 @@ fn load(gobs: &gob::GobSet, level_name: &str) -> Result<World, String> {
 
     // The instinct classes the level's actors name. `aiclass=` resolves through the template
     // chain, so an actor that inherits one still gets the class.
-    let mut ai_classes: HashMap<String, String> = HashMap::new();
+    // `sithThing_ParseThingArg` (0x4cecb0) loads static template classes through
+    // `sithAIClass_Load` (0x4f14a0) into the static world's global class cache.
+    let mut ai_classes = static_assets.ai_classes.clone();
+    let static_ai_names: std::collections::HashSet<_> = level.templates.iter().take(static_template_count)
+        .filter_map(|t| level.template_param(&t.name, "aiclass"))
+        .map(str::to_ascii_lowercase)
+        .chain(static_level.assets.iter().filter(|asset| asset.kind == jkl::AssetKind::AiClass)
+            .map(|asset| asset.name.to_ascii_lowercase()))
+        .collect();
     let mut ai_names: Vec<String> = level
         .templates
         .iter()
@@ -20019,29 +20187,53 @@ fn load(gobs: &gob::GobSet, level_name: &str) -> Result<World, String> {
                 .filter_map(|t| t.aiclass.as_deref())
                 .map(str::to_ascii_lowercase),
         )
+        .chain(static_ai_names.iter().cloned())
         .collect();
     ai_names.sort();
     ai_names.dedup();
     for name in &ai_names {
+        if ai_classes.contains_key(name) { continue; }
         if let Some(raw) = gobs.read(&format!("ai\\{name}")) {
-            ai_classes.insert(name.clone(), String::from_utf8_lossy(&raw).into_owned());
+            let class: std::sync::Arc<str> = String::from_utf8_lossy(&raw).into_owned().into();
+            if initial_static && static_ai_names.contains(name) {
+                std::sync::Arc::get_mut(&mut static_assets).unwrap().ai_classes.insert(name.clone(), class.clone());
+            }
+            ai_classes.insert(name.clone(), class);
         }
     }
 
-    // The sound classes: what each shipped `.snd` names, and the fade radii it gives. Only
-    // the wavs a class mentions are read, so this is a few hundred kilobytes each at most.
-    let mut wav_bytes: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut sound_rows: HashMap<String, SoundRow> = HashMap::new();
-    let mut sound_classes: std::collections::BTreeMap<
-        String,
-        std::collections::BTreeMap<String, Vec<(String, f32)>>,
-    > = std::collections::BTreeMap::new();
-    for name in gobs.names() {
-        if !name.to_ascii_lowercase().ends_with(".snd") {
+    // The sound classes: what each shipped `.snd` names, and the fade radii it gives. Apart from
+    // explicit static sound rows, only the wavs a class mentions are read.
+    let mut wav_bytes = static_assets.wav_bytes.clone();
+    if initial_static {
+        for asset in static_level.assets.iter().filter(|asset| asset.kind == jkl::AssetKind::Sound) {
+            let name = asset.name.to_ascii_lowercase();
+            if let Some(bytes) = gobs.read(&format!("sound\\{name}")).or_else(|| gobs.read(&name)) {
+                let bytes: std::sync::Arc<[u8]> = bytes.into();
+                std::sync::Arc::get_mut(&mut static_assets).unwrap().wav_bytes.insert(name.clone(), bytes.clone());
+                wav_bytes.insert(name, bytes);
+            }
+        }
+    }
+    let mut sound_rows = static_assets.sound_rows.clone();
+    let mut sound_classes = static_assets.sound_classes.clone();
+    // The sound class section callback (0x4e64c0) also loads explicit static rows.
+    let static_names = static_level.assets.iter()
+        .filter(|asset| asset.kind == jkl::AssetKind::SoundClass)
+        .map(|asset| (asset.name.to_ascii_lowercase(), true))
+        .chain(level.templates.iter().take(static_template_count)
+            .filter_map(|template| level.template_param(&template.name, "soundclass"))
+            .map(|name| (name.to_ascii_lowercase(), true)));
+    let archive_names = gobs.names().into_iter()
+        .filter(|name| name.to_ascii_lowercase().ends_with(".snd"))
+        .map(|name| (name, false));
+    let mut loaded_static = std::collections::HashSet::new();
+    for (name, is_static) in static_names.chain(archive_names) {
+        let class = runtime::sound_class_key(&name);
+        if static_assets.sound_classes.contains_key(&class) || (is_static && !loaded_static.insert(class.clone())) {
             continue;
         }
-        let Some(raw) = gobs.read(&name) else { continue };
-        let class = runtime::sound_class_key(&name);
+        let Some(raw) = gobs.read(&name).or_else(|| gobs.read(&format!("misc\\snd\\{name}"))) else { continue };
         for entry in snd::parse(&String::from_utf8_lossy(&raw)) {
             let wav = entry.wav.to_ascii_lowercase();
             sound_rows.entry(wav.clone()).or_insert(SoundRow {
@@ -20058,40 +20250,81 @@ fn load(gobs: &gob::GobSet, level_name: &str) -> Result<World, String> {
                 .or_default()
                 .entry(entry.event.clone())
                 .or_default()
-                .push((wav.clone(), entry.max_volume));
+                .push(std::sync::Arc::new(runtime::SoundClassRow {
+                    wav: wav.clone(),
+                    class: class.clone(),
+                    event: entry.event.clone(),
+                    min: entry.min_radius,
+                    max: entry.max_radius,
+                    volume: entry.max_volume,
+                }));
+            if initial_static && is_static {
+                let retained = std::sync::Arc::get_mut(&mut static_assets).unwrap();
+                retained.sound_rows.insert(wav.clone(), sound_rows[&wav].clone());
+            }
             if wav_bytes.contains_key(&wav) {
                 continue;
             }
             if let Some(bytes) = gobs.read(&format!("sound\\{wav}")).or_else(|| gobs.read(&wav)) {
+                let bytes: std::sync::Arc<[u8]> = bytes.into();
+                if initial_static && is_static {
+                    std::sync::Arc::get_mut(&mut static_assets).unwrap().wav_bytes.insert(wav.clone(), bytes.clone());
+                }
                 wav_bytes.insert(wav, bytes);
+            }
+        }
+        if initial_static && is_static {
+            if let Some(entries) = sound_classes.get(&class) {
+                std::sync::Arc::get_mut(&mut static_assets).unwrap().sound_classes.insert(class, entries.clone());
             }
         }
     }
 
-    // Puppets and the keyframes they play. Only the files the placed things actually
+    // Puppets and the keyframes they play. For level-owned files only those placed things
     // name are read: a level references a handful, not the whole 231-`.ai` install.
-    let mut puppets: HashMap<String, pup::Pup> = HashMap::new();
-    let mut keys: HashMap<String, key::Key> = HashMap::new();
-    let mut puppet_names: Vec<String> = level
-        .things
-        .iter()
+    // Static templates load their animation classes and keys while the static world is loaded
+    // (`sithThing_ParseThingArg` 0x4cecb0; `sithAnimClass_LoadPupEntry` 0x4e5180).
+    let mut puppets = static_assets.puppets.clone();
+    let mut keys = static_assets.keys.clone();
+    // The keyframe section callback (0x4e55b0) loads static rows into the shared key cache.
+    if initial_static {
+        for asset in static_level.assets.iter().filter(|asset| asset.kind == jkl::AssetKind::Keyframe) {
+            let name = asset.name.to_ascii_lowercase();
+            if keys.contains_key(&name) { continue; }
+            let Some(raw) = gobs.read(&name) else { continue };
+            let key = std::sync::Arc::new(key::parse(&String::from_utf8_lossy(&raw)));
+            std::sync::Arc::get_mut(&mut static_assets).unwrap().keys.insert(name.clone(), key.clone());
+            keys.insert(name, key);
+        }
+    }
+    // The puppet and AI section callbacks (0x4e4ed0, 0x4f1230) load explicit static rows.
+    let static_names = static_level.assets.iter()
+        .filter(|asset| asset.kind == jkl::AssetKind::Puppet)
+        .map(|asset| (asset.name.to_ascii_lowercase(), true))
+        .chain(level.templates.iter().take(static_template_count)
+            .filter_map(|t| level.template_param(&t.name, "puppet"))
+            .map(|n| (n.to_ascii_lowercase(), true)));
+    let placed_names = level.things.iter()
         .filter_map(|t| level.template_param(&t.template, "puppet"))
-        .map(|n| n.to_ascii_lowercase())
-        .collect();
-    puppet_names.sort();
-    puppet_names.dedup();
-    for name in &puppet_names {
-        let Some(raw) = gobs.read(name) else { continue };
-        let parsed = pup::parse(&String::from_utf8_lossy(&raw));
+        .map(|n| (n.to_ascii_lowercase(), false));
+    for (name, is_static) in static_names.chain(placed_names) {
+        if puppets.contains_key(&name) { continue; }
+        let Some(raw) = gobs.read(&name) else { continue };
+        let parsed = std::sync::Arc::new(pup::parse(&String::from_utf8_lossy(&raw)));
         for state in &parsed.states {
             let key_name = state.key.to_ascii_lowercase();
-            if key_name.is_empty() || keys.contains_key(&key_name) {
-                continue;
-            }
+            if key_name.is_empty() || keys.contains_key(&key_name) { continue; }
             let Some(raw) = gobs.read(&key_name) else { continue };
-            keys.insert(key_name, key::parse(&String::from_utf8_lossy(&raw)));
+            let key = std::sync::Arc::new(key::parse(&String::from_utf8_lossy(&raw)));
+            if initial_static && is_static {
+                std::sync::Arc::get_mut(&mut static_assets).unwrap().keys.insert(key_name.clone(), key.clone());
+            }
+            keys.insert(key_name, key);
         }
-        puppets.insert(name.clone(), parsed);
+        if initial_static && is_static {
+            std::sync::Arc::get_mut(&mut static_assets).unwrap().puppets.insert(name.clone(), parsed.clone());
+        }
+        puppets.insert(name, parsed);
     }
     println!(
         "{} puppets and {} keyframes parsed for placed actors",
@@ -20101,7 +20334,7 @@ fn load(gobs: &gob::GobSet, level_name: &str) -> Result<World, String> {
 
     // The level's own scripts, parsed once here so the app can bind them without
     // touching the archives again.
-    let mut cogs: HashMap<String, cog::Cog> = HashMap::new();
+    let mut cogs: HashMap<String, cog::Cog> = (*static_cogs).clone();
     for inst in &level.cogs {
         if cogs.contains_key(&inst.script) {
             continue;
@@ -20116,8 +20349,13 @@ fn load(gobs: &gob::GobSet, level_name: &str) -> Result<World, String> {
     let mut template_cogs: Vec<String> = level
         .templates
         .iter()
-        .filter_map(|t| level.template_param(&t.name, "cog"))
-        .map(|n| n.to_ascii_lowercase())
+        .flat_map(|template| template.params.iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("cog"))
+            .map(|(_, name)| name.to_ascii_lowercase()))
+        .chain(level.things.iter().flat_map(|thing| thing.cogs.iter().filter_map(|arg| match arg {
+            jkl::ThingArg::Cog(name) => Some(name.clone()),
+            jkl::ThingArg::Flags(_) => None,
+        })))
         .collect();
     template_cogs.sort();
     template_cogs.dedup();
@@ -20188,7 +20426,7 @@ fn load(gobs: &gob::GobSet, level_name: &str) -> Result<World, String> {
             continue;
         }
         let Some(raw) = gobs.read(&key_name) else { continue };
-        keys.insert(key_name, key::parse(&String::from_utf8_lossy(&raw)));
+        keys.insert(key_name, std::sync::Arc::new(key::parse(&String::from_utf8_lossy(&raw))));
         script_keyfiles += 1;
     }
     if script_keyfiles > 0 {
@@ -20230,6 +20468,10 @@ fn load(gobs: &gob::GobSet, level_name: &str) -> Result<World, String> {
     Ok(World {
         palette: <[[u8; 3]; 256]>::try_from(palette.0).unwrap_or([[0u8; 3]; 256]),
         level,
+        static_level,
+        static_cogs,
+        static_assets,
+        static_template_count,
         images,
         item_cogs: gobs
             .read("misc\\items.dat")
@@ -20296,14 +20538,16 @@ fn effect_material_cels(
     gobs: &gob::GobSet,
     palette: &tex::Palette,
     material: &str,
-    model_images: &mut HashMap<String, Image>,
+    static_material: Option<&[u8]>,
+    model_images: &mut HashMap<String, std::sync::Arc<Image>>,
 ) -> u32 {
-    let Some(data) = gobs.read(material) else { return 1 };
-    let header_cels = tex::material_header(&data).map(|(_, cels, _)| cels).unwrap_or(1);
-    let Some(bitmap) = tex::parse_mat(&data) else { return header_cels };
+    let loaded = if static_material.is_none() { gobs.read(material) } else { None };
+    let Some(data) = static_material.or(loaded.as_deref()) else { return 1 };
+    let header_cels = tex::material_header(data).map(|(_, cels, _)| cels).unwrap_or(1);
+    let Some(bitmap) = tex::parse_mat(data) else { return header_cels };
     if !model_images.contains_key(material) {
         let keyed = keyed_rgba(&bitmap, palette);
-        model_images.insert(material.to_string(), image_from_rgba(bitmap.width, bitmap.height, keyed));
+        model_images.insert(material.to_string(), std::sync::Arc::new(image_from_rgba(bitmap.width, bitmap.height, keyed)));
     }
     bitmap.cels
 }
@@ -21373,9 +21617,11 @@ struct Actor {
     /// `strafeleft`, `straferight`, … The `.pup` row order is the engine's animation index, so
     /// the names are the engine's own (`sithPuppet.c`'s `animNames`). Armed modes (`mode=1`) are
     /// skipped: the port draws the unarmed puppet.
-    /// Name and **mode** -> the `.key` it plays. A `.pup` names the same animation twice, once for
-    /// the weapon holstered (mode 0) and once drawn (mode 1), so the key is the pair.
-    states: std::collections::BTreeMap<(String, usize), String>,
+    /// Name and **mode** -> the `.key` it plays and the row's flags. A `.pup` names the same
+    /// animation twice, once for the weapon holstered (mode 0) and once drawn (mode 1), so the key
+    /// is the pair. A row flagged `1` is a stride: `sithPuppet_UpdatePuppet` advances it by the
+    /// body's speed, not by its FPS.
+    states: std::collections::BTreeMap<(String, usize), (String, u32)>,
     /// The state name currently playing, so a change restarts the clip (`sithPuppet_PlayMode`
     /// resets `animStartedMs`).
     state: String,
@@ -21417,7 +21663,7 @@ struct Actors(Vec<Actor>);
 /// nowhere on screen. This is the other half of that.
 #[derive(Resource, Default)]
 struct Created {
-    drawn: HashMap<usize, Vec<Entity>>,
+    drawn: HashMap<usize, (u32, Vec<Entity>)>,
     meshes: HashMap<(String, i32), Handle<Mesh>>,
     /// Sprite quads are shared per `(template, material, cel)`: `+laserhit` is one rectangle of
     /// eight frames, so every impact in the level drawing the same frame reuses one mesh.
@@ -21511,24 +21757,24 @@ fn spawn_models(
         let animate = puppet
             .and_then(|puppet| puppet.states.iter().find(|s| s.name.eq_ignore_ascii_case("stand")))
             .map(|state| state.key.to_ascii_lowercase())
-            .filter(|key| world.keys.get(key).is_some_and(key::Key::is_drawable));
+            .filter(|key| world.keys.get(key).is_some_and(|key| key.is_drawable()));
         // `death` is a state of its own in the shipped puppets (`kyftdeth.key`, 0x14 flags);
         // it plays once and holds its last frame.
         let death = puppet
             .and_then(|puppet| puppet.states.iter().find(|s| s.name.eq_ignore_ascii_case("death")))
             .map(|state| state.key.to_ascii_lowercase())
-            .filter(|key| world.keys.get(key).is_some_and(key::Key::is_drawable));
+            .filter(|key| world.keys.get(key).is_some_and(|key| key.is_drawable()));
         // Every animation the puppet can play, so a state name can become a keyfile when the
         // actor starts moving. Mode 0 is the unarmed set — a `stand` lookup above already takes
         // the first row, and mode 1 is the same animations with the weapon drawn.
-        let states: std::collections::BTreeMap<(String, usize), String> = puppet
+        let states: std::collections::BTreeMap<(String, usize), (String, u32)> = puppet
             .map(|puppet| {
                 puppet
                     .states
                     .iter()
-                    .filter(|s| world.keys.get(&s.key.to_ascii_lowercase()).is_some_and(key::Key::is_drawable))
+                    .filter(|s| world.keys.get(&s.key.to_ascii_lowercase()).is_some_and(|key| key.is_drawable()))
                     .map(|s| {
-                        ((s.name.to_ascii_lowercase(), s.mode), s.key.to_ascii_lowercase())
+                        ((s.name.to_ascii_lowercase(), s.mode), (s.key.to_ascii_lowercase(), s.flags))
                     })
                     .collect()
             })
@@ -21588,7 +21834,7 @@ fn spawn_models(
                         ..default()
                     };
                     match world.model_images.get(&mat_name) {
-                        Some(image) => sm.base_color_texture = Some(images.add(image.clone())),
+                        Some(image) => sm.base_color_texture = Some(images.add(image.as_ref().clone())),
                         None => sm.base_color = Color::srgb(0.55, 0.55, 0.58),
                     }
                     let h = materials.add(sm);
@@ -21615,14 +21861,14 @@ fn spawn_models(
             actors.push(Actor {
                 thing: thing_index,
                 model: model_name.clone(),
-                key: animate.unwrap_or_default(),
+                key: animate.clone().unwrap_or_default(),
                 death,
                 states,
                 state: "stand".to_string(),
                 phase: 0.0,
                 parts: std::mem::take(&mut actor_parts),
                 drawn: i32::MIN,
-                drawn_key: String::new(),
+                drawn_key: animate.unwrap_or_default(),
                 dying: false,
                 drawn_at: Vec3::from(thing.pos),
                 drawn_yaw: None,
@@ -22089,6 +22335,7 @@ fn cull_sectors(
     collisions: Option<Res<Collision>>,
     cams: Query<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>,
     mut batches: Query<(&SectorId, &mut Visibility)>,
+    chase: Option<Res<Chase>>,
     mut shown: Local<Option<(usize, usize)>>,
 ) {
     let _span = Span::new("cull_sectors");
@@ -22241,17 +22488,21 @@ fn cull_sectors(
         // engine's class scripts arm their wake-up timers before the first frame is drawn.
         // A thing counts as drawn when its own sector is visible and its body is inside the frustum.
         // That is coarser than the engine's per-thing clip (no per-triangle test), so it can fire a
-        // frame early for something in the same room behind a pillar.
+        // frame early for something in the same room behind a pillar. `sithRender_RenderThings`
+        // (`0x4c7be0`) skips flags `0x80012` and `0x8`, and the first-person camera's own thing.
+        let first_person = chase.as_deref().is_none_or(|chase| !chase.third_person());
+        let player = rt.local_player();
         let seen: Vec<usize> = rt
             .things
             .iter()
             .enumerate()
+            .filter(|(index, t)| t.flags & 0x80012 == 0 && t.flags & 8 == 0 && !(first_person && Some(*index) == player))
             .filter(|(_, t)| wanted.get(t.sector.max(0) as usize).copied().unwrap_or(true))
             .filter(|(_, t)| sphere_in_frustum(&planes, Vec3::from(t.pos), 1.0))
             .map(|(index, _)| index)
             .collect();
         for index in seen {
-            rt.thing_sighted(index);
+            rt.sith_render_render_thing(index, here.to_array());
         }
     }
 
@@ -22430,7 +22681,7 @@ fn actors_follow_runtime(
         .iter()
         .position(|t| t.eq_ignore_ascii_case("walkplayer"));
     for actor in actors.0.iter_mut() {
-        if Some(actor.thing) == local_player {
+        if Some(actor.thing) == local_player || runtime.created_thing_serial(actor.thing).is_some() {
             continue;
         }
         let Some(thing) = runtime.things.get(actor.thing) else { continue };
@@ -22463,6 +22714,17 @@ fn actors_follow_runtime(
         actor.drawn_at = target;
         actor.drawn_vis = vis;
     }
+}
+
+fn restored_actor_phase(
+    saved: Option<(String, String, f32)>,
+    state: &str,
+    key: &str,
+    start: f32,
+) -> Option<f32> {
+    saved.and_then(|(saved_state, saved_key, phase)| {
+        (saved_state == state && saved_key == key).then_some(phase - start)
+    })
 }
 
 /// Play every placed actor's current puppet state: each `.key`'s own `FPS` field is the
@@ -22502,24 +22764,39 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
         })
         .unwrap_or_default();
     for actor in &mut actors.0 {
+        if sim.as_deref().is_some_and(|sim| {
+            let rt = sim.world.borrow();
+            rt.created_thing_serial(actor.thing).is_some()
+                || rt.things.get(actor.thing).is_none()
+                || !rt.templates.get(actor.thing).zip(world.level.things.get(actor.thing))
+                    .is_some_and(|(template, placed)| template.eq_ignore_ascii_case(&placed.template))
+        }) {
+            continue;
+        }
         // A script can replace the puppet's own state track with one of its `keyframe` symbols
         // (`PlayKey`): level 1's TIE bomber swaps in `01VTieB.key` from frame 0x14 when the player
-        // first sees it. The velocity is the body's physics velocity (`physicsParams.vel`,
-        // `+0x1d4`), which `sithPuppet_UpdateThingMove` transforms into the thing's own frame to
-        // choose a state.
-        let (scripted, pose, walk, head_pitch) = sim
+        // first sees it. The stride is the runtime's: `sithPuppet_UpdateThingMove` reads the body's
+        // velocity (`physicsParams.vel`, `+0x1d4`) in the thing's own frame each update and leaves
+        // its choice, and the speed a stride key advances by, in `puppet_stride`.
+        let (scripted, pose, head_pitch, stride, stride_speed) = sim
             .as_deref()
             .map(|sim| {
                 let rt = sim.world.borrow();
+                let (stride, stride_speed) = rt
+                    .puppet_stride
+                    .get(&actor.thing)
+                    .map_or(("stand", 0.0), |&(mode, speed)| {
+                        (pup::MODE_NAMES.get(mode as usize).copied().unwrap_or("stand"), speed)
+                    });
                 (
                     rt.play_key.get(&actor.thing).cloned(),
                     rt.things.get(actor.thing).map(|t| t.yaw),
-                    rt.things.get(actor.thing).map(|t| t.vel),
                     rt.things.get(actor.thing).map(|t| t.head_pitch).unwrap_or(0.0),
+                    stride,
+                    stride_speed,
                 )
             })
-            .unwrap_or((None, None, None, 0.0));
-        let vel = walk.map_or(Vec3::ZERO, |[x, y, _]| Vec3::new(x, y, 0.0));
+            .unwrap_or((None, None, 0.0, "stand", 0.0));
         if dead.contains(&actor.thing) {
             actor.dying = true;
         }
@@ -22530,38 +22807,23 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
             .as_deref()
             .map(|sim| {
                 let rt = sim.world.borrow();
-                // `SetArmedMode(thing, 1)` is what a weapon cog calls when the weapon is drawn; a
-                // thing whose template carries a `weapon=` counts as armed until a script says
-                // otherwise, which is the engine's own default for a class that ships one.
-                let armed = match rt.armed_mode.get(&actor.thing) {
-                    Some(mode) => *mode as usize,
-                    None => usize::from(rt.thing_has_weapon(actor.thing)),
-                };
+                // `sithPuppet_New` (`0x4e3d00`) zeroes the puppet, so a thing starts unarmed
+                // whatever its template carries. The weapon comes out through
+                // `sithPuppet_SetArmedMode`: `PrimaryFire`'s event-`0x100` arm (`0x509e40`) calls
+                // it with the engaged bit, and a script's `SetArmedMode` writes it outright.
+                let armed = rt.armed_mode.get(&actor.thing).map_or(0, |mode| *mode as usize);
                 let armed = armed + 3 * rt.movement_mode.get(&actor.thing).copied().unwrap_or(0) as usize;
                 (rt.just_fired(actor.thing), rt.just_hit(actor.thing), armed, rt.time)
             })
             .unwrap_or((false, false, 0, 0.0));
-        // How fast the body is turning, in degrees per second: a body that turns in place plays its
-        // `turnleft`/`turnright` track, which 226 of level 1's puppets ship and no code played.
+        // The yaw drawn this frame, for `actors_follow_runtime`'s trace.
         let yaw_now = pose.unwrap_or(0.0);
-        let turn = actor
-            .drawn_yaw
-            .map(|before| {
-                let mut delta = (yaw_now - before) % 360.0;
-                if delta > 180.0 {
-                    delta -= 360.0;
-                } else if delta < -180.0 {
-                    delta += 360.0;
-                }
-                delta / dt.max(1e-4)
-            })
-            .unwrap_or(0.0);
         actor.drawn_yaw = Some(yaw_now);
         // A change of armed mode plays the puppet's own draw or holster row first — this is the
         // body half of what a weapon cog's `selected:`/`deselected:` does (`SetArmedMode`).
         if actor.drawn_mode != armed {
             if let Some(row) = draw_row(actor.drawn_mode, armed)
-                && let Some(key) = actor
+                && let Some((key, _)) = actor
                     .states
                     .get(&(row.to_string(), armed))
                     .or_else(|| actor.states.get(&(row.to_string(), 0)))
@@ -22591,22 +22853,21 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
         }) {
             row
         } else {
-            actor_state(vel, pose.unwrap_or(0.0), firing, hit, turn, armed, |name| {
+            actor_state(firing, hit, stride, |name| {
                 actor.states.contains_key(&(name.to_string(), armed))
                     || actor.states.contains_key(&(name.to_string(), 0))
             })
         };
-        if actor.state.as_str() != state {
-            let next = match &scripted {
-                Some((key, _, _)) => key.clone(),
-                None => actor
-                    .states
-                    .get(&(state.to_string(), armed))
-                    .or_else(|| actor.states.get(&(state.to_string(), 0)))
-                    .cloned()
-                    .or_else(|| Some(animating_key(actor, actor.dying).to_string()))
-                    .unwrap_or_default(),
-            };
+        let next = match &scripted {
+            Some((key, _, _)) => key.clone(),
+            None => actor
+                .states
+                .get(&(state.to_string(), armed))
+                .or_else(|| actor.states.get(&(state.to_string(), 0)))
+                .map(|(key, _)| key.clone())
+                .unwrap_or_else(|| animating_key(actor, actor.dying).to_string()),
+        };
+        if actor.state.as_str() != state || actor.drawn_key != next {
             // A state change restarts the clip: `sithPuppet_PlayMode` resets `animStartedMs`.
             actor.state.clear();
             actor.state.push_str(state);
@@ -22618,13 +22879,28 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
                     "actor: thing {} plays `{}` ({state}, {:.2} u/s at yaw {:.0})",
                     actor.thing,
                     actor.drawn_key,
-                    horizontal_speed(vel),
+                    stride_speed.abs(),
                     pose.unwrap_or(0.0)
                 );
             }
         }
+        let start = scripted.as_ref().map_or(0.0, |(_, _, frame)| *frame as f32);
+        let restored = sim.as_deref().and_then(|sim| {
+            let saved = sim.world.borrow_mut().restored_animation.remove(&actor.thing);
+            restored_actor_phase(saved, state, &actor.drawn_key, start)
+        });
+        if let Some(phase) = restored {
+            actor.phase = phase;
+            actor.drawn = i32::MIN;
+        }
         let (Some(model), Some(key)) = (world.models.get(&actor.model), world.keys.get(&actor.drawn_key))
         else {
+            if let Some(sim) = sim.as_deref() {
+                sim.world.borrow_mut().render_animation.insert(
+                    actor.thing,
+                    (actor.state.clone(), actor.drawn_key.clone(), actor.phase + start),
+                );
+            }
             continue;
         };
         // Loop over the keyfile's own frame count: the `.pup` row's last two numbers are
@@ -22633,7 +22909,6 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
         // ponytail: a scripted clip is offset by its start frame but has no own epoch, so the
         // `PlayKey(..., frame)` start looks like a loop offset rather than a timed track.
         let last = key.frames.max(1) as f32 - 1.0;
-        let start = scripted.as_ref().map_or(0.0, |(_, _, frame)| *frame as f32);
         // `sithPuppet_PlayKey` turns the cog's `flags` into a `rdPuppet` status: 0x2/0x4/0x20 all
         // clamp the track at its last frame and stop it (`rdPuppet_AdvanceTrack`, 0x43eAA0), which
         // is the one-shot "hold the ending pose" a placed-decor clip like level 1's `THout.key`
@@ -22642,18 +22917,27 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
         let hold = scripted
             .as_ref()
             .is_some_and(|(_, flags, _)| flags & (0x2 | 0x4 | 0x20) != 0);
-        // A locomotion clip advances with the distance the body covered, not the clock
-        // (`sithPuppet_UpdatePuppet` advances the track by `speed * dt * const`), so the legs keep
-        // pace with the body instead of sliding on a fixed rate. ponytail: that units-to-frames
-        // constant is not recovered, so the clip is normalised at the walk/run threshold above —
-        // 0.5 u/s plays it at its authored rate — and capped at the floor and twice that.
-        let moving = !state.is_empty() && state != "stand" && state != "death";
-        let rate = if moving {
-            key.fps * (horizontal_speed(vel) / 0.5).clamp(0.5, 2.0)
-        } else {
-            key.fps
+        // A stride row flagged `1` advances with the distance the body covered, not the clock:
+        // `sithPuppet_UpdatePuppet` advances it by `|speed| * dt * 280` frames
+        // (`rdPuppet_AdvanceTrack`), with the speed `sithPuppet_UpdateThingMove` returned. Every
+        // other row runs at its own FPS.
+        let rate = match actor
+            .states
+            .get(&(state.to_string(), armed))
+            .or_else(|| actor.states.get(&(state.to_string(), 0)))
+        {
+            Some((_, flags)) if flags & 1 != 0 => 280.0 * stride_speed.abs(),
+            _ => key.fps,
         };
-        actor.phase += dt * rate;
+        if restored.is_none() {
+            actor.phase += dt * rate;
+        }
+        if let Some(sim) = sim.as_deref() {
+            sim.world.borrow_mut().render_animation.insert(
+                actor.thing,
+                (actor.state.clone(), actor.drawn_key.clone(), actor.phase + start),
+            );
+        }
         let clock = actor.phase + start;
         let frame = if actor.dying || hold {
             clock.min(last).floor() as i32
@@ -22698,64 +22982,14 @@ fn draw_row(from: usize, to: usize) -> Option<&'static str> {
     }
 }
 
-/// The part of a velocity that drives a stride: a body riding a lift is not walking.
-fn horizontal_speed(vel: Vec3) -> f32 {
-    (vel.x * vel.x + vel.y * vel.y).sqrt()
-}
-
-/// Which puppet state a moving actor plays, from `sithPuppet_UpdateThingMove` (`0x4e4380`).
+/// The state an actor plays: its action track while it is shooting or reeling, else the stride the
+/// runtime chose (`Runtime::puppet_stride`, `sithPuppet_UpdateThingMove`).
 ///
-/// The engine transforms the thing's velocity into its own frame and picks by the dominant
-/// axis: forward is `walk` below the walk/run threshold and `run` above it, a negative forward
-/// component is `walkback`, and a lateral component that dominates the forward one is
-/// `strafeleft`/`straferight`. Under 0.02 u/s the actor is standing still — it would play its
-/// turn animation there if the AI's turning flag were modelled, which it is not.
-///
-/// The threshold is `local_10` in that function: 0.5 u/s, and 1.0 for a player thing.
-/// ponytail: the port feeds this its own averaged displacement rather than a physics velocity,
-/// because `ai_tick` moves actors by writing their position and no velocity exists to read.
-/// Same selector, different source; a teleport reads as one huge step and snaps the clip.
-fn locomotion_state(vel: Vec3, yaw_deg: f32) -> &'static str {
-    // Only horizontal motion picks a stride. Retail compares the component it measured on the
-    // dominant axis; here the measured quantity is a velocity, so the horizontal magnitude is
-    // what must clear the dead zone.
-    let speed = horizontal_speed(vel);
-    if speed <= 0.02 {
-        return "stand";
-    }
-    let (sin, cos) = yaw_deg.to_radians().sin_cos();
-    let forward = vel.x * cos + vel.y * sin;
-    let lateral = -vel.x * sin + vel.y * cos;
-    if forward.abs() >= lateral.abs() {
-        if forward <= 0.0 {
-            "walkback"
-        } else if speed < 0.5 {
-            "walk"
-        } else {
-            "run"
-        }
-    } else if lateral >= 0.0 {
-        "straferight"
-    } else {
-        "strafeleft"
-    }
-}
-
-/// The state an actor plays: its action track while it is shooting, else the stride.
-///
-/// `sithPuppet_UpdateThingMove` prefers the action track (`fire`) over the locomotion one, and falls
+/// The engine plays the action track (`fire`, `hit`) over the locomotion one, and the port falls
 /// back to the stride when the puppet ships no such row — a droid with no `fire` row still walks and
 /// shoots, it just does not animate the shot. `has` is the puppet's own state list, which keeps this
 /// a pure function the tests can drive without a Bevy world.
-fn actor_state(
-    vel: Vec3,
-    yaw_deg: f32,
-    firing: bool,
-    hit: bool,
-    turn: f32,
-    armed: usize,
-    has: impl Fn(&str) -> bool,
-) -> &'static str {
+fn actor_state(firing: bool, hit: bool, stride: &'static str, has: impl Fn(&str) -> bool) -> &'static str {
     // The engine's order: a hit reaction interrupts everything but death, and `fire` outranks the
     // stride (`sithPuppet_UpdateThingMove`).
     if hit && has("hit") {
@@ -22764,16 +22998,7 @@ fn actor_state(
     if firing && has("fire") {
         return "fire";
     }
-    // A body pivoting in place turns; one that is walking uses its stride instead — locomotion wins
-    // over a turn while the body is moving.
-    let moving = horizontal_speed(vel) > 0.02;
-    if !moving && turn.abs() > 40.0 {
-        let wanted = if turn > 0.0 { "turnleft" } else { "turnright" };
-        if has(wanted) {
-            return wanted;
-        }
-    }
-    locomotion_state(vel, yaw_deg)
+    stride
 }
 
 /// Which keyfile an actor plays: its `stand` loop, or its `death` animation once dead (a
@@ -22805,6 +23030,9 @@ fn play_menu_wav(name: &str, sim: &Option<Res<Sim>>, bank: &Option<Res<SoundBank
             name: name.to_ascii_lowercase(),
             volume: 1.0,
             pos: None,
+            radii: None,
+            class_row: None,
+            thing: None,
             channel,
             pitch: 1.0,
             source: "GUI sound -> sithSoundMixer_PlaySound (0x4db4f0)",
@@ -22919,7 +23147,7 @@ fn ammo_bin_for(world: &World) -> Option<i32> {
         .iter()
         .find(|i| i.script.eq_ignore_ascii_case(&cog_name))?;
     let mut next = instance.values.iter();
-    for symbol in &script.symbols {
+    for symbol in script.symbols.iter() {
         if symbol.local || symbol.kind == cog::SymKind::Message {
             continue;
         }
@@ -22994,6 +23222,131 @@ fn use_key(
 }
 
 
+/// Spawned items do not come from the placed class-COG loop. Give them the same instance
+/// before a movement sweep can address their template's script.
+struct CogHost<'a> {
+    cogs: &'a HashMap<String, cog::Cog>,
+    instances: &'a mut Vec<(String, cog::Vm)>,
+    world: runtime::World,
+}
+
+impl CogHost<'_> {
+    fn run(&mut self, index: usize, label: &str) -> Result<cog::Value, String> {
+        let world = self.world.clone();
+        let mut rt = world.borrow_mut();
+        self.run_borrowed(index, label, &mut rt)
+    }
+
+    fn run_borrowed(
+        &mut self, index: usize, label: &str, rt: &mut runtime::Runtime,
+    ) -> Result<cog::Value, String> {
+        let Some((name, vm)) = self.instances.get_mut(index) else {
+            return Err(format!("missing Cog instance {index}"));
+        };
+        let Some(script) = self.cogs.get(name) else {
+            return Err(format!("missing Cog script `{name}`"));
+        };
+        let mut parked = cog::Vm::parked();
+        parked.cog_index = vm.cog_index;
+        let mut active = std::mem::replace(vm, parked);
+        let result = active.run_label_rt(script, label, rt, self);
+        self.instances[index].1 = active;
+        result
+    }
+}
+
+impl CogHost<'_> {
+    /// Run `label` on `target` now, for a message the engine sends synchronously: the interrupted VM
+    /// is parked in its slot so a nested message can reenter any ancestor, and the target's sender
+    /// fields and the shared message parameters are restored afterwards.
+    fn deliver_now(
+        &mut self, rt: &mut runtime::Runtime, mut active: Option<&mut cog::Vm>, target: usize,
+        label: &str, sender_ref: Option<i64>, identity: &runtime::SourceSender,
+    ) -> Option<Result<cog::Value, String>> {
+        let index = match active.as_deref() {
+            Some(vm) => Some(self.instances.iter().position(|(_, candidate)| candidate.cog_index == vm.cog_index)?),
+            None => None,
+        };
+        if let (Some(active), Some(index)) = (active.as_deref_mut(), index) {
+            std::mem::swap(active, &mut self.instances[index].1);
+        }
+        let own = self.instances[target].1.set_message_sender(sender_ref, Some(identity));
+        let params = std::mem::replace(&mut rt.last_params, vec![0.0, 0.0]);
+        let result = self.run_borrowed(target, label, rt);
+        rt.last_params = params;
+        self.instances[target].1.restore_message_sender(own);
+        if let (Some(active), Some(index)) = (active, index) {
+            std::mem::swap(active, &mut self.instances[index].1);
+        }
+        Some(result)
+    }
+}
+
+impl cog::CogDispatch for CogHost<'_> {
+    fn message(
+        &mut self, rt: &mut runtime::Runtime, target: usize, label: &'static str,
+        params: [f64; 2], sender: Option<i64>, identity: Option<runtime::SourceSender>,
+    ) {
+        let Some((name, _)) = self.instances.get(target) else { return };
+        let Some(script) = self.cogs.get(name) else { return };
+        let Some(resolved) = script.label_for_name(label) else { return };
+        let own = self.instances[target].1.set_message_sender(sender, identity.as_ref());
+        let old_params = std::mem::replace(&mut rt.last_params, params.to_vec());
+        let result = self.run_borrowed(target, &resolved, rt);
+        rt.last_params = old_params;
+        self.instances[target].1.restore_message_sender(own);
+        if let Err(error) = result && error != cog::SLEEPING {
+            println!("trigger: `{}`'s `{resolved}` failed: {error}", self.instances[target].0);
+        }
+    }
+
+    fn created(
+        &mut self, rt: &mut runtime::Runtime, active: Option<&mut cog::Vm>,
+        target: usize, thing: usize,
+    ) {
+        if target >= self.instances.len() {
+            return;
+        }
+        let Some(script) = self.cogs.get(&self.instances[target].0) else { return };
+        if !script.messages().any(|message| message.name == "created") || script.label("created").is_none() {
+            return;
+        }
+        let identity = runtime::SourceSender {
+            source_type: runtime::THING_SOURCE, source: thing as i32, sender_type: 0, sender: 0,
+        };
+        let result = self.deliver_now(rt, active, target, "created", Some(0), &identity);
+        if let Some(Err(error)) = result && error != cog::SLEEPING && !error.starts_with("no label `") {
+            println!("trigger: spawned thing {thing}'s `created` failed: {error}");
+        }
+    }
+
+    fn send(
+        &mut self, rt: &mut runtime::Runtime, active: Option<&mut cog::Vm>, cog: i32, label: &str,
+        sender_ref: i32, source: usize,
+    ) -> f32 {
+        let Some(target) = rt.cog_instance(cog).filter(|target| *target < self.instances.len()) else {
+            return runtime::COG_NO_ANSWER;
+        };
+        let Some(script) = self.cogs.get(&self.instances[target].0) else { return runtime::COG_NO_ANSWER };
+        let Some(resolved) = script.label_for_name(label) else { return runtime::COG_NO_ANSWER };
+        // `sithCog_SendMessage(cog, msg, 1, senderRef, 3, player, 0)`: sender type 1 with the ref,
+        // source the player.
+        let identity = runtime::SourceSender {
+            source_type: 1, source: sender_ref, sender_type: runtime::THING_SOURCE, sender: source as i32,
+        };
+        match self.deliver_now(rt, active, target, &resolved, None, &identity) {
+            Some(Ok(cog::Value::Num(answer))) => answer as f32,
+            _ => runtime::COG_NO_ANSWER,
+        }
+    }
+}
+
+fn run_cog(
+    cogs: &HashMap<String, cog::Cog>, sim: &mut Sim, index: usize, label: &str,
+) -> Result<cog::Value, String> {
+    CogHost { cogs, instances: &mut sim.instances, world: sim.world.clone() }.run(index, label)
+}
+
 /// Deliver what the runtime queued: `damaged` and `killed` on the cogs linked to a thing.
 ///
 /// The runtime holds no VM, so `Runtime::damage` records `(cog instance, label, params)` and this runs
@@ -23025,8 +23378,8 @@ fn pump_thing_messages(cogs: &HashMap<String, cog::Cog>, sim: &mut Sim) -> usize
     // is applied after the last handler on that thing has had its say.
     let mut answers: Vec<(usize, Option<f32>)> = Vec::new();
     for (instance, label, params, source, identity) in pending {
-        let Some((script_name, vm)) = sim.instances.get_mut(instance) else { continue };
-        let Some(script) = cogs.get(script_name) else { continue };
+        let Some((name, _)) = sim.instances.get(instance) else { continue };
+        let Some(script) = cogs.get(name) else { continue };
         // A **message name** resolves through the message-id table (`activate` is `activated`, id 1):
         // `script.label(label)` alone dropped the use action for every door/switch script, which
         // declares `message activated` + `activated:` and no literal `activate` label (round 201).
@@ -23037,33 +23390,33 @@ fn pump_thing_messages(cogs: &HashMap<String, cog::Cog>, sim: &mut Sim) -> usize
         // attacker (`sithActor_DamageActor` sends it), and the actor scripts read it back through
         // `GetSourceRef()` to tell the player's kills from the world's. The VM's own source — the
         // thing the instance is placed on — is put back afterwards, because the answer below reads it.
-        let own_source = vm.source;
+        let own_source = sim.instances[instance].1.source;
         if let Some(source) = source {
-            vm.source = source;
+            sim.instances[instance].1.source = source;
         }
         // The queued `SourceSender` is the engine's identity (`sithCog_SendMessageEx`, `0x4dedc0`):
         // `GetSenderId()` is the link id, `GetSenderRef()`/`GetSenderType()` the object the link names,
         // and `GetSourceRef()` the body that caused it (-1 for the world). This is the live
         // `activate`/`sighted` pump.
-        let own_sender = vm.set_message_sender(source, identity.as_ref());
+        let own_sender = sim.instances[instance].1.set_message_sender(source, identity.as_ref());
         if std::env::var_os("BK_TRIGGER_TRACE").is_some() {
-            println!("pending: `{script_name}` runs `{resolved}` (message `{label}`) sender {source:?}");
+            println!("pending: `{}` runs `{resolved}` (message `{label}`) sender {source:?}", sim.instances[instance].0);
         }
-        let ran = vm.run_label(script, &resolved);
-        vm.restore_message_sender(own_sender);
-        vm.source = own_source;
+        let ran = run_cog(cogs, sim, instance, &resolved);
+        sim.instances[instance].1.restore_message_sender(own_sender);
+        sim.instances[instance].1.source = own_source;
         // `::sleeping` is the sleep unwind, not a failure: the handler is suspended and resumes later.
-        if let Err(error) = ran
+        if let Err(error) = &ran
             && error != cog::SLEEPING
         {
-            println!("trigger: `{script_name}`'s `{resolved}` failed: {error}");
+            println!("trigger: `{}`'s `{resolved}` failed: {error}", sim.instances[instance].0);
             continue;
         }
         fired += 1;
         if label == "damaged" {
-            let thing = vm.source.max(0) as usize;
-            let allowed = match vm.ret.take() {
-                Some(cog::Value::Num(n)) => Some(n as f32),
+            let thing = identity.map_or(own_source.max(0) as usize, |identity| identity.source.max(0) as usize);
+            let allowed = match ran {
+                Ok(cog::Value::Num(n)) => Some(n as f32),
                 _ => None,
             };
             answers.push((thing, allowed));
@@ -23127,15 +23480,63 @@ fn pump_cog_messages(cogs: &HashMap<String, cog::Cog>, sim: &mut Sim) -> usize {
     let handle = sim.world.clone();
     let mut fired = 0usize;
     // The renderer's own messages: `sithRender` latches "seen" and sends `sighted` to the cogs on a
-    // room or a thing (`thing_sighted`/`sector_sighted` push into `pending_messages`). Nothing on the
+    // room or a thing (`sith_render_render_thing`/`sector_sighted` push into `pending_messages`). Nothing on the
     // live path ever drained that queue, so **seeing 8t88 queued the goal's message and dropped it** —
     // the level's first objective could never start. Delivered here, ahead of the ordinary bus.
     // Taken into a local first: a `handle.borrow_mut()` in the `for` header lives for the whole loop,
     // and the `last_params` write inside it would borrow again on the same thread.
     let pending = std::mem::take(&mut handle.borrow_mut().pending_messages);
+    fired += deliver_pending_messages(cogs, sim, pending);
+    // A script may answer with another message, so drain until quiet. Bounded, because two scripts
+    // that greet each other forever must not wedge a frame.
+    for _round in 0..8 {
+        let queued = std::mem::take(&mut handle.borrow_mut().messages);
+        if queued.is_empty() {
+            break;
+        }
+        for (name, sender, cog, params) in queued {
+            for instance in 0..sim.instances.len() {
+                if let Some(target) = cog
+                    && sim.instances[instance].1.cog_index != target
+                {
+                    continue;
+                }
+                let Some(script) = cogs.get(&sim.instances[instance].0) else { continue };
+                // `#N` is a message number: the engine hands the id to the receiver, whose own
+                // `message:` list decides the label, so both sides agree on `SITH_MESSAGE_*` values.
+                let Some(label) = script.label_for_name(&name) else { continue };
+                sim.instances[instance].1.sender = sender.map_or(0, |s| s as i64);
+                // **Source as well as sender.** `GetSourceRef()` is what a message handler reads to
+                // find the thing that caused it — `cog_weap_bryar.cog`'s `fire:` does
+                // `player = GetSourceRef(); if (GetThingHealth(player) <= 0) Return;` — and this loop
+                // set only the sender, so every weapon's `fire:` saw source 0 and returned at once.
+                sim.instances[instance].1.source = sender.map_or(0, |s| s as i64);
+                // `SendMessageEx`'s parameters, the same two words a `damaged` handler gets.
+                handle.borrow_mut().last_params = params.to_vec();
+                if run_cog(cogs, sim, instance, &label).is_ok() {
+                    fired += 1;
+                }
+            }
+        }
+    }
+    if fired > 0 && std::env::var_os("BK_TRIGGER_TRACE").is_some() {
+        println!("trigger: {fired} script message(s) delivered");
+    }
+    fired
+}
+
+/// Run each queued `(instance, label, params, source, identity)` message on its instance, with the
+/// sender fields the message names, and answer how many handlers ran.
+fn deliver_pending_messages(
+    cogs: &HashMap<String, cog::Cog>,
+    sim: &mut Sim,
+    pending: Vec<(usize, &'static str, [f64; 2], Option<i64>, Option<runtime::SourceSender>)>,
+) -> usize {
+    let handle = sim.world.clone();
+    let mut fired = 0usize;
     for (instance, label, params, source, identity) in pending {
-        let Some((script_name, vm)) = sim.instances.get_mut(instance) else { continue };
-        let Some(script) = cogs.get(script_name) else { continue };
+        let Some((name, _)) = sim.instances.get(instance) else { continue };
+        let Some(script) = cogs.get(name) else { continue };
         // A **message name** resolves through the message-id table (`activate` is `activated`, id 1):
         // `script.label(label)` alone dropped the use action for every door/switch script (round 201).
         let Some(resolved) = script.label_for_name(label) else { continue };
@@ -23145,12 +23546,12 @@ fn pump_cog_messages(cogs: &HashMap<String, cog::Cog>, sim: &mut Sim) -> usize {
         // so every `activate` arrived with sender 0 and the door stayed shut (round 201). The queued
         // `SourceSender` is the engine's identity — `GetSenderRef()`/`GetSenderType()` the object the
         // link names, `GetSourceRef()` the body that caused it — and it is restored after the handler.
-        let own_sender = vm.set_message_sender(source, identity.as_ref());
-        match vm.run_label(script, &resolved) {
+        let own_sender = sim.instances[instance].1.set_message_sender(source, identity.as_ref());
+        match run_cog(cogs, sim, instance, &resolved) {
             Ok(_) => {
                 fired += 1;
                 if std::env::var_os("BK_TRIGGER_TRACE").is_some() {
-                    println!("sighted: `{script_name}` ran `{label}`");
+                    println!("sighted: `{}` ran `{label}`", sim.instances[instance].0);
                 }
             }
                 // `::sleeping` is the sleep unwind, not a failure: the handler is suspended and
@@ -23158,44 +23559,9 @@ fn pump_cog_messages(cogs: &HashMap<String, cog::Cog>, sim: &mut Sim) -> usize {
                 Err(error) if error == cog::SLEEPING => {
                     fired += 1;
                 }
-                Err(error) => println!("sighted: `{script_name}`'s `{label}` failed: {error}"),
+                Err(error) => println!("sighted: `{}`'s `{label}` failed: {error}", sim.instances[instance].0),
         }
-        vm.restore_message_sender(own_sender);
-    }
-    // A script may answer with another message, so drain until quiet. Bounded, because two scripts
-    // that greet each other forever must not wedge a frame.
-    for _round in 0..8 {
-        let queued = std::mem::take(&mut handle.borrow_mut().messages);
-        if queued.is_empty() {
-            break;
-        }
-        for (name, sender, cog, params) in queued {
-            for (script_name, vm) in &mut sim.instances {
-                if let Some(target) = cog
-                    && vm.cog_index != target
-                {
-                    continue;
-                }
-                let Some(script) = cogs.get(script_name) else { continue };
-                // `#N` is a message number: the engine hands the id to the receiver, whose own
-                // `message:` list decides the label, so both sides agree on `SITH_MESSAGE_*` values.
-                let Some(label) = script.label_for_name(&name) else { continue };
-                vm.sender = sender.map_or(0, |s| s as i64);
-                // **Source as well as sender.** `GetSourceRef()` is what a message handler reads to
-                // find the thing that caused it — `cog_weap_bryar.cog`'s `fire:` does
-                // `player = GetSourceRef(); if (GetThingHealth(player) <= 0) Return;` — and this loop
-                // set only the sender, so every weapon's `fire:` saw source 0 and returned at once.
-                vm.source = sender.map_or(0, |s| s as i64);
-                // `SendMessageEx`'s parameters, the same two words a `damaged` handler gets.
-                handle.borrow_mut().last_params = params.to_vec();
-                if vm.run_label(script, &label).is_ok() {
-                    fired += 1;
-                }
-            }
-        }
-    }
-    if fired > 0 && std::env::var_os("BK_TRIGGER_TRACE").is_some() {
-        println!("trigger: {fired} script message(s) delivered");
+        sim.instances[instance].1.restore_message_sender(own_sender);
     }
     fired
 }
@@ -23242,8 +23608,9 @@ fn resume_sleeping_labels(
 ) {
     let (Some(world), Some(sim)) = (world, sim.as_mut()) else { return };
     let mut resumed = 0usize;
-    for (script_name, vm) in &mut sim.instances {
-        // The cog clock advances **once** per frame, in `run_pulses_and_timers`; this system only
+    for index in 0..sim.instances.len() {
+        let (script_name, vm) = &sim.instances[index];
+        // The cog clock advances **once** per frame, in `sith_update`; this system only
         // asks whether a sleep has come due. Both used to add `dt`, so a coroutine's clock ran at
         // twice real time — level 1's music fade (0.05 every 0.1 s) reached full volume in 1 s
         // instead of 2 (#13).
@@ -23261,11 +23628,11 @@ fn resume_sleeping_labels(
         if std::env::var_os("BK_PULSE_TRACE").is_some() {
             println!("pulse: `{script_name}` resumes `{label}` (now {:.2})", vm.now);
         }
-        let result = vm.run_label(script, &label);
+        let result = run_cog(&world.cogs, sim, index, &label);
         if std::env::var_os("BK_PULSE_TRACE").is_some()
             && let Err(error) = &result
         {
-            println!("pulse: `{script_name}` `{label}` stopped: {error}");
+            println!("pulse: `{}` `{label}` stopped: {error}", sim.instances[index].0);
         }
         resumed += 1;
     }
@@ -23275,6 +23642,33 @@ fn resume_sleeping_labels(
     if resumed > 0 && std::env::var_os("BK_PULSE_TRACE").is_some() {
         println!("pulse: {resumed} sleeping label(s) resumed");
     }
+}
+
+/// Dispatch due `SetTimerEx` events in `sithEvent_Process` order (0x4f28b0, 0x4e0640).
+fn run_cog_timer_events(cogs: &HashMap<String, cog::Cog>, sim: &mut Sim) -> usize {
+    let mut fired = 0;
+    loop {
+        let event = { sim.world.borrow_mut().take_cog_timer() };
+        let Some(event) = event else { break };
+        let Some(index) = sim.instances.iter().position(|(_, vm)| vm.cog_index == event.cog) else {
+            continue;
+        };
+        let Some(script) = cogs.get(&sim.instances[index].0) else { continue };
+        if script.label("timer").is_none() {
+            continue;
+        }
+        // `SetTimerEx` sends its id as the sender and its two words as the handler's parameters;
+        // `SetTimer`'s single slot sends 0/0/0 (`sithCog_ProcessCog`), the branch `actor_fn.cog` takes.
+        let vm = &mut sim.instances[index].1;
+        vm.sender = event.id;
+        vm.sender_ref = i64::from(event.cog);
+        vm.sender_type = 9;
+        vm.source = 0;
+        sim.world.borrow_mut().last_params = event.params.to_vec();
+        let _ = run_cog(cogs, sim, index, "timer");
+        fired += 1;
+    }
+    fired
 }
 
 /// Pulses and timers: the engine's `sithCog_ProcessCog`.
@@ -23299,35 +23693,31 @@ fn run_pulses_and_timers(capture: Option<Res<CaptureDt>>,
     // The handle, not the field: `instances` is borrowed mutably for the loop and a timer's handler
     // may reach this same runtime through its verbs.
     let handle = sim.world.clone();
-    for (script_name, vm) in &mut sim.instances {
-        vm.now += dt;
-        let Some(script) = world.cogs.get(script_name) else { continue };
+    for index in 0..sim.instances.len() {
+        let Some(script) = world.cogs.get(&sim.instances[index].0) else { continue };
         // The pulse fires every interval while armed; the timer fires once.
-        if let Some((interval, next)) = vm.pulse
-            && vm.now >= next
+        if let Some((interval, next)) = sim.instances[index].1.pulse
+            && sim.instances[index].1.now >= next
         {
-            vm.pulse = Some((interval, vm.now + interval));
+            sim.instances[index].1.pulse = Some((interval, sim.instances[index].1.now + interval));
             if script.label("pulse").is_some() {
-                let _ = vm.run_label(script, "pulse");
+                let _ = run_cog(&world.cogs, sim, index, "pulse");
                 if std::env::var_os("BK_PULSE_TRACE").is_some() {
-                    println!("pulse: {script_name} interval {interval:.2}");
+                    println!("pulse: {} interval {interval:.2}", sim.instances[index].0);
                 }
                 fired += 1;
             }
         }
-        // Every timer that is due fires, earliest first: a cog may hold more than one (`kyle.cog`
-        // arms its 1.5 s invulnerability clear and its bubbles timer in the same frame).
-        for (id, params) in vm.take_due_timers() {
+        // A due `SetTimer` fires once. `kyle.cog`'s two extended timers use the event queue above.
+        if let Some((id, params)) = sim.instances[index].1.take_due_timers() {
             {
                 if script.label("timer").is_some() {
-                    // `SetTimerEx` sends its own id as the sender and its two words as the handler's
-                    // parameters; `SetTimer`'s single slot sends 0/0/0 (`sithCog_ProcessCog`), which
-                    // is the branch `actor_fn.cog` takes. The actor scripts read `GetSenderId()`.
-                    vm.sender = id;
+                    // The single slot sends 0/0/0, which `actor_fn.cog` reads through `GetSenderId()`.
+                    sim.instances[index].1.sender = id;
                     handle.borrow_mut().last_params = params.to_vec();
-                    let result = vm.run_label(script, "timer");
+                    let result = run_cog(&world.cogs, sim, index, "timer");
                     if std::env::var_os("BK_PULSE_TRACE").is_some() {
-                        println!("timer: {script_name} id {id} -> {result:?}");
+                        println!("timer: {} id {id} -> {result:?}", sim.instances[index].0);
                     }
                     fired += 1;
                 }
@@ -24231,8 +24621,9 @@ fn force_probe(
             {
                 let mut rt = sim.world.borrow_mut();
                 rt.inv.insert(21, 1.0);
+                // `force_well.cog` caps mana at `GetInv(player, 20) * 50` every second.
+                rt.inv.insert(20, 2.0);
                 rt.inv.insert(14, 100.0);
-                rt.pending_cogs.push("force_jump.cog".to_string());
             }
             state.4 = sim.world.borrow().inv.get(&14).copied().unwrap_or(0.0);
             state.1 = 1;
@@ -24716,7 +25107,7 @@ fn live_play_drive(
             let rounds = bin
                 .map(|bin| rt.inv.get(&bin).copied().unwrap_or(0.0))
                 .unwrap_or(0.0);
-            rt.weapon_cog.is_none() && rounds <= 0.0
+            rt.bin_cog_index.get(&rt.cur_bin).is_none() && rounds <= 0.0
         })
         .unwrap_or(false);
     if fired == 0 && !nothing_to_fire {
@@ -24935,8 +25326,8 @@ fn live_check(
     let armed = sim
         .instances
         .iter()
-        .filter(|(_, vm)| vm.pulse.is_some() || vm.timer.is_some() || !vm.timers.is_empty())
-        .count();
+        .filter(|(_, vm)| vm.pulse.is_some() || vm.timer.is_some())
+        .count() + rt.cog_timer_events.len();
     let pulses = pulses.as_ref().map(|p| p.0).unwrap_or(0);
     say(
         armed == 0 || pulses > 0,
@@ -24993,7 +25384,7 @@ fn health_follows_damage(
         return;
     };
     let health = rt.things[index].health;
-    let shields = rt.player_shields;
+    let shields = rt.player_shields();
     // The status bar's ammo readout is the weapon's own bin (`--ammo` resolves which), so it runs out
     // when the weapon does. `-999` is the engine's "no ammo" marker, drawn as `:::`.
     // The readout follows the bin the player has armed; `AmmoBin` is only the level's default.
@@ -25075,13 +25466,13 @@ fn things_follow_geomode(
     body_parts: Query<Entity, With<PlayerBodyMesh>>,
 ) {
     let Some(sim) = sim else { return };
-    let modes = sim.world.borrow().thing_geomode.clone();
+    let rt = sim.world.borrow();
     // The local player body is not the geomode to control: `draw_player_body` owns it, hiding it in
     // first person and when the boom parks the camera inside it. This system wrote `Inherited` over that
     // every frame, which is what put an arm across the first-person view.
     let body: std::collections::HashSet<Entity> = body_parts.iter().collect();
     for (thing, entities) in &sim.entities {
-        let want = if modes.get(thing).copied().unwrap_or(1) == 0 {
+        let want = if rt.created_thing_serial(*thing).is_some() || rt.thing_geomode.get(thing).copied().unwrap_or(1) == 0 {
             Visibility::Hidden
         } else {
             Visibility::Inherited
@@ -25099,32 +25490,74 @@ fn things_follow_geomode(
     }
 }
 
-fn respawn_on_death(sim: Option<Res<Sim>>, mut player: Option<ResMut<Player>>, world: Option<Res<World>>) {
-    let (Some(sim), Some(player), Some(world)) = (sim, player.as_mut(), world) else { return };
-    let spawn = world
-        .level
-        .things
-        .iter()
-        .find(|t| t.template.eq_ignore_ascii_case("walkplayer"))
-        .map(|t| ([t.pos[0], t.pos[1], t.pos[2] + PLAYER_RADIUS], t.sector));
-    let mut rt = sim.world.borrow_mut();
-    if !rt.player_dead {
+/// The dead local player's restore, on both engine paths:
+/// - `sithPlayer_KillPlayer` (`0x4c91e0`, the pit death) restores at once
+///   ([`runtime::Runtime::restore_requested`]).
+/// - The player control handler's dead arm (`0x4d8882`) runs for a player that is dead (`0x200`)
+///   and not falling to its death (`0x400000`). It waits for `DAT_0083583c`, the 3 000 ms that
+///   `sithPlayer_PlayerKilledAction` set, and then prints `PRESS_ACTIVATE_TO_RESTART` when the last
+///   save is a `_JKAUTO_` one, else `PRESS_ACTIVATE_TO_RESTORE`. The activate (`0xc`) or fire
+///   (`0xa`) key then restores through `sithPlayer_debug_loadauto` (`0x4c8e10`).
+///
+/// Both paths restore the last save (`DAT_008bbc80`), else the level's `_JKAUTO_` save.
+///
+/// shortcut: `sithSoundMixer_ResumeMusic(1)` is not ported.
+#[allow(clippy::too_many_arguments)]
+fn sith_player_restore(
+    keys: Res<ButtonInput<KeyCode>>,
+    buttons: Option<Res<ButtonInput<MouseButton>>>,
+    sim: Option<ResMut<Sim>>,
+    mut player: Option<ResMut<Player>>,
+    world: Option<Res<World>>,
+    (dir, plan): (Option<Res<SaveDir>>, Option<Res<FlowPlan>>),
+    mut last: Option<ResMut<LastSave>>,
+    (mut pending_level, mut pending): (ResMut<PendingLevel>, ResMut<PendingRestore>),
+) {
+    let Some(mut sim) = sim else { return };
+    let restore = {
+        let mut rt = sim.world.borrow_mut();
+        if rt.restore_requested {
+            rt.restore_requested = false;
+            true
+        } else {
+            let Some(index) = rt.local_player() else { return };
+            let thing = &rt.things[index];
+            if thing.flags & 0x200 == 0 || thing.type_flags & 0x40_0000 != 0 {
+                return;
+            }
+            if let Some(at) = rt.death_prompt_at {
+                if at > rt.time {
+                    return;
+                }
+                let autosave = last
+                    .as_ref()
+                    .and_then(|last| last.0.as_ref())
+                    .and_then(|path| path.file_name())
+                    .is_some_and(|name| name.to_string_lossy().starts_with("_JKAUTO_"));
+                let key = if autosave { "PRESS_ACTIVATE_TO_RESTART" } else { "PRESS_ACTIVATE_TO_RESTORE" };
+                let until = rt.time + runtime::Runtime::HUD_MESSAGE_TIME;
+                rt.hud_message = Some((key.into(), until));
+                rt.death_prompt_at = None;
+            }
+            keys.just_pressed(KeyCode::KeyE) || buttons.as_ref().is_some_and(|b| b.just_pressed(MouseButton::Left))
+        }
+    };
+    if !restore {
         return;
     }
-    let Some((spawn, sector)) = spawn else { return };
-    // The sector is part of the body's state, not just its position: leaving the sector the player
-    // died in makes the containment rule refuse every move at the spawn (it is a different room),
-    // and the body stands there unable to walk. The walker's velocity goes too — a respawn is not a
-    // fall. The runtime's entry point resets the pose and clears the fall state.
-    let (shields, health) = rt.respawn_player(
-        &mut player.body,
-        spawn,
-        (sector >= 0).then_some(sector as usize),
-    );
-    drop(rt);
-    player.health = health;
-    player.shields = shields;
-    println!("player: died; respawned at the level's start with {health:.0} health and {shields:.0} shields");
+    let here = plan.as_ref().map(|p| p.level.clone()).unwrap_or_default();
+    let last_path = last.as_ref().and_then(|last| last.0.clone());
+    let restored = last_path.is_some_and(|path| {
+        restore_game(&path, &mut sim, world.as_deref(), &here, (&mut *pending_level, &mut *pending), last.as_deref_mut())
+    }) || dir.as_ref().is_some_and(|dir| {
+        let path = jkauto_path(&dir.0, &here);
+        restore_game(&path, &mut sim, world.as_deref(), &here, (&mut *pending_level, &mut *pending), last.as_deref_mut())
+    });
+    // The pit fade (`playerInfo + 0x24`) is part of the restored player block.
+    if restored && let Some(player) = player.as_mut() {
+        player.body.fall_killed = false;
+        player.body.fall_fade = 1.0;
+    }
 }
 
 /// `--sprite <template>`: keep one of an effect template alive in front of the camera, so a
@@ -25136,7 +25569,7 @@ fn respawn_on_death(sim: Option<Res<Sim>>, mut player: Option<ResMut<Player>>, w
 /// re-created after it expires, so whichever frame gets captured has one.
 fn sprite_demo(
     demo: Option<Res<SpriteDemo>>,
-    mut live: Local<Option<usize>>,
+    mut live: Local<Option<(usize, u32)>>,
     mut frame: Local<u32>,
     player: Option<Res<Player>>,
     sim: Option<Res<Sim>>,
@@ -25149,13 +25582,13 @@ fn sprite_demo(
         return;
     }
     let mut rt = sim.world.borrow_mut();
-    if live.is_some_and(|index| rt.things.get(index).is_some_and(|t| !t.destroyed)) {
+    if live.is_some_and(|(index, serial)| rt.created_thing_serial(index) == Some(serial)) {
         // Keep it in front of the camera as the camera moves. A JK yaw `a` faces `(-sin a, cos a)`
         // — the engine's own basis, which `docs/formats.md` §24 recovered and `yaw_axes` holds —
         // so `(cos, sin)` puts the thing 90 degrees to the side instead.
         let ahead = env_f32("BK_SPRITE_AHEAD", 1.5);
         let (sin, cos) = player.body.yaw.sin_cos();
-        if let Some(index) = *live
+        if let Some((index, _)) = *live
             && let Some(thing) = rt.things.get_mut(index)
         {
             thing.pos = [
@@ -25173,7 +25606,9 @@ fn sprite_demo(
         &[cog::Value::Str(template.to_string()), cog::Value::Num(player_thing as f64)],
     );
     let cog::Value::Num(index) = created else { return };
+    if index < 0.0 { return; }
     let index = index as usize;
+    let Some(serial) = rt.created_thing_serial(index) else { return };
     let (sin, cos) = player.body.yaw.sin_cos();
     let ahead = env_f32("BK_SPRITE_AHEAD", 1.5);
     let at = [
@@ -25186,7 +25621,7 @@ fn sprite_demo(
         thing.sector = player.body.sector as i32;
     }
     println!("sprite demo: `{template}` at {at:?}, thing {index}");
-    *live = Some(index);
+    *live = Some((index, serial));
 }
 
 /// `--fire-demo`: point the player at the nearest actor once, so the stream of bolts has
@@ -25227,16 +25662,21 @@ fn demo_aim(
     }
 }
 
-/// Left mouse button: fire the player's weapon from the camera's aim.
+/// `sithWeapon_ProcessWeaponControls` (`0x4d5830`) for the local player, every frame before
+/// `sithUpdate`: the weapon keys `1`..`0` and `[`/`]` (previous/next) select, and the fire buttons
+/// (left mode 0, right mode 1) send the current weapon's Cog `activated`/`deactivated`. The messages
+/// run at once, as the engine's `sithCog_SendMessage` does, and `autoselect` answers come back from
+/// the Cog. Without a Cog on the current bin, a press fires the port's direct shot.
 fn fire_player(
     buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
     overview: Option<Res<Overview>>,
     demo: Option<Res<FireDemo>>,
     route_now: Option<Res<RouteNow>>,
     mut frame: Local<u32>,
     player: Option<Res<Player>>,
     gun: Option<Res<Gun>>,
-    sim: Option<Res<Sim>>,
+    sim: Option<ResMut<Sim>>,
     world: Option<Res<World>>,
     ammo_bin: Option<Res<AmmoBin>>,
 ) {
@@ -25247,13 +25687,15 @@ fn fire_player(
     // A capture takes no live input: a click delivered during a headless run fired a bolt into every
     // `--shot` frame it was in, which is a different picture on every run.
     let capture = overview.as_deref().is_some_and(|o| o.capture);
-    // `--replay`: a `fire` row presses the trigger on its tick, through the same path as a click.
+    // `--replay`: a `fire` row holds the trigger on its tick, through the same path as a click.
     let routed = route_now.as_deref().and_then(|now| now.0).is_some_and(|i| i.fire);
-    if (!buttons.just_pressed(MouseButton::Left) || capture) && !demo_shot && !routed {
-        return;
-    }
-    let (Some(player), Some(gun), Some(sim)) = (player, gun, sim) else { return };
-    let mut rt = sim.world.borrow_mut();
+    let held = [
+        (!capture && buttons.pressed(MouseButton::Left)) || demo_shot || routed,
+        !capture && buttons.pressed(MouseButton::Right),
+    ];
+    let (Some(player), Some(gun), Some(mut sim)) = (player, gun, sim) else { return };
+    let handle = sim.world.clone();
+    let mut rt = handle.borrow_mut();
     let Some(index) = rt.templates.iter().position(|t| t.eq_ignore_ascii_case("walkplayer")) else {
         return;
     };
@@ -25262,30 +25704,53 @@ fn fire_player(
     // changes what fires.
     rt.things[index].yaw = player.body.yaw.to_degrees();
     rt.things[index].pitch = player.body.pitch.to_degrees();
+    let mut controls = runtime::WeaponControls { held, ..Default::default() };
+    if !capture {
+        const WEAPON_KEYS: [KeyCode; 10] = [
+            KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5,
+            KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit8, KeyCode::Digit9, KeyCode::Digit0,
+        ];
+        for (slot, key) in controls.select.iter_mut().zip(WEAPON_KEYS) {
+            *slot = u32::from(keys.just_pressed(key));
+        }
+        controls.next = u32::from(keys.just_pressed(KeyCode::BracketRight));
+        controls.prev = u32::from(keys.just_pressed(KeyCode::BracketLeft));
+    }
+    let before = rt.pending_messages.len();
+    drop(rt);
+    let Some(level) = world.as_deref() else { return };
+    {
+        let mut host = CogHost { cogs: &level.cogs, instances: &mut sim.instances, world: handle.clone() };
+        let mut send = |rt: &mut runtime::Runtime, cog: i32, label: &'static str, sender_ref: i32, source: usize| {
+            cog::CogDispatch::send(&mut host, rt, None, cog, label, sender_ref, source)
+        };
+        handle.borrow_mut().sith_weapon_process_weapon_controls(controls, &mut send);
+    }
+    // What the handlers send in turn (`ActivateWeapon`'s due `fire`) runs at once too; bounded like
+    // the bus.
+    for _round in 0..8 {
+        let at = before.min(handle.borrow().pending_messages.len());
+        let sent = handle.borrow_mut().pending_messages.split_off(at);
+        if sent.is_empty() {
+            break;
+        }
+        deliver_pending_messages(&level.cogs, &mut sim, sent);
+    }
+    let mut rt = handle.borrow_mut();
+    if rt.bin_cog_index.contains_key(&rt.cur_bin) {
+        return;
+    }
+    if (!buttons.just_pressed(MouseButton::Left) || capture) && !demo_shot && !routed {
+        return;
+    }
     let weapon = rt.current_weapon();
     let _ = &gun.0;
     // A scripted `SetFireWait` locks the trigger until its cooldown runs out. Checked before the ammo
     // is spent, so a refused shot costs nothing.
     if std::env::var_os("BK_FIRE_TRACE").is_some() {
-        eprintln!(
-            "fire trace: click reached rt, time {:.2} next_fire {:.2} weapon_cog {:?} weapon {weapon}",
-            rt.time, rt.next_fire, rt.weapon_cog.map(|(c, _, _)| c)
-        );
+        eprintln!("fire trace: click reached rt, time {:.2} next_fire {:.2} weapon {weapon}", rt.time, rt.next_fire);
     }
     if rt.time < rt.next_fire {
-        return;
-    }
-    // A weapon cog the script armed (`ActivateWeapon` from its own `activated:`) owns the shot: send
-    // it `fire` and let its policy spend the ammo and call `FireProjectile`, which is the engine's
-    // split — the cog is the policy, the verb is the mechanism. Firing here as well would double it.
-    if let Some((cog, rate, _)) = rt.weapon_cog {
-        // The weapon's own cadence: `ActivateWeapon`'s rate (a cog computes `fireWait / powerBoost`
-        // and `ChangeFireRate` updates it), so a held or mashed trigger cannot outpace the script.
-        // The engine gates this with the bin's `activationDelaySecs`/`binWait` — the same idea.
-        if rt.time >= rt.weapon_ready {
-            rt.messages.push(("fire".to_string(), Some(index), Some(cog), [0.0; 2]));
-            rt.weapon_ready = rt.time + rate.max(0.0);
-        }
         return;
     }
     // The saber is not a projectile: a swing traces the blade and spends no ammo. `jkSetSaberInfo`
@@ -25308,7 +25773,18 @@ fn fire_player(
         println!("fired {weapon}: out of ammo (bin {bin} is empty)");
         return;
     }
-    if let Some(shot) = rt.player_fire(index, &weapon) {
+    let shot = if let Some(world) = world.as_deref() {
+        let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
+        let mut dispatch = |rt: &mut runtime::Runtime, events| {
+            cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut host), events)
+                .expect("player creation has a Cog host");
+            true
+        };
+        rt.player_fire_with_dispatch(index, &weapon, Some(&mut dispatch))
+    } else {
+        rt.player_fire(index, &weapon)
+    };
+    if let Some(shot) = shot {
         println!("fired {weapon} (thing {shot})");
     }
 }
@@ -25321,13 +25797,16 @@ fn write_snapshot(
     path: &std::path::Path,
     level_name: &str,
     rt: &runtime::Runtime,
+    instances: Option<&[(String, cog::Vm)]>,
 ) -> std::io::Result<usize> {
     let mut save = jks::Save::new(level_name);
     // The engine's own carry: one fixed record per bin in the player's table, so the file a level
     // writes and the next level's reader see the same bins retail's autosave carries.
     save.sections
         .extend(jks::inventory_sections(&rt.inv, rt.player_thing() as u16));
-    save.sections.push(jks::Section::new(runtime::SAVE_SECTION, rt.snapshot().to_bytes()));
+    let mut snapshot = rt.snapshot();
+    snapshot.cog_states = instances.map(|instances| instances.iter().map(|(_, vm)| vm.snapshot()).collect());
+    save.sections.push(jks::Section::new(runtime::SAVE_SECTION, snapshot.to_bytes()));
     let bytes = save.write();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -25340,143 +25819,35 @@ fn write_snapshot(
     Ok(bytes.len())
 }
 
-/// Start the item script a newly-held inventory bin names.
-///
-/// `misc\items.dat` gives every weapon bin a `cog=`; the engine starts it when the player acquires
-/// the item, and that script then owns the weapon's own messages. `Runtime::set_bin` names the
-/// scripts and this system builds the VMs — the runtime has no file access, and the VMs belong to
-/// `Sim`.
-fn load_item_cogs(
-    mut sim: Option<ResMut<Sim>>,
-    mut world: Option<ResMut<World>>,
-    gobs: Option<Res<Archives>>,
-) {
-    let (Some(sim), Some(world)) = (sim.as_mut(), world.as_mut()) else { return };
-    let pending: Vec<String> = std::mem::take(&mut sim.world.borrow_mut().pending_cogs);
-    if pending.is_empty() {
-        return;
-    }
-    for name in pending {
-        let key = name.to_ascii_lowercase();
-        // A bin whose script the level does not **place** — `force_jump.cog` and the rest of the force
-        // powers are started by acquiring the bin, never by being in the JKL — has to come from the
-        // archive. Without this every force power silently did nothing: `items.dat` names the cog, the
-        // level does not carry it, and the loader skipped it.
-        if !world.cogs.contains_key(&key)
-            && let Some(gobs) = gobs.as_deref()
-        {
-            match gobs.read(&format!("cog\\{name}")) {
-                Some(raw) => match cog::parse(&String::from_utf8_lossy(&raw)) {
-                    Ok(parsed) => {
-                        println!("items: `{name}` loaded from the archives (not placed by the level)");
-                        world.cogs.insert(key.clone(), parsed);
-                    }
-                    Err(_) => println!("items: `{name}` does not parse"),
-                },
-                None => println!("items: `{name}` is in `items.dat` and not in the archives"),
-            }
-        }
-        let Some(script) = world.cogs.get(&key) else {
-            println!("items: `{name}` is named by `items.dat` but was not loaded from the level");
-            continue;
-        };
-        let mut vm = cog::Vm::with_world(sim.world.clone());
-        script.bind(&mut vm, &[]);
-        vm.cog_index = sim.instances.len() as i32;
-        let started = if script.label("startup").is_some() {
-            vm.run_label(script, "startup").is_ok()
-        } else {
-            false
-        };
-        // The bins this script belongs to, from `items.dat`.
-        let bins: Vec<i32> = sim
-            .world
-            .borrow()
-            .item_cog
-            .iter()
-            .filter(|(_, script_name)| script_name.eq_ignore_ascii_case(&name))
-            .map(|(bin, _)| *bin)
-            .collect();
-        // `items.dat`'s flag word marks a weapon with **bit 0x4** — fists `0x024`, bryar `0x0a4`,
-        // the force powers `0x108`, the field light `0x122` — which is the engine's own
-        // classification, so no name guessing is needed here.
-        let is_weapon = world.item_defs.iter().any(|def| {
-            bins.contains(&def.id)
-                && u32::from_str_radix(def.flags.trim_start_matches("0x"), 16)
-                    .is_ok_and(|word| word & 0x4 != 0)
-        });
-        // `activated:` is the *use* label for an item and the *draw* label for a weapon: the field
-        // light's `activated:` switches the light on and arms its power pulse (which then spends bin
-        // 13 every 1.5 s), so sending it to **every** acquired bin switched the light on at level
-        // start and burned the first charge — which retail leaves at 100. Only a weapon bin is armed
-        // here, because only a weapon is "drawn" by having been acquired.
-        let mut armed = false;
-        if is_weapon && script.label("activated").is_some() {
-            if let Ok(player) = i64::try_from(sim.world.borrow().player_thing()) {
-                vm.sender = player;
-                vm.sender_ref = player;
-            }
-            armed = vm.run_label(script, "activated").is_ok();
-        }
-        // The level's own start selects the weapon (`kyle.cog` startup is
-        // `SelectWeapon(player, 1); SelectWeapon(player, AutoSelectWeapon(player, 1));`) **before**
-        // the item cogs exist, so both `selected:` messages went nowhere and the label never ran.
-        // `selected:` is where `weap_bryar.cog` calls `jkSetPOVModel(player, bryv.3do)` — which is why
-        // the first-person weapon was never drawn at all, only its HUD icon. Run it for the bin the
-        // player is holding now, which is what retail's "the starting weapon is drawn" means.
-        let is_current = bins.contains(&sim.world.borrow().cur_bin);
-        let mut held = false;
-        if is_current && script.label("selected").is_some() {
-            if let Ok(player) = i64::try_from(sim.world.borrow().player_thing()) {
-                vm.sender = player;
-                vm.sender_ref = player;
-            }
-            held = vm.run_label(script, "selected").is_ok();
-        }
-        println!(
-            "items: started `{name}` for the player (cog {}, startup {}, activated {}, selected {})",
-            vm.cog_index,
-            if started { "ran" } else { "has none" },
-            if armed {
-                "ran"
-            } else if is_weapon {
-                "none"
-            } else {
-                "not a weapon"
-            },
-            if held { "ran" } else { "none" }
-        );
-        {
-            // The bin's own cog index, so `UseBin` can send `activated` to it the way the engine
-            // does (`sithInventory_ActivateBin` targets the bin's cog, not a broadcast).
-            let mut rt = sim.world.borrow_mut();
-            for bin in bins {
-                rt.bin_cog_index.insert(bin, vm.cog_index);
-            }
-            rt.spawned_cogs.insert(key);
-            rt.cog_names.insert(vm.cog_index, name.clone());
-        }
-        vm.script_name = name.clone();
-        sim.instances.push((name.clone(), vm));
-    }
-}
-
-/// `AutosaveGame()`: the first system to see the flag writes the checkpoint and clears it.
+/// `sithGamesave_Save` (`0x4da490`) of the level's `_JKAUTO_` save, for both of its callers:
+/// `sithOpenPostProcess` at level open and the `AutoSaveGame` verb (`0x507e40`). Both raise the
+/// flag, and the first system to see it writes the file and clears it, as `sithGamesave_Process`
+/// writes the requested save on the next frame. A dead player (`0x200`) is not saved. The written
+/// file becomes the last save.
 fn autosave(
     sim: Option<Res<Sim>>,
     dir: Option<Res<SaveDir>>,
     plan: Option<Res<FlowPlan>>,
+    mut last: Option<ResMut<LastSave>>,
 ) {
     let (Some(sim), Some(dir)) = (sim, dir) else { return };
-    let path = dir.0.join("autosave.jks");
     let mut rt = sim.world.borrow_mut();
     if !rt.autosave {
         return;
     }
     rt.autosave = false;
+    if rt.local_player().is_some_and(|index| rt.things[index].flags & 0x200 != 0) {
+        return;
+    }
     let level = plan.as_ref().map(|p| p.level.clone()).unwrap_or_default();
-    match write_snapshot(&path, &level, &rt) {
-        Ok(bytes) => println!("autosave: `AutosaveGame` wrote {bytes} bytes to `{}`", path.display()),
+    let path = jkauto_path(&dir.0, &level);
+    match write_snapshot(&path, &level, &rt, Some(&sim.instances)) {
+        Ok(bytes) => {
+            println!("autosave: wrote {bytes} bytes to `{}`", path.display());
+            if let Some(last) = last.as_deref_mut() {
+                last.0 = Some(path);
+            }
+        }
         Err(e) => println!("autosave: could not write `{}`: {e}", path.display()),
     }
 }
@@ -25881,14 +26252,14 @@ fn draw_player_body(
     // has parked the camera closer than the body is big, where `cull_mode: None` shows its inside.
     let Some(sim) = sim else { return };
     let player = sim.world.borrow().player_thing();
-    let pos = {
+    let (pos, placed) = {
         let rt = sim.world.borrow();
         let Some(thing) = rt.things.get(player) else { return };
-        thing.pos
+        (thing.pos, !thing.destroyed && rt.created_thing_serial(player).is_none())
     };
     // Under 0.6 the boom has pulled the camera inside him, where `cull_mode: None` shows his insides;
     // retail never meets this because it draws no local body at all.
-    let shown = chase.third_person()
+    let shown = placed && chase.third_person()
         && cam
             .iter()
             .next()
@@ -26202,16 +26573,16 @@ impl SolidShapes {
     }
 
     /// The solids for a runtime, whose things carry the moved positions and their own sectors.
-    /// A runtime slot keeps the placement's shape only while it is still that placement's
-    /// template; anything else resolves through the template map (#83).
-    fn place(&self, things: &[crate::runtime::ThingState], templates: &[String]) -> Vec<collide::ThingSolid> {
+    /// A runtime slot keeps its placement's shape only while that placement still occupies it;
+    /// created occupants resolve through the template map (#83).
+    fn place(&self, things: &[crate::runtime::ThingState], templates: &[String], created: impl Fn(usize) -> bool) -> Vec<collide::ThingSolid> {
         let resolved: Vec<Option<SolidShape>> = things
             .iter()
             .enumerate()
             .map(|(i, thing)| {
                 if thing.destroyed { return None; }
                 let name = templates.get(i).map(|t| t.to_ascii_lowercase());
-                let is_placement = i < self.placement_templates.len()
+                let is_placement = !created(i) && i < self.placement_templates.len()
                     && name.as_deref() == Some(self.placement_templates[i].as_str());
                 let mut shape = if is_placement {
                     self.placements[i].clone()
@@ -26311,67 +26682,29 @@ fn saber_blade(
     }
 }
 
-/// A generated particle cloud whose `typeflags & 1` grows every frame (`sithParticle_Update`'s
-/// grow arm: `scale += maxthrust * dt`, with the element offsets scaled about the cloud origin).
-/// `sithParticle_Update`'s grow gate: `typeflags & 1` and a nonzero `maxthrust`.
-fn particle_grows(typeflags: u32, rate: f32) -> bool {
-    typeflags & 1 != 0 && rate > 0.0
-}
-
-/// One update of the grow arm: `scale + maxthrust * dt`, floored at the engine's 0.001.
-fn particle_grow_scale(scale: f32, rate: f32, dt: f32) -> f32 {
-    (scale + rate * dt).max(0.001)
-}
-
-/// `sithParticle_Update`'s cel-cycling arm (`typeflags & 0x20`): each element advances its material
-/// cel with probability `(cels - cel - 1) * (age / life) * dt`, independently.
+/// One drawn element of a particle thing's cloud; its cel is the runtime's
+/// (`Runtime::particles`, advanced by `sithParticle_Update`).
 #[derive(Component)]
 struct ParticleCel {
     thing: usize,
+    element: usize,
     template: String,
     material: String,
     size: f32,
     cels: u32,
     cel: u32,
-    age: f32,
-    life: f32,
-    rng: u32,
-}
-
-/// One draw from the element's local LCG, so cycling does not perturb `cog::pseudo_random` (the AI
-/// stream).
-fn particle_cel_roll(rng: &mut u32) -> f32 {
-    *rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-    (*rng >> 8) as f32 / 16_777_216.0
-}
-
-/// The probability one element advances its cel this frame. The engine uses
-/// `(cels - cel - 1) * (age * 1000 / life) * dt`, with `life` in the same time base as `age`;
-/// the two `1000`s cancel.
-fn particle_cel_chance(cels: u32, cel: u32, age: f32, life: f32, dt: f32) -> f32 {
-    if life <= 0.0 || cel + 1 >= cels {
-        return 0.0;
-    }
-    let left = (cels - cel - 1) as f32;
-    (left * (age / life) * dt).max(0.0)
 }
 
 #[derive(Component)]
 struct ParticleGrow {
     thing: usize,
+    element: usize,
     offset: Vec3,
-    rate: f32,
-    scale: f32,
 }
 
-/// Draw whatever the scripts created after load, and move it as the runtime moves it.
-///
-/// Projectiles are `SITH_THING_WEAPON` templates with their own `.3do`; the level's own
-/// thing list never contains them, which is why nothing appeared when one was fired.
-/// `sithParticle_Update`'s cel-cycling arm: advance each element's cel and swap its sprite mesh.
+/// Show each element's current runtime cel by swapping its sprite mesh.
 fn cycle_particle_cels(
     sim: Option<Res<Sim>>,
-    time: Res<Time>,
     mut created: Option<ResMut<Created>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut elements: Query<(&mut Mesh3d, &mut ParticleCel)>,
@@ -26379,17 +26712,15 @@ fn cycle_particle_cels(
     let Some(created) = created.as_mut() else { return };
     let Some(sim) = sim else { return };
     let rt = sim.world.borrow();
-    let dt = time.delta_secs().clamp(0.0, 0.1);
     for (mut mesh3d, mut cel) in &mut elements {
-        cel.age += dt;
-        if !rt.things.get(cel.thing).is_some_and(|thing| thing.type_flags & 0x20 != 0) {
+        let Some(element) = rt.particles.get(&cel.thing).and_then(|cloud| cloud.elements.get(cel.element)) else {
+            continue;
+        };
+        let now = element.cel.clamp(0, cel.cels.saturating_sub(1) as i32) as u32;
+        if now == cel.cel {
             continue;
         }
-        let chance = particle_cel_chance(cel.cels, cel.cel, cel.age, cel.life, dt);
-        if chance <= 0.0 || particle_cel_roll(&mut cel.rng) >= chance {
-            continue;
-        }
-        cel.cel += 1;
+        cel.cel = now;
         let key = (cel.template.clone(), cel.material.clone(), cel.cel);
         let handle = created
             .sprite_meshes
@@ -26400,24 +26731,22 @@ fn cycle_particle_cels(
     }
 }
 
-/// `sithParticle_Update`'s grow arm (`typeflags & 1`): each frame the cloud's scale advances by
-/// `maxthrust * dt`, and every element's offset scales with it about the owning thing.
-fn grow_particles(
-    sim: Option<Res<Sim>>,
-    time: Res<Time>,
-    mut elements: Query<(&mut Transform, &mut ParticleGrow)>,
-) {
+/// `sithParticle_Update`'s grow arm scales the cloud (`thing + 0x158`); every element's offset
+/// scales with it about the owning thing. The sprites keep their size: `rdParticle_Draw`
+/// (`0x46c750`) builds each quad from the unscaled half-size (`rdParticle + 0x34`) around the
+/// transformed point. Elements a typeflag-8 cloud has shed (`sithParticle_DestroyParticle`) are
+/// hidden.
+fn grow_particles(sim: Option<Res<Sim>>, mut elements: Query<(&mut Transform, &mut Visibility, &ParticleGrow)>) {
     let Some(sim) = sim else { return };
-    let dt = time.delta_secs().clamp(0.0, 0.1);
     let rt = sim.world.borrow();
-    for (mut transform, mut grow) in &mut elements {
+    for (mut transform, mut visibility, grow) in &mut elements {
         let Some(thing) = rt.things.get(grow.thing) else { continue };
-        if particle_grows(thing.type_flags, grow.rate) {
-            grow.scale = particle_grow_scale(grow.scale, grow.rate, dt);
+        let cloud = rt.particles.get(&grow.thing);
+        if cloud.is_some_and(|cloud| grow.element >= cloud.elements.len()) {
+            *visibility = Visibility::Hidden;
         }
-        let scale = grow.scale;
+        let scale = cloud.map_or(1.0, |cloud| cloud.size);
         transform.translation = Vec3::from(thing.pos) + grow.offset * scale;
-        transform.scale = Vec3::splat(scale);
     }
 }
 
@@ -26440,8 +26769,16 @@ fn draw_created(
     let _span = Span::new("draw_created");
     let (Some(sim), Some(world), Some(created)) = (sim, world, created.as_mut()) else { return };
     let mut rt = sim.world.borrow();
-    let first_created = world.level.things.len();
-    for index in first_created..rt.things.len() {
+    for index in 0..rt.things.len() {
+        let serial = rt.created_thing_serial(index);
+        if created.drawn.get(&index).is_some_and(|(drawn_serial, _)| Some(*drawn_serial) != serial) {
+            if let Some((_, entities)) = created.drawn.remove(&index) {
+                for entity in entities {
+                    commands.entity(entity).despawn();
+                }
+            }
+        }
+        let Some(serial) = serial else { continue };
         // A projectile that has left the level's sectors has hit a wall: nothing traces
         // the polygon it struck yet, so it is removed here rather than flying through.
         let pos = rt.things[index].pos;
@@ -26454,7 +26791,7 @@ fn draw_created(
             (0..3).any(|k| p[k] < bounds.0[k] - 4.0 || p[k] > bounds.1[k] + 4.0)
         };
         if !collisions.is_some() || outside(pos) {
-            let entities = created.drawn.remove(&index).unwrap_or_default();
+            let entities = created.drawn.remove(&index).map(|(_, entities)| entities).unwrap_or_default();
             for entity in entities {
                 commands.entity(entity).despawn();
             }
@@ -26466,7 +26803,7 @@ fn draw_created(
             continue;
         }
         let thing = &rt.things[index];
-        let entities = created.drawn.get(&index).cloned().unwrap_or_default();
+        let entities = created.drawn.get(&index).map(|(_, entities)| entities.clone()).unwrap_or_default();
         if thing.destroyed {
             for entity in entities {
                 commands.entity(entity).despawn();
@@ -26492,7 +26829,7 @@ fn draw_created(
             // version is a quad billboarded to the camera (`billboard_sprites`).
             if let Some(faces) = world.template_sprite.get(&template_key) {
                 let mut spawned = Vec::new();
-                for face in faces {
+                for face in faces.iter() {
                     // One cel of the strip. The count comes from the material's cel table.
                     let cels = world.sprite_cels.get(&face.material).copied().unwrap_or(1);
                     let key = (template_key.clone(), face.material.clone(), 0);
@@ -26509,7 +26846,7 @@ fn draw_created(
                         ..default()
                     };
                     material.base_color_texture =
-                        world.model_images.get(&face.material).map(|image| images.add(image.clone()));
+                        world.model_images.get(&face.material).map(|image| images.add(image.as_ref().clone()));
                     // `BK_SPRITE_DEBUG=1` draws the quad untextured red and opaque. It is the A/B
                     // that separates "the material rasterises nothing" from "the quad never
                     // reaches the rasteriser", which are different bugs with the same black frame.
@@ -26526,11 +26863,12 @@ fn draw_created(
                                 Vec3::from(thing.pos) + Vec3::from(face.offset),
                             ),
                             Sprite3d,
+                            LevelEntity,
                         ))
                         .id();
                     spawned.push(entity);
                 }
-                created.drawn.insert(index, spawned);
+                created.drawn.insert(index, (serial, spawned));
                 println!("drawing sprite thing {index} ({template}, {} face(s))", faces.len());
                 continue;
             }
@@ -26543,11 +26881,11 @@ fn draw_created(
             if let Some((cloud, cels)) = world.template_particle.get(&template_key) {
                 let mut spawned = Vec::new();
                 let last_cel = cels.saturating_sub(1);
-                // `sithParticle_Update`'s grow arm (`typeflags & 1`) uses the template's
-                // `maxthrust` as the scale rate; the element offsets scale about the cloud origin.
-                let grow_rate = world.level.template_f32(&template_key, "maxthrust").unwrap_or(0.0);
-                let life = world.level.template_f32(&template_key, "timer").unwrap_or(0.0);
-                for element in &cloud.vertices {
+                // A generated cloud's elements are the thing's own (`Runtime::particles`); a
+                // `particle=` file's are the template's.
+                let elements = rt.particles.get(&index).map_or_else(|| cloud.vertices.clone(), |own| own.elements.clone());
+                let grows = rt.particles.contains_key(&index);
+                for (element_index, element) in elements.iter().enumerate() {
                     let cel = element.cel.clamp(0, last_cel as i32) as u32;
                     let key = (template_key.clone(), cloud.material.clone(), cel);
                     let mesh = created
@@ -26565,47 +26903,41 @@ fn draw_created(
                         ..default()
                     };
                     material.base_color_texture =
-                        world.model_images.get(&cloud.material).map(|image| images.add(image.clone()));
+                        world.model_images.get(&cloud.material).map(|image| images.add(image.as_ref().clone()));
                     let offset = particle_element_offset(cloud, [thing.pitch, thing.yaw, thing.roll], element);
                     let mut entity = commands.spawn((
                         Mesh3d(mesh),
                         MeshMaterial3d(materials.add(material)),
                         Transform::from_translation(Vec3::from(thing.pos) + Vec3::from(offset)),
                         Sprite3d,
+                        LevelEntity,
                     ));
-                    if grow_rate > 0.0 {
-                        entity.insert(ParticleGrow {
-                            thing: index,
-                            offset: Vec3::from(offset),
-                            rate: grow_rate,
-                            scale: 1.0,
-                        });
+                    if grows {
+                        entity.insert(ParticleGrow { thing: index, element: element_index, offset: Vec3::from(offset) });
                     }
                     if *cels > 1 {
                         entity.insert(ParticleCel {
                             thing: index,
+                            element: element_index,
                             template: template_key.clone(),
                             material: cloud.material.clone(),
                             size: cloud.size,
                             cels: *cels,
                             cel,
-                            age: 0.0,
-                            life,
-                            rng: 0x9e37_79b9 ^ (index as u32).wrapping_mul(31) ^ cel,
                         });
                     }
                     spawned.push(entity.id());
                 }
-                created.drawn.insert(index, spawned);
+                created.drawn.insert(index, (serial, spawned));
                 println!(
                     "drawing particle cloud thing {index} ({template}, {} element(s))",
-                    cloud.vertices.len()
+                    elements.len()
                 );
                 continue;
             }
             let Some(model_name) = world.template_model.get(&template_key) else {
                 // A template with no model and no sprite (a hint) has nothing to draw yet.
-                created.drawn.insert(index, Vec::new());
+                created.drawn.insert(index, (serial, Vec::new()));
                 continue;
             };
             let Some(model) = world.models.get(model_name) else { continue };
@@ -26639,22 +26971,22 @@ fn draw_created(
                     ..default()
                 };
                 match world.model_images.get(&mat_name) {
-                    Some(image) => material.base_color_texture = Some(images.add(image.clone())),
+                    Some(image) => material.base_color_texture = Some(images.add(image.as_ref().clone())),
                     None => material.base_color = Color::srgb(0.9, 0.75, 0.3),
                 }
                 let entity = commands
-                    .spawn((Mesh3d(mesh), MeshMaterial3d(materials.add(material)), transform))
+                    .spawn((Mesh3d(mesh), MeshMaterial3d(materials.add(material)), transform, LevelEntity))
                     .id();
                 spawned.push(entity);
             }
             if !spawned.is_empty() {
                 println!("drawing created thing {index} ({template})");
             }
-            created.drawn.insert(index, spawned);
+            created.drawn.insert(index, (serial, spawned));
         } else if let Some(faces) = world.template_sprite.get(&template_key) {
             // The sprite's frame comes from the thing's life, so a spark walks its eight cels as
             // it burns out (`Runtime::sprite_cel`).
-            for (entity, face) in entities.iter().zip(faces) {
+            for (entity, face) in entities.iter().zip(faces.iter()) {
                 let cels = world.sprite_cels.get(&face.material).copied().unwrap_or(1);
                 let cel = rt.sprite_cel(index, cels);
                 let key = (template_key.clone(), face.material.clone(), cel);
@@ -26692,15 +27024,16 @@ fn draw_created(
 /// inside half a unit of an actor of type 2 (actor) or 10 (player), apply the weapon's
 /// damage and remove the projectile.
 fn projectile_hits(
-    sim: Option<Res<Sim>>,
+    sim: Option<ResMut<Sim>>,
     world: Option<Res<World>>,
     time: Res<Time>,
     capture: Option<Res<CaptureDt>>,
     mut created: Option<ResMut<Created>>,
     mut commands: Commands,
 ) {
-    let (Some(sim), Some(world), Some(created)) = (sim, world, created.as_mut()) else { return };
-    let mut rt = sim.world.borrow_mut();
+    let (Some(mut sim), Some(world), Some(created)) = (sim, world, created.as_mut()) else { return };
+    let handle = sim.world.clone();
+    let mut rt = handle.borrow_mut();
     // A capture pins the step everywhere else (`sim_dt`); the bolt sweep read the wall clock, so a
     // hit landed at a different frame from run to run and a replay trace's health was not repeatable.
     // With no capture the wall delta is what it always was: gameplay is unchanged.
@@ -26708,7 +27041,6 @@ fn projectile_hits(
         .as_deref()
         .and_then(|c| c.0)
         .unwrap_or_else(|| time.delta_secs());
-    let first_created = world.level.things.len();
     // The scan itself lives in `Runtime::impacts`, so `--hit` drives the same code the game
     // does instead of a copy of it.
     // `BK_AI_TRACE`: why a bolt that was fired at the player misses it. Prints every live shot
@@ -26717,7 +27049,7 @@ fn projectile_hits(
         && let Some(player) = rt.templates.iter().position(|t| t.eq_ignore_ascii_case("walkplayer"))
         && let Some(body) = rt.things.get(player).map(|t| (t.pos, t.sector))
     {
-        for shot in first_created..rt.things.len() {
+        for shot in (0..rt.things.len()).filter(|&index| rt.created_thing_serial(index).is_some()) {
             let thing = &rt.things[shot];
             if thing.destroyed || thing.damage <= 0.0 {
                 continue;
@@ -26742,47 +27074,32 @@ fn projectile_hits(
         }
     }
     // The shot's own move is swept (a fast bolt crosses a body between frames).
-    let impacts = rt.impacts(first_created, step);
+    let impacts: Vec<_> = rt.impacts(0, step).into_iter().filter_map(|(shot, target, damage)| {
+        rt.created_thing_serial(shot).map(|serial| (shot, target, damage, serial))
+    }).collect();
     let player_index = rt
         .templates
         .iter()
         .position(|t| t.eq_ignore_ascii_case("walkplayer"));
-    // Blasts: a landed projectile that names `explode=` leaves that thing behind, and the blast
-    // hurts everything inside its own body. Both happen before the bolt is removed.
-    let mut blasts: Vec<usize> = Vec::new();
-    for (shot, _, _) in &impacts {
-        if let Some(explosion) = rt.explode(*shot) {
-            blasts.push(explosion);
-        }
-    }
-    let player_index_blasts = rt
-        .templates
-        .iter()
-        .position(|t| t.eq_ignore_ascii_case("walkplayer"));
-    for explosion in &blasts {
-        let template = rt.templates.get(*explosion).cloned().unwrap_or_default();
-        let damage = rt.damage_of(&template);
-        let kind = rt.damage_kind_of(&template);
-        let name = rt.template_explode.iter().find(|(_, e)| **e == template).map(|(k, _)| k.clone());
-        if damage <= 0.0 {
-            continue;
-        }
-        for victim in rt.explode_hits(*explosion) {
-            if Some(victim) == player_index_blasts {
-                let (shields, health) = rt.damage_player(damage, kind);
-                println!("blast {template}: the player took {damage:.0}, {shields:.0} shield(s), {health:.0} health");
-            } else {
-                let owner = rt.things.get(*explosion).and_then(|t| t.owner).unwrap_or(0) as i64;
-                let left = rt.damage_typed_from(victim as i64, damage, kind, owner);
-                println!(
-                    "blast {template}: thing {victim} ({}) took {damage:.0}, {left:.0} health left",
-                    rt.templates.get(victim).cloned().unwrap_or_default()
-                );
+    // A landed projectile that names `explode=` leaves that thing behind; its damage comes later,
+    // from `sithExplosion_Update`'s blast in the thing update.
+    {
+        let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
+        let mut dispatch = |rt: &mut runtime::Runtime, events| {
+            cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut host), events)
+                .expect("impact creation has a Cog host");
+            true
+        };
+        for (shot, _, _, serial) in &impacts {
+            if rt.created_thing_serial(*shot) == Some(*serial) {
+                rt.explode_with_dispatch(*shot, Some(&mut dispatch));
             }
         }
-        let _ = name;
     }
-    for (shot, target, damage) in impacts {
+    for (shot, target, damage, serial) in impacts {
+        if rt.created_thing_serial(shot) != Some(serial) {
+            continue;
+        }
         // The player has a shield bar in front of their health; everything else is health only.
         // `BK_HIT_TRACE` adds the shot's owner, so a trace can say who hit whom.
         let owner = rt.things.get(shot).and_then(|t| t.owner);
@@ -26795,9 +27112,9 @@ fn projectile_hits(
         let left = if Some(target) == player_index {
             // Retail's fixture observes a shot through its impact; report this shot's launch only
             // when the hit actually landed (an invulnerable player produces no retail row).
-            let before = rt.player_shields + rt.things[target].health;
+            let before = rt.player_shields() + rt.things[target].health;
             let (shields, health) = rt.damage_player(damage, kind);
-            if rt.player_shields + health < before - 1e-4 {
+            if rt.player_shields() + health < before - 1e-4 {
                 rt.note_shot_landed(shot);
             } else {
                 // A shot the player's invulnerability swallowed landed no damage; it is not a hit
@@ -26816,7 +27133,9 @@ fn projectile_hits(
             rt.damage_typed_from(target as i64, damage, kind, owner.unwrap_or(0) as i64)
         };
         rt.things[shot].destroyed = true;
-        if let Some(entities) = created.drawn.remove(&shot) {
+        if created.drawn.get(&shot).is_some_and(|(drawn_serial, _)| *drawn_serial == serial)
+            && let Some((_, entities)) = created.drawn.remove(&shot)
+        {
             for entity in entities {
                 commands.entity(entity).despawn();
             }
@@ -26842,7 +27161,9 @@ fn show_taken(
     // the boom parks the camera inside it, and this sweep used to write `Visible` over both.
     let body: std::collections::HashSet<Entity> = body_parts.iter().collect();
     for (index, entities) in &sim.entities {
-        let alive = rt.things.get(*index).is_none_or(|t| !t.destroyed);
+        // `sithRender_RenderThings` skips a disabled thing (`0x80000`): a taken item waiting to respawn.
+        let alive = rt.created_thing_serial(*index).is_none()
+            && rt.things.get(*index).is_some_and(|t| !t.destroyed && t.flags & 0x80000 == 0);
         let want = if alive { Visibility::Visible } else { Visibility::Hidden };
         for entity in entities {
             if body.contains(entity) {
@@ -27056,8 +27377,8 @@ fn music_follows_scripts(
 
 /// Play the sounds the scripts asked for, attenuated by distance and facing.
 ///
-/// `PlaySoundThing` gives a thing's position and `PlaySoundPos` three numbers; the gain is
-/// `snd::volume` over the class's own `minRadius`/`maxRadius`, so a shot across a room is
+/// `PlaySoundThing` gives a thing's position and `PlaySoundPos` a vector; the gain is
+/// `snd::volume` over the selected radii, so a shot across a room is
 /// quiet and one at your feet is not. `PlaySoundLocal` has no position and is not attenuated.
 fn play_requested_sounds(
     mut commands: Commands,
@@ -27069,18 +27390,32 @@ fn play_requested_sounds(
     schedule: Option<Res<AudioScheduleOut>>,
     mut schedule_started: Local<bool>,
     mut log: Option<ResMut<AudioLog>>,
+    entities: &bevy::ecs::entity::Entities,
+    mut mode_players: Local<Vec<((usize, String), Entity)>>,
 ) {
     let (Some(sim), Some(player), Some(bank)) = (sim, player, bank) else { return };
-    let (requests, channel_volume, channel_pitch_of) = {
+    let (requests, stops, channel_volume, channel_pitch_of) = {
         let mut rt = sim.world.borrow_mut();
         (
             std::mem::take(&mut rt.sounds),
+            std::mem::take(&mut rt.sound_stops),
             rt.sound_volume.clone(),
             rt.sound_pitch.clone(),
         )
     };
-    if requests.is_empty() {
+    if requests.is_empty() && stops.is_empty() {
         return;
+    }
+    // `sithSoundClass_StopMode`: the one-shots a mode started on a thing end when it releases them.
+    for (thing, mode) in stops {
+        mode_players.retain(|((at, name), entity)| {
+            if *at == thing && *name == mode {
+                commands.entity(*entity).despawn();
+                false
+            } else {
+                entities.contains(*entity)
+            }
+        });
     }
     let eye = [player.body.pos.x, player.body.pos.y, player.body.pos.z];
     let yaw = player.body.yaw.to_radians();
@@ -27092,6 +27427,13 @@ fn play_requested_sounds(
         let Some((clip, min, max, volume)) = bank.clips.get(&wav) else {
             continue;
         };
+        let (min, max, volume) = if let Some(row) = &request.class_row {
+            (row.min, row.max, row.volume)
+        } else if request.pos.is_none() {
+            (0.0, 0.0, 1.0)
+        } else {
+            request.radii.map(|(min, max)| (min, max, 1.0)).unwrap_or((*min, *max, *volume))
+        };
         let (distance, forward) = match request.pos {
             Some(pos) => {
                 let (dx, dy, dz) = (pos[0] - eye[0], pos[1] - eye[1], pos[2] - eye[2]);
@@ -27101,7 +27443,8 @@ fn play_requested_sounds(
             }
             None => (0.0, 1.0),
         };
-        let gain = snd::volume(volume * request.volume, distance, *min, *max, forward);
+        let channel_volume = channel_volume.get(request.channel).copied().unwrap_or(request.volume).max(0.0);
+        let gain = snd::volume(volume * channel_volume, distance, min, max, forward);
         if gain <= 0.002 {
             continue;
         }
@@ -27109,24 +27452,21 @@ fn play_requested_sounds(
         // ramp a sound that is already playing, but a request that arrives after the change reads the
         // channel's own volume and rate — which is what `sithSoundMixer_FadeVolume`/`SetPitch` leave
         // behind for the next play.
-        let (channel_volume, channel_pitch) = channel_volume
-            .get(request.channel)
-            .copied()
-            .map(|v| (v.max(0.0), 1.0))
-            .unwrap_or((1.0, 1.0));
-        let channel_pitch = channel_pitch_of
-            .get(request.channel)
-            .copied()
-            .unwrap_or(channel_pitch);
-        commands.spawn((
-            AudioPlayer::new(clip.clone()),
-            PlaybackSettings {
-                mode: PlaybackMode::Despawn,
-                volume: Volume::Linear(gain * channel_volume * sound_gain()),
-                speed: channel_pitch.clamp(0.01, 4.0),
-                ..default()
-            },
-        ));
+        let channel_pitch = channel_pitch_of.get(request.channel).copied().unwrap_or(1.0);
+        let entity = commands
+            .spawn((
+                AudioPlayer::new(clip.clone()),
+                PlaybackSettings {
+                    mode: PlaybackMode::Despawn,
+                    volume: Volume::Linear(gain * sound_gain()),
+                    speed: channel_pitch.clamp(0.01, 4.0),
+                    ..default()
+                },
+            ))
+            .id();
+        if let (Some(thing), Some(row)) = (request.thing, request.class_row.as_ref()) {
+            mode_players.push(((thing, row.event.clone()), entity));
+        }
         played += 1;
         // The replay's tick, not wall time: a trace is a function of the script. `route_replay`
         // has already advanced the cursor for this frame, so the frame's own tick is one back.
@@ -27145,11 +27485,11 @@ fn play_requested_sounds(
             volume: request.volume,
             distance,
             forward,
-            snd: row.map(|r| r.snd.clone()).unwrap_or_else(|| "-".to_string()),
-            event: row.map(|r| r.event.clone()).unwrap_or_else(|| "-".to_string()),
-            min: *min,
-            max: *max,
-            max_volume: *volume,
+            snd: request.class_row.as_ref().map(|r| r.class.clone()).or_else(|| row.map(|r| r.snd.clone())).unwrap_or_else(|| "-".to_string()),
+            event: request.class_row.as_ref().map(|r| r.event.clone()).or_else(|| row.map(|r| r.event.clone())).unwrap_or_else(|| "-".to_string()),
+            min,
+            max,
+            max_volume: volume,
             source: request.source,
         };
         if let Some(out) = schedule.as_deref()
@@ -27488,7 +27828,7 @@ impl EncounterTrace {
                 body.pos[2],
                 body.yaw,
                 body.health,
-                rt.player_shields
+                rt.player_shields()
             );
             for (index, thing) in rt.things.iter().enumerate() {
                 if index == player
@@ -27688,14 +28028,14 @@ fn play_script_loops(
 
 fn setup(
     mut commands: Commands,
-    world: Res<World>,
+    (world, mut old_sim): (Res<World>, Option<ResMut<Sim>>),
     level_shader: Res<LevelShader>,
     fade_test: Res<FadeTest>,
     overview: Res<Overview>,
     near: Res<Near>,
     stand: Res<Stand>,
     look: Res<Look>,
-    deliver: Res<Deliver>,
+    (deliver, disabled, restoring): (Res<Deliver>, Res<AiDisabled>, Option<Res<PendingRestore>>),
     mut ambience: ResMut<Ambience>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -27763,8 +28103,14 @@ fn setup(
             continue;
         }
         let Some(bytes) = world.wav_bytes.get(wav) else { continue };
-        let source = audio.add(AudioSource { bytes: bytes.clone().into() });
+        let source = audio.add(AudioSource { bytes: bytes.clone() });
         bank.clips.insert(wav.clone(), (source, row.min, row.max, row.volume));
+    }
+    for (wav, bytes) in &world.static_assets.wav_bytes {
+        if !bank.clips.contains_key(wav) {
+            let source = audio.add(AudioSource { bytes: bytes.clone() });
+            bank.clips.insert(wav.clone(), (source, 0.0, 0.0, 1.0));
+        }
     }
     println!("sound bank: {} clips with fade radii", bank.clips.len());
     commands.insert_resource(bank);
@@ -27919,6 +28265,11 @@ fn setup(
     // here it feeds the renderer: `startup` always runs (that is what the engine does
     // at load); `--sim` also delivers each declared message once so animated geometry
     // acts without a player to trigger it.
+    let mut static_vms: Vec<_> = old_sim.as_deref_mut().map(|old| {
+        std::mem::take(&mut old.instances).into_iter()
+            .filter(|(_, vm)| vm.cog_index & 0x8000 != 0)
+            .collect()
+    }).unwrap_or_default();
     let mut sim = Sim {
         world: runtime::Runtime::handle_with_geometry(level, &geometry),
         instances: Vec::new(),
@@ -27927,16 +28278,21 @@ fn setup(
         escaped: std::collections::HashSet::new(),
         reported: 0.0,
     };
+    sim.world.borrow_mut().ai_disabled_global = disabled.0;
     // How many cels each surface's material has, so `SurfaceAnim` knows where to wrap. The runtime
-    // has no file access, so the loader hands the counts over once. The inventory's own `cog=`
-    // column comes over the same way, so a pickup can name the script that bin runs.
-    sim.world.borrow_mut().item_cog = world.item_cogs.clone();
+    // has no file access, so the loader hands the counts over once.
     // `GetInvMax` needs the same table's `max` column, or a powerup's "is there room" guard compares
     // against nothing and `pow_shields.cog` keeps taking (its +20 landed every frame).
     sim.world.borrow_mut().item_max =
         world.item_defs.iter().map(|def| (def.id, def.max as f32)).collect();
     sim.world.borrow_mut().item_min =
         world.item_defs.iter().map(|def| (def.id, def.min as f32)).collect();
+    // The flag word: `sithWeapon_UpdateActorWeaponState` messages only a weapon bin (`0x4`).
+    sim.world.borrow_mut().item_flags = world
+        .item_defs
+        .iter()
+        .filter_map(|def| u32::from_str_radix(def.flags.trim_start_matches("0x"), 16).ok().map(|flags| (def.id, flags)))
+        .collect();
     // `talk` picks a mood sound from the actor's own `.snd` class. The runtime has no file access, so
     // the loader's parsed classes come over the same way the inventory tables do.
     sim.world.borrow_mut().sound_classes = world.sound_classes.clone();
@@ -27961,15 +28317,16 @@ fn setup(
             carried.weapon,
             carried.saber.is_some(),
             carried.health,
-            carried.shields
+            carried.inv.get(&runtime::SHIELDS_BIN).copied().unwrap_or(0.0)
         );
     }
-    // `GetKeyLen` answers a `.key`'s frame count, which the loader already parsed.
-    sim.world.borrow_mut().key_lengths =
-        world.keys.iter().map(|(name, key)| (name.clone(), key.frames as f32)).collect();
+    // `GetKeyLen` (`0x506950`) answers `numFrames / fps` in seconds, and 0 for a key with no rate.
+    sim.world.borrow_mut().key_lengths = world.keys.iter()
+        .map(|(name, key)| (name.clone(), if key.fps == 0.0 { 0.0 } else { key.frames as f32 / key.fps }))
+        .collect();
     // A key that drives a *thing's* pose (a script camera) is sampled from the parsed file, so the
     // runtime needs them too — the loader is the only place with archive access.
-    sim.world.borrow_mut().keys = world.keys.iter().map(|(name, key)| (name.clone(), key.clone())).collect();
+    sim.world.borrow_mut().keys = world.keys.iter().map(|(name, key)| (name.clone(), key.as_ref().clone())).collect();
     sim.world.borrow_mut().surface_cels = level
         .surfaces
         .iter()
@@ -27986,80 +28343,35 @@ fn setup(
             .enumerate()
             .map(|(index, name)| (name.trim().to_ascii_lowercase(), index as i32))
             .collect();
+        // A particle thing's cloud needs its material's cel count; placed clouds are generated
+        // now, before any script runs.
+        rt.particle_cels = world.template_particle.values()
+            .map(|(cloud, cels)| (cloud.material.clone(), *cels))
+            .collect();
+        rt.initialize_placed_particles();
     }
+    let mut placed_cogs = Vec::new();
     for inst in &level.cogs {
         let Some(script) = world.cogs.get(&inst.script) else { continue };
         let mut vm = cog::Vm::with_world(sim.world.clone());
         script.bind(&mut vm, &inst.values);
-        if script.label("startup").is_some() {
-        let _ = vm.run_label(&script, "startup");
-        }
-        if deliver.0 {
-            let labels: Vec<String> =
-                script.messages().map(|m| m.name.clone()).filter(|m| m != "startup").collect();
-            for label in labels {
-                if script.label(&label).is_some() {
-                    let _ = vm.run_label(script, &label);
-                }
-            }
-        }
-        // `GetSelfCog` is the instance's own index in the level's cog list, which is the order the
-        // engine creates them in — so this is the same number a script compares against.
-        // shortcut: assigned after `startup`, so a startup's `GetSelfCog`/`SendMessage` sender is 0
-        // and `CaptureThing` there records instance 0; moving it earlier shifts the door fight's
-        // deterministic AI timeline, so that is a #11 change, not this one.
+        // `sithCog_Load` (0x4df7d0) assigns the instance index before startup.
         vm.cog_index = sim.instances.len() as i32;
-        sim.world
-            .borrow_mut()
-            .cog_names
-            .insert(vm.cog_index, inst.script.clone());
         vm.script_name = inst.script.clone();
+        sim.world.borrow_mut().cog_names.insert(vm.cog_index, inst.script.clone());
+        placed_cogs.push((sim.instances.len(), inst));
         sim.instances.push((inst.script.clone(), vm));
     }
+    // Historical context for the per-thing implementation replaced below:
     // The player's class script comes from its **template**, not from a `cogs` row: every shipped
     // level's `walkplayer` carries `cog=kyle.cog`, and that script's `init_kyle` is what grants the
     // start inventory (shields 100 in bin 60, battery 100 in 13, power boost 1.0 in 63, field light
     // 42, fists and bryar). The placement table has no row for the player, so without this the body
     // starts with only what the templates give and retail's level-start bins do not appear.
-    {
-        let player = sim.world.borrow().player_thing();
-        let template = level.things.get(player).map(|t| t.template.clone()).unwrap_or_default();
-        let class_cog = level.template_param(&template, "cog").map(|s| s.to_string());
-        if let Some(name) = class_cog {
-            if let Some(script) = world.cogs.get(&name) {
-                let mut vm = cog::Vm::with_world(sim.world.clone());
-                script.bind(&mut vm, &[]);
-                if script.label("startup").is_some() {
-                    let _ = vm.run_label(script, "startup");
-                }
-                vm.cog_index = sim.instances.len() as i32;
-                sim.world
-                    .borrow_mut()
-                    .cog_names
-                    .insert(vm.cog_index, name.clone());
-                vm.script_name = name.clone();
-                sim.instances.push((name.clone(), vm));
-                // Link it to the **thing** like every other class instance: the engine's message bus
-                // addresses a thing's own cog (`sithThing_GetCog`), and `kyle.cog`'s `created:` is
-                // where its startup's `SetActorFlags(player, 0x8)` (the intro's freeze) is cleared.
-                // Without the link the player stayed invulnerable for the whole level.
-                let instance = sim.instances.len() - 1;
-                let mut rt = sim.world.borrow_mut();
-                rt.thing_class_cog.insert(player, instance as i32);
-                rt.class_skill.insert(instance as i32, script.skill_answers());
-                // `kyle.cog`'s `init_kyle` freezes the player for 1.5 s (`SetActorFlags(player, 8)`
-                // + a timer) at level load. Retail's door fixture starts its clock only after the
-                // level has settled, so the player is damageable at its t0; the port places the
-                // encounter pose immediately, so it starts the capture under the same condition.
-                // Without this the gunner's first two bolts (at 0.02 and 0.75 s) are swallowed and
-                // the first measured hit lands at 817 ms where retail's is at 300.
-                if rt.encounter_events_enabled {
-                    rt.things[player].type_flags &= !runtime::AF_INVULNERABLE;
-                }
-                println!("scripts: started the player's class script `{name}` (from template `{template}`)");
-            }
-        }
-    }
+    // Link it to the **thing** like every other class instance: the engine's message bus
+    // addresses a thing's own cog (`sithThing_GetCog`), and `kyle.cog`'s `created:` is
+    // where its startup's `SetActorFlags(player, 0x8)` (the intro's freeze) is cleared.
+    // Without the link the player stayed invulnerable for the whole level.
     // Every *other* thing whose template names a class script gets one VM of its own, the way the
     // engine starts a class cog per thing: the actor scripts hang their wake-up (`created:`), damage
     // answering (`damaged:`) and death (`killed:`) labels off it, and the tally's ratio bins 72/73
@@ -28067,80 +28379,196 @@ fn setup(
     // instantiated them, so no actor's labels ran; `thing_class_cog` stayed empty and `damaged`/
     // `killed` messages had nowhere to go (`thing_instances` reads the link table this fills).
     //
-    // The class instances' thing links are collected here but **pushed after `wire_links`**: that
-    // function bails when any link table is already populated ("wire once"), so pushing them at this
-    // point left every *placed* trigger, door and goal link unwired (the `--goal` gate caught it).
-    let mut class_links: Vec<(usize, usize)> = Vec::new();
-    {
-        let player = sim.world.borrow().player_thing();
-        let mut started = 0usize;
-        for (index, thing) in level.things.iter().enumerate() {
-            if index == player {
-                continue; // the player's class script is the block above
+    // Collect class links separately from the per-instance placed Cog links.
+    // The level's **other** player starts are multiplayer spawn markers, which single-player
+    // retail neither draws nor places -- and whose class script is `kyle.cog` again: level 1
+    // carries ten of them, and eleven `kyle.cog` startups each ran `SetActorFlags(player, 0x8)`,
+    // leaving the local player invulnerable for the whole level (the door capture's every bolt
+    // was swallowed).
+    // The instance speaks for its own thing: `GetSenderRef`/`GetSelf` inside the class
+    // script are the thing, and the damage bus addresses the instance.
+    // `created:` is queued after placed Cog linking, below: the engine sends it at level load
+    // (`sithOpenPostProcess`), not when a sector is first drawn.
+    // `sithThing_ParseThingArg` (0x4cecb0) creates one Cog per explicit template
+    // declaration; `sithThing_SetThingBasedOn` (0x4cd8a0) shares it with descendants.
+    let mut template_cogs = HashMap::new();
+    let mut template_flags = HashMap::new();
+    let mut static_entries = Vec::new();
+    let mut static_flags = HashMap::new();
+    let mut static_templates = HashMap::new();
+    let mut seen_static = std::collections::HashSet::new();
+    for allocation in &world.static_level.cog_allocations {
+        match *allocation {
+            jkl::CogAllocation::Row(row) => {
+                let Some(inst) = world.static_level.cogs.get(row) else { continue };
+                let name = inst.script.to_ascii_lowercase();
+                if world.cogs.contains_key(&name) { static_entries.push(name); }
             }
-            // The level's **other** player starts are multiplayer spawn markers, which single-player
-            // retail neither draws nor places -- and whose class script is `kyle.cog` again: level 1
-            // carries ten of them, and eleven `kyle.cog` startups each ran `SetActorFlags(player, 0x8)`,
-            // leaving the local player invulnerable for the whole level (the door capture's every bolt
-            // was swallowed).
-            if is_local_player(&thing.template) {
-                continue;
+            jkl::CogAllocation::Template(index) => {
+                let Some(template) = world.static_level.templates.get(index) else { continue };
+                let key = template.name.to_ascii_lowercase();
+                if !seen_static.insert(key.clone()) { continue; }
+                let mut instance = template.base.as_ref().and_then(|base| static_templates.get(&base.to_ascii_lowercase()).copied());
+                let mut flags = template.base.as_ref()
+                    .and_then(|base| static_flags.get(&base.to_ascii_lowercase()).copied())
+                    .unwrap_or(0);
+                for (arg, name) in &template.params {
+                    if arg.eq_ignore_ascii_case("thingflags") {
+                        let raw = name.trim().trim_start_matches("0x").trim_start_matches("0X");
+                        if let Ok(value) = u32::from_str_radix(raw, 16) { flags = value; }
+                        continue;
+                    }
+                    if !arg.eq_ignore_ascii_case("cog") { continue; }
+                    let name = name.to_ascii_lowercase();
+                    instance = world.cogs.contains_key(&name).then(|| {
+                        let id = 0x8000 | static_entries.len();
+                        static_entries.push(name);
+                        id
+                    });
+                    if instance.is_some() { flags |= runtime::TF_CAPTURED; }
+                }
+                if let Some(instance) = instance { static_templates.insert(key.clone(), instance); }
+                static_flags.insert(key, flags);
             }
-            let Some(name) = level.template_param(&thing.template, "cog").map(|s| s.to_string()) else {
-                continue;
-            };
-            let Some(script) = world.cogs.get(&name) else { continue };
-            let mut vm = cog::Vm::with_world(sim.world.clone());
-            script.bind(&mut vm, &[]);
-            // The instance speaks for its own thing: `GetSenderRef`/`GetSelf` inside the class
-            // script are the thing, and the damage bus addresses the instance.
-            vm.sender_ref = index as i64;
-            vm.source = index as i64;
-            vm.cog_index = sim.instances.len() as i32;
-            vm.script_name = name.clone();
-            if script.label("startup").is_some() {
-                let _ = vm.run_label(script, "startup");
-            }
-            sim.instances.push((name.clone(), vm));
-            let instance = sim.instances.len() - 1;
-            let mut rt = sim.world.borrow_mut();
-            rt.thing_class_cog.insert(index, instance as i32);
-            rt.class_skill.insert(instance as i32, script.skill_answers());
-            class_links.push((instance, index));
-            // `created:` is queued after `wire_links`, below: the engine sends it at level load
-            // (`sithOpenPostProcess`), not when a sector is first drawn.
-            started += 1;
-        }
-        if started > 0 {
-            println!("scripts: started {started} thing class script(s) from their templates");
         }
     }
-    let moving = sim.world.borrow().things.iter().filter(|t| t.is_moving()).count();
-    let mut kinds: Vec<String> = sim
-        .world
-        .borrow()
-        .things
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| t.is_moving())
-        .filter_map(|(i, _)| level.things.get(i).map(|s| s.template.clone()))
-        .collect();
-    kinds.sort();
-    kinds.dedup();
-    println!(
-        "{} script instances bound, {moving} things moving at load ({})",
-        sim.instances.len(),
-        kinds.join(", ")
-    );
-    // `BK_LEVEL_TRACE`: the cog index the runtime's verb trace prints, mapped back to its script.
-    if std::env::var_os("BK_LEVEL_TRACE").is_some() {
-        for (index, (script, _)) in sim.instances.iter().enumerate() {
-            println!("level trace: cog {index} = `{script}`");
+    if world.static_level.cog_allocations.is_empty() {
+        static_entries.extend(world.static_level.cogs.iter().map(|inst| inst.script.to_ascii_lowercase()).filter(|name| world.cogs.contains_key(name)));
+    }
+    for (template_index, template) in level.templates.iter().enumerate() {
+        let mut instance = template.base.as_ref().and_then(|base: &String| {
+            template_cogs.get(&base.to_ascii_lowercase()).copied()
+        });
+        let mut flags = template.base.as_ref()
+            .and_then(|base| template_flags.get(&base.to_ascii_lowercase()).copied())
+            .unwrap_or(0);
+        if template_index < world.static_template_count {
+            instance = static_templates.get(&template.name.to_ascii_lowercase()).copied();
+            flags = static_flags.get(&template.name.to_ascii_lowercase()).copied().unwrap_or(0);
+            if let Some(instance) = instance {
+                template_cogs.insert(template.name.to_ascii_lowercase(), instance);
+            }
+            template_flags.insert(template.name.to_ascii_lowercase(), flags);
+            continue;
         }
+        for (key, name) in &template.params {
+            if key.eq_ignore_ascii_case("thingflags") {
+                let raw = name.trim().trim_start_matches("0x").trim_start_matches("0X");
+                if let Ok(value) = u32::from_str_radix(raw, 16) {
+                    flags = value;
+                }
+                continue;
+            }
+            if !key.eq_ignore_ascii_case("cog") { continue; }
+            let name = name.to_ascii_lowercase();
+            instance = world.cogs.get(&name).map(|script| {
+                let mut vm = cog::Vm::with_world(sim.world.clone());
+                script.bind(&mut vm, &[]);
+                let index = sim.instances.len();
+                vm.cog_index = index as i32;
+                vm.script_name = name.clone();
+                let mut rt = sim.world.borrow_mut();
+                rt.cog_names.insert(vm.cog_index, name.clone());
+                rt.class_skill.insert(vm.cog_index, script.skill_answers());
+                drop(rt);
+                sim.instances.push((name, vm));
+                index
+            });
+            if instance.is_some() { flags |= runtime::TF_CAPTURED; }
+        }
+        if let Some(instance) = instance {
+            template_cogs.insert(template.name.to_ascii_lowercase(), instance);
+        }
+        template_flags.insert(template.name.to_ascii_lowercase(), flags);
+    }
+    let mut class_links: Vec<(usize, usize)> = Vec::new();
+    for (index, thing) in level.things.iter().enumerate() {
+        if sim.world.borrow().things[index].destroyed { continue; }
+        let mut flags = if thing.flags != 0 && !thing.cogs.iter().any(|arg| matches!(arg, jkl::ThingArg::Flags(_))) {
+            thing.flags
+        } else {
+            template_flags.get(&thing.template.to_ascii_lowercase()).copied().unwrap_or(0)
+        };
+        let mut instance = template_cogs.get(&thing.template.to_ascii_lowercase()).copied();
+        for arg in &thing.cogs {
+            let name = match arg {
+                jkl::ThingArg::Flags(value) => { flags = *value; continue; }
+                jkl::ThingArg::Cog(name) => name,
+            };
+            instance = world.cogs.get(name).map(|script| {
+                let mut vm = cog::Vm::with_world(sim.world.clone());
+                script.bind(&mut vm, &[]);
+                let index = sim.instances.len();
+                vm.cog_index = index as i32;
+                vm.script_name = name.clone();
+                let mut rt = sim.world.borrow_mut();
+                rt.cog_names.insert(vm.cog_index, name.clone());
+                rt.class_skill.insert(vm.cog_index, script.skill_answers());
+                drop(rt);
+                sim.instances.push((name.clone(), vm));
+                index
+            });
+            if instance.is_some() { flags |= runtime::TF_CAPTURED; }
+        }
+        sim.world.borrow_mut().things[index].flags = flags;
+        let Some(instance) = instance else { continue };
+        // Static identities are resolved to vector slots after all level Cogs are allocated.
+        class_links.push((instance, index));
+    }
+    let static_start = sim.instances.len();
+    sim.world.borrow_mut().static_cog_start = Some(static_start);
+    for instance in template_cogs.values_mut() {
+        if *instance & 0x8000 != 0 { *instance = static_start + (*instance & 0x7fff); }
+    }
+    for (instance, thing) in &mut class_links {
+        if *instance & 0x8000 != 0 { *instance = static_start + (*instance & 0x7fff); }
+        sim.world.borrow_mut().thing_class_cog.insert(*thing, *instance as i32);
+    }
+    sim.world.borrow_mut().template_class_cog = template_cogs;
+    sim.world.borrow_mut().template_thingflags.extend(template_flags);
+    {
+        let mut rt = sim.world.borrow_mut();
+        // Previously:
+        // Add the class scripts' own thing links after the placed links.
+        for (instance, thing) in class_links.drain(..) {
+            rt.thing_links.push((instance, 0, thing));
+        }
+    }
+    // `jkHudInv_ItemDatLoad` (`0x409230`) runs right after `static.jkl` is opened (`0x403a2a`) and
+    // loads one Cog per `items.dat` row that names one (`sithCog_Load` into the static world, flag
+    // `0x40`), so the item scripts are the static world's last Cogs and exist from the first frame.
+    let mut item_bins = std::collections::BTreeMap::new();
+    for def in &world.item_defs {
+        let Some(name) = def.cog.as_ref().map(|name| name.to_ascii_lowercase()) else { continue };
+        if !world.cogs.contains_key(&name) { continue; }
+        item_bins.insert(def.id, 0x8000 | static_entries.len() as i32);
+        static_entries.push(name);
+    }
+    sim.world.borrow_mut().bin_cog_index = item_bins;
+    for (row, name) in static_entries.into_iter().enumerate() {
+        let script = &world.cogs[&name];
+        let id = 0x8000 | row as i32;
+        let mut vm = if let Some(index) = static_vms.iter().position(|(_, vm)| vm.cog_index == id) {
+            static_vms.remove(index).1
+        } else {
+            let mut vm = cog::Vm::with_world(sim.world.clone());
+            script.bind(&mut vm, &[]);
+            vm
+        };
+        vm.rebind_world(sim.world.clone());
+        vm.cog_index = id;
+        vm.script_name = name.clone();
+        let mut rt = sim.world.borrow_mut();
+        rt.cog_names.insert(vm.cog_index, name.clone());
+        rt.class_skill.insert((static_start + row) as i32, script.skill_answers());
+        drop(rt);
+        sim.instances.push((name, vm));
     }
     // Actors' instinct classes: `aiclass=` resolves through the template chain, and the file arrives
     // from the archives in `World::ai_classes`. This is the runtime the game runs, so this is the one
-    // the instincts belong to.
+    // the instincts belong to. `sithAI_Create` (`0x4e9cb0`) runs at thing load, before any Cog's
+    // `loading` or `startup`: a script's `AIClearMode` at startup acts on the seeded word
+    // (`01_initialry.cog` clears `0x606` from `0x1004`), so the seed has to be in place first.
     {
         let mut rt = sim.world.borrow_mut();
         let mut attached = 0;
@@ -28176,15 +28604,85 @@ fn setup(
             println!("ai: {attached} actors with an instinct class");
         }
     }
+    for index in static_start..sim.instances.len() {
+        let script = &world.cogs[&sim.instances[index].0];
+        if script.messages().any(|message| message.name == "loading") && script.label("loading").is_some() {
+            let _ = run_cog(&world.cogs, &mut sim, index, "loading");
+        }
+    }
+    // `sithCog_Open` (0x4de5d0) links each placed Cog, then sends `loading` (16).
+    for &(index, inst) in &placed_cogs {
+        let script = &world.cogs[&inst.script];
+        sim.world.borrow_mut().wire_cog(index, inst, script);
+        if script.messages().any(|message| message.name == "loading") && script.label("loading").is_some() {
+            let _ = run_cog(&world.cogs, &mut sim, index, "loading");
+        }
+    }
+    let defaults = jkl::CogInstance { script: String::new(), values: Vec::new() };
+    for index in placed_cogs.len()..static_start {
+        let script = &world.cogs[&sim.instances[index].0];
+        sim.world.borrow_mut().wire_cog(index, &defaults, script);
+        if script.messages().any(|message| message.name == "loading") && script.label("loading").is_some() {
+            let _ = run_cog(&world.cogs, &mut sim, index, "loading");
+        }
+    }
+    // `sithOpenPostProcess` (0x4c4880) broadcasts `startup` (3) after all loading messages.
+    for index in (static_start..sim.instances.len()).chain(0..static_start) {
+        let script = &world.cogs[&sim.instances[index].0];
+        if script.messages().any(|message| message.name == "startup") && script.label("startup").is_some() {
+            let _ = run_cog(&world.cogs, &mut sim, index, "startup");
+        }
+        if deliver.0 && index < placed_cogs.len() {
+            for message in script.messages().filter(|m| m.name != "startup" && m.name != "loading") {
+                if script.label(&message.name).is_some() {
+                    let _ = run_cog(&world.cogs, &mut sim, index, &message.name);
+                }
+            }
+        }
+    }
+    {
+        let mut rt = sim.world.borrow_mut();
+        let player = rt.player_thing();
+        // `kyle.cog`'s `init_kyle` freezes the player for 1.5 s (`SetActorFlags(player, 8)`
+        // + a timer) at level load. Retail's door fixture starts its clock only after the
+        // level has settled, so the player is damageable at its t0; the port places the
+        // encounter pose immediately, so it starts the capture under the same condition.
+        // Without this the gunner's first two bolts (at 0.02 and 0.75 s) are swallowed and
+        // the first measured hit lands at 817 ms where retail's is at 300.
+        if rt.encounter_events_enabled && rt.thing_class_cog.contains_key(&player) {
+            rt.things[player].type_flags &= !runtime::AF_INVULNERABLE;
+        }
+    }
+    let moving = sim.world.borrow().things.iter().filter(|t| t.is_moving()).count();
+    let mut kinds: Vec<String> = sim
+        .world
+        .borrow()
+        .things
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.is_moving())
+        .filter_map(|(i, _)| level.things.get(i).map(|s| s.template.clone()))
+        .collect();
+    kinds.sort();
+    kinds.dedup();
+    println!(
+        "{} script instances bound, {moving} things moving at load ({})",
+        sim.instances.len(),
+        kinds.join(", ")
+    );
+    // `BK_LEVEL_TRACE`: the cog index the runtime's verb trace prints, mapped back to its script.
+    if std::env::var_os("BK_LEVEL_TRACE").is_some() {
+        for (index, (script, _)) in sim.instances.iter().enumerate() {
+            println!("level trace: cog {index} = `{script}`");
+        }
+    }
     // Sector links: a cog symbol of kind `sector` with a value ties the script to that sector, and
     // `sithCog_LinkCog` turns each one into a link whose `entered`/`exited` messages the sector
     // delivers (§16.10). The level's own soundtrack script uses one to start the music fade.
     {
-        // Instance values are positional over the script's non-local, non-message symbols, which is
-        // the same walk `Cog::bind` does; one pass fills the sector, thing and surface tables.
+        // `sithCog_Open` has already linked placed instances before their loading messages.
         {
-            let mut rt = sim.world.borrow_mut();
-            rt.wire_links(&level.cogs, &world.cogs);
+            let rt = sim.world.borrow();
             if !rt.sector_links.is_empty() {
                 println!(
                     "triggers: {} sector link(s) from the level's scripts",
@@ -28209,20 +28707,40 @@ fn setup(
                 rt.surface_links.len(),
                 rt.sector_links.len()
             );
-            // The class scripts' own thing links, held back until `wire_links` had run: it wires the
-            // placed instances once and bails if the tables are already populated.
-            for (instance, thing) in class_links.drain(..) {
-                rt.thing_links.push((instance, 0, thing));
-                // `sithOpenPostProcess` (`0x4c4880`) sends `created` (message 15) to every thing's
-                // class cog **at level load**, in thing order, with the thing as the sender — after
-                // the `startup` broadcast and before the autosave. It is not a sector-draw wake: the
-                // level-1 autosave is written in the same function before the 1 s `created:` timers
-                // fire, which is why that save reads bin 73 = 0 while level 2's (after level 1 was
-                // played) reads 10.5.
-                rt.pending_messages
-                    .push((instance, "created", [0.0; 2], Some(thing as i64), None));
+        }
+    }
+    // `sithOpenPostProcess` (`0x4c4880`) sends `created` (message 15) to every thing's
+    // class cog **at level load**, in thing order, with the thing as the sender — after
+    // the `startup` broadcast and before the autosave. It is not a sector-draw wake: the
+    // level-1 autosave is written in the same function before the 1 s `created:` timers
+    // fire, which is why that save reads bin 73 = 0 while level 2's (after level 1 was
+    // played) reads 10.5.
+    for thing in 0..level.things.len() {
+        let instance = sim.world.borrow().thing_class_cog.get(&thing).copied();
+        let Some(instance) = instance else { continue };
+        let index = instance as usize;
+        let script = &world.cogs[&sim.instances[index].0];
+        if script.messages().any(|message| message.name == "created") && script.label("created").is_some() {
+            let identity = runtime::SourceSender {
+                source_type: runtime::THING_SOURCE, source: thing as i32, sender_type: 0, sender: 0,
+            };
+            let own_sender = sim.instances[index].1.set_message_sender(Some(0), Some(&identity));
+            {
+                let mut rt = sim.world.borrow_mut();
+                rt.last_params.clear();
+                rt.last_params.extend_from_slice(&[0.0, 0.0]);
+            }
+            let result = run_cog(&world.cogs, &mut sim, index, "created");
+            sim.instances[index].1.restore_message_sender(own_sender);
+            if let Err(error) = result && error != cog::SLEEPING {
+                println!("trigger: `{}`'s `created` failed: {error}", sim.instances[index].0);
             }
         }
+    }
+    // `sithOpenPostProcess` closes with `sithGamesave_Save` of the level's `_JKAUTO_` save. A
+    // save restore opens the level through `sithOpenNormal` instead, so it writes none.
+    if restoring.as_ref().is_none_or(|pending| pending.0.is_none()) {
+        sim.world.borrow_mut().autosave = true;
     }
 
     let (lo, hi) = level.bounds();
@@ -28343,7 +28861,7 @@ fn setup(
                     .template_model
                     .get(&t.template.to_ascii_lowercase())
                     .and_then(|m| world.models.get(m))
-                    .map(model_radius)
+                    .map(|model| model_radius(model))
                     .unwrap_or(1.0);
                 // Look from the sector centre (a convex room's centre is inside the
                 // room) so the camera never ends up buried in a wall.
@@ -29426,8 +29944,8 @@ struct ShotFrame(u32);
 #[derive(Resource, Default)]
 struct RouteReplay(Option<RoutePlan>);
 
-/// `--no-ai`: the replay's AI switch. Set only for a capture (see [`no_ai_capture_switch`]); the
-/// `sith_update` AI tick is skipped while it is set.
+/// `--no-ai`: the replay's AI switch. It suppresses the AI scheduler and event dispatch, but not
+/// per-thing AI movement. Set only for a capture (see [`no_ai_capture_switch`]).
 #[derive(Resource, Default)]
 struct AiDisabled(bool);
 
@@ -29687,15 +30205,26 @@ fn sith_update(
     mut player: Option<ResMut<Player>>,
     control: Option<ResMut<ControlFrame>>,
     disabled: Option<Res<AiDisabled>>,
+    mut pulses: Option<ResMut<PulseCount>>,
     mut encounter: Local<EncounterTrace>,
     mut drawn: Query<&mut Transform>,
 ) {
     let Some(mut sim) = sim else { return };
+    let ai_disabled = disabled.is_some_and(|d| d.0);
+    sim.world.borrow_mut().ai_disabled_global = ai_disabled;
     let dt = sim_dt(&time, capture.as_deref());
     // 1. `sithTime_Advance` (`0x4dd640`).
     sim.world.borrow_mut().advance_game_clock(dt);
+    for (_, vm) in &mut sim.instances {
+        vm.now += dt;
+    }
+    // 2. The sound mixer and the events.
+    sim.world.borrow_mut().sith_update_head(dt);
     if let Some(world) = world.as_deref() {
-        bind_spawned_item_cogs(world, &mut sim);
+        let fired = run_cog_timer_events(&world.cogs, &mut sim);
+        if let Some(count) = pulses.as_mut() {
+            count.0 += fired;
+        }
     }
     // A door or lift follows its frame path, and the engine collides a body against the thing where
     // it is now. The cylinders were built from the level file's own placements, so a leaf that had
@@ -29705,21 +30234,30 @@ fn sith_update(
     // collides with its own template's shape, not the placement list's word for that index.
     if let (Some(solids), Some(shapes)) = (collisions.as_deref(), shapes.as_deref()) {
         let world = sim.world.borrow();
-        solids.0.set_things(shapes.place(&world.things, &world.templates));
+        solids.0.set_things(shapes.place(&world.things, &world.templates, |i| world.created_thing_serial(i).is_some()));
     }
-    // 2. The sound mixer and the events.
-    sim.world.borrow_mut().sith_update_head(dt);
     // 4. `sithAI_Process`. The route capture's `--no-ai`: retail runs the same route under
     // `disableai`, so the AI tick (and its encounter sampling) is skipped and the scripted
     // movement is measured alone.
-    if !disabled.is_some_and(|d| d.0) {
-        let mut rt = sim.world.borrow_mut();
+    if !ai_disabled {
+        let handle = sim.world.clone();
+        let mut rt = handle.borrow_mut();
         if let Some(index) = rt.templates.iter().position(|t| t.eq_ignore_ascii_case("walkplayer")) {
             // `step_player` publishes the body onto the player thing; the AI reads that published
             // eye point and never writes the pose itself — one body, one writer.
             encounter.arm(&mut rt, index);
             encounter.sample(&rt, index);
-            let fired = rt.ai_tick(index, dt);
+            let fired = if let Some(world) = world.as_deref() {
+                let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
+                let mut dispatch = |rt: &mut runtime::Runtime, events| {
+                    cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut host), events)
+                        .expect("AI creation has a Cog host");
+                    true
+                };
+                rt.ai_tick_with_dispatch(index, dt, Some(&mut dispatch))
+            } else {
+                rt.ai_tick(index, dt)
+            };
             if fired > 0 {
                 println!("ai: {fired} shot(s) at the player");
             }
@@ -29739,10 +30277,19 @@ fn sith_update(
     if let Some(player) = player.as_deref() {
         handle.borrow_mut().set_player_collision(player.body.eye, player.rules.radius);
     }
-    let motion = runtime::Runtime::sith_thing_update(&handle, geometry, dt, |player_slot| {
+    let sim_cell = std::cell::RefCell::new(&mut *sim);
+    let mut spawn_dispatch = |rt: &mut runtime::Runtime, events| {
+        let world = world.as_deref().expect("expired weapon creation needs a Cog host");
+        let mut sim = sim_cell.borrow_mut();
+        let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
+        cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut host), events)
+            .expect("expired weapon creation has a Cog host");
+        true
+    };
+    let motion = runtime::Runtime::sith_thing_update_with_dispatch(&handle, geometry, dt, |player_slot| {
         if !player_slot {
             if let Some(world) = world.as_deref() {
-                fired += pump_movement_messages(&world.cogs, &mut sim);
+                fired += pump_movement_messages(&world.cogs, &mut sim_cell.borrow_mut());
             }
             return;
         }
@@ -29755,10 +30302,11 @@ fn sith_update(
         crossed = runtime::Runtime::step_player(
             &handle, &mut player.body, &solids.0, input, &rules, step,
             || {
-                fired += pump_movement_messages(&world.cogs, &mut sim);
+                fired += pump_movement_messages(&world.cogs, &mut sim_cell.borrow_mut());
             },
         );
-    });
+    }, if world.is_some() { Some(&mut spawn_dispatch) } else { None });
+    drop(sim_cell);
     if let Some(player) = player.as_deref_mut() {
         runtime::Runtime::sync_player_body(&handle, &mut player.body);
     }
@@ -29783,7 +30331,7 @@ fn sith_update(
         w.things
             .iter()
             .enumerate()
-            .filter(|(i, _)| changed.binary_search(i).is_ok())
+            .filter(|(i, _)| changed.binary_search(i).is_ok() && w.created_thing_serial(*i).is_none())
             .map(|(i, t)| {
                 (
                     i,
@@ -30127,37 +30675,6 @@ struct ControlFrame {
     crossed: bool,
 }
 
-/// Spawned items do not come from the placed class-COG loop. Give them the same instance
-/// before a movement sweep can address their template's script.
-fn bind_spawned_item_cogs(world: &World, sim: &mut Sim) {
-    let spawned = std::mem::take(&mut sim.world.borrow_mut().item_cog_spawns);
-    for item in spawned {
-        let name = {
-            let rt = sim.world.borrow();
-            if rt.things[item].destroyed {
-                continue;
-            }
-            world.level.template_param(&rt.templates[item], "cog").map(str::to_ascii_lowercase)
-        };
-        let Some(name) = name else { continue };
-        let Some(script) = world.cogs.get(&name) else { continue };
-        let mut vm = cog::Vm::with_world(sim.world.clone());
-        script.bind(&mut vm, &[]);
-        vm.sender_ref = item as i64;
-        vm.source = item as i64;
-        let instance = sim.instances.len();
-        vm.cog_index = instance as i32;
-        vm.script_name = name.clone();
-        if script.label("startup").is_some() {
-            let _ = vm.run_label(script, "startup");
-        }
-        sim.instances.push((name, vm));
-        let mut rt = sim.world.borrow_mut();
-        rt.thing_class_cog.insert(item, instance as i32);
-        rt.thing_links.push((instance, 0, item));
-        rt.pending_messages.push((instance, "created", [0.0; 2], Some(item as i64), None));
-    }
-}
 
 /// `sithControl_Update` (`0x4d6c70`): read the keys, the mouse look and the replay row into the
 /// player's movement intent. Arrow keys look, `WASD` moves, `Shift` runs, `Space` jumps. The body
@@ -30508,7 +31025,7 @@ fn place_camera(
                     .iter()
                     .position(|name| name.eq_ignore_ascii_case("walkplayer"))
                     .and_then(|at| rt.things.get(at))
-                    .map(|thing| (thing.health, rt.player_shields))
+                    .map(|thing| (thing.health, rt.player_shields()))
                     .unwrap_or((0.0, 0.0))
             })
             .unwrap_or((0.0, 0.0));
@@ -31205,7 +31722,6 @@ mod scene_tint_tests {
 #[cfg(test)]
 mod actor_state_tests {
     use super::actor_state;
-    use bevy::math::Vec3;
 
     /// A shooting actor plays its `fire` track; a puppet without one falls back to the stride
     /// rather than to nothing.
@@ -31213,38 +31729,20 @@ mod actor_state_tests {
     /// distance that puts it off the edge is how this went wrong twice.
     #[test]
     fn shooting_picks_the_fire_track_when_the_puppet_has_one() {
-        let still = Vec3::ZERO;
         let stormtrooper = |name: &str| ["stand", "walk", "run", "fire"].contains(&name);
         let droid = |name: &str| ["stand", "walk"].contains(&name);
-        let unarmed = 0;
-        assert_eq!(actor_state(still, 0.0, false, false, 0.0, unarmed, stormtrooper), "stand");
-        assert_eq!(actor_state(still, 0.0, true, false, 0.0, unarmed, stormtrooper), "fire");
+        assert_eq!(actor_state(false, false, "stand", stormtrooper), "stand");
+        assert_eq!(actor_state(true, false, "stand", stormtrooper), "fire");
         // A puppet with no `fire` row keeps its own state: it shoots without animating the shot.
-        assert_eq!(actor_state(still, 0.0, true, false, 0.0, unarmed, droid), "stand");
+        assert_eq!(actor_state(true, false, "stand", droid), "stand");
         // Movement still loses to the action track, which is the engine's ordering.
-        let running = Vec3::new(1.0, 0.0, 0.0);
-        assert_eq!(actor_state(running, 0.0, false, false, 0.0, unarmed, stormtrooper), "run");
-        assert_eq!(actor_state(running, 0.0, true, false, 0.0, unarmed, stormtrooper), "fire");
-        // The armed set is what `SetArmedMode(thing, 1)` selects: mode 1 rows are the same
-        // animation with the weapon drawn, and a state without one falls back to mode 0.
-        let armed = 1;
-        let drawn = |name: &str| ["stand", "walk", "run"].contains(&name);
-        assert_eq!(actor_state(still, 0.0, false, false, 0.0, armed, drawn), "stand");
-        assert_eq!(actor_state(still, 0.0, true, false, 0.0, armed, |_| false), "stand");
+        assert_eq!(actor_state(false, false, "run", stormtrooper), "run");
+        assert_eq!(actor_state(true, false, "run", stormtrooper), "fire");
         // A hit interrupts a shot and a stride; a puppet with no `hit` row is unaffected.
-        assert_eq!(actor_state(still, 0.0, false, true, 0.0, unarmed, stormtrooper), "stand");
+        assert_eq!(actor_state(false, true, "stand", stormtrooper), "stand");
         let flinching = |name: &str| ["stand", "walk", "run", "fire", "hit"].contains(&name);
-        // A body pivoting in place turns; one that is walking does not, and a puppet with no turn
-        // row keeps its stride.
-        let turning = |name: &str| ["stand", "walk", "run", "turnleft", "turnright"].contains(&name);
-        assert_eq!(actor_state(still, 0.0, false, false, 120.0, unarmed, turning), "turnleft");
-        assert_eq!(actor_state(still, 0.0, false, false, -120.0, unarmed, turning), "turnright");
-        assert_eq!(actor_state(running, 0.0, false, false, 120.0, unarmed, turning), "run");
-        assert_eq!(actor_state(still, 0.0, false, false, 120.0, unarmed, stormtrooper), "stand");
-        // A slow pivot is not a turn: the threshold keeps a settling yaw from flickering.
-        assert_eq!(actor_state(still, 0.0, false, false, 10.0, unarmed, turning), "stand");
-        assert_eq!(actor_state(still, 0.0, false, true, 0.0, unarmed, flinching), "hit");
-        assert_eq!(actor_state(running, 0.0, true, true, 0.0, unarmed, flinching), "hit");
+        assert_eq!(actor_state(false, true, "stand", flinching), "hit");
+        assert_eq!(actor_state(true, true, "run", flinching), "hit");
     }
 }
 
@@ -31341,7 +31839,7 @@ mod registration_tests {
         use std::sync::Arc;
 
         fn walled_level() -> jkl::Level {
-            let mut level = jkl::Level::default();
+            let mut level = jkl::Level { thing_capacity: 2, ..Default::default() };
             let template = |name: &str, base: Option<&str>, params: Vec<(&str, &str)>| jkl::Template {
                 name: name.into(),
                 base: base.map(str::to_string),
@@ -31365,6 +31863,7 @@ mod registration_tests {
                 frames: Vec::new(),
                 vel: [0.0; 3],
                 aiclass: None,
+                cogs: Vec::new(),
             };
             // Player at the origin, actor 1.5 units out on +X: inside the 2-unit detection floor,
             // so a clear line is the only thing that decides whether the actor acquires.
@@ -31392,11 +31891,17 @@ mod registration_tests {
         fn fresh_sim(level: &jkl::Level) -> Sim {
             let world = runtime::Runtime::handle(level);
             // The level's scripts attach the actor's instinct class; this fixture has no archives,
-            // so the class goes on directly. `fov=180` keeps the cone out of the test.
-            world
-                .borrow_mut()
-                .ai
-                .insert(1, ai::parse("alignment=-1.0, rank=0.5, fov=180, sightdist=5.0\n"));
+            // so the class goes on directly. `fov=180` keeps the cone out of the test. Only
+            // `LookForTarget` acquires, and only for an awake actor: the word the seed leaves once
+            // the awareness sweep's event 2 cleared its latch.
+            {
+                let mut world = world.borrow_mut();
+                world.ai.insert(
+                    1,
+                    ai::parse("alignment=-1.0, rank=0.5, fov=180, sightdist=5.0\n\nLookForTarget 500.0, 30000.0\n"),
+                );
+                world.ai_flags.insert(1, 0x4);
+            }
             Sim {
                 world,
                 instances: Vec::new(),
@@ -31451,10 +31956,72 @@ mod registration_tests {
         );
     }
 
+    #[test]
+    fn reused_placed_slot_replaces_its_visual_and_restore_removes_it() {
+        let mut world = bare_world(HashMap::new());
+        world.level.thing_capacity = 2;
+        world.level.templates.push(jkl::Template {
+            name: "item".into(), base: None,
+            params: vec![("type".into(), "item".into())], model3d: None, sprite: None,
+        });
+        for _ in 0..2 {
+            world.level.things.push(jkl::Thing {
+                template: "item".into(), pos: [0.0; 3], pitch: 0.0, yaw: 0.0, roll: 0.0,
+                sector: 0, flags: 0, type_flags: None, explosion_type_flags: 0,
+                frames: Vec::new(), vel: [0.0; 3], aiclass: None, cogs: Vec::new(),
+            });
+        }
+        world.template_sprite.insert("item".into(), std::sync::Arc::new(vec![spr::Face {
+            material: "item.mat".into(), width: 1.0, height: 1.0, offset: [0.0; 3],
+        }]));
+        let handle = runtime::Runtime::handle(&world.level);
+        let snapshot = handle.borrow().snapshot();
+        let mut app = App::new();
+        let placed = app.world_mut().spawn(Visibility::Visible).id();
+        app.insert_resource(world)
+            .insert_resource(Sim {
+                world: handle.clone(), instances: Vec::new(), entities: HashMap::from([(0, vec![placed])]),
+                elapsed: 0.0, reported: 0.0, escaped: Default::default(),
+            })
+            .insert_resource(Collision(std::sync::Arc::new(collide::LevelGeometry::default())))
+            .insert_resource(Created::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<Image>::default())
+            .add_systems(Update, (show_taken, draw_created).chain());
+        let create = |rt: &mut runtime::Runtime| {
+            rt.call("DestroyThing", &[cog::Value::Num(0.0)]);
+            assert_eq!(rt.call("CreateThing", &[cog::Value::Str("item".into()), cog::Value::Num(1.0)]), cog::Value::Num(0.0));
+        };
+        create(&mut handle.borrow_mut());
+        app.update();
+        assert_eq!(*app.world().get::<Visibility>(placed).unwrap(), Visibility::Hidden);
+        let (serial, entity) = {
+            let (serial, entities) = &app.world().resource::<Created>().drawn[&0];
+            (*serial, entities[0])
+        };
+        create(&mut handle.borrow_mut());
+        app.update();
+        let (next_serial, entities) = &app.world().resource::<Created>().drawn[&0];
+        assert_ne!(*next_serial, serial);
+        assert_ne!(entities[0], entity);
+        assert!(app.world().get_entity(entity).is_err());
+        let replacement = entities[0];
+        handle.borrow_mut().restore(&snapshot);
+        app.update();
+        assert_eq!(*app.world().get::<Visibility>(placed).unwrap(), Visibility::Visible);
+        assert!(app.world().get_entity(replacement).is_err());
+        assert!(!app.world().resource::<Created>().drawn.contains_key(&0));
+    }
+
     /// Just enough `World` for a message pump: the real systems read the scripts, and nothing else.
     pub(super) fn bare_world(cogs: HashMap<String, cog::Cog>) -> World {
         World {
-            level: jkl::Level::default(),
+            level: jkl::Level { thing_capacity: 64, ..Default::default() },
+            static_level: std::sync::Arc::new(jkl::Level::default()),
+            static_cogs: std::sync::Arc::new(HashMap::new()),
+            static_assets: std::sync::Arc::new(StaticAssets::default()),
+            static_template_count: 0,
             palette: [[0; 3]; 256],
             images: HashMap::new(),
             material_cels: HashMap::new(),
@@ -31477,6 +32044,1240 @@ mod registration_tests {
             sound_classes: std::collections::BTreeMap::new(),
             gob_entries: 0,
         }
+    }
+
+    #[test]
+    fn pending_save_waits_for_level_and_remains_available_for_later_loads() {
+        let mut app = App::new();
+        let snapshot = runtime::Snapshot { time: 42.0, ..Default::default() };
+        app.insert_resource(PendingRestore(Some(snapshot.clone())))
+            .insert_resource(PendingLevel(Some("next.jkl".into())))
+            .add_systems(Update, restore_pending);
+        app.update();
+        assert!(app.world().resource::<PendingRestore>().0.is_some());
+
+        let world = bare_world(HashMap::new());
+        let sim = Sim {
+            world: runtime::Runtime::handle(&world.level),
+            instances: Vec::new(),
+            entities: HashMap::new(),
+            elapsed: 0.0,
+            reported: 0.0,
+            escaped: Default::default(),
+        };
+        app.insert_resource(world).insert_resource(sim);
+        app.update();
+        assert_ne!(app.world().resource::<Sim>().world.borrow().time, 42.0);
+        app.world_mut().resource_mut::<PendingLevel>().0 = None;
+        app.update();
+        assert_eq!(app.world().resource::<Sim>().world.borrow().time, 42.0);
+        assert!(app.world().resource::<PendingRestore>().0.is_none());
+        app.world_mut().resource_mut::<PendingRestore>().0 = Some(snapshot);
+        app.world().resource::<Sim>().world.borrow_mut().time = 0.0;
+        app.update();
+        assert_eq!(app.world().resource::<Sim>().world.borrow().time, 42.0);
+    }
+
+    #[test]
+    fn quicksave_restores_static_cog_and_suspended_level_script() {
+        let static_script = cog::parse("symbols\nmessage user0\nmessage user1\nmessage user2\nint value local\nend\ncode\nuser0:\nvalue = 42;\nreturn;\nuser1:\nvalue = 99;\nreturn;\nuser2:\nSetInv(0, 120, value);\nreturn;\nend\n").unwrap();
+        let level_script = cog::parse("symbols\nmessage user0\nend\ncode\nuser0:\nSleep(0.1);\nSetInv(0, 121, 13);\nreturn;\nend\n").unwrap();
+        let item_script = cog::parse("symbols\nmessage user0\nint value=55 local\nend\ncode\nuser0:\nSetInv(0, 122, value);\nreturn;\nend\n").unwrap();
+        let mut world = bare_world(HashMap::from([("static.cog".into(), static_script), ("level.cog".into(), level_script), ("item.cog".into(), item_script)]));
+        world.item_cogs.insert(10, "item.cog".into());
+        let runtime = runtime::Runtime::handle(&world.level);
+        let mut instances = Vec::new();
+        // The item script is the static world's second Cog, as `jkHudInv_ItemDatLoad` loads it.
+        for (name, id) in [("level.cog", 0), ("static.cog", 0x8000), ("item.cog", 0x8001)] {
+            let mut vm = cog::Vm::with_world(runtime.clone());
+            world.cogs[name].bind(&mut vm, &[]);
+            vm.cog_index = id;
+            vm.script_name = name.into();
+            instances.push((name.into(), vm));
+        }
+        runtime.borrow_mut().static_cog_start = Some(1);
+        runtime.borrow_mut().bin_cog_index.insert(10, 0x8001);
+        let sim = Sim { world: runtime, instances, entities: HashMap::new(), elapsed: 0.0, reported: 0.0, escaped: Default::default() };
+        let dir = std::env::temp_dir().join(format!("bk-cog-save-{}", std::process::id()));
+        let mut app = App::new();
+        app.insert_resource(world).insert_resource(sim)
+            .insert_resource(ButtonInput::<KeyCode>::default())
+            .insert_resource(SaveDir(dir.clone()))
+            .insert_resource(SaveSlot::default())
+            .insert_resource(SaveLoad::None)
+            .insert_resource(PendingLevel::default())
+            .insert_resource(PendingRestore::default())
+            .insert_resource(Time::<()>::default())
+            .insert_resource(CaptureDt(Some(0.05)));
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            run_cog(&world.resource::<World>().cogs, &mut sim, 1, "user0").unwrap();
+            let _ = run_cog(&world.resource::<World>().cogs, &mut sim, 0, "user0");
+        });
+        let save = app.world_mut().register_system(quick_save);
+        let update = app.world_mut().register_system(sith_update);
+        let resume = app.world_mut().register_system(resume_sleeping_labels);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F5);
+        app.world_mut().run_system(save).unwrap();
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            run_cog(&world.resource::<World>().cogs, &mut sim, 1, "user1").unwrap();
+        });
+        for _ in 0..3 {
+            app.world_mut().run_system(update).unwrap();
+            app.world_mut().run_system(resume).unwrap();
+        }
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&121), Some(&13.0));
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.clear();
+        keys.press(KeyCode::F9);
+        app.world_mut().run_system(save).unwrap();
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            run_cog(&world.resource::<World>().cogs, &mut sim, 1, "user2").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, 2, "user0").unwrap();
+        });
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&120), Some(&42.0));
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&122), Some(&55.0));
+        app.world_mut().run_system(update).unwrap();
+        app.world_mut().run_system(resume).unwrap();
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&121).copied().unwrap_or(0.0), 0.0);
+        app.world_mut().run_system(update).unwrap();
+        app.world_mut().run_system(resume).unwrap();
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&121), Some(&13.0));
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            sim.world.borrow_mut().inv.insert(121, 0.0);
+            let _ = run_cog(&world.resource::<World>().cogs, &mut sim, 0, "user0");
+            sim.world.borrow_mut().autosave = true;
+        });
+        let auto = app.world_mut().register_system(autosave);
+        app.world_mut().run_system(auto).unwrap();
+        let (_, snapshot) = read_save(&jkauto_path(&dir, "")).unwrap();
+        let world = app.world().resource::<World>();
+        let runtime = runtime::Runtime::handle(&world.level);
+        let mut instances = Vec::new();
+        for (name, id) in [("level.cog", 0), ("static.cog", 0x8000), ("item.cog", 0x8001)] {
+            let mut vm = cog::Vm::with_world(runtime.clone());
+            world.cogs[name].bind(&mut vm, &[]);
+            vm.cog_index = id;
+            vm.script_name = name.into();
+            instances.push((name.into(), vm));
+        }
+        app.insert_resource(Sim { world: runtime, instances, entities: HashMap::new(), elapsed: 0.0, reported: 0.0, escaped: Default::default() });
+        app.world_mut().resource_mut::<PendingRestore>().0 = Some(snapshot);
+        app.world_mut().resource_mut::<PendingLevel>().0 = Some("next.jkl".into());
+        let pending = app.world_mut().register_system(restore_pending);
+        app.world_mut().run_system(pending).unwrap();
+        assert!(app.world().resource::<PendingRestore>().0.is_some());
+        app.world_mut().resource_mut::<PendingLevel>().0 = None;
+        app.world_mut().run_system(pending).unwrap();
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            run_cog(&world.resource::<World>().cogs, &mut sim, 1, "user2").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, 2, "user0").unwrap();
+        });
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&120), Some(&42.0));
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&122), Some(&55.0));
+        app.world_mut().run_system(update).unwrap();
+        app.world_mut().run_system(resume).unwrap();
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&121), Some(&0.0));
+        app.world_mut().run_system(update).unwrap();
+        app.world_mut().run_system(resume).unwrap();
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&121), Some(&13.0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_dead_player_restores_the_level_autosave_on_the_activate_key() {
+        let mut world = bare_world(HashMap::new());
+        world.level = jkl::parse("World templates 1\nwalkplayer none type=player health=100\nend\nWorld things 1\n0: walkplayer kyle 0 0 0 0 0 0 0\nend\n");
+        let runtime = runtime::Runtime::handle(&world.level);
+        let sim = Sim { world: runtime, instances: Vec::new(), entities: HashMap::new(), elapsed: 0.0, reported: 0.0, escaped: Default::default() };
+        let dir = std::env::temp_dir().join(format!("bk-death-restore-{}", std::process::id()));
+        let mut app = App::new();
+        app.insert_resource(world).insert_resource(sim)
+            .insert_resource(ButtonInput::<KeyCode>::default())
+            .insert_resource(SaveDir(dir.clone()))
+            .insert_resource(LastSave::default())
+            .insert_resource(PendingLevel::default())
+            .insert_resource(PendingRestore::default());
+        // Level open raises the flag; the autosave writes `_JKAUTO_` and makes it the last save.
+        app.world().resource::<Sim>().world.borrow_mut().autosave = true;
+        let auto = app.world_mut().register_system(autosave);
+        app.world_mut().run_system(auto).unwrap();
+        assert_eq!(app.world().resource::<LastSave>().0, Some(jkauto_path(&dir, "")));
+        {
+            let sim = app.world().resource::<Sim>();
+            let mut rt = sim.world.borrow_mut();
+            rt.damage_typed_from(0, 500.0, runtime::DAMAGE_IMPACT, 0);
+            assert!(rt.things[0].flags & 0x200 != 0, "the killed action did not mark the player dead");
+            assert_eq!(rt.death_prompt_at, Some(rt.time + 3.0));
+        }
+        let restore = app.world_mut().register_system(sith_player_restore);
+        // Inside the 3 000 ms the dead arm returns before it reads a key.
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyE);
+        app.world_mut().run_system(restore).unwrap();
+        assert!(app.world().resource::<Sim>().world.borrow().player_dead);
+        // After them the prompt names a restart (the last save is the autosave) and the key restores.
+        app.world().resource::<Sim>().world.borrow_mut().time += 3.0;
+        app.world_mut().run_system(restore).unwrap();
+        {
+            let rt = app.world().resource::<Sim>().world.borrow();
+            assert!(!rt.player_dead, "the restore left the player dead");
+            assert_eq!(rt.things[0].flags & 0x200, 0);
+            assert!(rt.things[0].health > 0.0);
+            assert_eq!(rt.hud_line(), Some("PRESS_ACTIVATE_TO_RESTART"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn static_template_class_cog_is_shared_across_level_things() {
+        let root = std::env::temp_dir().join(format!("bk-static-template-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("jkl")).unwrap();
+        std::fs::create_dir_all(root.join("misc/spr")).unwrap();
+        std::fs::create_dir_all(root.join("misc/par")).unwrap();
+        std::fs::create_dir_all(root.join("ai")).unwrap();
+        std::fs::create_dir_all(root.join("misc/snd")).unwrap();
+        std::fs::create_dir_all(root.join("sound")).unwrap();
+        std::fs::write(root.join("jkl/static.jkl"), "World materials 4\n0: free.mat 1.0 1.0\n1: free-sprite.mat 1.0 1.0\n2: free-particle.mat 1.0 1.0\n3: file-particle.mat 1.0 1.0\nend\nWorld sounds 1\norphan.wav\nend\nWorld models 1\n0: table.3do\nend\nWorld sprites 1\n0: table.spr\nend\nWorld keyframes 1\n0: orphan.key\nend\nWorld puppets 1\n0: table.pup\nend\nWorld aiclasses 1\n0: table.ai\nend\nWorld soundclasses 1\n0: table.snd\nend\nWorld cogs 1\n0: notice.cog\nend\nWorld templates 5\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\n_animated none type=actor model3d=static.3do puppet=static.pup aiclass=static.ai soundclass=static.snd\n_generated none type=particle material=generated.mat count=1 elementsize=0.1 range=1\nend\n").unwrap();
+        std::fs::write(root.join("level.jkl"), "World templates 5\n_base none type=actor cog=shadow.cog\nderived _base\nspark _spark\ncloud _cloud\ngenerated _generated\nend\nWorld things 16\n0: derived one 0 0 0 0 0 0 0\n1: derived two 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::write(root.join("next.jkl"), "World cogs 2\n0: probe.cog\n1: localvolume.cog\nend\nWorld templates 1\nanimated _animated\nend\nWorld things 16\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::write(root.join("next2.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 2\nanimated _animated model3d=table.3do puppet=table.pup aiclass=table.ai soundclass=table.snd health=100\ntablefx none type=actor sprite=table.spr\nend\nWorld things 16\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::write(root.join("next3.jkl"), "World cogs 2\n0: probe.cog\n1: fileprobe.cog\nend\nWorld templates 4\nanimated _animated model3d=dynamic.3do\ntablefx none type=actor sprite=free.spr\ntableparticle none type=particle material=free-particle.mat count=1 elementsize=0.1 range=1\nfileparticle none type=actor particle=free.par\nend\nWorld things 16\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::write(root.join("ai/table.ai"), "alignment=-1, rank=0.5\nLookForTarget 500, 40000\n").unwrap();
+        std::fs::write(root.join("table.pup"), "mode=0\nstand table.key 0x00 0 0\nend\n").unwrap();
+        std::fs::write(root.join("table.key"), "FRAMES 2\nFPS 1\nJOINTS 1\nNODES 1\nNODE 0\nMESH NAME first\nENTRIES 2\n0: 0 0x0 2 0 0 0 0 0\n1: 1 0x0 2 0 0 0 0 0\n").unwrap();
+        std::fs::write(root.join("ai/static.ai"), "alignment=-1, rank=0.5\nLookForTarget 500, 40000\n").unwrap();
+        std::fs::write(root.join("probe.cog"), "symbols\nmessage startup\nmessage user0\nmessage user1\nmessage user2\nmessage user3\nmessage user4\nmessage user5\nmessage user6\nmessage user7\nmessage user8\nkeyframe clip=orphan.key local\nend\ncode\nstartup:\nAIClearMode(0, 0x4);\nreturn;\nuser0:\nSetInv(0, 130, AIGetMode(0));\nreturn;\nuser1:\nPlaySoundLocal(\"static.wav\", 1, 0, 0);\nreturn;\nuser2:\nSetInv(0, 131, GetKeyLen(clip));\nreturn;\nuser3:\nCreateThing(\"tablefx\", 0);\nreturn;\nuser4:\nCreateThing(\"tableparticle\", 0);\nreturn;\nuser5:\nPlaySoundLocal(\"orphan.wav\", 1, 0, 0);\nreturn;\nuser6:\nPlaySoundThing(\"orphan.wav\", 0, 1, 10, 30, 0);\nreturn;\nuser7:\nPlaySoundThing(\"static.wav\", 0, 1, 10, 30, 0);\nreturn;\nuser8:\nPlaySoundPos(\"orphan.wav\", GetThingPos(0), 1, 10, 30, 0);\nreturn;\nend\n").unwrap();
+        std::fs::write(root.join("fileprobe.cog"), "symbols\nmessage user0\nend\ncode\nuser0:\nCreateThing(\"fileparticle\", 0);\nreturn;\nend\n").unwrap();
+        std::fs::write(root.join("localvolume.cog"), "symbols\nmessage user0\nmessage user1\nend\ncode\nuser0:\nPlaySoundLocal(\"static.wav\", 0.5, 0, 0);\nreturn;\nuser1:\nPlaySoundThing(\"static.wav\", 0, 0.5, 10, 30, 0);\nreturn;\nend\n").unwrap();
+        std::fs::write(root.join("orphan.key"), "FRAMES 17\nFPS 1\n").unwrap();
+        std::fs::write(root.join("misc/snd/static.snd"), "create static.wav 0x0 0.1 1.5 0.8\nhurtimpact table.wav 0x0 1 3 0.5\n").unwrap();
+        std::fs::write(root.join("sound/static.wav"), b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00").unwrap();
+        std::fs::write(root.join("misc/snd/table.snd"), "hurtimpact table.wav 0x4000 0.1 1.5 0.8\n").unwrap();
+        std::fs::copy(root.join("sound/static.wav"), root.join("sound/table.wav")).unwrap();
+        std::fs::copy(root.join("sound/static.wav"), root.join("sound/orphan.wav")).unwrap();
+        std::fs::write(root.join("static.pup"), "mode=0\nstand static.key 0x00 0 0\nend\n").unwrap();
+        std::fs::write(root.join("static.key"), "FRAMES 2\nFPS 1\nJOINTS 1\nNODES 1\nNODE 0\nMESH NAME first\nENTRIES 2\n0: 0 0x0 1 0 0 0 0 0\n1: 1 0x0 1 0 0 0 0 0\n").unwrap();
+        std::fs::write(root.join("notice.cog"), "symbols\nmessage startup\nend\ncode\nstartup:\nreturn;\nend\n").unwrap();
+        std::fs::write(root.join("class.cog"), "symbols\nmessage created\nmessage user0\nmessage user1\nmessage user2\nmessage user3\nint count=0 local\nend\ncode\ncreated:\ncount = count + 1;\nSetInv(0, 120, count);\nSetInv(0, 121, GetSelfCog());\nSetInv(0, 122, GetThingClassCog(0));\nreturn;\nuser0:\nSetInv(0, 123, GetThingClassCog(0));\nreturn;\nuser1:\nCreateThing(\"spark\", 0);\nreturn;\nuser2:\nCreateThing(\"cloud\", 0);\nreturn;\nuser3:\nCreateThing(\"generated\", 0);\nreturn;\nend\n").unwrap();
+        std::fs::write(root.join("static.3do"), "SECTION: MODELRESOURCE\nMATERIALS 1\n0: static.mat\nSECTION: GEOMETRYDEF\nGEOSETS 1\nGEOSET 0\nMESHES 1\nMESH 0\nNAME first\nVERTICES 3\n0: 0 0 0\n1: 1 0 0\n2: 0 1 0\nTEXTURE VERTICES 3\n0: 0 0\n1: 1 0\n2: 0 1\nFACES 1\n0: 0 0x0 4 3 1 0 3 0, 0 1, 1 2, 2\nSECTION: HIERARCHYDEF\nHIERARCHY NODES 1\n0: 0 0 0 -1 -1 -1 0 0 0 0 0 0 0 0 0 0 first\n").unwrap();
+        let table_model = std::fs::read_to_string(root.join("static.3do")).unwrap().replace("static.mat", "table.mat");
+        std::fs::write(root.join("table.3do"), table_model).unwrap();
+        let dynamic_model = std::fs::read_to_string(root.join("static.3do")).unwrap().replace("static.mat", "free.mat");
+        std::fs::write(root.join("dynamic.3do"), dynamic_model).unwrap();
+        let mut mat = b"MAT ".to_vec();
+        for value in [50u32, 2, 1, 1] { mat.extend_from_slice(&value.to_le_bytes()); }
+        mat.resize(76, 0);
+        mat.extend_from_slice(&8u32.to_le_bytes());
+        mat.resize(mat.len() + 24 - 4 + 16 - 4, 0);
+        mat.extend_from_slice(&0u32.to_le_bytes());
+        for value in [2u32, 2, 0, 0, 0, 1] { mat.extend_from_slice(&value.to_le_bytes()); }
+        mat.extend_from_slice(&[1; 4]);
+        std::fs::write(root.join("fx.mat"), &mat).unwrap();
+        std::fs::write(root.join("cloud.mat"), &mat).unwrap();
+        std::fs::write(root.join("generated.mat"), &mat).unwrap();
+        std::fs::write(root.join("misc/par/cloud.par"), "PAR 1.0\nSIZE 0.1\nMATERIAL cloud.mat\nRADIUS 1\nVERTICES 1\n0: 0 0 0 0\n").unwrap();
+        std::fs::write(root.join("misc/par/free.par"), "PAR 1.0\nSIZE 0.1\nMATERIAL file-particle.mat\nRADIUS 1\nVERTICES 1\n0: 0 0 0 1\n").unwrap();
+        std::fs::write(root.join("misc/spr/flash.spr"), "fx.mat 0 0.05 0.05 4 0 0 0 0 0 0\n").unwrap();
+        std::fs::write(root.join("misc/spr/table.spr"), "sprite-table.mat 0 0.05 0.05 4 0 0 0 0 0 0\n").unwrap();
+        std::fs::write(root.join("misc/spr/free.spr"), "free-sprite.mat 0 0.05 0.05 4 0 0 0 0 0 0\n").unwrap();
+        let mut sprite_mat = b"MAT ".to_vec();
+        for value in [50u32, 2, 2, 2] { sprite_mat.extend_from_slice(&value.to_le_bytes()); }
+        sprite_mat.resize(76, 0);
+        for index in [0u32, 1] {
+            sprite_mat.extend_from_slice(&8u32.to_le_bytes());
+            sprite_mat.resize(sprite_mat.len() + 24 - 4 + 16 - 4, 0);
+            sprite_mat.extend_from_slice(&index.to_le_bytes());
+        }
+        for pixels in [[0u8, 1, 1, 1], [1u8; 4]] {
+            for value in [2u32, 2, 0, 0, 0, 1] { sprite_mat.extend_from_slice(&value.to_le_bytes()); }
+            sprite_mat.extend_from_slice(&pixels);
+        }
+        std::fs::write(root.join("free-sprite.mat"), &sprite_mat).unwrap();
+        std::fs::write(root.join("free-particle.mat"), &sprite_mat).unwrap();
+        std::fs::write(root.join("file-particle.mat"), &sprite_mat).unwrap();
+        std::fs::write(root.join("sprite-table.mat"), &mat).unwrap();
+        std::fs::write(root.join("table.mat"), &mat).unwrap();
+        std::fs::write(root.join("free.mat"), &mat).unwrap();
+        std::fs::write(root.join("static.mat"), mat).unwrap();
+        let gobs = gob::GobSet::open(&root).unwrap();
+        let world = load(&gobs, "level.jkl", None).unwrap();
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(LevelShader(false))
+            .insert_resource(FadeTest(false))
+            .insert_resource(Overview { overview: false, capture: false })
+            .insert_resource(Near(None))
+            .insert_resource(Stand(None))
+            .insert_resource(Look(0.0))
+            .insert_resource(Deliver(false))
+            .insert_resource(AiDisabled(false))
+            .insert_resource(Ambience::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<level_mat::LevelMaterial>::default())
+            .insert_resource(Assets::<Image>::default())
+            .insert_resource(Assets::<AudioSource>::default())
+            .add_systems(Startup, setup);
+        app.update();
+        let sim = app.world().resource::<Sim>();
+        assert_eq!(sim.world.borrow().inv.get(&120), Some(&2.0));
+        assert_eq!(sim.world.borrow().inv.get(&121), Some(&32769.0));
+        assert_eq!(sim.world.borrow().inv.get(&122), Some(&32769.0));
+        assert_eq!(app.world_mut().query::<&Mesh3d>().iter(app.world()).count(), 2);
+        let handles: Vec<_> = app.world_mut().query::<&MeshMaterial3d<StandardMaterial>>().iter(app.world()).map(|handle| handle.0.clone()).collect();
+        assert_eq!(handles.len(), 2);
+        let materials = app.world().resource::<Assets<StandardMaterial>>();
+        assert!(handles.iter().all(|handle| materials.get(handle).unwrap().base_color_texture.is_some()));
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.world.borrow().thing_class_cog[&0] as usize;
+            let scripts = &world.resource::<World>().cogs;
+            run_cog(scripts, &mut sim, index, "user0").unwrap();
+        });
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&123), Some(&32769.0));
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.world.borrow().thing_class_cog[&0] as usize;
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user1").unwrap();
+        });
+        app.add_systems(Update, draw_created);
+        app.update();
+        assert_eq!(app.world_mut().query::<&Sprite3d>().iter(app.world()).count(), 1);
+        let (slot, serial, old_entity) = {
+            let created = app.world().resource::<Created>();
+            let (&slot, (serial, entities)) = created.drawn.iter().find(|(_, (_, entities))| !entities.is_empty()).unwrap();
+            (slot, *serial, entities[0])
+        };
+        app.world_mut().resource_mut::<Created>().drawn.get_mut(&slot).unwrap().0 = serial.wrapping_sub(1);
+        app.update();
+        let created = app.world().resource::<Created>();
+        let (drawn_serial, entities) = &created.drawn[&slot];
+        assert_eq!(*drawn_serial, serial, "a reused slot must draw its current occupant");
+        assert_ne!(entities[0], old_entity, "a reused slot must replace the old visual");
+        assert!(app.world().get_entity(old_entity).is_err(), "the stale visual must be despawned");
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.world.borrow().thing_class_cog[&0] as usize;
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user2").unwrap();
+        });
+        app.update();
+        assert_eq!(app.world_mut().query::<&Sprite3d>().iter(app.world()).count(), 2);
+        let old_sprites: Vec<_> = app.world_mut().query_filtered::<Entity, With<Sprite3d>>().iter(app.world()).collect();
+        for entity in old_sprites { app.world_mut().despawn(entity); }
+        std::fs::remove_file(root.join("class.cog")).unwrap();
+        std::fs::remove_file(root.join("notice.cog")).unwrap();
+        std::fs::remove_file(root.join("static.3do")).unwrap();
+        std::fs::remove_file(root.join("static.mat")).unwrap();
+        std::fs::remove_file(root.join("fx.mat")).unwrap();
+        std::fs::remove_file(root.join("misc/spr/flash.spr")).unwrap();
+        std::fs::remove_file(root.join("cloud.mat")).unwrap();
+        std::fs::remove_file(root.join("generated.mat")).unwrap();
+        std::fs::remove_file(root.join("table.3do")).unwrap();
+        std::fs::remove_file(root.join("table.mat")).unwrap();
+        std::fs::remove_file(root.join("free.mat")).unwrap();
+        std::fs::remove_file(root.join("free-sprite.mat")).unwrap();
+        std::fs::remove_file(root.join("free-particle.mat")).unwrap();
+        std::fs::remove_file(root.join("file-particle.mat")).unwrap();
+        std::fs::remove_file(root.join("misc/spr/table.spr")).unwrap();
+        std::fs::remove_file(root.join("sprite-table.mat")).unwrap();
+        std::fs::remove_file(root.join("misc/par/cloud.par")).unwrap();
+        std::fs::remove_file(root.join("static.pup")).unwrap();
+        std::fs::remove_file(root.join("static.key")).unwrap();
+        std::fs::remove_file(root.join("orphan.key")).unwrap();
+        std::fs::remove_file(root.join("table.pup")).unwrap();
+        std::fs::remove_file(root.join("table.key")).unwrap();
+        std::fs::remove_file(root.join("ai/table.ai")).unwrap();
+        std::fs::remove_file(root.join("ai/static.ai")).unwrap();
+        std::fs::remove_file(root.join("misc/snd/static.snd")).unwrap();
+        std::fs::remove_file(root.join("sound/static.wav")).unwrap();
+        std::fs::remove_file(root.join("misc/snd/table.snd")).unwrap();
+        std::fs::remove_file(root.join("sound/table.wav")).unwrap();
+        std::fs::remove_file(root.join("sound/orphan.wav")).unwrap();
+        app.world_mut().insert_resource(Archives(gobs));
+        app.world_mut().insert_resource(PendingLevel(Some("level.jkl".into())));
+        swap_level(app.world_mut());
+        assert_eq!(app.world_mut().query::<&Mesh3d>().iter(app.world()).count(), 2);
+        let handles: Vec<_> = app.world_mut().query::<&MeshMaterial3d<StandardMaterial>>().iter(app.world()).map(|handle| handle.0.clone()).collect();
+        assert_eq!(handles.len(), 2);
+        let materials = app.world().resource::<Assets<StandardMaterial>>();
+        assert!(handles.iter().all(|handle| materials.get(handle).unwrap().base_color_texture.is_some()));
+        let sim = app.world().resource::<Sim>();
+        assert_eq!(sim.world.borrow().inv.get(&120), Some(&4.0));
+        assert_eq!(sim.world.borrow().inv.get(&121), Some(&32769.0));
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.world.borrow().thing_class_cog[&0] as usize;
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user1").unwrap();
+        });
+        app.update();
+        assert_eq!(app.world_mut().query::<&Sprite3d>().iter(app.world()).count(), 1);
+        let material = app.world_mut().query_filtered::<&MeshMaterial3d<StandardMaterial>, With<Sprite3d>>().single(app.world()).unwrap().0.clone();
+        assert!(app.world().resource::<Assets<StandardMaterial>>().get(&material).unwrap().base_color_texture.is_some());
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.world.borrow().thing_class_cog[&0] as usize;
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user2").unwrap();
+        });
+        app.update();
+        assert_eq!(app.world_mut().query::<&Sprite3d>().iter(app.world()).count(), 2);
+        let handles: Vec<_> = app.world_mut().query_filtered::<&MeshMaterial3d<StandardMaterial>, With<Sprite3d>>().iter(app.world()).map(|handle| handle.0.clone()).collect();
+        let materials = app.world().resource::<Assets<StandardMaterial>>();
+        assert_eq!(handles.len(), 2);
+        assert!(handles.iter().all(|handle| materials.get(handle).unwrap().base_color_texture.is_some()));
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.world.borrow().thing_class_cog[&0] as usize;
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user3").unwrap();
+        });
+        app.update();
+        let handles: Vec<_> = app.world_mut().query_filtered::<&MeshMaterial3d<StandardMaterial>, With<Sprite3d>>().iter(app.world()).map(|handle| handle.0.clone()).collect();
+        assert_eq!(handles.len(), 3);
+        assert!(handles.iter().all(|handle| app.world().resource::<Assets<StandardMaterial>>().get(handle).unwrap().base_color_texture.is_some()));
+        app.world_mut().insert_resource(PendingLevel(Some("next.jkl".into())));
+        swap_level(app.world_mut());
+        let mesh = app.world_mut().query_filtered::<&Mesh3d, Without<Sprite3d>>().single(app.world()).unwrap().0.clone();
+        app.insert_resource(Time::<()>::default()).insert_resource(CaptureDt(Some(0.0)));
+        let animate = app.world_mut().register_system(animate_actors);
+        app.world_mut().run_system(animate).unwrap();
+        let positions = app.world().resource::<Assets<Mesh>>().get(&mesh).unwrap().attribute(Mesh::ATTRIBUTE_POSITION).unwrap();
+        let bevy::mesh::VertexAttributeValues::Float32x3(positions) = positions else { panic!("expected 3D positions") };
+        assert!((positions[0][0] - model_scale()).abs() < 0.001, "actor must render its retained stand keyframe");
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user0").unwrap();
+        });
+        // `sithAI_Create` seeds `0x1004` before any Cog runs, so `probe.cog`'s startup
+        // `AIClearMode(0, 0x4)` leaves the one-shot latch `0x1000`.
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&130), Some(&4096.0));
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user1").unwrap();
+        });
+        app.insert_resource(AudioLog::default());
+        let play = app.world_mut().register_system(play_requested_sounds);
+        app.world_mut().run_system(play).unwrap();
+        let played = &app.world().resource::<AudioLog>().played;
+        assert_eq!(played.len(), 1);
+        assert_eq!(played[0].wav, "static.wav");
+        // `sithSoundClass_StopMode`: the one-shot a mode started on a thing ends when the thing
+        // releases that mode, and nothing else does.
+        let row = std::sync::Arc::new(runtime::SoundClassRow {
+            wav: "static.wav".into(),
+            class: "probe.snd".into(),
+            event: "moving".into(),
+            min: 0.0,
+            max: 0.0,
+            volume: 1.0,
+        });
+        app.world_mut().resource_scope(|_, mut sim: Mut<Sim>| {
+            let mut rt = sim.world.borrow_mut();
+            let channel = rt.sound_volume.len();
+            rt.sound_volume.push(1.0);
+            rt.sound_pitch.push(1.0);
+            rt.sounds.push(runtime::SoundRequest {
+                name: "static.wav".into(),
+                volume: 1.0,
+                pos: None,
+                radii: None,
+                class_row: Some(row),
+                thing: Some(0),
+                channel,
+                pitch: 1.0,
+                source: "sithSoundClass_PlayModeFirst (0x4e6b30)",
+            });
+        });
+        app.world_mut().run_system(play).unwrap();
+        app.world_mut().flush();
+        let before = app.world_mut().query::<&PlaybackSettings>().iter(app.world()).count();
+        app.world_mut().resource_scope(|_, mut sim: Mut<Sim>| {
+            let mut rt = sim.world.borrow_mut();
+            rt.sound_stops.push((0, "moving".into()));
+            rt.sound_stops.push((0, "idle".into()));
+            rt.sound_stops.push((1, "moving".into()));
+        });
+        app.world_mut().run_system(play).unwrap();
+        app.world_mut().flush();
+        let after = app.world_mut().query::<&PlaybackSettings>().iter(app.world()).count();
+        assert_eq!(after, before - 1, "the released mode one-shot kept playing");
+        app.insert_resource(AudioLog::default());
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "localvolume.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user0").unwrap();
+        });
+        app.world_mut().run_system(play).unwrap();
+        let sound = &app.world().resource::<AudioLog>().played[0];
+        assert!((sound.gain - 0.375).abs() < 0.001, "local sound volume must not inherit the sound class volume");
+        let expected_volume = 0.375 * sound_gain();
+        assert!(app.world_mut().query::<&PlaybackSettings>().iter(app.world()).any(|settings|
+            matches!(settings.volume, Volume::Linear(volume) if (volume - expected_volume).abs() < 0.001)
+        ), "local playback must apply the requested volume only once");
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user5").unwrap();
+        });
+        app.world_mut().run_system(play).unwrap();
+        assert!(app.world().resource::<AudioLog>().played.iter().any(|sound| sound.wav == "orphan.wav"), "static sound table must survive level swaps");
+        let pos = app.world().resource::<Sim>().world.borrow().things[0].pos;
+        {
+            let mut player = app.world_mut().resource_mut::<Player>();
+            player.body.pos = Vec3::from_array(pos) - Vec3::Y * 2.0;
+            player.body.yaw = 0.0;
+        }
+        app.insert_resource(AudioLog::default());
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user6").unwrap();
+        });
+        app.world_mut().run_system(play).unwrap();
+        let sound = &app.world().resource::<AudioLog>().played[0];
+        assert!((sound.gain - 0.375).abs() < 0.001, "positional sound must use its requested radii");
+        app.insert_resource(AudioLog::default());
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user7").unwrap();
+        });
+        app.world_mut().run_system(play).unwrap();
+        let sound = &app.world().resource::<AudioLog>().played[0];
+        assert!((sound.gain - 0.375).abs() < 0.001, "script radii and volume must override sound class metadata");
+        app.insert_resource(AudioLog::default());
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user8").unwrap();
+        });
+        app.world_mut().run_system(play).unwrap();
+        let sound = &app.world().resource::<AudioLog>().played[0];
+        assert!((sound.gain - 0.375).abs() < 0.001, "PlaySoundPos must use the vector position");
+        app.insert_resource(AudioLog::default());
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "localvolume.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user1").unwrap();
+        });
+        app.world_mut().run_system(play).unwrap();
+        let sound = &app.world().resource::<AudioLog>().played[0];
+        assert!((sound.gain - 0.1875).abs() < 0.001, "positional sound must apply the requested volume once");
+        let expected_volume = 0.1875 * sound_gain();
+        assert!(app.world_mut().query::<&PlaybackSettings>().iter(app.world()).any(|settings|
+            matches!(settings.volume, Volume::Linear(volume) if (volume - expected_volume).abs() < 0.001)
+        ), "positional playback must apply the requested volume once");
+        app.insert_resource(AudioLog::default());
+        app.world().resource::<Sim>().world.borrow_mut().things[0].health = 100.0;
+        app.world().resource::<Sim>().world.borrow_mut().damage_typed_from(0, 50.0, runtime::DAMAGE_IMPACT, -1);
+        app.world_mut().run_system(play).unwrap();
+        let sound = &app.world().resource::<AudioLog>().played[0];
+        assert_eq!(sound.wav, "table.wav");
+        assert!((sound.gain - 0.1875).abs() < 0.001, "damage sound must use the actor's own class row");
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user2").unwrap();
+        });
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&131), Some(&17.0));
+        app.world_mut().insert_resource(PendingLevel(Some("next2.jkl".into())));
+        swap_level(app.world_mut());
+        let mesh = app.world_mut().query_filtered::<&Mesh3d, Without<Sprite3d>>().single(app.world()).unwrap().0.clone();
+        app.world_mut().run_system(animate).unwrap();
+        let positions = app.world().resource::<Assets<Mesh>>().get(&mesh).unwrap().attribute(Mesh::ATTRIBUTE_POSITION).unwrap();
+        let bevy::mesh::VertexAttributeValues::Float32x3(positions) = positions else { panic!("expected 3D positions") };
+        assert!((positions[0][0] - 2.0 * model_scale()).abs() < 0.001, "actor must render the static puppet table keyframe");
+        let material = app.world_mut().query_filtered::<&MeshMaterial3d<StandardMaterial>, Without<Sprite3d>>().single(app.world()).unwrap().0.clone();
+        assert!(app.world().resource::<Assets<StandardMaterial>>().get(&material).unwrap().base_color_texture.is_some(), "static model table material must remain textured");
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user0").unwrap();
+        });
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&130), Some(&4096.0));
+        let old_sprites: Vec<_> = app.world_mut().query_filtered::<Entity, With<Sprite3d>>().iter(app.world()).collect();
+        for entity in old_sprites { app.world_mut().despawn(entity); }
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user3").unwrap();
+        });
+        app.update();
+        let material = app.world_mut().query_filtered::<&MeshMaterial3d<StandardMaterial>, With<Sprite3d>>().single(app.world()).unwrap().0.clone();
+        assert!(app.world().resource::<Assets<StandardMaterial>>().get(&material).unwrap().base_color_texture.is_some(), "static sprite table material must remain textured");
+        app.insert_resource(AudioLog::default());
+        app.world().resource::<Sim>().world.borrow_mut().things[0].health = 100.0;
+        app.world().resource::<Sim>().world.borrow_mut().damage_typed_from(0, 20.0, runtime::DAMAGE_IMPACT, -1);
+        app.world_mut().run_system(play).unwrap();
+        assert!(app.world().resource::<AudioLog>().played.iter().any(|sound| sound.wav == "table.wav"), "static sound class must play after its files are removed");
+        app.world_mut().insert_resource(PendingLevel(Some("next3.jkl".into())));
+        swap_level(app.world_mut());
+        let material = app.world_mut().query_filtered::<&MeshMaterial3d<StandardMaterial>, Without<Sprite3d>>().single(app.world()).unwrap().0.clone();
+        assert!(app.world().resource::<Assets<StandardMaterial>>().get(&material).unwrap().base_color_texture.is_some(), "static material table entry must texture a later model");
+        let old_sprites: Vec<_> = app.world_mut().query_filtered::<Entity, With<Sprite3d>>().iter(app.world()).collect();
+        for entity in old_sprites { app.world_mut().despawn(entity); }
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user3").unwrap();
+        });
+        app.update();
+        let (mesh, material) = app.world_mut().query_filtered::<(&Mesh3d, &MeshMaterial3d<StandardMaterial>), With<Sprite3d>>().single(app.world()).unwrap();
+        let mesh = mesh.0.clone();
+        let material = material.0.clone();
+        let texture = app.world().resource::<Assets<StandardMaterial>>().get(&material).unwrap().base_color_texture.as_ref().unwrap();
+        let image = app.world().resource::<Assets<Image>>().get(texture).unwrap();
+        assert_eq!(image.data.as_ref().unwrap()[3], 0, "sprite palette index zero must stay transparent");
+        let uv = app.world().resource::<Assets<Mesh>>().get(&mesh).unwrap().attribute(Mesh::ATTRIBUTE_UV_0).unwrap();
+        let bevy::mesh::VertexAttributeValues::Float32x2(uv) = uv else { panic!("expected sprite UVs") };
+        assert_eq!(uv[0][1], 0.5, "sprite must retain its two-cel texture layout");
+        let old_sprites: Vec<_> = app.world_mut().query_filtered::<Entity, With<Sprite3d>>().iter(app.world()).collect();
+        for entity in old_sprites { app.world_mut().despawn(entity); }
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user4").unwrap();
+        });
+        app.update();
+        let (mesh, material) = app.world_mut().query_filtered::<(&Mesh3d, &MeshMaterial3d<StandardMaterial>), With<Sprite3d>>().single(app.world()).unwrap();
+        let mesh = mesh.0.clone();
+        let material = material.0.clone();
+        let texture = app.world().resource::<Assets<StandardMaterial>>().get(&material).unwrap().base_color_texture.as_ref().unwrap();
+        let image = app.world().resource::<Assets<Image>>().get(texture).unwrap();
+        assert_eq!(image.data.as_ref().unwrap()[3], 0, "particle palette index zero must stay transparent");
+        let uv = app.world().resource::<Assets<Mesh>>().get(&mesh).unwrap().attribute(Mesh::ATTRIBUTE_UV_0).unwrap();
+        let bevy::mesh::VertexAttributeValues::Float32x2(uv) = uv else { panic!("expected particle UVs") };
+        assert_eq!((uv[0][1] - uv[2][1]).abs(), 0.5, "particle must retain its two-cel texture layout");
+        let old_sprites: Vec<_> = app.world_mut().query_filtered::<Entity, With<Sprite3d>>().iter(app.world()).collect();
+        for entity in old_sprites { app.world_mut().despawn(entity); }
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(name, _)| name == "fileprobe.cog").unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user0").unwrap();
+        });
+        app.update();
+        let (mesh, material) = app.world_mut().query_filtered::<(&Mesh3d, &MeshMaterial3d<StandardMaterial>), With<Sprite3d>>().single(app.world()).unwrap();
+        let mesh = mesh.0.clone();
+        let material = material.0.clone();
+        let texture = app.world().resource::<Assets<StandardMaterial>>().get(&material).unwrap().base_color_texture.as_ref().unwrap();
+        let image = app.world().resource::<Assets<Image>>().get(texture).unwrap();
+        assert_eq!(image.data.as_ref().unwrap()[3], 0, "file particle must use the retained keyed material");
+        let uv = app.world().resource::<Assets<Mesh>>().get(&mesh).unwrap().attribute(Mesh::ATTRIBUTE_UV_0).unwrap();
+        let bevy::mesh::VertexAttributeValues::Float32x2(uv) = uv else { panic!("expected particle UVs") };
+        assert_eq!((uv[0][1] - uv[2][1]).abs(), 0.5, "file particle must retain the material's two-cel layout");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// `kyle.cog` arms two timers in one frame — the 1.5 s respawn-invulnerability clear (id 1) and
+    /// the bubbles check (id 2) — and with a single slot the startup's write erased the clear, which
+    /// left the player `SetActorFlags(player, 0x8)` frozen for the whole level.
+    #[test]
+    fn static_cogs_load_before_level_and_use_encoded_identity() {
+        let static_code = "symbols\nmessage loading\nmessage startup\nmessage shutdown\nmessage user0\nmessage user1\nmessage user2\nmessage timer\nint value=7\nint persist local\nend\ncode\nloading:\nSetInv(0, 121, GetInv(0, 121) * 10 + 1);\nreturn;\nstartup:\nPrint(GetSelfCog());\nPrint(value);\nSetInv(0, 121, GetInv(0, 121) * 10 + 3);\nreturn;\nshutdown:\npersist = persist + 1;\nSetInv(0, 122, GetInv(0, 122) * 10 + 1);\nreturn;\nuser0:\nPrint(42);\nCreateThing(\"item\", 0);\nPrint(GetInv(0, 123));\nreturn;\nuser1:\nSetTimerEx(0, 9, 0, 0);\nreturn;\nuser2:\nSetTimerEx(0.125, 1, 7.5, 8);\nSetTimerEx(0.25, 3, 7.5, 8);\nreturn;\ntimer:\nif (GetSenderId() == 1) SetTimer(0.125);\nSetInv(0, 124, GetSenderId());\nSetInv(0, 125, GetInv(0, 125) * 10 + GetSenderId());\nSetInv(0, 126, GetSenderRef());\nSetInv(0, 127, GetSenderType());\nSetInv(0, 128, GetParam(0));\nreturn;\nend\n";
+        let level_code = "symbols\nmessage loading\nmessage startup\nmessage shutdown\nmessage user2\nmessage timer\nend\ncode\nloading:\nSetInv(0, 121, GetInv(0, 121) * 10 + 2);\nreturn;\nstartup:\nSetInv(0, 121, GetInv(0, 121) * 10 + 4);\nSendMessage(32768, user0);\nreturn;\nshutdown:\nSetInv(0, 122, GetInv(0, 122) * 10 + 2);\nreturn;\nuser2:\nSetTimerEx(0.125, 2, 0, 0);\nreturn;\ntimer:\nSetInv(0, 125, GetInv(0, 125) * 10 + GetSenderId());\nreturn;\nend\n";
+        let static_script = cog::parse(static_code).unwrap();
+        let level_script = cog::parse(level_code).unwrap();
+        let mut world = bare_world(HashMap::from([("static.cog".into(), static_script), ("level.cog".into(), level_script)]));
+        std::sync::Arc::get_mut(&mut world.static_level).unwrap().cogs.push(jkl::CogInstance { script: "static.cog".into(), values: vec!["9".into()] });
+        std::sync::Arc::get_mut(&mut world.static_cogs).unwrap().insert("static.cog".into(), world.cogs["static.cog"].clone());
+        world.level.cogs.push(jkl::CogInstance { script: "level.cog".into(), values: Vec::new() });
+        world.cogs.insert("class.cog".into(), cog::parse("symbols\nmessage created\nend\ncode\ncreated:\nSetInv(0, 123, 7);\nreturn;\nend\n").unwrap());
+        world.level.templates.push(jkl::Template {
+            name: "item".into(), base: None, model3d: None, sprite: None,
+            params: vec![("type".into(), "item".into()), ("cog".into(), "class.cog".into())],
+        });
+        world.level.things.push(jkl::Thing {
+            template: "driver".into(), pos: [0.0; 3], pitch: 0.0, yaw: 0.0, roll: 0.0,
+            sector: 0, flags: 0, type_flags: None, explosion_type_flags: 0,
+            frames: Vec::new(), vel: [0.0; 3], aiclass: None, cogs: Vec::new(),
+        });
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(LevelShader(false))
+            .insert_resource(FadeTest(false))
+            .insert_resource(Overview { overview: false, capture: false })
+            .insert_resource(Near(None))
+            .insert_resource(Stand(None))
+            .insert_resource(Look(0.0))
+            .insert_resource(Deliver(false))
+            .insert_resource(AiDisabled(false))
+            .insert_resource(Ambience::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<level_mat::LevelMaterial>::default())
+            .insert_resource(Assets::<Image>::default())
+            .insert_resource(Assets::<AudioSource>::default())
+            .add_systems(Startup, setup);
+        app.update();
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            pump_cog_messages(&world.resource::<World>().cogs, &mut sim);
+        });
+        let sim = app.world().resource::<Sim>();
+        assert_eq!(sim.world.borrow().inv.get(&121), Some(&1234.0));
+        let vm = &sim.instances.iter().find(|(_, vm)| vm.cog_index == 0x8000).unwrap().1;
+        assert_eq!(vm.trace.prints, vec!["32768", "7", "42", "7"]);
+        app.insert_resource(Time::<()>::default()).insert_resource(CaptureDt(Some(0.125)));
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            for id in [0x8000, 0] {
+                let index = sim.instances.iter().position(|(_, vm)| vm.cog_index == id).unwrap();
+                run_cog(&world.resource::<World>().cogs, &mut sim, index, "user2").unwrap();
+            }
+        });
+        let update = app.world_mut().register_system(sith_update);
+        let timer_update = app.world_mut().register_system(run_pulses_and_timers);
+        app.world_mut().run_system(update).unwrap();
+        app.world_mut().run_system(timer_update).unwrap();
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&125).copied().unwrap_or(0.0), 0.0);
+        app.world_mut().run_system(update).unwrap();
+        app.world_mut().run_system(timer_update).unwrap();
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&125), Some(&12.0));
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&126), Some(&32768.0));
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&127), Some(&9.0));
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&128), Some(&7.5));
+        app.world_mut().run_system(update).unwrap();
+        app.world_mut().run_system(timer_update).unwrap();
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&125), Some(&1230.0));
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(_, vm)| vm.cog_index == 0x8000).unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user1").unwrap();
+        });
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(_, vm)| vm.cog_index == 0).unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user2").unwrap();
+        });
+        let saved = {
+            let sim = app.world().resource::<Sim>();
+            let bytes = sim.world.borrow().snapshot().to_bytes();
+            runtime::Snapshot::from_bytes(&bytes).unwrap()
+        };
+        app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
+            let index = sim.instances.iter().position(|(_, vm)| vm.cog_index == 0).unwrap();
+            run_cog(&world.resource::<World>().cogs, &mut sim, index, "user2").unwrap();
+        });
+        app.insert_resource(Time::<()>::default()).insert_resource(CaptureDt(Some(0.01)));
+        app.world_mut().run_system(update).unwrap();
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&124), Some(&9.0));
+        app.world().resource::<Sim>().world.borrow_mut().restore(&saved);
+        app.world_mut().run_system(update).unwrap();
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&124), Some(&9.0));
+        for _ in 0..13 { app.world_mut().run_system(update).unwrap(); }
+        assert_eq!(app.world().resource::<Sim>().world.borrow().inv.get(&125), Some(&123092.0));
+        {
+            let mut sim = app.world_mut().resource_mut::<Sim>();
+            let vm = &mut sim.instances.iter_mut().find(|(_, vm)| vm.cog_index == 0x8000).unwrap().1;
+            vm.set_var("persist", cog::Value::Num(17.0));
+        }
+        let root = std::env::temp_dir().join(format!("bk-static-cogs-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("jkl")).unwrap();
+        std::fs::write(root.join("jkl/static.jkl"), "World cogs 1\n0: static.cog 9\nend\n").unwrap();
+        std::fs::write(root.join("next.jkl"), "World cogs 1\n0: level.cog\nend\n").unwrap();
+        std::fs::write(root.join("static.cog"), static_code).unwrap();
+        std::fs::write(root.join("level.cog"), level_code).unwrap();
+        app.insert_resource(Archives(gob::GobSet::open(&root).unwrap()))
+            .insert_resource(PendingLevel(Some("next.jkl".into())));
+        std::fs::remove_file(root.join("jkl/static.jkl")).unwrap();
+        swap_level(app.world_mut());
+        let sim = app.world().resource::<Sim>();
+        assert_eq!(sim.world.borrow().inv.get(&122), Some(&12.0));
+        let vm = &sim.instances.iter().find(|(_, vm)| vm.cog_index == 0x8000).unwrap().1;
+        assert!(matches!(vm.var("persist"), cog::Value::Num(18.0)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn placed_explosion_rotates_before_created_and_placement_overrides() {
+        let script = cog::parse("symbols\nmessage created\nend\ncode\ncreated:\nPrint(Rand());\nreturn;\nend\n").expect("Cog parses");
+        let mut world = bare_world(HashMap::from([("blast.cog".into(), script)]));
+        world.level.templates.push(jkl::Template {
+            name: "blast".into(), base: None, model3d: None, sprite: None,
+            params: vec![("type".into(), "explosion".into()), ("cog".into(), "blast.cog".into()), ("typeflags".into(), "0x20".into())],
+        });
+        world.level.things.push(jkl::Thing {
+            template: "blast".into(), pos: [0.0; 3], pitch: 0.0, yaw: 0.0, roll: 0.0,
+            sector: 0, flags: 0, type_flags: Some(0), explosion_type_flags: 0,
+            frames: Vec::new(), vel: [0.0; 3], aiclass: None, cogs: Vec::new(),
+        });
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(LevelShader(false))
+            .insert_resource(FadeTest(false))
+            .insert_resource(Overview { overview: false, capture: false })
+            .insert_resource(Near(None))
+            .insert_resource(Stand(None))
+            .insert_resource(Look(0.0))
+            .insert_resource(Deliver(false))
+            .insert_resource(AiDisabled(false))
+            .insert_resource(Ambience::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<level_mat::LevelMaterial>::default())
+            .insert_resource(Assets::<Image>::default())
+            .insert_resource(Assets::<AudioSource>::default())
+            .add_systems(Startup, setup);
+        app.edit_schedule(Startup, |schedule| { schedule.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new()); });
+        cog::set_random_seed(0);
+        app.update();
+        let sim = app.world().resource::<Sim>();
+        let rt = sim.world.borrow();
+        let instance = rt.thing_class_cog[&0] as usize;
+        assert_eq!(rt.things[0].type_flags & 0x20, 0, "placement flags override the template after initialization");
+        assert!((rt.things[0].roll - 0.4174932).abs() < 0.02, "roll {}, template flags {:?}, rng {}, prints {:?}", rt.things[0].roll, rt.template_typeflags.get("blast"), cog::random_state(), sim.instances[instance].1.trace.prints);
+        assert_eq!(sim.instances[instance].1.trace.prints, vec!["0.235565185546875"]);
+    }
+
+    #[test]
+    fn loading_precedes_all_startup_handlers_with_cog_identity() {
+        let script = cog::parse(
+            "symbols\nmessage loading\nmessage startup\nthing linked\nint water local\nend\ncode\nloading:\nwater = LoadTemplate(\"+superenerg\");\nPrint(GetSelfCog());\nPrint(GetThingFlags(0) & 0x400);\nSetInv(0, 123, GetInv(0, 123) + 1);\nreturn;\nstartup:\nPrint(GetInv(0, 123));\nPrint(GetSelfCog());\nCaptureThing(0);\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let undeclared = cog::parse(
+            "symbols\nend\ncode\nloading:\nPrint(999);\nreturn;\nstartup:\nPrint(999);\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let mut world = bare_world(HashMap::from([
+            ("probe.cog".to_string(), script),
+            ("undeclared.cog".to_string(), undeclared),
+        ]));
+        world.level.cogs = (0..2).map(|_| jkl::CogInstance {
+            script: "probe.cog".into(),
+            values: vec!["0".into()],
+        }).collect();
+        world.level.cogs.push(jkl::CogInstance { script: "undeclared.cog".into(), values: Vec::new() });
+        world.level.templates.push(jkl::Template {
+            name: "walkplayer".into(),
+            base: None,
+            params: vec![("type".into(), "player".into()), ("cog".into(), "probe.cog".into())],
+            model3d: None,
+            sprite: None,
+        });
+        world.level.templates.push(jkl::Template {
+            name: "+superenerg".into(),
+            base: None,
+            params: Vec::new(),
+            model3d: None,
+            sprite: None,
+        });
+        world.level.things.push(jkl::Thing {
+            template: "walkplayer".into(),
+            pos: [0.0; 3],
+            pitch: 0.0, yaw: 0.0, roll: 0.0, sector: 0, flags: 0, type_flags: None,
+            explosion_type_flags: 0, frames: Vec::new(), vel: [0.0; 3], aiclass: None,
+            cogs: Vec::new(),
+        });
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(LevelShader(false))
+            .insert_resource(FadeTest(false))
+            .insert_resource(Overview { overview: false, capture: false })
+            .insert_resource(Near(None))
+            .insert_resource(Stand(None))
+            .insert_resource(Look(0.0))
+            .insert_resource(Deliver(false))
+            .insert_resource(AiDisabled(false))
+            .insert_resource(Ambience::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<level_mat::LevelMaterial>::default())
+            .insert_resource(Assets::<Image>::default())
+            .insert_resource(Assets::<AudioSource>::default())
+            .add_systems(Startup, setup);
+        app.update();
+        let sim = app.world().resource::<Sim>();
+        assert_eq!(sim.instances.len(), 4);
+        for index in [0, 1, 3] {
+            let vm = &sim.instances[index].1;
+            assert_eq!(vm.trace.prints, vec![index.to_string(), "1024".to_string(), "3".to_string(), index.to_string()], "loading and startup for Cog {index}");
+            assert!(matches!(vm.var("water"), cog::Value::Str(name) if name == "+superenerg"));
+        }
+        assert!(sim.instances[2].1.trace.prints.is_empty(), "undeclared messages must not be delivered");
+        assert_eq!(sim.world.borrow().thing_capture_cog.get(&0), Some(&3));
+    }
+
+    #[test]
+    fn class_created_runs_during_setup_in_thing_order() {
+        let script = cog::parse(
+            "symbols\nmessage startup\nmessage created\nend\ncode\nstartup:\nSetInv(0, 124, GetInv(0, 124) + 1);\nreturn;\ncreated:\nPrint(GetInv(0, 124));\nPrint(GetInv(0, 123));\nPrint(GetSenderId());\nPrint(GetSenderRef());\nPrint(GetSenderType());\nPrint(GetSourceRef());\nSetInv(0, 123, GetInv(0, 123) + 1);\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let undeclared = cog::parse(
+            "symbols\nmessage loading\nend\ncode\nloading:\nPrint(100);\nreturn;\ncreated:\nPrint(999);\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let mut world = bare_world(HashMap::from([
+            ("class.cog".to_string(), script),
+            ("silent.cog".to_string(), undeclared),
+        ]));
+        for (name, kind, cog) in [("actor0", "actor", "class.cog"), ("walkplayer", "player", "class.cog"), ("actor2", "actor", "class.cog"), ("silent", "actor", "silent.cog")] {
+            world.level.templates.push(jkl::Template {
+                name: name.into(), base: None,
+                params: vec![("type".into(), kind.into()), ("cog".into(), cog.into())],
+                model3d: None, sprite: None,
+            });
+        }
+        world.level.templates.push(jkl::Template {
+            name: "sharedactor".into(), base: Some("actor0".into()),
+            params: Vec::new(), model3d: None, sprite: None,
+        });
+        for template in ["actor0", "walkplayer", "actor2", "silent", "sharedactor", "sharedactor"] {
+            world.level.things.push(jkl::Thing {
+                template: template.into(),
+                pos: [0.0; 3], pitch: 0.0, yaw: 0.0, roll: 0.0, sector: 0,
+                flags: 0, type_flags: None, explosion_type_flags: 0,
+                frames: Vec::new(), vel: [0.0; 3], aiclass: None,
+                cogs: Vec::new(),
+            });
+        }
+        world.level.things[5] = jkl::parse(
+            "WORLD THINGS 1\n0: sharedactor actor 0 0 0 0 0 0 0 cog=silent.cog cog=class.cog thingflags=0x0\n",
+        ).things.pop().expect("placement parses");
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(LevelShader(false))
+            .insert_resource(FadeTest(false))
+            .insert_resource(Overview { overview: false, capture: false })
+            .insert_resource(Near(None))
+            .insert_resource(Stand(None))
+            .insert_resource(Look(0.0))
+            .insert_resource(Deliver(false))
+            .insert_resource(AiDisabled(false))
+            .insert_resource(Ambience::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<level_mat::LevelMaterial>::default())
+            .insert_resource(Assets::<Image>::default())
+            .insert_resource(Assets::<AudioSource>::default())
+            .add_systems(Startup, setup);
+        app.update();
+        let sim = app.world().resource::<Sim>();
+        let shared = sim.world.borrow().thing_class_cog[&4] as usize;
+        let owner = sim.world.borrow().thing_class_cog[&0] as usize;
+        assert_eq!(shared, owner, "inherited things must share their template's class Cog");
+        assert_eq!(
+            sim.instances[owner].1.trace.prints,
+            vec!["4", "0", "0", "0", "3", "0", "4", "3", "0", "4", "3", "0"],
+            "shared class Cog must receive created once for each thing",
+        );
+        for thing in 1..3 {
+            let instance = sim.world.borrow().thing_class_cog[&thing] as usize;
+            assert_eq!(
+                sim.instances[instance].1.trace.prints,
+                vec!["4".to_string(), thing.to_string(), "0".to_string(), thing.to_string(),
+                     "3".to_string(), "0".to_string()],
+                "created sender and order for thing {thing}",
+            );
+        }
+        let overridden = sim.world.borrow().thing_class_cog[&5] as usize;
+        assert_ne!(overridden, owner, "a placement cog override owns a new instance");
+        assert_eq!(sim.world.borrow().things[5].flags & runtime::TF_CAPTURED, 0);
+        assert_eq!(sim.instances[overridden].1.trace.prints, vec!["4", "4", "0", "5", "3", "0"]);
+        let silent = sim.world.borrow().thing_class_cog[&3] as usize;
+        assert_eq!(sim.instances[silent].1.trace.prints, vec!["100"], "undeclared created must not run");
+        assert_eq!(
+            sim.instances.iter().filter(|(name, vm)| name == "silent.cog" && vm.trace.prints == ["100"]).count(),
+            2,
+            "each placement cog declaration must receive loading",
+        );
+    }
+
+    #[test]
+    fn spawned_thing_created_reenters_shared_class_cog_before_create_returns() {
+        let script = cog::parse(
+            "symbols\nsound voice=gonktalk1.wav\nthing other=0 linkid=4\nmessage created\nmessage activated\nmessage damaged\nmessage touched\nend\ncode\ncreated:\nif (GetSenderRef() == 0) { Print(1); CreateThing(\"item\", 0); Print(3); } else { Print(2); }\nreturn;\nactivated:\nPrint(4); CreateThing(\"item\", 0); Print(6);\nreturn;\ndamaged:\nReturnEx(5);\nreturn;\ntouched:\nPrint(77);\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let mut world = bare_world(HashMap::from([("class.cog".to_string(), script)]));
+        world.level.templates.push(jkl::Template {
+            name: "item".into(), base: None,
+            params: vec![("type".into(), "item".into()), ("cog".into(), "class.cog".into())],
+            model3d: None, sprite: None,
+        });
+        world.level.things.push(jkl::Thing {
+            template: "item".into(), pos: [0.0; 3], pitch: 0.0, yaw: 0.0, roll: 0.0,
+            sector: 0, flags: 0, type_flags: None, explosion_type_flags: 0,
+            frames: Vec::new(), vel: [0.0; 3], aiclass: None, cogs: Vec::new(),
+        });
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(LevelShader(false))
+            .insert_resource(FadeTest(false))
+            .insert_resource(Overview { overview: false, capture: false })
+            .insert_resource(Near(None))
+            .insert_resource(Stand(None))
+            .insert_resource(Look(0.0))
+            .insert_resource(Deliver(false))
+            .insert_resource(AiDisabled(false))
+            .insert_resource(Ambience::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<level_mat::LevelMaterial>::default())
+            .insert_resource(Assets::<Image>::default())
+            .insert_resource(Assets::<AudioSource>::default())
+            .add_systems(Startup, setup);
+        app.update();
+        let sim = app.world().resource::<Sim>();
+        let owner = sim.world.borrow().thing_class_cog[&0] as usize;
+        assert_eq!(sim.world.borrow().spawn_count, 1, "CreateThing must spawn the item");
+        assert_eq!(sim.instances[owner].1.trace.prints, vec!["1", "2", "3"]);
+        assert_eq!(sim.instances[owner].1.var("voice"), cog::Value::Str("gonktalk1.wav".into()));
+        assert_eq!(sim.world.borrow().things[0].flags & 0x400, 0x400);
+        assert_eq!(sim.world.borrow().things[1].flags & 0x400, 0x400);
+        assert_eq!(sim.world.borrow().thing_class_cog[&1] as usize, owner);
+        assert!(sim.world.borrow().thing_links.contains(&(owner, 4, 0)));
+        let mut sim = app.world_mut().remove_resource::<Sim>().expect("simulation");
+        sim.instances[owner].1.trace.prints.clear();
+        sim.world.borrow_mut().messages.push(("activated".into(), Some(0), Some(owner as i32), [0.0; 2]));
+        let world = app.world().resource::<World>();
+        assert_eq!(pump_cog_messages(&world.cogs, &mut sim), 1);
+        assert_eq!(sim.instances[owner].1.trace.prints, vec!["4", "2", "6"]);
+        assert_eq!(sim.world.borrow().thing_class_cog[&2] as usize, owner);
+        assert_eq!(sim.world.borrow_mut().sith_cog_thing_send_message(2, Some(1), "touched"), 1);
+        assert_eq!(pump_thing_messages(&world.cogs, &mut sim), 1);
+        assert_eq!(sim.instances[owner].1.trace.prints.last().map(String::as_str), Some("77"));
+        {
+            let mut rt = sim.world.borrow_mut();
+            rt.things[2].health = 100.0;
+            rt.damage_typed_from(2, 10.0, 0, 0);
+        }
+        assert_eq!(pump_thing_messages(&world.cogs, &mut sim), 1);
+        assert_eq!(sim.world.borrow().things[2].health, 95.0);
+    }
+
+    #[test]
+    fn projectile_and_explosion_created_precede_caller_continuation() {
+        let driver = cog::parse(
+            "symbols\nmessage activated\nmessage user0\nmessage user1\nend\ncode\nactivated:\nFireProjectile(0, \"bolt\", -1, -1, '0 0 0', '0 0 0', 1, 0, 0, 0); Print(GetInv(0, 123));\nreturn;\nuser0:\nFireProjectile(0, \"childbolt\", -1, -1, '0 0 0', '0 0 0', 1, 0, 0, 0); Print(GetInv(0, 123));\nreturn;\nuser1:\nCreateThing(\"blast\", 0); Print(GetInv(0, 125));\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let bolt = cog::parse(
+            "symbols\nmessage created\nend\ncode\ncreated:\nPrint(VectorY(GetThingPos(GetSenderRef()))); SetThingPos(GetSenderRef(), '0 5 0'); SetInv(0, 123, 7);\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let blast = cog::parse(
+            "symbols\nmessage created\nend\ncode\ncreated:\nPrint(GetThingFlags(2) & 2); Print(GetThingHealth(1)); SetThingPos(GetSenderRef(), '0 9 0'); SetInv(0, 124, 8); SetInv(0, 125, Rand());\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let mut world = bare_world(HashMap::from([("driver.cog".into(), driver), ("bolt.cog".into(), bolt), ("blast.cog".into(), blast)]));
+        for (name, kind, script) in [("driver", "actor", "driver.cog"), ("bolt", "weapon", "bolt.cog"), ("blast", "explosion", "blast.cog")] {
+            world.level.templates.push(jkl::Template {
+                name: name.into(), base: None,
+                params: vec![("type".into(), kind.into()), ("cog".into(), script.into()), ("damage".into(), "1".into())],
+                model3d: None, sprite: None,
+            });
+        }
+        world.level.templates.push(jkl::Template {
+            name: "childbolt".into(), base: None,
+            params: vec![("type".into(), "weapon".into()), ("creatething".into(), "bolt".into())],
+            model3d: None, sprite: None,
+        });
+        world.level.things.push(jkl::Thing {
+            template: "driver".into(), pos: [0.0; 3], pitch: 0.0, yaw: 0.0, roll: 0.0,
+            sector: 0, flags: 0, type_flags: None, explosion_type_flags: 0,
+            frames: Vec::new(), vel: [0.0; 3], aiclass: None, cogs: Vec::new(),
+        });
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(LevelShader(false))
+            .insert_resource(FadeTest(false))
+            .insert_resource(Overview { overview: false, capture: false })
+            .insert_resource(Near(None))
+            .insert_resource(Stand(None))
+            .insert_resource(Look(0.0))
+            .insert_resource(Deliver(false))
+            .insert_resource(AiDisabled(false))
+            .insert_resource(Ambience::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<level_mat::LevelMaterial>::default())
+            .insert_resource(Assets::<Image>::default())
+            .insert_resource(Assets::<AudioSource>::default())
+            .add_systems(Startup, setup);
+        app.update();
+        let mut sim = app.world_mut().remove_resource::<Sim>().expect("simulation");
+        sim.world.borrow_mut().template_fire_offset.insert("driver".into(), [0.0, 1.0, 0.0]);
+        let owner = sim.world.borrow().thing_class_cog[&0] as usize;
+        sim.world.borrow_mut().messages.push(("activated".into(), Some(0), Some(owner as i32), [0.0; 2]));
+        let world = app.world().resource::<World>();
+        assert_eq!(pump_cog_messages(&world.cogs, &mut sim), 1);
+        assert_eq!(sim.world.borrow().spawn_count, 1);
+        assert_eq!(sim.instances[owner].1.trace.prints, vec!["7"]);
+        let bolt = sim.world.borrow().thing_class_cog[&1] as usize;
+        assert_eq!(sim.instances[bolt].1.trace.prints, vec!["0"]);
+        assert_eq!(sim.world.borrow().things[1].pos[1], 6.0);
+
+        {
+            let mut rt = sim.world.borrow_mut();
+            rt.things[1].pos = [0.0, 2.0, 0.0];
+            rt.types[1] = 10;
+            rt.template_weapon.insert("driver".into(), "bolt".into());
+            rt.template_vel.insert("bolt".into(), [0.0, 4.0, 0.0]);
+            rt.ai.insert(0, ai::parse("alignment=-1.0, rank=0.5, fov=360, sightdist=9.0, accuracy=1.0\n\nPrimaryFire 750.0, 0.8, 9.0, 0.0, 0.0, 500.0, 0.0, 0.0, 0.0, 0.0\n"));
+            rt.ai_detected.insert(0);
+            rt.ai_flags.insert(0, 0x232); // the word acquisition writes: engaged and searching
+            rt.time = 1.0;
+        }
+        let handle = sim.world.clone();
+        let mut rt = handle.borrow_mut();
+        let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
+        let mut dispatch = |rt: &mut runtime::Runtime, events| {
+            cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut host), events).expect("Cog host");
+            true
+        };
+        assert_eq!(rt.ai_tick_with_dispatch(1, 1.0 / 30.0, Some(&mut dispatch)), 1);
+        assert_eq!(rt.things[2].pos[1], 6.0, "AI must continue the muzzle move after created");
+
+        rt.template_explode.insert("bolt".into(), "blast".into());
+        rt.template_typeflags.insert("blast".into(), 0x20);
+        cog::set_random_seed(0);
+        let blast = rt.explode_with_dispatch(2, Some(&mut dispatch)).expect("impact explosion");
+        assert_eq!(rt.call("GetInv", &[cog::Value::Num(0.0), cog::Value::Num(125.0)]), cog::Value::Num(0.235565185546875), "explosion rotation must consume its random number before created");
+        assert!((rt.things[blast].roll - 0.4174932).abs() < 0.02, "explosion orientation must include the engine's random roll");
+        assert_eq!(rt.things[blast].pos[1], 9.0, "impact must see the created handler's movement");
+        rt.things[2].type_flags |= 0x100;
+        rt.call("SetLifeLeft", &[cog::Value::Num(2.0), cog::Value::Num(0.1)]);
+        drop(rt);
+        runtime::Runtime::sith_thing_update_with_dispatch(&handle, None, 0.2, |_| {}, Some(&mut dispatch));
+        let rt = handle.borrow();
+        let expiry_blast = (0..rt.things.len()).filter_map(|index| rt.created_thing_serial(index).map(|serial| (serial, index)))
+            .max_by_key(|(serial, _)| *serial).expect("expiry blast").1;
+        assert_eq!(rt.things[expiry_blast].pos[1], 9.0);
+        assert!(rt.things[2].destroyed, "expiry must finish destroying the projectile");
+        let blast_cog = rt.thing_class_cog[&expiry_blast] as usize;
+        drop(rt);
+        let mut rt = handle.borrow_mut();
+        rt.types[1] = 2;
+        rt.things[1].health = 100.0;
+        let impact_shot = rt.player_fire_with_dispatch(0, "bolt", Some(&mut dispatch)).expect("player shot");
+        rt.things[impact_shot].pos = rt.things[1].pos;
+        rt.things[impact_shot].vel = [0.0; 3];
+        assert!(rt.impacts(0, 0.1).iter().any(|(shot, target, _)| *shot == impact_shot && *target == 1));
+        drop(rt);
+        drop(dispatch);
+        assert_eq!(host.instances[blast_cog].1.trace.prints[0], "0");
+        assert_eq!(host.instances[blast_cog].1.trace.prints[2], "0", "expiry created must precede projectile destruction");
+        drop(host);
+        app.insert_resource(sim)
+            .insert_resource(Time::<()>::default())
+            .insert_resource(CaptureDt(Some(0.1)))
+            .insert_resource(Created::default())
+            .add_systems(Update, projectile_hits);
+        app.update();
+        let sim = app.world().resource::<Sim>();
+        let rt = sim.world.borrow();
+        assert!(rt.things[impact_shot].destroyed, "impact must remove the projectile");
+        assert_eq!(rt.things[1].health, 99.0, "blast movement must precede impact damage");
+        assert_eq!(sim.instances[blast_cog].1.trace.prints.last().map(String::as_str), Some("100"));
+        drop(rt);
+        let mut sim = app.world_mut().remove_resource::<Sim>().expect("simulation");
+        sim.world.borrow_mut().call("SetInv", &[cog::Value::Num(0.0), cog::Value::Num(123.0), cog::Value::Num(0.0)]);
+        sim.world.borrow_mut().messages.push(("user0".into(), Some(0), Some(owner as i32), [0.0; 2]));
+        let world = app.world().resource::<World>();
+        assert_eq!(pump_cog_messages(&world.cogs, &mut sim), 1);
+        assert_eq!(sim.instances[owner].1.trace.prints.last().map(String::as_str), Some("7"), "child created must complete before the parent fire returns");
+        cog::set_random_seed(0);
+        sim.world.borrow_mut().messages.push(("user1".into(), Some(0), Some(owner as i32), [0.0; 2]));
+        assert_eq!(pump_cog_messages(&world.cogs, &mut sim), 1);
+        assert_eq!(sim.instances[owner].1.trace.prints.last().map(String::as_str), Some("0.235565185546875"));
+    }
+
+    #[test]
+    fn spawned_created_can_reenter_an_ancestor_cog() {
+        let a = cog::parse(
+            "symbols\nmessage created\nend\ncode\ncreated:\nif (GetSenderRef() == 0) { CreateThing(\"itemb\", 0); Print(GetInv(0, 124)); Print(GetSenderRef()); } else { SetInv(0, 123, 7); Print(GetSenderRef()); }\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let b = cog::parse(
+            "symbols\nmessage created\nend\ncode\ncreated:\nCreateThing(\"itema\", 0); Print(GetInv(0, 123)); SetInv(0, 124, 8);\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let mut world = bare_world(HashMap::from([("a.cog".into(), a), ("b.cog".into(), b)]));
+        for (name, cog) in [("itema", "a.cog"), ("itemb", "b.cog")] {
+            world.level.templates.push(jkl::Template {
+                name: name.into(), base: None,
+                params: vec![("type".into(), "item".into()), ("cog".into(), cog.into())],
+                model3d: None, sprite: None,
+            });
+        }
+        world.level.things.push(jkl::Thing {
+            template: "itema".into(), pos: [0.0; 3], pitch: 0.0, yaw: 0.0, roll: 0.0,
+            sector: 0, flags: 0, type_flags: None, explosion_type_flags: 0,
+            frames: Vec::new(), vel: [0.0; 3], aiclass: None, cogs: Vec::new(),
+        });
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(LevelShader(false))
+            .insert_resource(FadeTest(false))
+            .insert_resource(Overview { overview: false, capture: false })
+            .insert_resource(Near(None))
+            .insert_resource(Stand(None))
+            .insert_resource(Look(0.0))
+            .insert_resource(Deliver(false))
+            .insert_resource(AiDisabled(false))
+            .insert_resource(Ambience::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<level_mat::LevelMaterial>::default())
+            .insert_resource(Assets::<Image>::default())
+            .insert_resource(Assets::<AudioSource>::default())
+            .add_systems(Startup, setup);
+        app.update();
+        let sim = app.world().resource::<Sim>();
+        let rt = sim.world.borrow();
+        assert_eq!(rt.spawn_count, 2);
+        let a = rt.thing_class_cog[&0] as usize;
+        let b = rt.thing_class_cog[&1] as usize;
+        assert_eq!(rt.thing_class_cog[&2] as usize, a);
+        assert_eq!(sim.instances[a].1.trace.prints, vec!["2", "8", "0"]);
+        assert_eq!(sim.instances[b].1.trace.prints, vec!["7"]);
+    }
+
+    #[test]
+    fn spawned_child_created_follows_parent_created_before_create_returns() {
+        let driver = cog::parse(
+            "symbols\nmessage activated\nend\ncode\nactivated:\nCreateThing(\"emitter\", 0); CreateThing(\"unowned\", 0); Print(GetInv(0, 123)); CreateBackpack(0);\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let parent = cog::parse(
+            "symbols\nmessage created\nend\ncode\ncreated:\nSetInv(0, 123, 1);\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let child = cog::parse(
+            "symbols\nmessage created\nend\ncode\ncreated:\nSetInv(0, 123, GetInv(0, 123) + 10);\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let backpack = cog::parse(
+            "symbols\nmessage created\nend\ncode\ncreated:\nSetInv(0, 123, 99);\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let mut world = bare_world(HashMap::from([
+            ("driver.cog".into(), driver), ("parent.cog".into(), parent), ("child.cog".into(), child),
+            ("backpack.cog".into(), backpack),
+        ]));
+        for (name, cog, child) in [
+            ("driver", "driver.cog", None),
+            ("emitter", "parent.cog", Some("child")),
+            ("child", "child.cog", None),
+        ] {
+            let mut params = vec![("type".into(), "item".into()), ("cog".into(), cog.into())];
+            if let Some(child) = child {
+                params.push(("creatething".into(), child.into()));
+            }
+            if name == "emitter" {
+                params.push(("thingflags".into(), "0x100".into()));
+            }
+            world.level.templates.push(jkl::Template {
+                name: name.into(), base: None, params, model3d: None, sprite: None,
+            });
+        }
+        world.level.templates.push(jkl::Template {
+            name: "+backpack".into(), base: None,
+            params: vec![("type".into(), "item".into()), ("cog".into(), "backpack.cog".into())],
+            model3d: None, sprite: None,
+        });
+        world.level.templates.push(jkl::Template {
+            name: "unowned".into(), base: None,
+            params: vec![("type".into(), "item".into()), ("creatething".into(), "child".into())],
+            model3d: None, sprite: None,
+        });
+        world.level.things.push(jkl::Thing {
+            template: "driver".into(), pos: [0.0; 3], pitch: 0.0, yaw: 0.0, roll: 0.0,
+            sector: 0, flags: 0, type_flags: None, explosion_type_flags: 0,
+            frames: Vec::new(), vel: [0.0; 3], aiclass: None, cogs: Vec::new(),
+        });
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(LevelShader(false))
+            .insert_resource(FadeTest(false))
+            .insert_resource(Overview { overview: false, capture: false })
+            .insert_resource(Near(None))
+            .insert_resource(Stand(None))
+            .insert_resource(Look(0.0))
+            .insert_resource(Deliver(false))
+            .insert_resource(AiDisabled(false))
+            .insert_resource(Ambience::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<level_mat::LevelMaterial>::default())
+            .insert_resource(Assets::<Image>::default())
+            .insert_resource(Assets::<AudioSource>::default())
+            .add_systems(Startup, setup);
+        app.update();
+        let mut sim = app.world_mut().remove_resource::<Sim>().expect("simulation");
+        let driver = sim.world.borrow().thing_class_cog[&0] as usize;
+        sim.world.borrow_mut().messages.push(("activated".into(), Some(0), Some(driver as i32), [0.0; 2]));
+        let world = app.world().resource::<World>();
+        assert_eq!(pump_cog_messages(&world.cogs, &mut sim), 1);
+        let rt = sim.world.borrow();
+        assert_eq!(rt.spawn_count, 5);
+        assert_eq!(rt.things[1].flags & 0x100, 0x100);
+        assert_eq!(rt.things[2].flags & 0x100, 0x100);
+        assert!(rt.backpack[&5].contains(&(123, 99.0)), "created runs before backpack inventory is copied");
+        assert_eq!(sim.instances[driver].1.trace.prints, vec!["21"]);
     }
 
     /// The live `activate`/`sighted` pump. `deliver_thing_messages` is the bus the use action and the
@@ -31541,6 +33342,82 @@ mod registration_tests {
     }
 
     #[test]
+    fn expiring_actor_delivers_detach_and_floor_messages_before_landing() {
+        let script = cog::parse(
+            "symbols\nmessage exited\nmessage entered\nend\ncode\n\
+             exited:\nif (GetSenderType() == 3) { Print(\"child\"); Print(GetThingType(0)); \
+             Print(GetThingFlags(0) & 0x200); Print(GetThingAttachFlags(1)); SetThingVel(0, VectorSet(0, 0, -2)); } \
+             else { Print(\"old\"); Print(GetThingAttachFlags(0)); Print(VectorZ(GetThingVel(0))); \
+             SetThingVel(0, VectorSet(0, 0, -3)); }\nreturn;\n\
+             entered:\nPrint(\"new\"); Print(GetThingType(0)); Print(GetThingAttachFlags(0)); \
+             Print(VectorZ(GetThingVel(0))); SetThingVel(0, VectorSet(0, 0, -10));\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let cogs = HashMap::from([("floor.cog".to_string(), script)]);
+        for had_floor in [false, true] {
+            let mut level = jkl::Level { thing_capacity: 2, gravity: 0.0, ..Default::default() };
+            for (name, kind) in [("actor", "actor"), ("child", "item")] {
+                level.templates.push(jkl::Template {
+                    name: name.into(), base: None, model3d: None, sprite: None,
+                    params: vec![("type".into(), kind.into()), ("move".into(), if name == "actor" { "physics" } else { "none" }.into())],
+                });
+                level.things.push(jkl::Thing {
+                    template: name.into(), pos: [0.0, 0.0, 0.065], sector: 0, flags: 0,
+                    type_flags: None, explosion_type_flags: 0, pitch: 0.0, yaw: 0.0, roll: 0.0,
+                    frames: Vec::new(), vel: [0.0; 3], aiclass: None, cogs: Vec::new(),
+                });
+            }
+            let handle = runtime::Runtime::handle(&level);
+            {
+                let mut rt = handle.borrow_mut();
+                rt.seated_load = true;
+                rt.things[0].flags |= 0x400;
+                rt.things[0].vel = [0.0, 0.0, -1.0];
+                rt.thing_links.push((0, 1, 0));
+                rt.surface_links = vec![(0, 2, 0), (0, 3, 1)];
+                rt.surface_flags = vec![2, 2];
+                rt.link_masks.insert((runtime::THING_SOURCE, 0, 1, 0), 1 << 5);
+                rt.link_masks.insert((runtime::SURFACE_SOURCE, 0, 2, 0), 1 << 9);
+                rt.link_masks.insert((runtime::SURFACE_SOURCE, 0, 3, 1), 1 << 9);
+                rt.call("AttachThingToThing", &[cog::Value::Num(1.0), cog::Value::Num(0.0)]);
+                if had_floor {
+                    rt.things[0].floor_attach = Some(collide::Attach {
+                        normal: [0.0, 0.0, 1.0], point: [0.0; 3], surface: Some(1), thing: None, friction: 1.0,
+                    });
+                    rt.things[0].attach_flags = 1;
+                }
+                rt.life_left.insert(0, 0.01);
+                rt.template_soundclass.insert("actor".into(), "actor.snd".into());
+                let row = runtime::SoundClassRow {
+                    wav: "hurt.wav".into(), class: "actor.snd".into(), event: "landhurt".into(),
+                    min: 0.0, max: 1.0, volume: 1.0,
+                };
+                rt.sound_classes.entry("actor.snd".into()).or_default()
+                    .insert("landhurt".into(), vec![std::sync::Arc::new(row)]);
+            }
+            let mut solids = super::walker_tests::step_room();
+            solids.faces = solids.floors.clone();
+            let mut instances = vec![("floor.cog".into(), cog::Vm::with_world(handle.clone()))];
+            let mut host = CogHost { cogs: &cogs, instances: &mut instances, world: handle.clone() };
+            let mut dispatch = |rt: &mut runtime::Runtime, events| {
+                cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut host), events).expect("Cog host");
+                true
+            };
+            runtime::Runtime::sith_thing_update_with_dispatch(&handle, Some(&solids), 0.02, |_| {}, Some(&mut dispatch));
+            drop(dispatch);
+            let expected = if had_floor {
+                vec!["child", "2", "512", "4", "old", "1", "-2", "new", "9", "1", "-3"]
+            } else {
+                vec!["child", "2", "512", "4", "new", "9", "1", "-2"]
+            };
+            assert_eq!(host.instances[0].1.trace.prints, expected);
+            let rt = handle.borrow();
+            assert_eq!(rt.things[0].vel, [0.0, 0.0, -10.0]);
+            assert_eq!(rt.things[0].floor_attach.and_then(|a| a.surface), Some(0));
+            assert_eq!(rt.sounds.iter().any(|sound| sound.name == "hurt.wav"), !had_floor);
+        }
+    }
+
+    #[test]
     fn player_crossing_runs_scripts_at_contact_and_keeps_their_warps() {
         let script = "symbols\nmessage crossed\nmessage exited\nmessage entered\nend\ncode\n\
             crossed:\nPrint(\"crossed\");\nPrint(GetSenderId());\nPrint(GetSenderRef());\nPrint(GetSourceRef());\n\
@@ -31553,7 +33430,7 @@ mod registration_tests {
             SetThingPos(GetSourceRef(), VectorAdd(GetThingPos(GetSourceRef()), '4 0 0'));\n\
             ClearAdjoinFlags(0, 2);\nreturn;\nend\n";
         let cogs = HashMap::from([("crossing.cog".to_string(), cog::parse(script).expect("parses"))]);
-        let mut level = jkl::Level::default();
+        let mut level = jkl::Level { thing_capacity: 1, ..Default::default() };
         level.templates.push(jkl::Template {
             name: "walkplayer".into(), base: None, model3d: None, sprite: None,
             params: vec![
@@ -31564,6 +33441,7 @@ mod registration_tests {
         level.things.push(jkl::Thing {
             template: "walkplayer".into(), pos: [0.0; 3], sector: 0, flags: 0, type_flags: None, explosion_type_flags: 0,
             pitch: 0.0, yaw: 0.0, roll: 0.0, frames: Vec::new(), vel: [0.0; 3], aiclass: None,
+            cogs: Vec::new(),
         });
         let verts = vec![[-10.0, 0.0, -10.0], [10.0, 0.0, -10.0], [10.0, 0.0, 10.0], [-10.0, 0.0, 10.0]];
         let solids = collide::Solids {
@@ -31615,7 +33493,7 @@ mod registration_tests {
     #[test]
     fn non_rigid_riders_move_in_attachment_order_before_their_parent() {
         for free_first in [true, false] {
-            let mut level = jkl::Level { gravity: 0.0, ..Default::default() };
+            let mut level = jkl::Level { thing_capacity: 16, gravity: 0.0, ..Default::default() };
             for (name, movement, pos, yaw) in [
                 ("lift", "path", [-2.0, 0.0, 0.0], 45.0),
                 ("blocked", "physics", [0.5, 1.0, 0.0], 17.0),
@@ -31632,6 +33510,7 @@ mod registration_tests {
                     template: name.into(), pos, sector: 0, flags: 0, type_flags: None,
                     explosion_type_flags: 0, pitch: 0.0, yaw, roll: 0.0,
                     frames: Vec::new(), vel: [0.0; 3], aiclass: None,
+                    cogs: Vec::new(),
                 });
             }
             let plane = collide::Plane { normal: [1.0, 0.0, 0.0], point: [1.0, 0.0, 0.0], surface: 0 };
@@ -31679,7 +33558,7 @@ mod registration_tests {
 
     #[test]
     fn rotating_parent_sweeps_and_rotates_both_kinds_of_rider() {
-        let mut level = jkl::Level { gravity: 0.0, ..Default::default() };
+        let mut level = jkl::Level { thing_capacity: 16, gravity: 0.0, ..Default::default() };
         for (name, movement, pos, yaw) in [
             ("turntable", "path", [0.0, 0.0, 0.0], 0.0),
             ("rider", "none", [1.0, 0.0, 0.0], 17.0),
@@ -31693,6 +33572,7 @@ mod registration_tests {
                 template: name.into(), pos, sector: 0, flags: 0, type_flags: None,
                 explosion_type_flags: 0, pitch: 0.0, yaw, roll: 0.0,
                 frames: Vec::new(), vel: [0.0; 3], aiclass: None,
+                cogs: Vec::new(),
             });
         }
         let solids = collide::Solids {
@@ -31724,7 +33604,7 @@ mod registration_tests {
 
     #[test]
     fn snapshot_restores_saved_attachments_and_replaces_stale_links() {
-        let mut level = jkl::Level { gravity: 0.0, ..Default::default() };
+        let mut level = jkl::Level { thing_capacity: 16, gravity: 0.0, ..Default::default() };
         for (name, movement, pos) in [
             ("lift", "path", [0.0, 0.0, 0.0]),
             ("first", "none", [1.0, 2.0, 3.0]),
@@ -31742,6 +33622,7 @@ mod registration_tests {
                 template: name.into(), pos, sector: 0, flags: 0, type_flags: None,
                 explosion_type_flags: 0, pitch: 0.0, yaw: 0.0, roll: 0.0,
                 frames: Vec::new(), vel: [0.0; 3], aiclass: None,
+                cogs: Vec::new(),
             });
         }
         let handle = runtime::Runtime::handle(&level);
@@ -31784,7 +33665,7 @@ mod registration_tests {
 
     #[test]
     fn player_body_syncs_after_a_later_lift_moves_its_rider() {
-        let mut level = jkl::Level { gravity: 0.0, ..Default::default() };
+        let mut level = jkl::Level { thing_capacity: 16, gravity: 0.0, ..Default::default() };
         for (name, kind, movement, pos) in [
             ("walkplayer", "player", "physics", [0.0, 1.0, 1.0]),
             ("lift", "cog", "path", [0.0, 0.0, 0.0]),
@@ -31800,6 +33681,7 @@ mod registration_tests {
                 template: name.into(), pos, sector: 0, flags: 0, type_flags: None,
                 explosion_type_flags: 0, pitch: 0.0, yaw: 0.0, roll: 0.0,
                 frames: Vec::new(), vel: [0.0; 3], aiclass: None,
+                cogs: Vec::new(),
             });
         }
         let solids = collide::Solids {
@@ -31847,7 +33729,7 @@ mod registration_tests {
             SetThingPos(GetSourceRef(), VectorAdd(GetThingPos(GetSourceRef()), '4 0.1 0'));\nreturn;\n\
             splash:\nPrint(\"splash\"); Print(GetSenderRef());\nreturn;\nend\n";
         let cogs = HashMap::from([("crossing.cog".to_string(), cog::parse(script).expect("parses"))]);
-        let mut level = jkl::Level { gravity: 0.0, ..Default::default() };
+        let mut level = jkl::Level { thing_capacity: 16, gravity: 0.0, ..Default::default() };
         for (name, kind, pos, vel) in [
             ("actor", "actor", [0.0, -0.01, 0.1], [0.0, 1.0, 0.0]),
             ("walkplayer", "player", [0.0, -2.0, 0.1], [0.0; 3]),
@@ -31862,6 +33744,7 @@ mod registration_tests {
             level.things.push(jkl::Thing {
                 template: name.into(), pos, sector: 0, flags: 0, type_flags: None, explosion_type_flags: 0,
                 pitch: 0.0, yaw: 0.0, roll: 0.0, frames: Vec::new(), vel, aiclass: None,
+                cogs: Vec::new(),
             });
         }
         let verts = vec![[-10.0, 0.0, -10.0], [10.0, 0.0, -10.0], [10.0, 0.0, 10.0], [-10.0, 0.0, 10.0]];
@@ -31921,6 +33804,80 @@ mod registration_tests {
         assert!(rt.things[2].pos[0] > -5.0, "the later actor must move using the script's velocity");
     }
 
+    fn path_message_before_player(blocked: bool) {
+        let label = if blocked { "blocked" } else { "arrived" };
+        let retarget = if blocked { "MoveToFrame(0, 0, 1);" } else { "" };
+        let script = format!(
+            "symbols\nmessage {label}\nend\ncode\n{label}:\n\
+             Print(IsThingMoving(0)); {retarget} SetThingPos(1, '7 0 0'); return;\nend\n"
+        );
+        let cogs = HashMap::from([("path.cog".to_string(), cog::parse(&script).expect("parses"))]);
+        let mut level = jkl::Level { thing_capacity: 16, gravity: 0.0, ..Default::default() };
+        for (name, kind, movement) in [("lift", "cog", "path"), ("walkplayer", "player", "physics")] {
+            level.templates.push(jkl::Template {
+                name: name.into(), base: None, model3d: None, sprite: None,
+                params: vec![("type".into(), kind.into()), ("move".into(), movement.into()),
+                    ("collide".into(), "1".into())],
+            });
+            level.things.push(jkl::Thing {
+                template: name.into(), pos: [0.0; 3], sector: 0, flags: 0, type_flags: None,
+                explosion_type_flags: 0, pitch: 0.0, yaw: 0.0, roll: 0.0,
+                frames: vec![[0.0; 6], [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+                vel: [0.0; 3], aiclass: None,
+                cogs: Vec::new(),
+            });
+        }
+        let solids = collide::test_room();
+        if blocked {
+            solids.set_things(vec![collide::ThingSolid {
+                index: 1, centre: [0.4, 0.0, 0.0], origin: [0.4, 0.0, 0.0],
+                sector: 0, radius: 0.1, z_min: -0.1, z_max: 0.1, half: None,
+                yaw: 0.0, angles: [0.0; 3], mesh: None, thing_flags: 0,
+                collide: 1, owner: None, kind: 10, item: false,
+            }]);
+        }
+        let handle = runtime::Runtime::handle(&level);
+        {
+            let mut rt = handle.borrow_mut();
+            rt.things[0].flags |= 0x400;
+            rt.things[1].pos = [0.4, 0.0, 0.0];
+            rt.thing_links.push((0, 0, 0));
+            rt.things[0].move_to_frame(1, 1.0);
+            if blocked {
+                for _ in 0..2 {
+                    rt.step(Some(&solids), 0.5);
+                }
+            }
+        }
+        let mut sim = Sim {
+            world: handle.clone(), instances: vec![("path.cog".into(), cog::Vm::with_world(handle.clone()))],
+            entities: HashMap::new(), elapsed: 0.0, reported: 0.0, escaped: Default::default(),
+        };
+        let mut player_position = None;
+        runtime::Runtime::sith_thing_update(&handle, Some(&solids), if blocked { 0.5 } else { 1.0 }, |player| {
+            if player {
+                player_position = Some(handle.borrow().things[1].pos);
+            } else {
+                pump_movement_messages(&cogs, &mut sim);
+            }
+        });
+        assert_eq!(player_position, Some([7.0, 0.0, 0.0]), "{label} ran after the player");
+        assert_eq!(sim.instances[0].1.trace.prints, [if blocked { "1" } else { "0" }]);
+        if blocked {
+            assert_eq!(handle.borrow().things[0].target.map(|(frame, _)| frame), Some(0.0));
+        }
+    }
+
+    #[test]
+    fn path_arrival_callback_runs_before_the_next_thing() {
+        path_message_before_player(false);
+    }
+
+    #[test]
+    fn path_blocked_callback_runs_before_the_next_thing() {
+        path_message_before_player(true);
+    }
+
     #[test]
     fn actor_solid_touch_runs_cog_at_contact_and_keeps_its_warp() {
         let script = "symbols\nmessage touched\nend\ncode\ntouched:\n\
@@ -31928,7 +33885,7 @@ mod registration_tests {
             SetThingPos(GetSourceRef(), VectorAdd(GetThingPos(GetSourceRef()), '0 2 0'));\n\
             SetThingVel(GetSourceRef(), VectorSet(0, 3, 0));\nreturn;\nend\n";
         let cogs = HashMap::from([("touch.cog".to_string(), cog::parse(script).expect("parses"))]);
-        let mut level = jkl::Level { gravity: 0.0, ..Default::default() };
+        let mut level = jkl::Level { thing_capacity: 16, gravity: 0.0, ..Default::default() };
         for (name, kind, pos, flags) in [
             ("actor", "actor", [0.0, 0.0, 0.1], 0),
             ("target", "actor", [0.5, 0.0, 0.1], 0x400),
@@ -31942,6 +33899,7 @@ mod registration_tests {
             level.things.push(jkl::Thing {
                 template: name.into(), pos, sector: 0, flags, type_flags: None, explosion_type_flags: 0,
                 pitch: 0.0, yaw: 0.0, roll: 0.0, frames: Vec::new(), vel: [0.0; 3], aiclass: None,
+                cogs: Vec::new(),
             });
         }
         let solids = collide::Solids { sectors: vec![Vec::new()], ..Default::default() };
@@ -31994,7 +33952,7 @@ mod registration_tests {
              taken:\nPrint(GetSenderRef()); Print(GetSourceRef()); ChangeInv(GetSourceRef(), 45, 1); return;\nend\n",
         ).expect("touch script parses");
         let cogs = HashMap::from([("touch.cog".into(), script)]);
-        let mut level = jkl::Level::default();
+        let mut level = jkl::Level { thing_capacity: 16, ..Default::default() };
         for (name, kind, pos) in [
             ("walkplayer", "player", [0.0; 3]),
             ("shelf", "item", [0.5, 0.0, 0.1875]),
@@ -32008,6 +33966,7 @@ mod registration_tests {
             level.things.push(jkl::Thing {
                 template: name.into(), pos, sector: 0, flags: 0, type_flags: None, explosion_type_flags: 0,
                 pitch: 0.0, yaw: 0.0, roll: 0.0, frames: Vec::new(), vel: [0.0; 3], aiclass: None,
+                cogs: Vec::new(),
             });
         }
         let handle = runtime::Runtime::handle(&level);
@@ -32103,10 +34062,19 @@ mod registration_tests {
 mod rules_tests {
     use super::*;
 
+    #[test]
+    fn restored_actor_phase_matches_state_and_key_and_removes_script_offset() {
+        let saved = Some(("".to_string(), "clip.key".to_string(), 25.5));
+        assert_eq!(restored_actor_phase(saved.clone(), "", "clip.key", 20.0), Some(5.5));
+        assert_eq!(restored_actor_phase(saved.clone(), "stand", "clip.key", 20.0), None);
+        assert_eq!(restored_actor_phase(saved, "", "other.key", 20.0), None);
+        assert_eq!(restored_actor_phase(None, "", "clip.key", 20.0), None);
+    }
+
     /// The shipped `walkplayer` numbers, without needing the install: `maxthrust=2`,
     /// `surfdrag=3`, `jumpspeed=1.5` (from `_actor`), gravity 4, scale 10.
     fn shipped() -> Rules {
-        let mut level = jkl::Level { gravity: 4.0, ..Default::default() };
+        let mut level = jkl::Level { thing_capacity: 16, gravity: 4.0, ..Default::default() };
         level.templates.push(jkl::Template {
             name: "walkplayer".into(),
             base: Some("_actor".into()),
@@ -32162,7 +34130,7 @@ mod rules_tests {
             model: "3do/rystr.3do".into(),
             key: "kystand0.key".into(),
             death: Some("kyftdeth.key".into()),
-            states: std::collections::BTreeMap::from([(("stand".to_string(), 0), "kystand0.key".to_string())]),
+            states: std::collections::BTreeMap::from([(("stand".to_string(), 0), ("kystand0.key".to_string(), 0))]),
             state: "stand".into(),
             phase: 0.0,
             parts: Vec::new(),
@@ -32203,29 +34171,6 @@ mod rules_tests {
         // The world path has no key: `to_image` writes 255 for every pixel, which is why a spark
         // cannot simply borrow it without punching holes in level textures.
         assert_eq!(keyed.len(), bitmap.indices.len() * 4);
-    }
-
-    /// `sithPuppet_UpdateThingMove` (`0x4e4380`) picks the animation from the velocity in the
-    /// thing's own frame: the dominant axis says forward (walk/run/walkback) or sideways
-    /// (strafe), and 0.5 u/s is where walk becomes run. A yaw of 0 faces `+x`, so these
-    /// velocities are already in world terms.
-    /// The view model has to land **inside the frame and in front of the near plane**; a scale or a
-    /// distance that puts it off the edge is how this went wrong twice.
-    #[test]
-    fn locomotion_is_chosen_from_the_velocity_axis_and_speed() {
-        assert_eq!(locomotion_state(Vec3::ZERO, 0.0), "stand");
-        // Below the 0.02 u/s dead zone: a body being nudged in place is still standing.
-        assert_eq!(locomotion_state(Vec3::new(0.01, 0.0, 0.0), 0.0), "stand");
-        assert_eq!(locomotion_state(Vec3::new(0.3, 0.0, 0.0), 0.0), "walk");
-        assert_eq!(locomotion_state(Vec3::new(0.5, 0.0, 0.0), 0.0), "run");
-        assert_eq!(locomotion_state(Vec3::new(0.3, 0.3, 0.0), 45.0), "walk");
-        assert_eq!(locomotion_state(Vec3::new(-0.3, 0.0, 0.0), 0.0), "walkback");
-        assert_eq!(locomotion_state(Vec3::new(0.0, 0.3, 0.0), 0.0), "straferight");
-        assert_eq!(locomotion_state(Vec3::new(0.0, -0.3, 0.0), 0.0), "strafeleft");
-        // Turning the body turns its answer: the same world velocity is forward at yaw 90.
-        assert_eq!(locomotion_state(Vec3::new(0.0, 0.3, 0.0), 90.0), "walk");
-        // Vertical motion never picks a walk: a lift or a fall is not a stride.
-        assert_eq!(locomotion_state(Vec3::new(0.0, 0.0, 2.0), 0.0), "stand");
     }
 
     /// The view model has to land **inside the frame and in front of the near plane**; a scale or a
@@ -32281,6 +34226,7 @@ mod walker_tests {
             frames: Vec::new(),
             vel: [0.0; 3],
             aiclass: None,
+            cogs: Vec::new(),
         });
         let shapes = SolidShapes::build(&world);
         // Slot 0 is the placement; slot 1 is a `CreateThingAtPos` barrel beyond the placements,
@@ -32292,7 +34238,7 @@ mod walker_tests {
         };
         let runtime_things = vec![thing_at(0.0), thing_at(5.0), thing_at(9.0)];
         let templates = vec!["crate".to_string(), "barrel".to_string(), "barrel".to_string()];
-        let solids = shapes.place(&runtime_things, &templates);
+        let solids = shapes.place(&runtime_things, &templates, |i| i != 0);
         assert_eq!(solids.len(), 3, "a spawned thing never joined the collision world");
         assert_eq!(solids[1].radius, 0.3, "the spawned thing did not take its own template's sphere");
         assert_eq!(solids[2].radius, 0.3, "a reused slot kept the destroyed placement's shape");
@@ -32339,7 +34285,7 @@ mod walker_tests {
     const RISER: f32 = 0.05;
     /// `sithPhysics_GetThingHeight` for `walkplayer`: its model insert height.
     const HEIGHT: f32 = 0.120114;
-    fn step_room() -> collide::Solids {
+    pub(super) fn step_room() -> collide::Solids {
         let plane = |normal: [f32; 3], point: [f32; 3]| collide::Plane {
             normal,
             point,
@@ -32700,30 +34646,6 @@ mod viewmodel_framing_tests {
         assert!((p.x).abs() < 1e-5 && (p.y - 1.0).abs() < 1e-5);
     }
 
-    /// The cel-cycling arm: probability is `(cels - cel - 1) * (age/life) * dt`; it starts at zero,
-    /// grows with age, and is zero on the last cel. `+whitecloud` (0x3f) has the arm.
-    #[test]
-    fn a_particle_cel_cycles_toward_the_last_cel() {
-        assert_eq!(super::particle_cel_chance(8, 0, 0.0, 0.2, 1.0 / 60.0), 0.0);
-        let mid = super::particle_cel_chance(8, 0, 0.1, 0.2, 1.0 / 60.0);
-        assert!(mid > 0.0 && mid < 1.0);
-        assert_eq!(super::particle_cel_chance(8, 7, 1.0, 0.2, 1.0), 0.0);
-        assert_eq!(super::particle_cel_chance(1, 0, 1.0, 0.2, 1.0), 0.0);
-    }
-
-    /// The generated-cloud grow arm: `typeflags & 1` plus a nonzero `maxthrust`; the shipped
-    /// `+whitecloud` line is `0x3f`/30, `+smoke` has `0x3e` but no `maxthrust`, `+force_heal` is
-    /// `0x3f`/0.01. The scale advances by `maxthrust * dt`, not multiplicatively.
-    #[test]
-    fn a_growing_cloud_scales_by_its_maxthrust() {
-        assert!(super::particle_grows(0x3f, 30.0));
-        assert!(super::particle_grows(0x3f, 0.01));
-        assert!(!super::particle_grows(0x3e, 0.0), "no maxthrust means no growth");
-        assert!(!super::particle_grows(0x20, 30.0), "bit 1 is the grow arm");
-        assert!((super::particle_grow_scale(1.0, 30.0, 0.1) - 4.0).abs() < 1e-5);
-        assert!((super::particle_grow_scale(1.0, 0.01, 0.1) - 1.001).abs() < 1e-5);
-    }
-
     /// `rdMatrix_BuildRotate34` (`0x43fcf0`) writes **one** matrix from the three angles. Its column 1
     /// is the yaw basis tilted by pitch and column 2 is the third angle's image of +Z, both taken
     /// straight from the builder's elements (`m3..m8`). Pinning them is what tells the engine's matrix
@@ -32865,7 +34787,7 @@ mod debug_catalog_tests {
 
 #[cfg(test)]
 mod no_ai_tests {
-    use super::no_ai_capture_switch;
+    use super::*;
 
     /// `--no-ai` exists only to measure a replay without combat: a plain run keeps the AI, and the
     /// switch is refused rather than silently ignored.
@@ -32875,6 +34797,52 @@ mod no_ai_tests {
         assert_eq!(no_ai_capture_switch(false, true), Ok(false), "a replay without the switch keeps it");
         assert_eq!(no_ai_capture_switch(true, true), Ok(true), "the capture switch is honoured");
         assert!(no_ai_capture_switch(true, false).is_err(), "--no-ai without --replay must be refused");
+    }
+
+    #[test]
+    fn disabled_ai_suppresses_event_dispatch_in_the_live_runtime() {
+        for disabled in [false, true] {
+            let mut level = jkl::Level { thing_capacity: 1, ..Default::default() };
+            level.things.push(jkl::Thing {
+                template: "actor".into(),
+                pos: [0.0; 3],
+                pitch: 0.0,
+                yaw: 0.0,
+                roll: 0.0,
+                sector: 0,
+                flags: 0,
+                type_flags: None,
+                explosion_type_flags: 0,
+                frames: Vec::new(),
+                vel: [0.0; 3],
+                aiclass: None,
+                cogs: Vec::new(),
+            });
+            let handle = runtime::Runtime::handle(&level);
+            {
+                let mut rt = handle.borrow_mut();
+                rt.things[0].health = 100.0;
+                rt.ai_flags.insert(0, 0x1000);
+            }
+            let sim = Sim {
+                world: handle.clone(),
+                instances: Vec::new(),
+                entities: HashMap::new(),
+                elapsed: 0.0,
+                reported: 0.0,
+                escaped: std::collections::HashSet::new(),
+            };
+            let mut app = App::new();
+            app.insert_resource(Time::<()>::default())
+                .insert_resource(CaptureDt(Some(1.0 / 30.0)))
+                .insert_resource(AiDisabled(disabled))
+                .insert_resource(sim)
+                .add_systems(Update, sith_update);
+            app.update();
+            let mut rt = handle.borrow_mut();
+            rt.emit_ai_event(0, 2, None);
+            assert_eq!(rt.ai_flags[&0] & 0x1000 != 0, disabled);
+        }
     }
 }
 

@@ -12,6 +12,31 @@ same order, its address in the doc comment.
 The full rules are in `docs/porting-roadmap.md` (Principles, "How to port one thing", "Rules for the
 next agent or contributor").
 
+## How to debug a port defect (code first)
+
+When the port misbehaves, find the cause by reading code. The engine code is available, so reading
+it is the most reliable evidence. This order replaces the "build a feedback loop first" phase of the
+`diagnosing-bugs` skill for this repo.
+
+1. Read the port's code path for the symptom: the system, the runtime function and the verbs it calls.
+2. Read the engine function that owns the behaviour: `decomp/`, then the Ghidra database or the
+   disassembly of `target/parity/retailcopy/JK.EXE` for anything `decomp/` lacks (verbs registered
+   through `LAB_` addresses, functions Ghidra did not make).
+3. Compare the two line by line: constants, units, branches, order. The difference you find is the
+   cause. Write it as a unit test whose expected value comes from the engine arithmetic. That test is
+   the feedback loop.
+4. Use a runtime print or a `BK_*_TRACE` run only after steps 1 to 3, and only to answer one named
+   question about the port's own state. Retail captures and traces are confounded regression data.
+   They never select a fix.
+5. Run the port headless (`BK_HEADLESS=1`, as the route and audio gates do). A windowed run
+   (`--live-play`, `--force-live`, `--shot` captures, the encounter gate) takes the user's mouse.
+   Ask the user before you start one.
+
+Example: `--live-play` stopped firing after the item Cogs became static. Reading `GetKeyLen`
+(`0x506950`) showed that the engine returns `numFrames / fps`, and the port returned the frame count.
+That is a 13-second mount wait from a 13-frame key. Two trace runs before that read found the symptom
+but not the cause.
+
 ## Before you start an open issue
 
 Read `docs/agents/pitfalls.md`, then the issue's latest handoff comment
