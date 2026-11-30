@@ -10335,3 +10335,56 @@ Roadmap row 210's remainder cell: the producers the review left declared, each w
 comment: the listener cull and the `0x10000` replay gate of `sithSoundMixer_PlaySoundThing`
 (`sith_sound_mixer_thing_awareness`) and the `0x400`/`0x800` early return of
 `sithSoundClass_PlayModeEntry` (`queue_sound_class_entry`).
+
+## Spec #164 on one branch: the four producers, the review and the integration checks (#164)
+
+The four tickets of #164 are on `spec/164-awareness-producers`, cut from `main` at `b9bc38f`: #168
+(an AI's shot raises no awareness event; the `FireProjectile` verb raises kind 1 at 4.0), #169 (a
+sound's awareness is the call's maximum radius × 0.6, for the player or a path mover), #170
+(`listen`'s instinct word keeps the greater strength) and #171 (actors created after load start at
+`0x1004`; `AISetClass` keeps the mode word). Each branch carried an older integration tip, so each
+merge met the previous one in the progress log's tail; the sections stay in the order their merges
+landed (#169, #170, #171, #168). Two of #168's tests met #169's runtime change in the #169 merge: a
+scripted shot with a sound now queues two events, the verb's kind 1 at 4.0 and the sound's kind 0 at
+2.4, and the physics gunner's scripted shot raises only kind 1. The merge `f690b4a` rewrote those two
+assertions to the engine's rule and changed no runtime code.
+
+**The two thing fields.** Two readings of the same offset were settled against the image while the
+merges ran. `thing+0x10` is the move type: `sithThing_ParseThingArg`'s `move=` case writes 1 for
+`physics` (`004cee1d`), 2 for `path` (`004cee47`) and 0 for `none` (`004cee75`); there is no
+`move=ai` token. `thing+0x14` is the control type: the `aiclass=` case sets it to 2 (`004ced86`),
+then loads the class into `thing+0x274` (`004ced93`). `sithSoundMixer_PlaySoundThing`'s awareness
+gate reads the first (`param_2 + 0x10 == 2`, `decomp/004dba60`), so a path mover's sound raises the
+event and an AI actor's cry does not; the #156 round's sentence "the player or an AI-controlled
+thing" described that field imprecisely. `sithThing_Initialize` (`decomp/004cd100:25`),
+`sithThing_CreateThingAtPos` (`decomp/004cd9e0:128-130`, `puVar5[5]`) and `AISetClass`
+(`005014b2`) read the second. #171 had gated the created actor's seed on `move=ai`, which matched no
+shipped template and passed its test only on an invented one; `b5fe2bd` (merged as `6d1d161`) gates
+`sith_ai_create` on a declared, loaded `aiclass`, the control type's own source, and corrects the
+deviation sentence: the engine clears the control type, not the move type, when the class is missing.
+
+**The review.** The two-axis review of the merged branch found three behaviour differences, a
+fourth that followed from one of them, and the citation and comment corrections recorded in the
+section above; `66b20eb` to `709b141` (merged as `32e084e`) fix them, each behaviour change red
+first. Two differences stay declared, each with its `shortcut:` comment at its site: the
+`0x10000` replay gate of `sithSoundMixer_PlaySoundThing` (`004dba60:49-55`; the port's sound rows
+hold no length, and `sound+0x38` is the wav's length in milliseconds) and the `0x400`/`0x800` early
+return of `sithSoundClass_PlayModeEntry` (`004e6cd0:21-31`; the runtime has no list of the sounds
+the mixer is playing; two shipped rows carry `0x800`). One more is recorded here rather than in a
+comment: `queue_shot_sound` routes a shooter's fire row through the class seam when the shooter has
+an AI block, the argument `sithAI_FireWeapon` takes, so a Cog's `FireProjectile` that names no sound
+for such a shooter would also take the seam where the engine plays nothing; every shipped script
+names a sound.
+
+**Checks on `32e084e`.** `cargo test --release` passes 594 tests. The headless battery passes
+(`--force jump`, `--force speed`, `--force healing`, `--weapons`, `--items`, `--save`, `--use-item`,
+`--pickup`, `--ai`). The route gate reads 85 mismatches in 1204 compared fields, the baseline. The
+audio gate exits 0 with its one known line (tick 180, `01cantinaband02.wav`, expected 0.300, trace
+0.500) and the retail drift report beside it. The replay traces are byte-identical to the ones taken
+before this branch (`level1-route-a.tsv`, `level1-audio-a.tsv`, `level1-audio-schedule.tsv`), so no
+frozen fixture moved: on level 1 the removed events (the AI's shots and cries of physics actors) and
+the added ones (the player's `FireProjectile` verb) change what the actors hear without changing
+where the player walks or which sounds play.
+
+Roadmap row 157 names the two producers in place of "firing raises an event", and row 210's
+remainder cell lists the ported producers, their tests and the two declared differences.
