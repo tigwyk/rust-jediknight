@@ -10352,7 +10352,6 @@ assertions to the engine's rule and changed no runtime code.
 
 **The two thing fields.** The two thing fields these gates read were settled against the image while
 the merges ran. `thing+0x10` is the move type: `sithThing_ParseThingArg`'s `move=` case writes 1 for
-merges ran. `thing+0x10` is the move type: `sithThing_ParseThingArg`'s `move=` case writes 1 for
 `physics` (`004cee1d`), 2 for `path` (`004cee47`) and 0 for `none` (`004cee75`); there is no
 `move=ai` token. `thing+0x14` is the control type: the `aiclass=` case sets it to 2 (`004ced86`),
 then loads the class into `thing+0x274` (`004ced93`). `sithSoundMixer_PlaySoundThing`'s awareness
