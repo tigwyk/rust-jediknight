@@ -1905,8 +1905,8 @@ pub const AI_AWARE_BLAST: f32 = 3.0;
 /// `sithWeapon_Update`'s strength while the weapon keeps firing (`0x40000000` = 2.0), kind 2 — the
 /// kind `listen` scans first.
 pub const AI_AWARE_WEAPON: f32 = 2.0;
-/// `sithSoundMixer_PlaySoundThing`'s scale (`_DAT_00522f80` = 0.6, `.rdata`): a sound's awareness
-/// strength is its volume times this.
+/// `sithSoundMixer_PlaySoundThing`'s scale (`_DAT_00522f80` = 0.6, `.rdata`): a thing sound's
+/// awareness strength is the call's **maximum radius** times this, never its volume.
 pub const AI_AWARE_SOUND_SCALE: f32 = 0.6;
 /// The strength `sensedanger` gives the awareness event it raises when an awake actor spots the player:
 /// the handler (`0x50b9b0`) passes `0x40400000` = 3.0, so the same side converges on the fight.
@@ -6482,19 +6482,10 @@ impl Runtime {
     }
 
     fn queue_sound_class_entry(&mut self, index: usize, row: std::sync::Arc<SoundClassRow>, at: [f32; 3], volume: f32, source: &'static str) {
-        // `sithSoundMixer_PlaySoundThing` (`0x4dba60`) ends with
-        // `CreateTransmittingEvent(sector, pos, 0, volume * _DAT_00522f80, thing)`: a sound played on a
-        // thing is a **kind-0** awareness event at `volume * 0.6` (the constant read out of the EXE's
-        // `.rdata`). That is how a shout or a hurt cry carries through a room.
-        if let Some(sector) = self.things.get(index).map(|t| t.sector) {
-            self.sith_ai_awareness_create_transmitting_event(
-                sector,
-                at,
-                0,
-                (volume * AI_AWARE_SOUND_SCALE).max(0.0),
-                Some(index),
-            );
-        }
+        // `sithSoundClass_PlayModeEntry` (`004e6cd0:34-35`) hands the row's `[4]`, its maximum
+        // radius, to `sithSoundMixer_PlaySoundThing` as `param_5`; the volume (`[2] × param_3`)
+        // never reaches the event.
+        self.sith_sound_mixer_thing_awareness(index, row.max);
         let channel = self.sound_volume.len();
         self.sound_volume.push(volume);
         self.sound_pitch.push(1.0);
@@ -6509,6 +6500,35 @@ impl Runtime {
             source,
             thing: Some(index),
         });
+    }
+
+    /// `sithSoundMixer_PlaySoundThing`'s awareness arm (`0x4dba60`, `004dba60:56-59`): when the
+    /// thing is the player (`DAT_008319a4`) or its `moveType` (`+0x10`) is 2 (`move=path`),
+    /// `CreateTransmittingEvent(thing->sector (+0x5c), thing->position (+0xb8), 0, maxRadius ×
+    /// _DAT_00522f80, thing)`. `PlaySoundPos` (`0x4db880`) and `PlaySound` (`0x4db4f0`) have no
+    /// thing and raise nothing.
+    /// shortcut: the engine reaches this arm only past its listener-distance cull
+    /// (`004dba60:44-47`) and before it takes a mixer channel; the port queues the request and
+    /// culls it in `play_requested_sounds`, so a sound the listener is too far to hear still
+    /// raises its event. Upgrade when the mixer's cull moves to the call.
+    fn sith_sound_mixer_thing_awareness(&mut self, thing: usize, max_radius: f32) {
+        let Some(state) = self.things.get(thing) else { return };
+        let path_mover = self
+            .templates
+            .get(thing)
+            .map(|name| name.to_ascii_lowercase())
+            .and_then(|name| self.template_move.get(&name))
+            .is_some_and(|move_type| move_type == "path");
+        if self.local_player() != Some(thing) && !path_mover {
+            return;
+        }
+        self.sith_ai_awareness_create_transmitting_event(
+            state.sector,
+            state.pos,
+            0,
+            max_radius * AI_AWARE_SOUND_SCALE,
+            Some(thing),
+        );
     }
 
     /// `sithSoundClass_StopMode` (`0x4e6ca0`): a thing whose sound class carries the mode releases
@@ -11570,6 +11590,11 @@ impl Runtime {
                 (row.wav.clone(), Some(row))
             }
         };
+        // `004d45a0:80-81`: the named call is `PlaySoundThing(sound, shooter, 1.0, 1.0, 4.0, 0x180)`,
+        // so its event is 4.0 × 0.6 = 2.4. The stand-in row has no engine call and raises none.
+        if named.is_some() && let Ok(shooter) = usize::try_from(shooter) {
+            self.sith_sound_mixer_thing_awareness(shooter, 4.0);
+        }
         let channel = self.sound_volume.len();
         self.sound_volume.push(1.0);
         self.sound_pitch.push(1.0);
@@ -16600,6 +16625,13 @@ impl Runtime {
                         "playsound" => "cog PlaySound -> sithSoundMixer_PlaySoundThing (0x4dba60)",
                         _ => "cog PlaySoundThing -> sithSoundMixer_PlaySoundThing (0x4dba60)",
                     };
+                    // Only `PlaySoundThing` (`0x4ff1b0`, `0x4ff2d3`) reaches
+                    // `sithSoundMixer_PlaySoundThing` with the thing (`0x4ff2d3`), so only it
+                    // raises the event; the loop flag does not spare it (`004dba60:56` precedes
+                    // the channel).
+                    if lower.contains("thing") && let Some(thing) = usize::try_from(idx(1)).ok().filter(|t| *t < self.things.len()) {
+                        self.sith_sound_mixer_thing_awareness(thing, max_radius);
+                    }
                     if flags & 0x1 != 0 {
                         // The engine's ambient installs re-issue the same request every 0.5 s; the
                         // mixer holds one loop per name and place, so refresh instead of stacking.
@@ -21151,6 +21183,79 @@ mod tests {
         );
         assert_eq!(rt.sounds.len(), 1, "the script's named shot sound was dropped");
         assert_eq!(rt.sounds[0].name, "laser03.wav");
+        // The named call is `PlaySoundThing(sound, shooter, 1.0, 1.0, 4.0, 0x180)` (`004d45a0:81`):
+        // 4.0 × 0.6 = 2.4, and only for the player or a path mover (`004dba60:56`). The gunner is a
+        // physics actor and raises nothing; the stand-in class row has no engine call and none.
+        let event = |rt: &Runtime| rt.awareness_queue.last().map(|e| (e.sector, e.pos, e.kind, e.strength, e.source));
+        assert!(rt.awareness_queue.is_empty(), "a physics actor's shot raised an event");
+        add_spawn_slots(&mut rt, 1);
+        rt.call(
+            "FireProjectile",
+            &[
+                super::Value::Num(0.0),
+                super::Value::Str("+ebolt".into()),
+                super::Value::Str("laser03.wav".into()),
+            ],
+        );
+        assert_eq!(event(&rt), Some((7, [0.0, 0.0, 0.0], 0, 2.4, Some(0))), "the player's named shot");
+    }
+
+    /// `sithSoundMixer_PlaySoundThing` (`004dba60:56-59`) raises kind 0 at `maxRadius × 0.6`
+    /// (`_DAT_00522f80`), in the thing's sector at the thing's position, sourced to the thing, and
+    /// only when the thing is the player (`DAT_008319a4`) or its `moveType` (`+0x10`) is 2
+    /// (`move=path`). The Cog verb `PlaySoundThing` (`0x4ff1b0`, `0x4ff2d3`) reaches it with the
+    /// call's radii: a negative max reads 2.5, so that call is a 1.5 event; `PlaySoundPos`
+    /// (`0x4ff400`, `0x4ff520` -> `0x4db880`) and `PlaySoundLocal` (`0x4ff5b0`, `0x4ff669` ->
+    /// `0x4db4f0`) play without a thing and raise none.
+    #[test]
+    fn a_thing_sound_raises_awareness_only_for_the_player_or_a_path_mover() {
+        let mut rt = door_runtime();
+        let player = rt.player_thing();
+        rt.things[player].pos = [1.0, 2.0, 3.0];
+        let event = |rt: &Runtime| {
+            rt.awareness_queue.last().map(|e| (e.sector, e.pos, e.kind, e.strength, e.source))
+        };
+        // The player, the shipped scripts' radii (`-1, -1`): `0x4ff254` reads a negative max as
+        // `_DAT_00523220` = 2.5, so 2.5 × 0.6 = 1.5.
+        rt.call("PlaySoundThing", &[super::Value::Str("shot.wav".into()), super::Value::Num(player as f64), super::Value::Num(1.0), super::Value::Num(-1.0), super::Value::Num(-1.0)]);
+        assert_eq!(event(&rt), Some((7, [1.0, 2.0, 3.0], 0, 1.5, Some(player))), "the player's sound");
+        assert_eq!(rt.sounds.len(), 1, "the sound itself was not requested");
+        // A `move=path` thing: the call's max radius, scaled by `_DAT_0052321c` (0.1): 40 × 0.1 × 0.6 = 2.4.
+        let mover = rt.things.len();
+        let base = rt.things[player].clone();
+        rt.things.push(ThingState { pos: [4.0, 5.0, 6.0], sector: 7, ..base.clone() });
+        rt.templates.push("elevator".into());
+        rt.types.push(5);
+        rt.template_move.insert("elevator".into(), "path".into());
+        rt.awareness_queue.clear();
+        rt.call(
+            "PlaySoundThing",
+            &[
+                super::Value::Str("shot.wav".into()),
+                super::Value::Num(mover as f64),
+                super::Value::Num(0.25),
+                super::Value::Num(10.0),
+                super::Value::Num(40.0),
+            ],
+        );
+        assert_eq!(event(&rt), Some((7, [4.0, 5.0, 6.0], 0, 2.4, Some(mover))), "the path mover's sound at a quarter volume");
+        // A `move=none` thing and physics actors (Cog-created or placed alike: the engine tests
+        // only `+0x10`) queue nothing. Strength never sees the volume (1.5 here would be 0.9).
+        for template in ["camera", "greedo", "cogactor"] {
+            let other = rt.things.len();
+            rt.things.push(ThingState { pos: [9.0, 9.0, 9.0], sector: 7, ..base.clone() });
+            rt.templates.push(template.into());
+            rt.types.push(2);
+            rt.template_move.insert(template.into(), match template { "camera" => "none", _ => "physics" }.into());
+            rt.awareness_queue.clear();
+            rt.call("PlaySoundThing", &[super::Value::Str("shot.wav".into()), super::Value::Num(other as f64), super::Value::Num(1.5)]);
+            assert_eq!(event(&rt), None, "{template}'s sound raised an event");
+        }
+        // No thing: none.
+        rt.awareness_queue.clear();
+        rt.call("PlaySoundPos", &[super::Value::Str("shot.wav".into()), super::Value::Vec([1.0, 2.0, 3.0])]);
+        rt.call("PlaySoundLocal", &[super::Value::Str("shot.wav".into())]);
+        assert!(rt.awareness_queue.is_empty(), "a sound without a thing raised an event");
     }
 
     /// `FUN_0050aa80`'s find is a **broadcast**: the branch clears the actor's awake bit, sets the
@@ -21691,6 +21796,45 @@ mod tests {
             rt.ai_tick(0, 1.0 / 30.0);
         }
         assert!(rt.sounds.is_empty(), "a 0.0 chance still talked");
+    }
+
+    /// A class sound (`sithSoundClass_PlayModeRandom` `0x4e6b70` -> `PlayModeEntry` `0x4e6cd0` at
+    /// volume 1.0 -> `PlaySoundThing` `0x4dba60`) is a kind-0 event at `row[4] × 0.6`: a row with a
+    /// 2.5 maximum radius gives 1.5 whatever its volume. Only the player (`DAT_008319a4`) and a
+    /// `move=path` thing raise it (`004dba60:56`); a physics actor's own chatter raises none.
+    #[test]
+    fn a_class_sound_is_an_event_at_its_max_radius_for_the_player_or_a_path_mover() {
+        let mut rt = door_runtime();
+        let player = rt.player_thing();
+        rt.things[player].pos = [1.0, 2.0, 3.0];
+        let base = rt.things[player].clone();
+        let mover = rt.things.len();
+        rt.things.push(ThingState { pos: [4.0, 5.0, 6.0], ..base.clone() });
+        let actor = rt.things.len();
+        rt.things.push(ThingState { pos: [7.0, 8.0, 9.0], ..base.clone() });
+        rt.templates = vec!["walkplayer".into(), "elevator".into(), "greedo".into()];
+        rt.types = vec![10, 5, 2];
+        rt.template_move.insert("elevator".into(), "path".into());
+        rt.template_move.insert("greedo".into(), "physics".into());
+        for template in ["walkplayer", "elevator", "greedo"] {
+            rt.template_soundclass.insert(template.into(), "test.snd".into());
+        }
+        rt.sound_classes.insert(
+            "test.snd".into(),
+            std::collections::BTreeMap::from([("happy".to_string(), vec![sound_row("happy1.wav", 0.1)])]),
+        );
+        let row = std::sync::Arc::make_mut(&mut rt.sound_classes.get_mut("test.snd").unwrap().get_mut("happy").unwrap()[0]);
+        row.max = 2.5;
+        let event = |rt: &Runtime| rt.awareness_queue.last().map(|e| (e.sector, e.pos, e.kind, e.strength, e.source));
+        rt.queue_mode_sound(player, "happy", [50.0, 50.0, 50.0]);
+        assert_eq!(event(&rt), Some((7, [1.0, 2.0, 3.0], 0, 1.5, Some(player))), "the player's class sound");
+        rt.awareness_queue.clear();
+        rt.queue_mode_sound(mover, "happy", [50.0, 50.0, 50.0]);
+        assert_eq!(event(&rt), Some((7, [4.0, 5.0, 6.0], 0, 1.5, Some(mover))), "the path mover's class sound");
+        rt.awareness_queue.clear();
+        rt.queue_mode_sound(actor, "happy", [50.0, 50.0, 50.0]);
+        assert!(rt.awareness_queue.is_empty(), "a physics actor's class sound raised an event");
+        assert_eq!(rt.sounds.len(), 3, "each sound was still requested");
     }
 
     /// `sensedanger` (`0x50b9b0`, 14 classes): an **awake** actor (`AISetMode(..., 0x4)`, which the
