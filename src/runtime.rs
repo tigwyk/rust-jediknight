@@ -6395,11 +6395,14 @@ impl Runtime {
 
     /// `sithPlayerActions_JumpWithVel` (`0x4fc270`): a thing of type 2 or 10 whose typeflag word
     /// (`thing+0x130`) lacks `0x40000` (`:17-18`) gets `(0, 0, vel)` (`:28-32`, `_DAT_00522b28..30`); `vel` is
-    /// the call's velocity times `thing+0x140`, which the port reads as the template's `jumpspeed=`
-    /// as #160 does; `sithAI_Jump` passes 1.0, `0050ad7d`), times 0.7 (`_DAT_00523204`) when crouched
+    /// the call's velocity times `thing+0x140`, the template's `jumpspeed=` (`sithActor_ParseArg`'s
+    /// key `0x1a`, `004ed7e0:57-63`; `sithAI_Jump` passes 1.0, `0050ad7d`), times 0.7
+    /// (`_DAT_00523204`) when crouched
     /// (`physflags & 0x10000`, `:21-23`). A dry thing (`physflags & 0x100000` clear) must be attached
-    /// (`thing+0x34`, `:24-27`): it hops, plays the jump row its floor's flags pick (`:33-63`; the
-    /// sound-mode table `004e63e0:15-21` numbers from 1: `0x24` `jump`, `0x25` `jumpmetal`, `0x26`
+    /// (`thing+0x34`, `:24-27`): it hops, plays the jump row its floor's flags pick (`:33-63`;
+    /// `thing+0x58` is the attached surface, `sithThing_AttachThingToSurface` `004cde80:39`, and
+    /// `[4]` its flag word, the port's `surface_flags`; the sound-mode table `004e63e0:15-21`
+    /// numbers from 1: `0x24` `jump`, `0x25` `jumpmetal`, `0x26`
     /// `jumpwater`, `0x27` `jumpearth`) and detaches (`:68`). An underwater one hops and the flag
     /// clears (`:70-77`). `sithAI_Jump` (`0x4eacf0:19-21`) is the AI's call.
     fn sith_player_actions_jump_with_vel(&mut self, index: usize, vel: f32) {
@@ -6417,10 +6420,10 @@ impl Runtime {
         if t.phys_flags & 0x100000 == 0 {
             let Some(seat) = seat else { return };
             self.things[index].vel[2] += vel;
-            // The row by the floor's flags: metal (`0x10000`) `jumpmetal`, wet (`0x20000`, `0x40000`)
-            // `jumpwater`, earthen (`0x80000`) `jumpearth`, any other floor `jump`.
-            // shortcut: a thing face carries no surface flags in the port, so it plays `jump` where
-            // the engine reads the face's own (`:55-63`); upgrade when a thing face carries them.
+            // The row by the floor's flag word (`:35-54`): `0x10000` plays `jumpmetal`,
+            // `0x20000` or `0x40000` `jumpwater`, `0x80000` `jumpearth`, any other floor `jump`.
+            // shortcut: a thing face carries no flag word in the port, so it plays `jump` where the
+            // engine reads the face's own (`:55-63`); upgrade when a thing face carries one.
             let flags = seat.surface.and_then(|s| self.surface_flags.get(s).copied()).unwrap_or(0);
             let mode = if flags & 0x1f0000 == 0 {
                 "jump"
@@ -11234,8 +11237,8 @@ impl Runtime {
             return FireOutcome::Refused;
         }
         // `sithAI_FireWeapon`'s puppet branch tests the **actor word** (`thing + 0x130`,
-        // `puVar1[0x4c] & 0x20000`), not the thing's own flags — since #90's split that word is
-        // `actor_flags`.
+        // `puVar1[0x4c] & 0x20000`), not the thing's own flags; that word is the thing's
+        // `type_flags`.
         let (yaw, flags) = (t.yaw, t.type_flags);
         let weapon = self
             .templates
@@ -18405,6 +18408,9 @@ mod tests {
         // drag (`ApplyDrag` 0x4f5d50, elided — see `update_attached_thing_physics`'s doc), and
         // the tail gate caps it at 2.0; the projected move carries none of it.
         assert!((-2.0..2e-3).contains(&falling.things[0].vel[2]), "the landed actor kept a downward velocity {}", falling.things[0].vel[2]);
+        // The mover seats a landed body: `JumpWithVel`'s dry-thing gate (`004fc270:24-27`) reads
+        // that seat.
+        assert!(falling.things[0].floor_attach.is_some(), "a landed actor has no floor seat");
 
         // The mass gate (`0x4f6270` reads `+0x204`): the same body with no mass floats.
         let mut floating = runtime([0.0, 0.0, 0.5], 0.0);
@@ -18420,6 +18426,7 @@ mod tests {
         }
         assert_eq!(standing.things[0].pos[2], 0.07, "a standing actor sank onto its floor");
         assert_eq!(standing.things[0].vel[2], 0.0, "a standing actor kept a vertical velocity");
+        assert!(standing.things[0].floor_attach.is_some(), "a standing actor has no floor seat");
     }
 
     /// A type-3 gravity good keeps its origin on the plane, while an actor rests one radius above.
@@ -21964,7 +21971,7 @@ mod tests {
 
     /// `sithPlayerActions_JumpWithVel` (`0x4fc270`): only a thing of type 2 or 10 whose typeflag word
     /// (`thing+0x130`) lacks `0x40000` hops (`:17-18`); the velocity is the call's times the thing's
-    /// jump speed (`thing+0x140`, the template's `jumpspeed=`; `:20`), times 0.7 (`_DAT_00523204`) when
+    /// jump speed (`thing+0x140`, the template's `jumpspeed=`, `004ed7e0:57-63`), times 0.7 (`_DAT_00523204`) when
     /// crouched (`physflags & 0x10000`, `:21-23`). A dry thing (`physflags & 0x100000` clear) must be
     /// attached (`:24-27`): it hops, plays the jump row its floor's flags pick (`:33-63`) and detaches
     /// (`:68`); an underwater one hops and the flag clears (`:70-77`).
