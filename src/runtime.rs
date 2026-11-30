@@ -3009,7 +3009,8 @@ struct AiAim {
     /// `ai + 0x82`: the oriented `fireoffset=` point the bolt is born at.
     origin: [f32; 3],
     /// `sithAI_FireWeapon` plays the shooter's class row (`004eba10:84`) before its shot; the
-    /// `BlindFire` call (`fl & 0x100`, `00509b30`) reaches `WeaponFire` directly and plays none.
+    /// `BlindFire` (`00509b30`) and `turretfire` (`0050a0f0`) calls reach `WeaponFire` directly and
+    /// play none.
     fire_class_row: bool,
 }
 
@@ -9463,7 +9464,9 @@ impl Runtime {
             // `fltArg[7]` for the second weapon, in that order and each only when its argument is
             // non-zero, before `sithAI_FireWeapon` runs (which draws the accuracy gate next).
             // The range, facing and visibility gates themselves are `sithAI_FireWeapon`'s own.
-            let mut fl = 0u32;
+            // `turretfire` reaches `WeaponFire` directly and plays no class row (`FUN_0050a0f0` has
+            // no `sithSoundClass_*` call), like `BlindFire`.
+            let mut fl = if turret_shot { 0x200 } else { 0 };
             let mut mode = 0u32;
             if !turret_shot {
                 if arg(6) != 0.0 && crate::cog::pseudo_random() <= arg(6) as f64 {
@@ -11153,9 +11156,11 @@ impl Runtime {
 /// inline path (`0x509b30` calls `RandomFireVector` directly).
 ///
 /// `fl` is the engine's `param_7` word extended by port bits: bit `0x8` is the engine's own
-/// skip of the readiness, range, facing and deferral gates; bit `0x100`: the `BlindFire` call,
-/// which reaches `WeaponFire` without `sithAI_FireWeapon`'s first gates (`00509b30:49` calls it
-/// directly), so the thing-flag `0x202` and underwater-actor `0x80000` refusals do not run.
+/// skip of the readiness, range and facing gates; bit `0x100`: the `BlindFire` call, which reaches
+/// `WeaponFire` without `sithAI_FireWeapon`'s first gates (`00509b30:49` calls it directly), so
+/// the thing-flag `0x202` and underwater-actor `0x80000` refusals do not run; bit `0x200`: the
+/// `turretfire` handler's call (`0050a0f0`), which keeps the first gates. Either bit means the
+/// caller plays no class row.
     fn sith_ai_fire_weapon(
         &mut self,
         index: usize,
@@ -11305,7 +11310,7 @@ impl Runtime {
                 dir = Self::jitter_aim(dir, err);
             }
         }
-        let aim = AiAim { dir, speed_scale, origin: eye, fire_class_row: fl & 0x100 == 0 };
+        let aim = AiAim { dir, speed_scale, origin: eye, fire_class_row: fl & 0x300 == 0 };
         let shot = match dispatch {
             Some(dispatch) => self.fire_toward(index as i64, &weapon, 0.0, None, Some(target), Some(aim), Some(&mut **dispatch)),
             None => self.fire_toward(index as i64, &weapon, 0.0, None, Some(target), Some(aim), None),
@@ -11649,6 +11654,11 @@ impl Runtime {
             return;
         }
         let Some(row) = shooter_index.and_then(|index| self.shot_fire_wav(index)) else { return };
+        // shortcut: an unnamed shot that is not `sithAI_FireWeapon`'s own plays the shooter's
+        // `fire1` row as a plain request where the engine plays nothing: `FireProjectile`'s own
+        // call names no sound (`004d5f20:103` passes the verb's, `:87` passes 0), and `BlindFire`
+        // (`00509b30`) and `turretfire` (`0050a0f0`) call `WeaponFire` with no sound and no row.
+        // The frozen audio schedule carries these rows; upgrade when the schedule is re-derived.
         match shooter_index.filter(|index| fire_class_row && self.ai.contains_key(index)) {
             Some(index) => self.queue_sound_class_entry(index, row, at, 1.0, SOURCE),
             None => self.push_shot_sound(row.wav.clone(), Some(row), at, SOURCE, shooter_index),
@@ -24195,44 +24205,72 @@ mod tests {
     /// turret must not walk either.
     #[test]
     fn a_turret_fires_and_does_not_walk() {
-        let mut rt = door_runtime();
-        let base = rt.things[0].clone();
-        let mut actor = base.clone();
-        actor.pos = [0.0, 0.0, 0.0];
-        actor.yaw = 0.0;
-        let mut player = base.clone();
-        player.pos = [2.0, 0.0, 0.0];
-        rt.things = vec![player, actor];
-        rt.templates = vec!["walkplayer".into(), "turret".into()];
-        rt.types = vec![10, 2];
-        add_spawn_slots(&mut rt, 16);
-        // Even at a walking speed a turret must not move.
-        rt.template_speed.insert("turret".into(), 1.0);
-        rt.template_weapon.insert("turret".into(), "blaster".into());
-        rt.ai.insert(
-            1,
-            crate::ai::parse(
-                "alignment=-1.0, rank=0.5, fov=360, sightdist=5.0, heardist=2.0\n\n\
-                 TurretFire 750.0, 75.0, 160.0, 160.0, 5.0, 0.20, 500.0, 10000.0, 0.0\n",
-            ),
-        );
-        // Acquisition is a separate roll (`sithAI_CanDetectSightThing`) with the engine's one-per-second
-        // cadence; this test is about the TurretFire path, so start it already engaged.
-        rt.ai_detected.insert(1);
-        rt.ai_flags.insert(1, 0x232); // the word acquisition writes: engaged and searching
-        rt.sector_adjoins = vec![Vec::new(); 8];
+        let turret_runtime = |path_mover: bool| {
+            let mut rt = door_runtime();
+            let base = rt.things[0].clone();
+            let mut actor = base.clone();
+            actor.pos = [0.0, 0.0, 0.0];
+            actor.yaw = 0.0;
+            let mut player = base.clone();
+            player.pos = [2.0, 0.0, 0.0];
+            rt.things = vec![player, actor];
+            rt.templates = vec!["walkplayer".into(), "turret".into()];
+            rt.types = vec![10, 2];
+            add_spawn_slots(&mut rt, 16);
+            // Even at a walking speed a turret must not move.
+            rt.template_speed.insert("turret".into(), 1.0);
+            rt.template_weapon.insert("turret".into(), "blaster".into());
+            if path_mover {
+                // A path mover with a class row: a shot through the class seam would raise kind 0.
+                rt.template_move.insert("turret".into(), "path".into());
+                rt.template_soundclass.insert("turret".into(), "gr.snd".into());
+                rt.sound_classes.insert(
+                    "gr.snd".into(),
+                    std::collections::BTreeMap::from([("fire1".to_string(), vec![sound_row("pistol-1.wav", 1.0)])]),
+                );
+            }
+            rt.ai.insert(
+                1,
+                crate::ai::parse(
+                    "alignment=-1.0, rank=0.5, fov=360, sightdist=5.0, heardist=2.0\n\n\
+                     TurretFire 750.0, 75.0, 160.0, 160.0, 5.0, 0.20, 500.0, 10000.0, 0.0\n",
+                ),
+            );
+            // Acquisition is a separate roll (`sithAI_CanDetectSightThing`) with the engine's one-per-second
+            // cadence; this test is about the TurretFire path, so start it already engaged.
+            rt.ai_detected.insert(1);
+            rt.ai_flags.insert(1, 0x232); // the word acquisition writes: engaged and searching
+            rt.sector_adjoins = vec![Vec::new(); 8];
+            rt
+        };
+        let tick = |rt: &mut Runtime| {
+            for _ in 0..30 {
+                rt.time += 1.0 / 30.0;
+                rt.ai_tick(0, 1.0 / 30.0);
+            }
+        };
+        let mut rt = turret_runtime(false);
         let emplaced = rt.things[1].pos;
-        for _ in 0..30 {
-            rt.time += 1.0 / 30.0;
-            rt.ai_tick(0, 1.0 / 30.0);
-        }
+        tick(&mut rt);
         assert!(rt.shots_fired > 0, "the turret never fired");
         assert_eq!(rt.things[1].pos, emplaced, "the turret walked");
         // `sithWeapon_WeaponFire` (`0x4d44f0`) raises kind 1 only on a non-zero fifth argument, and
         // every AI caller passes 0 (`0x50a2a3` for the turret): the shot queues no awareness event.
         assert!(
-            !rt.awareness_queue.iter().any(|event| event.kind == 1),
-            "a turret shot raised a kind-1 awareness event"
+            rt.awareness_queue.is_empty(),
+            "a turret shot raised an awareness event: {:?}",
+            rt.awareness_queue
+        );
+        // The handler calls `WeaponFire` directly and plays no class row (`FUN_0050a0f0` has no
+        // `sithSoundClass_*` call), so its shot takes no class seam and raises no kind-0 event
+        // either, for a path mover with a row too.
+        let mut rt = turret_runtime(true);
+        tick(&mut rt);
+        assert!(rt.shots_fired > 0, "the path-mover turret never fired");
+        assert!(
+            rt.awareness_queue.is_empty(),
+            "a path-mover turret shot raised an awareness event: {:?}",
+            rt.awareness_queue
         );
     }
 

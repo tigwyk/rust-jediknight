@@ -10367,12 +10367,15 @@ deviation sentence: the engine clears the control type, not the move type, when 
 **The review.** The two-axis review of the merged branch found three behaviour differences, a
 fourth that followed from one of them, and the citation and comment corrections recorded in the
 section above; `66b20eb` to `709b141` (merged as `32e084e`) fix them, each behaviour change red
-first. Three differences stay declared, each with its `shortcut:` comment at its site: the cull of a
+first. Four differences stay declared, each with its `shortcut:` comment at its site: the cull of a
 sound whose maximum radius does not reach the listener (`004dba60:36-47`), the `0x10000` replay gate
 of `sithSoundMixer_PlaySoundThing` (`:49-55`; the port's sound rows hold no length, and `sound+0x38`
-is the wav's length in milliseconds) and the `0x400`/`0x800` early return of
+is the wav's length in milliseconds), the `0x400`/`0x800` early return of
 `sithSoundClass_PlayModeEntry` (`004e6cd0:21-31`; the runtime has no list of the sounds the mixer is
-playing; two shipped rows carry `0x800`).
+playing; two shipped rows carry `0x800`), and the plain `fire1` row an unnamed shot that is not
+`sithAI_FireWeapon`'s own still plays where the engine plays nothing (`queue_shot_sound`: the
+player's own weapon fire, a scripted `FireProjectile` without a sound, `BlindFire`'s and
+`turretfire`'s calls; the frozen audio schedule carries these rows).
 
 **Checks on `32e084e`.** `cargo test --release` passes 594 tests. The headless battery passes
 (`--force jump`, `--force speed`, `--force healing`, `--weapons`, `--items`, `--save`, `--use-item`,
@@ -10386,8 +10389,11 @@ where the player walks or which sounds play.
 
 The commit after `6e27f2a` narrows the class row's routing to `sithAI_FireWeapon`'s own shot (the
 aim's `fire_class_row`, cleared for `BlindFire`'s call), where the review's fix had sent every
-unnamed shot of a shooter with an AI block through the seam; after it the suite, the battery and
-both gates read the same, and the three traces are byte-identical to `32e084e`'s.
+unnamed shot of a shooter with an AI block through the seam. `turretfire`'s handler (`0050a0f0`)
+reaches `WeaponFire` the same way and plays no row, so the port's turret path sets `fl & 0x200` and
+clears the flag too; `a_turret_fires_and_does_not_walk` holds it for a path mover with a row, red
+first (the shot raised kind 0). After these the suite, the battery and both gates read the same, and
+the three traces are byte-identical to `32e084e`'s.
 
 Roadmap row 157 names the two producers in place of "firing raises an event", and row 210's
-remainder cell lists the ported producers, their tests and the three declared differences.
+remainder cell lists the ported producers, their tests and the four declared differences.
