@@ -2580,6 +2580,10 @@ pub struct Runtime {
     /// `sithPuppet_SetMoveMode`: land (0) or water (1), combined with the armed row when drawing.
     pub movement_mode: BTreeMap<usize, u32>,
     template_puppet: BTreeSet<String>,
+    /// `(lowercase template name, move mode)` for every puppet row named `jump` (`0x1b`) in that
+    /// move mode, through the `basedon=` chain: `sithPuppet_PlayMode` (`0x4e47d0`) answers a track
+    /// for exactly these, and -1 for the rest.
+    template_jump_keys: BTreeSet<(String, u32)>,
     /// `GetThingClassCog`: the cog a thing's class names.
     pub thing_class_cog: BTreeMap<usize, i32>,
     /// Lowercase template name to its shared class COG instance.
@@ -3489,6 +3493,16 @@ impl Runtime {
             movement_mode: BTreeMap::new(),
             template_puppet: level.templates.iter().filter(|t| level.template_param(&t.name, "puppet").is_some())
                 .map(|t| t.name.to_ascii_lowercase()).collect(),
+            template_jump_keys: level
+                .templates
+                .iter()
+                .filter_map(|t| {
+                    let name = level.template_param(&t.name, "puppet")?.to_ascii_lowercase();
+                    let puppet = level.puppets.get(&name)?;
+                    Some((0..puppet.modes).filter(move |m| puppet.has_state_in_mode("jump", *m as u32)).map(move |m| (t.name.to_ascii_lowercase(), m as u32)))
+                })
+                .flatten()
+                .collect(),
             thing_class_cog: BTreeMap::new(),
             template_class_cog: std::collections::HashMap::new(),
             static_cog_start: None,
@@ -6242,7 +6256,8 @@ impl Runtime {
     }
 
     /// `sithAI_Jump` (`0x4eacf0`): a move at speed **2.0** (`0x40000000`) toward the stored
-    /// destination, puppet play mode `0x1b`, and — when the puppet cannot drive the body —
+    /// destination, puppet play mode `0x1b`, and — when `sithPuppet_PlayMode` (`0x4e47d0`) answers
+    /// `-1`, i.e. the puppet has no `jump` row for its current move mode —
     /// `sithPlayerActions_JumpWithVel` (`0x4fc270`), which adds `jumpspeed` straight up. The
     /// 2000 ms lockout and the moving flag close it.
     fn ai_jump_move(&mut self, actor: usize, pos: [f32; 3]) {
@@ -6259,11 +6274,24 @@ impl Runtime {
             .unwrap_or(1.5);
         self.ai_move_speed.insert(actor, 2.0);
         self.ai_move.insert(actor, pos);
+        // `sithPuppet_PlayMode`: no puppet class, or an empty slot for `0x1b` in the thing's
+        // move mode (`movement_mode`), answers -1.
+        let has_jump_key = self
+            .templates
+            .get(actor)
+            .is_some_and(|name| {
+                self.template_jump_keys.contains(&(
+                    name.to_ascii_lowercase(),
+                    self.movement_mode.get(&actor).copied().unwrap_or(0),
+                ))
+            });
         self.play_mode.insert(actor, 0x1b);
-        // shortcut: the port's puppet records the mode but has no keyframes to move the body, so
-        // the engine's JumpWithVel fallback runs unconditionally; drop this when puppets animate.
-        if let Some(thing) = self.things.get_mut(actor) {
-            thing.vel[2] += jumpspeed;
+        // shortcut: the recorded 0x1b track is not animated (0x4e47d0:34); the hop comes from
+        // JumpWithVel only when the puppet has no jump key, as the engine's PlayMode < 0 branch.
+        if !has_jump_key {
+            if let Some(thing) = self.things.get_mut(actor) {
+                thing.vel[2] += jumpspeed;
+            }
         }
         self.ai_move_lock.insert(actor, self.time + 2.0);
         *self.ai_flags.entry(actor).or_insert(0) |= 0x1;
@@ -21285,6 +21313,81 @@ mod tests {
             !rt.emit_ai_event(1, 0x400, None),
             "a standing actor took the jump event"
         );
+    }
+
+    /// `sithPuppet_PlayMode` (`0x4e47d0:17-21`) finds the row at `mode + move_mode * 0x2b + 2`
+    /// and answers -1 when that slot is empty, which is the only case where `sithAI_Jump`
+    /// (`0x4eacf0:19-21`) adds `jumpspeed` through `JumpWithVel`. The puppet rows come from the
+    /// parsed `.pup` at runtime creation; the mode is the puppet's move mode (`thing+300+8`).
+    #[test]
+    fn a_jump_adds_velocity_only_when_the_puppet_has_no_jump_row() {
+        fn blocked_actor_rt(pup: &str) -> Runtime {
+            let mut level = Level::default();
+            level.templates.push(crate::jkl::Template {
+                name: "tuskan".into(),
+                base: None,
+                params: vec![("puppet".into(), "walker.pup".into())],
+                model3d: None,
+                sprite: None,
+            });
+            level.puppets
+                .insert("walker.pup".into(), std::sync::Arc::new(crate::pup::parse(pup)));
+            let mut rt = door_runtime();
+            rt.template_jump_keys = Runtime::new(&level).template_jump_keys;
+            let base = rt.things[0].clone();
+            let mut actor = base.clone();
+            actor.pos = [0.0, 0.0, 0.0];
+            actor.yaw = 180.0;
+            let mut player = base.clone();
+            player.pos = [6.0, 0.0, 0.0];
+            rt.things = vec![player, actor];
+            rt.templates = vec!["walkplayer".into(), "tuskan".into()];
+            rt.types = vec![10, 2];
+            rt.template_speed.insert("tuskan".into(), 1.0);
+            rt.ai.insert(
+                1,
+                crate::ai::parse(
+                    "alignment=-1.0, rank=0.5, fov=180, sightdist=5.0\n\nJump 2000.0, 3.0, 3.0\n",
+                ),
+            );
+            rt.ai_flags.insert(1, 0x1);
+            rt.ai_move.insert(1, [3.0, 0.0, 0.0]);
+            rt
+        }
+        let stand = "stand\twalker.key\t0x00\t0\t0\n";
+        // A `jump` row in the land mode (0): PlayMode answers a track, so no velocity is added.
+        let mut rt = blocked_actor_rt(&format!("{stand}jump\tbojump.key\t0x00\t0\t0\n"));
+        assert!(rt.emit_ai_event(1, 0x400, None));
+        assert_eq!(rt.things[1].vel[2], 0.0, "vel {:?}", rt.things[1].vel);
+        assert_eq!(rt.play_mode.get(&1), Some(&0x1b));
+        assert_eq!(rt.ai_move_lock.get(&1), Some(&2.0));
+        assert_eq!(rt.ai_flags.get(&1), Some(&0x1));
+        assert_eq!(rt.ai_move_speed.get(&1), Some(&2.0));
+
+        // No `jump` row at all: PlayMode answers -1, and `jumpspeed` 1.5 goes straight up.
+        let mut rt = blocked_actor_rt(stand);
+        assert!(rt.emit_ai_event(1, 0x400, None));
+        assert!((rt.things[1].vel[2] - 1.5).abs() < 1e-5, "vel {:?}", rt.things[1].vel);
+        assert_eq!(rt.play_mode.get(&1), Some(&0x1b));
+        assert_eq!(rt.ai_move_lock.get(&1), Some(&2.0));
+        assert_eq!(rt.ai_flags.get(&1), Some(&0x1));
+
+        // The row is looked up in the puppet's *current* move mode (`mode + move_mode * 0x2b`):
+        // a `jump` row in the water mode (1) only does not serve an actor on land.
+        let wet = "mode=1\njump\tbojump.key\t0x00\t0\t0\n";
+        let mut rt = blocked_actor_rt(&format!("{stand}{wet}"));
+        assert!(rt.emit_ai_event(1, 0x400, None));
+        assert!((rt.things[1].vel[2] - 1.5).abs() < 1e-5, "vel {:?}", rt.things[1].vel);
+        let mut rt = blocked_actor_rt(&format!("{stand}{wet}"));
+        rt.movement_mode.insert(1, 1);
+        assert!(rt.emit_ai_event(1, 0x400, None));
+        assert_eq!(rt.things[1].vel[2], 0.0, "vel {:?}", rt.things[1].vel);
+
+        // No puppet at all: `thing+0x128` is 0, PlayMode answers -1.
+        let mut rt = blocked_actor_rt(stand);
+        rt.template_jump_keys.clear();
+        assert!(rt.emit_ai_event(1, 0x400, None));
+        assert!((rt.things[1].vel[2] - 1.5).abs() < 1e-5, "vel {:?}", rt.things[1].vel);
     }
 
     /// The leap point is tested with the engine's walkability helper (`FUN_004eb4b0`), not with a
