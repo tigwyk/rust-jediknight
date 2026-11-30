@@ -6370,17 +6370,6 @@ impl Runtime {
     /// `sithPlayerActions_JumpWithVel` (`0x4fc270`), which adds `jumpspeed` straight up. The
     /// 2000 ms lockout and the moving flag close it.
     fn ai_jump_move(&mut self, actor: usize, pos: [f32; 3]) {
-        let template = self
-            .templates
-            .get(actor)
-            .cloned()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let jumpspeed = self
-            .template_jumpspeed
-            .get(&template)
-            .copied()
-            .unwrap_or(1.5);
         self.ai_move_speed.insert(actor, 2.0);
         self.ai_move.insert(actor, pos);
         // `sithPuppet_PlayMode`: no puppet class, or an empty slot for `0x1b` in the thing's
@@ -6398,12 +6387,65 @@ impl Runtime {
         // shortcut: the recorded 0x1b track is not animated (0x4e47d0:34); the hop comes from
         // JumpWithVel only when the puppet has no jump key, as the engine's PlayMode < 0 branch.
         if !has_jump_key {
-            if let Some(thing) = self.things.get_mut(actor) {
-                thing.vel[2] += jumpspeed;
-            }
+            self.sith_player_actions_jump_with_vel(actor, 1.0);
         }
         self.ai_move_lock.insert(actor, self.time + 2.0);
         *self.ai_flags.entry(actor).or_insert(0) |= 0x1;
+    }
+
+    /// `sithPlayerActions_JumpWithVel` (`0x4fc270`): a thing of type 2 or 10 whose typeflag word
+    /// (`thing+0x130`) lacks `0x40000` gets `(0, 0, vel)` (`:22-27`, `_DAT_00522b28..30`); `vel` is
+    /// the call's velocity times `thing+0x140`, which the port reads as the template's `jumpspeed=`
+    /// as #160 does; `sithAI_Jump` passes 1.0, `0050ad7d`), times 0.7 (`_DAT_00523204`) when crouched
+    /// (`physflags & 0x10000`, `:28-30`). A dry thing (`physflags & 0x100000` clear) must be attached
+    /// (`thing+0x34`, `:31-32`): it hops, plays the jump row its floor's flags pick (`:35-58`; the
+    /// sound-mode table `004e63e0:15-21` numbers from 1: `0x24` `jump`, `0x25` `jumpmetal`, `0x26`
+    /// `jumpwater`, `0x27` `jumpearth`) and detaches (`:59`). An underwater one hops and the flag
+    /// clears (`:60-66`). `sithAI_Jump` (`0x4eacf0:19-21`) is the AI's call.
+    fn sith_player_actions_jump_with_vel(&mut self, index: usize, vel: f32) {
+        let Some(t) = self.things.get(index) else { return };
+        let kind = self.types.get(index).copied().unwrap_or(0);
+        if (kind != 2 && kind != 10) || t.type_flags & 0x40000 != 0 {
+            return;
+        }
+        let template = self.templates.get(index).map(|t| t.to_ascii_lowercase()).unwrap_or_default();
+        let mut vel = vel * self.template_jumpspeed.get(&template).copied().unwrap_or(1.5);
+        if t.phys_flags & 0x10000 != 0 {
+            vel *= 0.7;
+        }
+        let seat = t.floor_attach;
+        if t.phys_flags & 0x100000 == 0 {
+            let Some(seat) = seat else { return };
+            self.things[index].vel[2] += vel;
+            // The row by the floor's flags: metal (`0x10000`) `jumpmetal`, wet (`0x20000`, `0x40000`)
+            // `jumpwater`, earthen (`0x80000`) `jumpearth`, any other floor `jump`.
+            // shortcut: a thing face carries no surface flags in the port, so it plays `jump` where
+            // the engine reads the face's own (`:50-58`); upgrade when a thing face carries them.
+            let flags = seat.surface.and_then(|s| self.surface_flags.get(s).copied()).unwrap_or(0);
+            let mode = if flags & 0x1f0000 == 0 {
+                "jump"
+            } else if flags & 0x10000 != 0 {
+                "jumpmetal"
+            } else if flags & 0x20000 | flags & 0x40000 != 0 {
+                "jumpwater"
+            } else {
+                "jumpearth"
+            };
+            if let Some(row) = self.chatter_wav(index, mode) {
+                let at = self.things[index].pos;
+                self.queue_sound_class_entry(
+                    index,
+                    row,
+                    at,
+                    1.0,
+                    "sithSoundClass_PlayModeRandom (0x4e6b70) -> sithSoundMixer_PlaySoundThing (0x4dba60)",
+                );
+            }
+            self.sith_thing_detach_thing(index);
+        } else {
+            self.things[index].vel[2] += vel;
+            self.things[index].phys_flags &= !0x100000;
+        }
     }
 
     /// `sithAI_SetLookFrame` (`0x4eab80`): the one way an actor starts turning. The look vector is
@@ -6522,7 +6564,7 @@ impl Runtime {
     fn queue_sound_class_entry(&mut self, index: usize, row: std::sync::Arc<SoundClassRow>, at: [f32; 3], volume: f32, source: &'static str) {
         let on_thing = row.flags & 0x40 == 0;
         if on_thing {
-            self.sith_sound_mixer_thing_awareness(index, row.max);
+            self.sith_sound_mixer_thing_awareness(index, row.max, row.flags);
         }
         let channel = self.sound_volume.len();
         self.sound_volume.push(volume);
@@ -6544,20 +6586,26 @@ impl Runtime {
     /// thing is the player (`DAT_008319a4`) or its `moveType` (`+0x10`) is 2 (`move=path`),
     /// `CreateTransmittingEvent(thing->sector (+0x5c), thing->position (+0xb8), 0, maxRadius ×
     /// _DAT_00522f80, thing)`. `PlaySoundPos` (`0x4db880`) and `PlaySound` (`0x4db4f0`) have no
-    /// thing and raise nothing.
-    /// shortcut: the engine reaches this arm only past two culls, and the port runs neither before
-    /// the event. The first is the listener's distance (`004dba60:44-47`): a call without the loop
-    /// flag returns when the listener is farther than the call's maximum radius, and the port culls
-    /// that late, in `play_requested_sounds`, so a sound the listener is too far to hear still
-    /// raises its event. The second is a replay gate (`004dba60:49-55`): for a thing of type 2 or 10,
-    /// when the flags carry `0x10000` and neither `0x100` nor `0x200`, the call returns while the
-    /// clock (`DAT_00836c14`) is under `thing+0x1bc`, then sets `thing+0x1bc` to the clock plus the
-    /// sound's length, `sound+0x38` (`sithSound_Load` `004ef1d0:76-83`: the data size over the rate
-    /// per millisecond, halved for 16-bit and again for stereo). 932 of the 1901 shipped rows carry
-    /// `0x10000`; the port's rows hold no length, so a replay inside the length raises again.
-    /// Upgrade when the mixer's culls move to the call.
-    fn sith_sound_mixer_thing_awareness(&mut self, thing: usize, max_radius: f32) {
+    /// thing and raise nothing. The listener's cull comes first (`004dba60:36-47`): a call without
+    /// the loop flag (`0x1`) returns when the listener is farther than the call's maximum radius.
+    /// The port's listener is the local player's thing; with none, the engine has no listener
+    /// (`DAT_0082f104`) and plays nothing.
+    /// shortcut: the engine reaches this arm past one more cull, a replay gate (`004dba60:49-55`),
+    /// which the port does not run: for a thing of type 2 or 10, when the flags carry `0x10000` and
+    /// neither `0x100` nor `0x200`, the call returns while the clock (`DAT_00836c14`) is under
+    /// `thing+0x1bc`, then sets `thing+0x1bc` to the clock plus the sound's length, `sound+0x38`
+    /// (`sithSound_Load` `004ef1d0:76-83`: the data size over the rate per millisecond, halved for
+    /// 16-bit and again for stereo). 932 of the 1901 shipped rows carry `0x10000`; the port's rows
+    /// hold no length, so a replay inside the length raises again.
+    fn sith_sound_mixer_thing_awareness(&mut self, thing: usize, max_radius: f32, flags: u32) {
         let Some(state) = self.things.get(thing) else { return };
+        if flags & 1 == 0 {
+            let Some(listener) = self.local_player().and_then(|p| self.things.get(p).map(|t| t.pos)) else { return };
+            let d = [state.pos[0] - listener[0], state.pos[1] - listener[1], state.pos[2] - listener[2]];
+            if max_radius < (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() {
+                return;
+            }
+        }
         let path_mover = self
             .templates
             .get(thing)
@@ -11648,7 +11696,7 @@ impl Runtime {
         let shooter_index = usize::try_from(shooter).ok();
         if let Some(name) = sound.map(str::trim).filter(|name| !name.is_empty()) {
             if let Some(index) = shooter_index {
-                self.sith_sound_mixer_thing_awareness(index, AI_AWARE_FIRE);
+                self.sith_sound_mixer_thing_awareness(index, AI_AWARE_FIRE, 0x180);
             }
             self.push_shot_sound(name.to_ascii_lowercase(), None, at, SOURCE, shooter_index);
             return;
@@ -16707,7 +16755,7 @@ impl Runtime {
                         && flags & 0x80 != 0
                         && let Some(thing) = usize::try_from(idx(1)).ok().filter(|t| *t < self.things.len())
                     {
-                        self.sith_sound_mixer_thing_awareness(thing, max_radius);
+                        self.sith_sound_mixer_thing_awareness(thing, max_radius, flags as u32);
                     }
                     if flags & 0x1 != 0 {
                         // The engine's ambient installs re-issue the same request every 0.5 s; the
@@ -21354,6 +21402,8 @@ mod tests {
         actor.pos = [7.0, 8.0, 9.0];
         actor.sector = 7;
         rt.things = vec![base, mover, actor];
+        // The listener within the row's reach: the cull (`004dba60:36-47`) spares the event.
+        rt.things[0].pos = [3.0, 4.0, 4.0];
         rt.templates = vec!["walkplayer".into(), "turret".into(), "greedo".into()];
         rt.types = vec![10, 2, 2];
         rt.template_move.insert("turret".into(), "path".into());
@@ -21424,6 +21474,8 @@ mod tests {
         rt.types.push(5);
         rt.template_move.insert("elevator".into(), "path".into());
         rt.awareness_queue.clear();
+        // The listener beside the mover: a sound 5.2 units off at radius 4 would be culled.
+        rt.things[player].pos = [4.0, 5.0, 5.0];
         rt.call(
             "PlaySoundThing",
             &[
@@ -21483,6 +21535,44 @@ mod tests {
         // The sound itself is still requested, at the thing's position.
         assert_eq!(rt.sounds.len(), 3, "a call without the bit was not requested");
         assert_eq!(rt.sounds[2].pos, Some([1.0, 2.0, 3.0]));
+    }
+
+    /// `sithSoundMixer_PlaySoundThing` (`004dba60:36-47`): a call without the loop flag (`0x1`)
+    /// returns when the listener is farther than the call's maximum radius, so it raises no event.
+    #[test]
+    fn a_sound_beyond_the_listeners_reach_raises_no_event() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut player = base.clone();
+        player.pos = [0.0, 0.0, 0.0];
+        let mut mover = base.clone();
+        mover.pos = [10.0, 0.0, 0.0];
+        mover.sector = 7;
+        rt.things = vec![player, mover];
+        rt.templates = vec!["walkplayer".into(), "turret".into()];
+        rt.types = vec![10, 2];
+        rt.template_move.insert("turret".into(), "path".into());
+        let play = |rt: &mut Runtime, max_radius: f64, flags: u32| {
+            rt.call(
+                "PlaySoundThing",
+                &[
+                    super::Value::Str("shot.wav".into()),
+                    super::Value::Num(1.0),
+                    super::Value::Num(1.0),
+                    super::Value::Num(-1.0),
+                    super::Value::Num(max_radius),
+                    super::Value::Num(flags as f64),
+                ],
+            );
+        };
+        // The verb scales both radii by 0.1 (`004ff239`, `004ff260`): 40 is 4 units, 200 is 20.
+        play(&mut rt, 40.0, 0x80);
+        assert_eq!(last_event(&rt), None, "a sound 10 units from the listener raised an event at radius 4");
+        play(&mut rt, 200.0, 0x80);
+        assert_eq!(last_event(&rt), Some((7, [10.0, 0.0, 0.0], 0, 20.0 * 0.6, Some(1))), "within the radius");
+        rt.awareness_queue.clear();
+        play(&mut rt, 40.0, 0x81);
+        assert_eq!(last_event(&rt), Some((7, [10.0, 0.0, 0.0], 0, 4.0 * 0.6, Some(1))), "the loop flag spares the cull");
     }
 
     /// `FUN_0050aa80`'s find is a **broadcast**: the branch clears the actor's awake bit, sets the
@@ -21734,6 +21824,15 @@ mod tests {
         let mut actor = base.clone();
         actor.pos = [0.0, 0.0, 0.0];
         actor.yaw = 180.0;
+        // Seated on the floor by its `sithThing_Initialize` (`FindFloor(thing, 1)`): a dry,
+        // free actor gets no hop (`004fc270:31-32`).
+        actor.floor_attach = Some(crate::collide::Attach {
+            normal: [0.0, 0.0, 1.0],
+            point: [0.0, 0.0, 0.0],
+            surface: Some(1),
+            thing: None,
+            friction: 1.0,
+        });
         let mut player = base.clone();
         // The target stands clear of the leap point: a body may not step into another body's
         // cylinder, so a target *on* the leap point would be refused before the jump is read.
@@ -21803,6 +21902,14 @@ mod tests {
             let mut actor = base.clone();
             actor.pos = [0.0, 0.0, 0.0];
             actor.yaw = 180.0;
+            // `sithThing_Initialize` seats a placed actor on its floor; a dry, free one gets no hop.
+            actor.floor_attach = Some(crate::collide::Attach {
+                normal: [0.0, 0.0, 1.0],
+                point: [0.0, 0.0, 0.0],
+                surface: None,
+                thing: None,
+                friction: 1.0,
+            });
             let mut player = base.clone();
             player.pos = [6.0, 0.0, 0.0];
             rt.things = vec![player, actor];
@@ -21853,6 +21960,82 @@ mod tests {
         rt.template_jump_keys.clear();
         assert!(rt.emit_ai_event(1, 0x400, None));
         assert!((rt.things[1].vel[2] - 1.5).abs() < 1e-5, "vel {:?}", rt.things[1].vel);
+    }
+
+    /// `sithPlayerActions_JumpWithVel` (`0x4fc270`): only a thing of type 2 or 10 whose typeflag word
+    /// (`thing+0x130`) lacks `0x40000` hops (`:22-23`); the velocity is the call's times the thing's
+    /// jump speed (`thing+0x140`, the template's `jumpspeed=`), times 0.7 (`_DAT_00523204`) when
+    /// crouched (`physflags & 0x10000`, `:25-29`). A dry thing (`physflags & 0x100000` clear) must be
+    /// attached (`:30-32`): it hops, plays the jump row its floor's flags pick (`:35-58`) and detaches
+    /// (`:59`); an underwater one hops and the flag clears (`:60-66`).
+    #[test]
+    fn jump_with_vel_runs_the_engines_type_typeflag_and_physics_gates() {
+        fn actor_rt(kind: i32, type_flags: u32, phys_flags: u32, attached: bool, surface_flags: u32) -> Runtime {
+            let mut rt = door_runtime();
+            let base = rt.things[0].clone();
+            let mut actor = base.clone();
+            actor.pos = [0.0, 0.0, 0.0];
+            actor.type_flags = type_flags;
+            actor.phys_flags = phys_flags;
+            if attached {
+                actor.floor_attach = Some(crate::collide::Attach {
+                    normal: [0.0, 0.0, 1.0],
+                    point: [0.0, 0.0, 0.0],
+                    surface: Some(0),
+                    thing: None,
+                    friction: 1.0,
+                });
+            }
+            rt.things = vec![base, actor];
+            rt.templates = vec!["walkplayer".into(), "greedo".into()];
+            rt.types = vec![10, kind];
+            rt.template_jumpspeed.insert("greedo".into(), 1.5);
+            rt.template_soundclass.insert("greedo".into(), "gr.snd".into());
+            rt.sound_classes.insert(
+                "gr.snd".into(),
+                std::collections::BTreeMap::from([
+                    ("jump".to_string(), vec![sound_row("jump-1.wav", 1.0)]),
+                    ("jumpmetal".to_string(), vec![sound_row("jumpmetal-1.wav", 1.0)]),
+                ]),
+            );
+            rt.surface_flags = vec![surface_flags; 4];
+            rt
+        }
+        let hop = |rt: &mut Runtime| rt.sith_player_actions_jump_with_vel(1, 1.0);
+        let last_wav = |rt: &Runtime| rt.sounds.last().map(|s| s.name.to_ascii_lowercase());
+        // An attached, dry actor: the hop, the `jump` row of a plain floor, and the detach.
+        let mut rt = actor_rt(2, 0, 0, true, 0);
+        hop(&mut rt);
+        assert!((rt.things[1].vel[2] - 1.5).abs() < 1e-5, "vel {:?}", rt.things[1].vel);
+        assert!(rt.things[1].floor_attach.is_none(), "the actor stayed attached");
+        assert_eq!(last_wav(&rt).as_deref(), Some("jump-1.wav"));
+        // A metal floor (`0x10000`) plays `jumpmetal`.
+        let mut rt = actor_rt(2, 0, 0, true, 0x10000);
+        hop(&mut rt);
+        assert_eq!(last_wav(&rt).as_deref(), Some("jumpmetal-1.wav"));
+        // Crouched (`0x10000`): 0.7 times.
+        let mut rt = actor_rt(2, 0, 0x10000, true, 0);
+        hop(&mut rt);
+        assert!((rt.things[1].vel[2] - 1.05).abs() < 1e-5, "vel {:?}", rt.things[1].vel);
+        // A dry actor in the air gets nothing.
+        let mut rt = actor_rt(2, 0, 0, false, 0);
+        hop(&mut rt);
+        assert_eq!(rt.things[1].vel[2], 0.0, "vel {:?}", rt.things[1].vel);
+        assert!(rt.sounds.is_empty(), "a free actor played a row");
+        // An underwater one hops and the flag clears.
+        let mut rt = actor_rt(2, 0, 0x100000, false, 0);
+        hop(&mut rt);
+        assert!((rt.things[1].vel[2] - 1.5).abs() < 1e-5, "vel {:?}", rt.things[1].vel);
+        assert_eq!(rt.things[1].phys_flags & 0x100000, 0, "the underwater flag stayed");
+        // The type gate (2 or 10) and the typeflag gate (`0x40000`).
+        let mut rt = actor_rt(5, 0, 0, true, 0);
+        hop(&mut rt);
+        assert_eq!(rt.things[1].vel[2], 0.0, "vel {:?}", rt.things[1].vel);
+        assert!(rt.things[1].floor_attach.is_some() && rt.sounds.is_empty(), "a gated hop ran");
+        let mut rt = actor_rt(2, 0x40000, 0, true, 0);
+        hop(&mut rt);
+        assert_eq!(rt.things[1].vel[2], 0.0, "vel {:?}", rt.things[1].vel);
+        assert!(rt.things[1].floor_attach.is_some() && rt.sounds.is_empty(), "a gated hop ran");
     }
 
     /// The leap point is tested with the engine's walkability helper (`FUN_004eb4b0`), not with a
@@ -22055,6 +22238,8 @@ mod tests {
         rt.queue_mode_sound(player, "happy", [50.0, 50.0, 50.0]);
         assert_eq!(last_event(&rt), Some((7, [1.0, 2.0, 3.0], 0, 1.5, Some(player))), "the player's class sound");
         rt.awareness_queue.clear();
+        // The listener beside the mover: a sound 5.2 units off at radius 2.5 would be culled.
+        rt.things[player].pos = [4.0, 5.0, 5.0];
         rt.queue_mode_sound(mover, "happy", [50.0, 50.0, 50.0]);
         assert_eq!(last_event(&rt), Some((7, [4.0, 5.0, 6.0], 0, 1.5, Some(mover))), "the path mover's class sound");
         rt.awareness_queue.clear();
