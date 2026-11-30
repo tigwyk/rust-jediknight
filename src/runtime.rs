@@ -8092,7 +8092,8 @@ impl Runtime {
         let err = if dist != 0.0 { arg(5) / dist } else { 0.0 };
 
         // `WeaponFire` directly: the engine's bit 8 (`sithAI_FireWeapon`'s `param_7 & 8`) skips
-        // its readiness, range, facing and deferral gates.
+        // its readiness, range, facing and deferral gates, and bit `0x100` skips its thing-flag
+        // `0x202` and underwater-actor `0x80000` refusals, which the blind path never runs.
         let outcome = self.sith_ai_fire_weapon(
             index,
             self.ai_fire_target.get(&index).copied().unwrap_or(player),
@@ -8102,7 +8103,7 @@ impl Runtime {
             0.0,
             err,
             mode,
-            8,
+            8 | 0x100,
             None,
             dispatch,
         );
@@ -8117,11 +8118,8 @@ impl Runtime {
             self.last_shot.insert(index, now);
             // `sithCog_ThingSendMessage(shooter, projectile, 0x24)` — the `fired` message.
             self.send_thing_message(index, "fired", [shot as f64, 0.0]);
-            // `sithWeapon_WeaponFire` raises kind 1 at strength 2.0 from the shooter.
-            if let Some(thing) = self.things.get(index) {
-                let (sector, pos) = (thing.sector, thing.pos);
-                self.transmit_awareness(sector, 1, pos, AI_AWARE_SHOT, Some(index));
-            }
+            // No awareness event: `sithWeapon_WeaponFire` (`0x4d44f0`) raises kind 1 only for
+            // `param_5 != 0` (`004d44f0:13-16`), and this call passes 0 (`00509b30:49`).
         }
         false
     }
@@ -11002,8 +11000,13 @@ impl Runtime {
     /// A thing flagged `0x20000` (a puppet) defers instead: the engine stores `fl|8`, the error
     /// and the mode, and plays the fire track. The fired direction is the sight line off the
     /// fire point, then the lead (`fl & 1`), the lob (`fl & 2`) and the accuracy-gated jitter in
-    /// the engine's order. `accuracy = None` skips the gate, which is the engine's `BlindFire`
-    /// inline path (`0x509b30` calls `RandomFireVector` directly).
+/// the engine's order. `accuracy = None` skips the gate, which is the engine's `BlindFire`
+/// inline path (`0x509b30` calls `RandomFireVector` directly).
+///
+/// `fl` is the engine's `param_7` word extended by port bits: bit `0x8` is the engine's own
+/// skip of the readiness, range, facing and deferral gates; bit `0x100`: the `BlindFire` call,
+/// which reaches `WeaponFire` without `sithAI_FireWeapon`'s first gates (`00509b30:49` calls it
+/// directly), so the thing-flag `0x202` and underwater-actor `0x80000` refusals do not run.
     fn sith_ai_fire_weapon(
         &mut self,
         index: usize,
@@ -11025,7 +11028,7 @@ impl Runtime {
         let underwater = usize::try_from(t.sector).ok()
             .and_then(|s| self.sector_flags.get(s))
             .is_some_and(|f| f & crate::collide::SECTOR_UNDERWATER != 0);
-        if t.flags & 0x202 != 0 || (underwater && t.type_flags & 0x80000 != 0) {
+        if fl & 0x100 == 0 && (t.flags & 0x202 != 0 || (underwater && t.type_flags & 0x80000 != 0)) {
             return FireOutcome::Refused;
         }
         // `sithAI_FireWeapon`'s puppet branch tests the **actor word** (`thing + 0x130`,
@@ -24432,6 +24435,68 @@ mod tests {
         rt.ai_last_seen.insert(1, [3.0, 0.0, 0.0]);
         rt.ai_flags.insert(1, 0x232 | 0x400);
         assert_eq!(rt.ai_tick(0, 0.1), 0, "a blind shot left while a shot was still owed");
+    }
+
+    /// `sithAICmd_BlindFire` (`0x509b30`) calls `sithWeapon_WeaponFire` (`0x4d44f0`) directly
+    /// (`00509b30:49`), not `sithAI_FireWeapon`: the underwater-actor `0x80000` refusal of
+    /// `004eba10:338` never runs for a blind shot, and with `param_5 == 0` the awareness event of
+    /// `004d44f0:13-16` is not raised. `PrimaryFire` keeps the refusal. (The thing-flag `0x202`
+    /// refusal of `004eba10:337` is unreachable from the tick for either instinct: `sithAI_Process`
+    /// (`004e9e20`) skips a `0x202`-flagged thing before any instinct runs.)
+    #[test]
+    fn a_blind_shot_fires_where_primary_fire_is_refused_underwater() {
+        // Flags the actor's sector underwater (flag 2); the door room's table stops at sector 0.
+        let flood = |rt: &mut Runtime| {
+            let sector = rt.things[1].sector as usize;
+            rt.sector_flags.resize(sector + 1, 0);
+            rt.sector_flags[sector] |= crate::collide::SECTOR_UNDERWATER;
+            rt.things[1].type_flags |= 0x80000;
+        };
+        // The blind class: `BlindFire` only, so the one shot can come from nowhere else.
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut actor = base.clone();
+        actor.pos = [0.0, 0.0, 0.0];
+        actor.yaw = -90.0; // faces +x
+        let mut player = base.clone();
+        player.pos = [-5.0, 0.0, 0.0];
+        rt.things = vec![player, actor];
+        rt.templates = vec!["walkplayer".into(), "tuskan".into()];
+        rt.types = vec![10, 2];
+        rt.template_weapon.insert("tuskan".into(), "blaster".into());
+        rt.ai.insert(
+            1,
+            crate::ai::parse("alignment=-1.0, rank=0.5, fov=180, maxstep=0.3, sightdist=2.0, heardist=2.0\n\nBlindFire 750.0, 1.0, 0, 0.8, 0.0, 0.30\n"),
+        );
+        rt.ai_flags.insert(1, 0x232);
+        add_spawn_slots(&mut rt, 1);
+        rt.ai_last_seen.insert(1, [3.0, 0.0, 0.0]);
+        flood(&mut rt);
+        assert_eq!(rt.ai_tick(0, 0.1), 1, "the blind shot was refused underwater");
+        assert!(rt.sector_awareness.is_empty(), "the blind shot raised an awareness record");
+
+        // The same condition on a `PrimaryFire`-only class with the target in sight: refused.
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut actor = base.clone();
+        actor.pos = [0.0, 0.0, 0.0];
+        actor.yaw = -90.0; // faces +x
+        let mut player = base.clone();
+        player.pos = [3.0, 0.0, 0.0];
+        rt.things = vec![player, actor];
+        rt.templates = vec!["walkplayer".into(), "tuskan".into()];
+        rt.types = vec![10, 2];
+        rt.template_weapon.insert("tuskan".into(), "blaster".into());
+        rt.ai.insert(
+            1,
+            crate::ai::parse("alignment=-1.0, rank=0.5, fov=180, maxstep=0.3, sightdist=5.0, heardist=2.0, accuracy=0.15\n\nPrimaryFire 1500.0, 0.8, 4.0, 0.20, 0.0, 500.0, 0.00, 0.20, 0.00, 0.00\n"),
+        );
+        rt.ai_flags.insert(1, 0x232);
+        add_spawn_slots(&mut rt, 1);
+        rt.ai_detected.insert(1);
+        rt.ai_last_seen.insert(1, [3.0, 0.0, 0.0]);
+        flood(&mut rt);
+        assert_eq!(rt.ai_tick(0, 2.0), 0, "`PrimaryFire` fired underwater");
     }
 
     /// `sithAI_FireWeapon` (`0x4eba10`) runs `sithAI_sub_4EAD60` (`0x4ead60`) first: with the
