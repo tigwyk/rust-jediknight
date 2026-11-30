@@ -10452,3 +10452,10 @@ serves the floor branch without a shortcut; only the thing-face branch keeps one
 landed and a standing actor, which `an_actor_off_its_floor_falls_to_the_contact_and_stops` now
 asserts, so a live AI jump passes the dry-thing gate. The `sithAI_FireWeapon` comment that called the
 `+0x130` word `actor_flags` names it as the thing's `type_flags`, which the code reads.
+
+The row ladder's last arm was corrected red first. A floor inside the `0x1f0000` mask with none of
+`0x10000`, `0x20000`, `0x40000` or `0x80000` set (`0x100000` alone, for example) plays `jump`:
+`004fc270:41` adds 3 only when `0x80000` is set. The first cut sent every such floor to `jumpearth`.
+The test now holds `jump`, `jumpearth` and `jumpwater` for the `0x100000`, `0x80000` and `0x20000`
+floors. After it the suite, the battery and both gates read the same, and the three traces are
+byte-identical.

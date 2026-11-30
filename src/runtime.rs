@@ -6431,8 +6431,10 @@ impl Runtime {
                 "jumpmetal"
             } else if flags & 0x20000 | flags & 0x40000 != 0 {
                 "jumpwater"
-            } else {
+            } else if flags & 0x80000 != 0 {
                 "jumpearth"
+            } else {
+                "jump"
             };
             if let Some(row) = self.chatter_wav(index, mode) {
                 let at = self.things[index].pos;
@@ -22003,6 +22005,8 @@ mod tests {
                 std::collections::BTreeMap::from([
                     ("jump".to_string(), vec![sound_row("jump-1.wav", 1.0)]),
                     ("jumpmetal".to_string(), vec![sound_row("jumpmetal-1.wav", 1.0)]),
+                    ("jumpwater".to_string(), vec![sound_row("jumpwater-1.wav", 1.0)]),
+                    ("jumpearth".to_string(), vec![sound_row("jumpearth-1.wav", 1.0)]),
                 ]),
             );
             rt.surface_flags = vec![surface_flags; 4];
@@ -22020,6 +22024,17 @@ mod tests {
         let mut rt = actor_rt(2, 0, 0, true, 0x10000);
         hop(&mut rt);
         assert_eq!(last_wav(&rt).as_deref(), Some("jumpmetal-1.wav"));
+        // A floor with only `0x100000` set is inside the `0x1f0000` mask but carries none of the
+        // four bits the ladder reads, so it plays `jump` (`:41`); `0x80000` alone plays `jumpearth`.
+        let mut rt = actor_rt(2, 0, 0, true, 0x100000);
+        hop(&mut rt);
+        assert_eq!(last_wav(&rt).as_deref(), Some("jump-1.wav"), "a 0x100000-only floor");
+        let mut rt = actor_rt(2, 0, 0, true, 0x80000);
+        hop(&mut rt);
+        assert_eq!(last_wav(&rt).as_deref(), Some("jumpearth-1.wav"), "a 0x80000 floor");
+        let mut rt = actor_rt(2, 0, 0, true, 0x20000);
+        hop(&mut rt);
+        assert_eq!(last_wav(&rt).as_deref(), Some("jumpwater-1.wav"), "a 0x20000 floor");
         // Crouched (`0x10000`): 0.7 times.
         let mut rt = actor_rt(2, 0, 0x10000, true, 0);
         hop(&mut rt);
