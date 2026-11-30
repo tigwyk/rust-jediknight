@@ -10037,3 +10037,31 @@ setup writes it for every placed class actor before any Cog's `loading`/`startup
 before Cog startup"). The gap is an actor created after load, through `CreateThing` with an aiclass or
 through `AISetClass`. The cell says so now and points at #164; spec #158's Further Notes carried the same
 wrong claim and is corrected by a comment there.
+
+## `listen`'s instinct word keeps the greater strength (#170)
+
+`listen` (`FUN_0050a6f0`, `0x50a6f0`) walks the sector's awareness block in kind order 2, 1, 0
+(`decomp/0050a6f0_FUN_0050a6f0.c:40`), takes the first kind that passes the strength, reach,
+distance and cone tests, and copies into the instinct (`param_3`) the heard kind's strength: `fVar3
+= *(float *)(iVar1 + 4 + iVar9 * 4)` (`0050a6f0:78`). At `LAB_0050a838` the word at `param_3 + 8`
+becomes the greater of itself and `fVar3` (`0050a6f0:60-62`). The handler's later reads of the
+word are: the events-1/4 arm, which plays its mode and writes `0x3dcccccd` (0.1) only when the word
+is `0.0` (`0050a6f0:89-98`). The chance roll does **not** read the word: it compares
+`FUN_00512d00() * _DAT_0052329c` with the instinct's own weight (`param_2 + 0xc`, `0050a6f0:64`),
+and the `SetMoveThing(1.0)` order hangs on that roll and the moving bit (`0050a6f0:64-67`). The
+port already read both as the engine does (`instinct.weight` at the roll, the word's zero test in
+the events-1/4 arm), so only the store changed.
+
+Before: `sith_ai_cmd_listen` stored the hearing time in the word (`if *word < at { *word = at }`)
+behind a `shortcut:` comment. Now: the heard record's strength, kept when greater. The `shortcut:`
+comment is gone and the site cites `0050a6f0:60-62`, `:78`, `:89` and `:64`.
+
+Test `listen_keeps_the_greater_strength_in_its_word` (beside `listen`'s other tests in
+`src/runtime.rs`) holds the rule at the agreed seam: an event queued by
+`sith_ai_awareness_create_transmitting_event`, raised as AI event 2 by the awareness task
+(`run_awareness_tick`), the word read from `ai_inst_word`. Expected values from `0050a6f0:60-62`:
+a strength of 4.0 over the zero word gives 4.0; 2.0 over 4.0 leaves 4.0; 6.0 over 4.0 gives 6.0.
+The clock is set to 7.5 first, so a stored time would read 7.5 or 0 and fail.
+
+Roadmap row 210's remainder cell: drop the clause "`listen`'s instinct word keeps the strength
+(the port: the time)".
