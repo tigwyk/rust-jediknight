@@ -5802,8 +5802,12 @@ impl Runtime {
     ///
     /// Entering `fall` plays the class's `falling` sound first (`sithSoundClass_PlayModeFirst`,
     /// mode `0x36`) and sets typeflag `0x10000` on a live thing that lacks it; any other stride
-    /// stops that mode and clears the flag. The engine compares the stride's whole table entry,
-    /// armed mode included; the port compares the index, which is the same for the sound arm. Returns
+    /// stops that mode and clears the flag. The engine skips `sithPuppet_sub_4E4A20` (`0x4e4a20`)
+    /// while the stride's table entry — block = armed mode + 3 × water, index — is the one it
+    /// played, and that replays only when the entry's key id differs. The port's `changed`
+    /// compares the index alone and gates only this sound arm: a block change with the index
+    /// unchanged replays no sound, the `falling` flag being set from the first `fall` entry, and
+    /// the app restarts a clip when its key changes, as the engine replays. Returns
     /// the chosen axis's speed, which `sithPuppet_UpdatePuppet` advances a stride key flagged `1`
     /// by: `|speed| * dt * 280` frames.
     pub fn sith_puppet_update_thing_move(&mut self, index: usize) -> f32 {

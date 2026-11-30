@@ -10523,3 +10523,28 @@ After the change `cargo test --release` passes 599 tests; the headless checks `-
 `--force speed`, `--force healing`, `--weapons`, `--items`, `--save`, `--use-item` and `--pickup`
 pass; the route gate reads 85/1204 and the audio gate 1 drift (tick 180, `01cantinaband02.wav`),
 0 failures, both as before.
+
+## Two named differences on rows 207 and 208 are restated as what they are (#156)
+
+The pick order for the next remainder put row 208's stride compare and row 207's blind-shot skip
+first. Both were read against the engine before any code moved, and neither is open work.
+
+The stride compare. `sithPuppet_UpdateThingMove` (`0x4e4380`) skips `sithPuppet_sub_4E4A20`
+(`0x4e4a20`) while the stride's table entry — `(mode + block × 43 + 2) × 16` bytes into the model's
+key table at `thing+0x128`, block = the armed mode (`sithPuppet_SetArmedMode`, `0x4e47a0`) plus 3
+in water (`sithPuppet_SetMoveMode`, `0x4e4760`, from `sithThing_EnterWater` and `ExitWater`) — is
+the one it last played (`puppet+0x10`). `sithPuppet_sub_4E4A20` then replays only when the new
+entry's key id differs from the last entry's. The port's `changed` compares the index alone and
+gates only the `falling` sound arm: a block change with the index unchanged enters no new `fall`
+(the typeflag is already set) and stops nothing, so the arm reads the same. The app's
+`animate_actors` restarts a clip when its key changes (`drawn_key`), which is the engine's replay
+rule, and the shipped puppets' `BasedOn=` chains give each block its rows. Row 208 and the
+function's doc now say this.
+
+The blind shot. Row 207's cell said the `0x202` skip "is not driven at the tick seam".
+`sithAI_Process` (`0x4e9e20`) skips a `0x202`-flagged, dead or `0x3000`-worded actor before any
+instinct runs, and the port's `ai_tick_with_dispatch` has the same gates, so
+`sith_ai_cmd_blind_fire`'s own `0x202` refusal can never be reached by a test: a limit of the test,
+as #158's section recorded it, not a missing port. The cell now says so.
+
+Only comments and the two documents changed. `cargo test --release` passes 599 tests on the tree.
