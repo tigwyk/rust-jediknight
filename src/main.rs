@@ -28582,28 +28582,17 @@ fn setup(
         rt.ai_classes = world.ai_classes.clone().into_iter().collect();
         for (index, thing) in level.things.iter().enumerate() {
             // A placement's own `aiclass=` is what the engine loads (level 1's door powerdroid
-            // overrides its template); the template chain is only the fallback.
-            let class = thing
+            // overrides its template); the template chain is only the fallback. The placed thing
+            // goes through the same create as a Cog-made one (`sithThing_Initialize`, `0x4cd100`):
+            // the mode word `0x1004`, and the home anchor and facing at the placed pose, which is
+            // why the create runs now, while the level's things are still where they spawned.
+            // Retail's own `aistatus` at load prints the same `Flags=0x1004` for `gonkroam.ai` and
+            // `rydefault.ai` alike.
+            let aiclass = thing
                 .aiclass
                 .as_deref()
                 .or_else(|| level.template_param(&thing.template, "aiclass"));
-            if let Some(class) = class
-                && let Some(raw) = world.ai_classes.get(&class.to_ascii_lowercase())
-            {
-                rt.ai.insert(index, ai::parse(raw));
-                // `sithAI_Create` (`0x4e9cb0`) writes `ai+8 = 0x1004` for every placed class actor:
-                // the awake bit `0x4` `sensedanger` requires, plus the one-shot latch `0x1000`.
-                // Retail's own `aistatus` at load prints the same `Flags=0x1004` for `gonkroam.ai`
-                // and `rydefault.ai` alike.
-                let prior = rt.ai_flags.get(&index).copied().unwrap_or(0);
-                rt.ai_flags.insert(index, prior | 0x1004);
-                // `returnhome` walks the actor back to its own anchor (`ai + 0x93`), which is the
-                // placed position: record it now, while the level's things are still where they spawned.
-                let (home, yaw) = (rt.things[index].pos, rt.things[index].yaw.to_radians());
-                rt.ai_home.insert(index, home);
-                rt.ai_home_look.insert(index, [-yaw.sin(), yaw.cos(), 0.0]);
-                attached += 1;
-            }
+            attached += rt.sith_ai_create(index, aiclass) as usize;
         }
         if attached > 0 {
             println!("ai: {attached} actors with an instinct class");

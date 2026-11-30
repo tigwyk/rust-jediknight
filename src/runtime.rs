@@ -2824,11 +2824,12 @@ pub struct Runtime {
     /// The engine's `ai + 0x65` look **direction** (`sithAI_SetLookFrame`, `0x4eab80`): the flat
     /// unit vector the body blends its facing toward. Presence tracks the flag `0x8` turn.
     pub ai_look_dir: BTreeMap<usize, [f32; 2]>,
-    /// Each actor's home anchor: where it was placed. `returnhome`'s handler (`0x50bd70`) walks the
-    /// actor back to `ai + 0x93` (`SetMoveThing`) and then turns it there (`SetLookFrame`), so the
-    /// anchor is the thing's spawn position. Set when the instincts are attached to the live runtime.
+    /// Each actor's home anchor: where its AI block was made. `returnhome`'s handler (`0x50bd70`)
+    /// walks the actor back to `ai + 0x93` (`SetMoveThing`) and then turns it there (`SetLookFrame`),
+    /// so the anchor is the thing's position at `sithAI_Create`: its spawn position for a placed
+    /// actor, its creation position for a Cog-made one.
     pub ai_home: BTreeMap<usize, [f32; 3]>,
-    /// The placed look vector `sithAI_Create` copies to `ai + 0x96` (`thing + 0x94`):
+    /// The look vector `sithAI_Create` copies to `ai + 0x96` (`thing + 0x94`) when the block is made:
     /// `returnhome`'s arrival arm looks along it.
     pub ai_home_look: BTreeMap<usize, [f32; 3]>,
     /// When each scripted `AIFlee` ends. The verb (`0x501420`) only sets the fleeing mode; the class's
@@ -4249,26 +4250,42 @@ impl Runtime {
         self.initialize_explosion(index, self.things[index].type_flags);
         self.sith_particle_initialize(index);
         self.register_collision_thing(index);
-        self.sith_ai_create(index);
+        let aiclass = self.template_aiclass.get(&self.templates[index].to_ascii_lowercase()).cloned();
+        self.sith_ai_create(index, aiclass.as_deref());
     }
 
-/// `sithAI_Create` (`0x4e9cb0`): a thing whose control type (`thing+0x14`, set by the `aiclass=` case
-/// of `sithThing_ParseThingArg`, `0x4ced86`) is 2 (`sithThing_Initialize` `0x4cd100:24-26`,
-/// `sithThing_CreateThingAtPos` `0x4cd9e0:165-167`) gets an AI block when its class loaded, and the
-/// block's mode word is `0x1004` (`004e9cb0_sithAI_Create.c:45`): the awake bit `sensedanger` needs
-/// plus the one-shot latch only the awareness sweep's event 2 clears. It runs before the `created`
-/// message (`004cd9e0:181-183`). The move type (`thing+0x10`, `move=`) plays no part.
-/// shortcut: with no class the engine clears the thing's control type (`thing+0x14`) to 0
-/// (`004e9cb0:16,30`); the port keeps no control type and derives `moveType` from the template name.
-fn sith_ai_create(&mut self, index: usize) {
-    let key = self.templates[index].to_ascii_lowercase();
-        let class = self.template_aiclass.get(&key).and_then(|c| {
-            let c = c.trim().to_ascii_lowercase();
-            self.ai_classes.get(&c).or_else(|| c.strip_suffix(".ai").and_then(|n| self.ai_classes.get(n)))
-        });
-        let Some(class) = class else { return };
-        self.ai.insert(index, crate::ai::parse(class));
+    /// The text of the `.ai` class a name refers to, as the class table holds it: the table is keyed
+    /// by the file name, and a name without the extension resolves to the same class.
+    fn ai_class_named(&self, name: &str) -> Option<&str> {
+        let name = name.trim().to_ascii_lowercase();
+        self.ai_classes
+            .get(&name)
+            .or_else(|| name.strip_suffix(".ai").and_then(|n| self.ai_classes.get(n)))
+            .map(AsRef::as_ref)
+    }
+
+    /// `sithAI_Create` (`0x4e9cb0`): a thing whose control type (`thing+0x14`, set by the `aiclass=`
+    /// case of `sithThing_ParseThingArg`, `0x4ced86`) is 2 gets an AI block when its class
+    /// (`thing+0x274`) loaded. `sithThing_Initialize` (`0x4cd100:24-26`) calls it for a placed thing
+    /// and `sithThing_CreateThingAtPos` (`004cd9e0:128-130`) for a made one, before the `created`
+    /// message (`004cd9e0:144-146`). The block's mode word is `0x1004`
+    /// (`004e9cb0_sithAI_Create.c:45`): the awake bit `sensedanger` needs plus the one-shot latch
+    /// only the awareness sweep's event 2 clears. Its other seeds read the thing itself: the position
+    /// (`thing+0xb8`) is the home anchor `ai+0x24c` and the look vector (`thing+0x94`) the anchor's
+    /// facing `ai+0x258` (`004e9cb0_sithAI_Create.c:35-41`), which `returnhome` and `roam` read, and
+    /// the movespeed `ai+0x1bc` is 1.5 (`:46`). The move type (`thing+0x10`, `move=`) plays no part.
+    /// Returns whether a block was made.
+    /// shortcut: with no class the engine clears the thing's control type (`thing+0x14`) to 0
+    /// (`004e9cb0:16,30`); the port keeps no control type and leaves the thing as it is.
+    pub(crate) fn sith_ai_create(&mut self, index: usize, aiclass: Option<&str>) -> bool {
+        let Some(raw) = aiclass.and_then(|name| self.ai_class_named(name)) else { return false };
+        self.ai.insert(index, crate::ai::parse(raw));
         self.ai_flags.insert(index, 0x1004);
+        self.ai_move_speed.insert(index, AI_MOVE_SPEED);
+        let yaw = self.things[index].yaw.to_radians();
+        self.ai_home.insert(index, self.things[index].pos);
+        self.ai_home_look.insert(index, [-yaw.sin(), yaw.cos(), 0.0]);
+        true
     }
 
     fn stage_created(&mut self, index: usize, pos: [f32; 3], sector: i32, angles: [f32; 3]) {
@@ -14866,11 +14883,7 @@ fn sith_ai_create(&mut self, index: usize) {
                     Some(Value::Str(s)) => s.trim().to_ascii_lowercase(),
                     _ => String::new(),
                 };
-                let raw = self
-                    .ai_classes
-                    .get(&name)
-                    .or_else(|| name.strip_suffix(".ai").and_then(|n| self.ai_classes.get(n)))
-                    .cloned();
+                let raw = self.ai_class_named(&name).map(str::to_string);
                 if let (Ok(actor), Some(raw)) = (usize::try_from(idx(0)), raw)
                     && let Some(class) = self.ai.get_mut(&actor)
                 {
@@ -20937,6 +20950,42 @@ mod tests {
             ai_frame(&mut quiet, 0, 1.0 / 30.0);
         }
         assert_eq!(quiet.things[1].yaw, 0.0, "an actor without `randomturn` turned");
+    }
+
+    /// `sithAI_Create` (`004e9cb0_sithAI_Create.c:35-41`) copies the new actor's position
+    /// (`thing + 0xb8`) into its home anchor (`ai + 0x24c`) and its look vector (`thing + 0x94`)
+    /// into the anchor's facing (`ai + 0x258`), beside the mode word (`:45`) and the movespeed
+    /// `ai + 0x1bc` = 1.5 (`:46`). A Cog's `CreateThingAtPos` reaches the same create a placed
+    /// thing does (`004cd9e0:128-130`), so a Cog-created actor carries the anchor `returnhome`
+    /// and `roam` read.
+    #[test]
+    fn a_cog_created_actor_is_anchored_where_it_was_created() {
+        let mut rt = door_runtime();
+        rt.template_types.insert("cogactor".into(), 2);
+        rt.template_aiclass.insert("cogactor".into(), "probe.ai".into());
+        rt.ai_classes.insert("probe.ai".into(), "alignment=-1.0\nJump 2, 3\n".into());
+        add_spawn_slots(&mut rt, 1);
+        let created = rt.call(
+            "CreateThingAtPos",
+            &[
+                super::Value::Str("cogactor".into()),
+                super::Value::Num(7.0),
+                super::Value::Vec([3.0, 4.0, 5.0]),
+                super::Value::Vec([0.0, 90.0, 0.0]),
+            ],
+        )
+        .num();
+        assert_ne!(created, -1.0, "the actor was not created");
+        let actor = created as usize;
+        assert_eq!(rt.ai_home.get(&actor), Some(&[3.0, 4.0, 5.0]), "the anchor is not the creation position");
+        // A yaw of 90 degrees turns the forward axis onto -x, the engine's yaw basis (`forward_of_yaw`).
+        let look = rt.ai_home_look.get(&actor).copied().expect("no anchor facing");
+        assert!(
+            (look[0] + 1.0).abs() < 1e-6 && look[1].abs() < 1e-6 && look[2] == 0.0,
+            "the anchor facing is not the creation angles': {look:?}"
+        );
+        assert_eq!(rt.ai_move_speed.get(&actor), Some(&1.5), "the movespeed seed");
+        assert_eq!(rt.ai_flags.get(&actor), Some(&0x1004), "the mode word");
     }
 
     /// `roam` (`0x50b830`): an awake, not-searching actor turns its look vector by a random yaw
