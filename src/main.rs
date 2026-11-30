@@ -11132,6 +11132,8 @@ fn main() {
         // was reached with (the engine lags one opening behind its guard) and stops recursing when
         // the guard value is at the floor (`0x52315c` = 0.0). Eleven 0.1 s steps are more than the
         // task's strict 1000 ms, so they run it exactly once.
+        // The event's strength: `sithWeapon_FireProjectile`'s (`0x40800000`), kind 1.
+        let strength = 4.0;
         let connected = rt
             .sector_adjoins
             .iter()
@@ -11139,16 +11141,16 @@ fn main() {
             .flat_map(|(room, links)| {
                 links
                     .iter()
-                    .filter(|(_, cost)| *cost < runtime::AI_AWARE_SHOT)
+                    .filter(|(_, cost)| *cost < strength)
                     .map(move |(next, cost)| (room as i32, *next, *cost))
             })
             .next()
-            .expect("no opening costs less than a shot's awareness budget");
+            .expect("no opening costs less than the event's awareness budget");
         let (from, to, cost) = connected;
-        assert!(cost < runtime::AI_AWARE_SHOT, "an adjoin costs more than a shot is worth");
-        rt.sith_ai_awareness_create_transmitting_event(from, [1.0, 2.0, 3.0], 1, runtime::AI_AWARE_SHOT, Some(0));
+        assert!(cost < strength, "an adjoin costs more than the event is worth");
+        rt.sith_ai_awareness_create_transmitting_event(from, [1.0, 2.0, 3.0], 1, strength, Some(0));
         // A weaker event of the same kind in the same tick does not replace the stronger one.
-        rt.sith_ai_awareness_create_transmitting_event(from, [9.0, 9.0, 9.0], 1, runtime::AI_AWARE_SHOT * 0.5, Some(0));
+        rt.sith_ai_awareness_create_transmitting_event(from, [9.0, 9.0, 9.0], 1, strength * 0.5, Some(0));
         // Different kinds are separate slots, and the listener reads kind 2 before 1 and 0.
         rt.sith_ai_awareness_create_transmitting_event(from, [7.0, 7.0, 7.0], 0, runtime::AI_AWARE_KILL, Some(0));
         // An event at the floor is not stored (`0.0 < 0.0` is false) and crosses no opening at all.
@@ -11160,12 +11162,12 @@ fn main() {
         let from_block = block(&rt, from).expect("the event was not recorded in its own sector");
         assert_eq!(
             (from_block.strength[1], from_block.pos[1], from_block.source[1]),
-            (runtime::AI_AWARE_SHOT, [1.0, 2.0, 3.0], Some(0)),
+            (strength, [1.0, 2.0, 3.0], Some(0)),
             "a weaker event replaced the stronger one in the same kind"
         );
         assert_eq!(
             block(&rt, to).map(|block| block.strength[1]),
-            Some(runtime::AI_AWARE_SHOT),
+            Some(strength),
             "the event did not cross the adjoin into sector {to}"
         );
         assert_eq!(from_block.strength[0], runtime::AI_AWARE_KILL, "kind 0 was not kept in its own slot");
@@ -11177,7 +11179,7 @@ fn main() {
         }
         println!(
             "adjoins: awareness sector {from} -> {to} costs {cost:.2} (a shot carries {}, the floor is {}); an event at the floor crosses no opening, a weaker event cannot displace a kind's slot, and kind 2 answers before 1",
-            runtime::AI_AWARE_SHOT,
+            strength,
             runtime::AI_AWARE_FLOOR
         );
         // The cull reads the other bit: `ClearAdjoinFlags(surface, 1)` — `16a_crowadjoin.cog`'s

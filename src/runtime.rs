@@ -1898,11 +1898,6 @@ pub struct AwarenessBlock {
 /// from `JK.EXE`'s `.rdata`; the port carried an invented `0.00277` until the read), so the guard is
 /// "any positive strength crosses, a spent one does not".
 pub const AI_AWARE_FLOOR: f32 = 0.0;
-/// The strength a fired shot's event carries: `sithWeapon_WeaponFire` (`0x4d44f0`) creates it with
-/// `0x40800000` = 4.0. `sithActor_KillActor` uses 5.0 and `sithWeapon_DestroyWeapon` 2.0; the port
-/// raises the firing one, which is what a fight is mostly made of.
-/// `sithWeapon_WeaponFire`'s and `sithWeapon_FireProjectile`'s strength (`0x40800000`), kind 1.
-pub const AI_AWARE_SHOT: f32 = 2.0;
 /// `sithActor_KillActor`'s strength (`0x40a00000`), kind 0.
 pub const AI_AWARE_KILL: f32 = 5.0;
 /// `sithExplosion_MakeBlast`'s strength (`0x40400000`), kind 1.
@@ -8795,7 +8790,6 @@ impl Runtime {
             });
         }
         let mut fired = 0;
-        let mut shooters: Vec<usize> = Vec::new();
 
         // Every actor with an instinct class: `sithAI_Create` (`0x4e9cb0`) gives a thing an AI
         // block only when its `aiclass=` loaded, and the AI verbs gate on that block.
@@ -9409,7 +9403,6 @@ impl Runtime {
                     );
                 }
                 if let FireOutcome::Shot(shot) = outcome {
-                    shooters.push(index);
                     // `sithCog_ThingSendMessage(shooter, projectile, 0x24)` — the `fired`
                     // message, delivered with the new thing next frame.
                     self.send_thing_message(index, "fired", [shot as f64, 0.0]);
@@ -9483,20 +9476,6 @@ impl Runtime {
                     thing.ai_wait = delay_ms / 1000.0 * jitter;
                 }
             }
-        }
-
-        // `sithAIAwareness_CreateTransmittingEvent` (`0x4f2a90`) + `ProcessEvent` (`0x4f2c30`):
-        // firing raises an event at the shooter with strength 4.0, and the engine's propagation
-        // carries it through the adjoin graph for the shooter's own side. The record is the
-        // shooter's position, which is what makes reinforcements converge on gunfire.
-        for shooter in shooters {
-            let Some(thing) = self.things.get(shooter) else { continue };
-            let (sector, pos) = (thing.sector, thing.pos);
-            // `sithWeapon_WeaponFire` (`0x4d44f0`) and `FireProjectile` (`0x4d5f20`) raise kind **1**
-            // at strength **2.0** (`0x40800000`) with the weapon/thing as the source. Every shooter
-            // raises it — the player has no `.ai` class, and requiring one meant no actor ever heard
-            // the player's gunfire.
-            self.sith_ai_awareness_create_transmitting_event(sector, pos, 1, AI_AWARE_SHOT, Some(shooter));
         }
         fired
     }
@@ -11407,6 +11386,20 @@ impl Runtime {
                 ],
             }
         };
+        // `sithWeapon_FireProjectile` (`0x4d5f20`, `004d5f20:99-102`) raises kind 1 at strength
+        // `0x40800000` = 4.0 with the firing thing as the source, in its sector (`+0x5c`) at its
+        // position (`+0xb8`), before the projectile spawns — and only when its third argument, the
+        // sound handle, is non-zero. Only the `FireProjectile` verb's path names a sound: every AI
+        // caller of `sithWeapon_WeaponFire` (`0x4d44f0`) passes 0 (`004d44f0:13-16`).
+        if sound.is_some_and(|name| !name.trim().is_empty()) {
+            self.sith_ai_awareness_create_transmitting_event(
+                sector,
+                pos,
+                1,
+                4.0,
+                usize::try_from(shooter).ok(),
+            );
+        }
         let index = self.allocate_thing_slot(kind)?;
         if self.encounter_events_enabled {
             self.encounter_events.push(EncounterEvent::Shot {
@@ -21034,36 +21027,49 @@ mod tests {
         );
     }
 
-    /// The awareness record is keyed by **event kind**, not by alignment: `CreateTransmittingEvent`'s
-    /// third argument is a 0..2 slot (`0x4f2c30`), and every call site passes 0, 1 or 2 — the engine
-    /// has no notion of a light-side shot. The port keyed the record by the shooter's alignment, so a
-    /// shot could never reach an actor of the other side (and a shot by the player, who carries no
-    /// `.ai` class at all, raised no event: enemies never heard gunfire).
+    /// `sithWeapon_FireProjectile` (`0x4d5f20`), which the Cog verb `FireProjectile` (`0x507650`)
+    /// reaches, raises kind 1 at `0x40800000` = 4.0 with the firing thing as the source, in that
+    /// thing's sector (`+0x5c`) and at its position (`+0xb8`), only when its third argument — the
+    /// verb's popped sound handle — is non-zero (`004d5f20:99-102`). The port raised nothing here
+    /// and 2.0 for every AI shooter instead.
     #[test]
-    fn a_shot_raises_an_awareness_record_across_alignments_with_its_source() {
+    fn fire_projectile_queues_a_kind_1_event_only_with_a_sound() {
         let mut rt = door_runtime();
-        let base = rt.things[0].clone();
-        let mut player = base.clone();
-        player.pos = [-9.0, 0.0, 0.0]; // out of sight: the shot, not the body, is what the actor hears
-        let mut listener = base.clone();
-        listener.pos = [0.0, 0.0, 0.0]; // sector 7, alignment 1.0 (light)
-        let mut shooter = base.clone();
-        shooter.pos = [-1.2, 0.0, 0.0]; // the same room, behind the listener (out of its 90-degree view)
-        rt.things = vec![player, listener, shooter];
-        rt.templates = vec!["walkplayer".into(), "tuskan".into(), "door".into()];
-        rt.types = vec![10, 2, 0];
-        rt.template_speed.insert("tuskan".into(), 1.0);
-        rt.sector_adjoins = vec![Vec::new(); 8];
-        rt.ai.insert(
-            1,
-            crate::ai::parse(
-                "alignment=1.0, rank=0.5, fov=90, sightdist=2.0, heardist=4.0\n\nListen 1.0\nFollow 0.5, 0.1\n",
-            ),
+        let mut player = rt.things[0].clone();
+        player.pos = [-1.2, 0.04, 0.5];
+        player.sector = 7;
+        rt.things = vec![player];
+        rt.template_vel.insert("+ebolt".into(), [0.0, 6.0, 0.0]);
+        rt.template_damage.insert("+ebolt".into(), 12.0);
+        add_spawn_slots(&mut rt, 1);
+        let event = super::AwarenessEvent {
+            sector: 7,
+            source: Some(0),
+            pos: [-1.2, 0.04, 0.5],
+            kind: 1,
+            strength: 4.0,
+        };
+
+        let shot = rt.call(
+            "FireProjectile",
+            &[
+                super::Value::Num(0.0),
+                super::Value::Str("+ebolt".into()),
+                super::Value::Str("laser03.wav".into()),
+            ],
         );
-        rt.sith_ai_awareness_create_transmitting_event(7, [-1.2, 0.0, 0.0], 1, super::AI_AWARE_SHOT, Some(2));
-        run_awareness_tick(&mut rt);
-        let block = rt.awareness_blocks.get(&7).expect("no record");
-        assert_eq!((block.strength[1], block.source[1]), (super::AI_AWARE_SHOT, Some(2)), "the event did not keep its source thing");
+        assert_ne!(shot.num(), -1.0, "the verb's shot did not spawn");
+        assert_eq!(rt.awareness_queue, vec![event], "the scripted shot raised no kind-1 event at 4.0");
+
+        // No sound handle: no event, though the shot still spawns.
+        rt.awareness_queue.clear();
+        add_spawn_slots(&mut rt, 1);
+        let shot = rt.call(
+            "FireProjectile",
+            &[super::Value::Num(0.0), super::Value::Str("+ebolt".into())],
+        );
+        assert_ne!(shot.num(), -1.0, "the verb's silent shot did not spawn");
+        assert!(rt.awareness_queue.is_empty(), "a shot without a sound handle raised an event");
     }
 
     /// `sithWeapon_WeaponFireProjectile` (`0x4d45a0`) plays the sound the caller named through
@@ -23801,10 +23807,11 @@ mod tests {
         }
         assert!(rt.shots_fired > 0, "the turret never fired");
         assert_eq!(rt.things[1].pos, emplaced, "the turret walked");
-        // The shot raises kind 1; kind 2 belongs to a flagged weapon's own update.
+        // `sithWeapon_WeaponFire` (`0x4d44f0`) raises kind 1 only on a non-zero fifth argument, and
+        // every AI caller passes 0 (`0x50a2a3` for the turret): the shot queues no awareness event.
         assert!(
-            rt.awareness_queue.iter().any(|event| event.kind == 1),
-            "firing queued no kind-1 awareness event"
+            !rt.awareness_queue.iter().any(|event| event.kind == 1),
+            "a turret shot raised a kind-1 awareness event"
         );
     }
 
@@ -24159,6 +24166,38 @@ mod tests {
         let shot = rt.things.last().expect("a projectile");
         assert!(shot.vel[1] > 0.0, "the shot left off the +Y axis: {:?}", shot.vel);
         assert!(shot.vel[0].abs() < 1e-3, "the shot left off the +Y axis: {:?}", shot.vel);
+    }
+
+    /// `sithWeapon_WeaponFire` (`0x4d44f0`) raises kind 1 only when its fifth argument, a sound
+    /// handle, is non-zero, and `sithAI_FireWeapon` (`0x4eba10`) passes 0: an actor's own shot
+    /// queues no awareness event. The port raised one at 2.0 for every shooter.
+    #[test]
+    fn an_actors_primary_fire_queues_no_awareness_event() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut actor = base.clone();
+        actor.pos = [0.0, 0.0, 0.0];
+        actor.yaw = 0.0;
+        let mut player = base.clone();
+        player.pos = [0.0, 1.5, 0.0];
+        rt.things = vec![player, actor];
+        rt.templates = vec!["walkplayer".into(), "reeyeesgun".into()];
+        rt.types = vec![10, 2];
+        rt.template_weapon.insert("reeyeesgun".into(), "blaster".into());
+        rt.template_vel.insert("blaster".into(), [0.0, 8.0, 0.0]);
+        rt.template_damage.insert("blaster".into(), 10.0);
+        rt.ai_flags.insert(1, 0x232);
+        rt.ai.insert(
+            1,
+            crate::ai::parse(
+                "alignment=-1.0, rank=0.5, fov=180, sightdist=5.0\n\n\
+                 PrimaryFire 750.0, 0.8, 4.0, 0.0, 0.0, 500.0, 0.0, 0.0, 1.0, 0.0\n",
+            ),
+        );
+        add_spawn_slots(&mut rt, 1);
+        rt.ai_detected.insert(1);
+        assert_eq!(rt.ai_tick(0, 1.0 / 60.0), 1, "the actor did not fire");
+        assert!(rt.awareness_queue.is_empty(), "an AI shot raised an awareness event: {:?}", rt.awareness_queue);
     }
 
     /// `sithAICmd_PrimaryFire` (`0x509e40`) ends the fight on a target that is dead (`0x200`) or
