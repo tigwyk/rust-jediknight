@@ -6536,10 +6536,17 @@ impl Runtime {
     /// `CreateTransmittingEvent(thing->sector (+0x5c), thing->position (+0xb8), 0, maxRadius ×
     /// _DAT_00522f80, thing)`. `PlaySoundPos` (`0x4db880`) and `PlaySound` (`0x4db4f0`) have no
     /// thing and raise nothing.
-    /// shortcut: the engine reaches this arm only past its listener-distance cull
-    /// (`004dba60:44-47`) and before it takes a mixer channel; the port queues the request and
-    /// culls it in `play_requested_sounds`, so a sound the listener is too far to hear still
-    /// raises its event. Upgrade when the mixer's cull moves to the call.
+    /// shortcut: the engine reaches this arm only past two culls, and the port runs neither before
+    /// the event. The first is the listener's distance (`004dba60:44-47`): a call without the loop
+    /// flag returns when the listener is farther than the call's maximum radius, and the port culls
+    /// that late, in `play_requested_sounds`, so a sound the listener is too far to hear still
+    /// raises its event. The second is a replay gate (`004dba60:49-55`): for a thing of type 2 or 10,
+    /// when the flags carry `0x10000` and neither `0x100` nor `0x200`, the call returns while the
+    /// clock (`DAT_00836c14`) is under `thing+0x1bc`, then sets `thing+0x1bc` to the clock plus the
+    /// sound's length, `sound+0x38` (`sithSound_Load` `004ef1d0:76-83`: the data size over the rate
+    /// per millisecond, halved for 16-bit and again for stereo). 932 of the 1901 shipped rows carry
+    /// `0x10000`; the port's rows hold no length, so a replay inside the length raises again.
+    /// Upgrade when the mixer's culls move to the call.
     fn sith_sound_mixer_thing_awareness(&mut self, thing: usize, max_radius: f32) {
         let Some(state) = self.things.get(thing) else { return };
         let path_mover = self
