@@ -10553,9 +10553,9 @@ instinct runs, and the port's `ai_tick_with_dispatch` has the same gates, so
 `sith_ai_cmd_blind_fire`'s own `0x202` refusal can never be reached by a test: a limit of the test,
 as #158's section recorded it, not a missing port. The cell now says so.
 
-After the change `cargo test --release` passes 600 tests, the route gate reads 85/1204 and the
-audio gate 1 drift (tick 180, `01cantinaband02.wav`), 0 failures, both as before. The restarted
-clip itself was not watched in a window.
+After the change `cargo test --release` passes 600 tests. The route and audio readings first
+recorded here (85/1204, 1 drift) came from a stale `target\release\bevi-knight.exe`; see "The
+gates ran a stale binary" below. The restarted clip itself was not watched in a window.
 
 ## A state that starts its own track restarts on entry, and a `basedon=` block takes its base's rows (#156)
 
@@ -10580,7 +10580,56 @@ the app builds the table from it for every mode. `a_block_takes_the_rows_it_does
 was red first on the declared rows alone. The block-0 fallback stays for a name the whole chain
 lacks.
 
-After the change `cargo test --release` passes 601 tests, the eight headless checks (`--force`
-jump, speed and healing, `--weapons`, `--items`, `--save`, `--use-item`, `--pickup`) pass, the
-route gate reads 85/1204 and the audio gate 1 drift (tick 180), 0 failures, all as before. The
-swim and drawn-row clips were not watched in a window.
+After the change `cargo test --release` passes 601 tests. The check and gate readings first
+recorded here came from a stale `target\release\bevi-knight.exe`; see "The gates ran a stale
+binary" below. The swim and drawn-row clips were not watched in a window.
+
+## Every template's puppet is parsed, placed or not (#156, row 207)
+
+Row 207's named limit: a template that is neither placed nor static had no parsed puppet. The
+port collected puppets from the static rows and the placed things' templates, so a Cog-created
+actor from any other template read as having no `jump` row and kept `sithAI_Jump`'s velocity
+fallback, where the engine plays the key. The engine parses a template's `puppet=` with the
+template: `sithTemplate_Parse` (`0x4ddf30`) runs `sithThing_ParseArg` over the template's
+arguments, and `sithThing_ParseThingArg` (`0x4cecb0`) answers `puppet=` with
+`sithAnimClass_LoadEntry` (`0x4e50a0`), which reads `misc/pup/<name>.pup` into the class table
+unless the name is already there. Every template of the level takes that path, placed or not.
+
+The collection walks all of `level.templates` now; a template before the static count still
+caches into the static assets, as before, and the placed-things chain is gone, since a placed
+thing's template is in that list. Level 1 reads 11 puppets and 121 keyframes.
+`static_template_class_cog_is_shared_across_level_things` gained an unplaced template with its
+own puppet (`unplaced _base puppet=unplaced.pup`), and its assert that the puppet is parsed was
+red first.
+
+After the change `cargo test --release` passes 601 tests with a clean environment, the eight
+headless checks pass on a fresh build, and the route gate reads 85/1204.
+
+## The gates ran a stale binary; the audio oracle no longer matches the port (#156)
+
+A fresh build of the tree read differently from the binary the gates had been running. The
+session's environment carried `CARGO_TARGET_DIR` pointing at another checkout's target
+directory, so `cargo build --release` wrote there while `route-gate.ps1` and `audio-gate.ps1`
+replay `target\release\bevi-knight.exe` (`route-gate.ps1:140`, `audio-gate.ps1:77`), a file
+last written on 29 November at 19:36. `cargo test --release` compiles from source and was not
+affected; a route or audio reading taken in this environment for a commit after `3adf2ce` came
+from that stale binary and says nothing about the tree it was recorded for. The headless
+checks ran the same binary. `BK_EXIT_FRAMES=1` and `BK_AI_TRACE=1` had also leaked into the
+session; the commands unset all three now.
+
+Two `git bisect run` passes over `3adf2ce..HEAD`, each step a fresh build gated by the audio
+gate's exit code, found where the audio route's one-shot schedule moved. `1cdfc56` (#159, the
+awareness queue and its 1000 ms task) is the first commit the port oracle fails on: the first
+trooper shot moves from tick 504 to 216, where the retail capture's row carries `trprsht1.wav`
+and `pistol-1.wav`. `fa090e7` (#169, a sound's awareness at its maximum radius × 0.6) is the
+first with three or more differences: the schedule grows from 10 to 17 one-shots. On the working
+tree it is 14 one-shots, 7 differences from `level1-audio-port.tsv`, and the retail comparison
+reports three ambient-volume rows (ticks 108, 144 and 180 at 0.400, 0.400 and 0.500 where retail
+reads 0.300; the stale binary reported tick 180 alone). The schedule and the trace at `1c2b154`
+and on the working tree are byte-identical, so `a79650a550`, `7ed7dea63b` and the template
+puppets above move nothing on the audio route.
+
+The port's audio oracles (`level1-audio-port.tsv`, `level1-audio-schedule.tsv`) are the replay's
+own output. They have not been regenerated since the awareness work, so the audio gate fails at
+its oracle stage on every fresh build until they are. Regenerating them is the user's decision;
+this section records the readings and changes no fixture.

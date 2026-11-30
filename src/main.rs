@@ -20298,17 +20298,15 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
             keys.insert(name, key);
         }
     }
-    // The puppet and AI section callbacks (0x4e4ed0, 0x4f1230) load explicit static rows.
-    let static_names = static_level.assets.iter()
+    // The puppet section callback (0x4e4ed0) loads explicit static rows, and
+    // `sithThing_ParseThingArg` (0x4cecb0) loads every template's `puppet=` through
+    // `sithAnimClass_LoadEntry` (0x4e50a0) as the template is parsed, placed or not.
+    let puppet_names = static_level.assets.iter()
         .filter(|asset| asset.kind == jkl::AssetKind::Puppet)
         .map(|asset| (asset.name.to_ascii_lowercase(), true))
-        .chain(level.templates.iter().take(static_template_count)
-            .filter_map(|t| level.template_param(&t.name, "puppet"))
-            .map(|n| (n.to_ascii_lowercase(), true)));
-    let placed_names = level.things.iter()
-        .filter_map(|t| level.template_param(&t.template, "puppet"))
-        .map(|n| (n.to_ascii_lowercase(), false));
-    for (name, is_static) in static_names.chain(placed_names) {
+        .chain(level.templates.iter().enumerate()
+            .filter_map(|(index, t)| level.template_param(&t.name, "puppet").map(|n| (n.to_ascii_lowercase(), index < static_template_count))));
+    for (name, is_static) in puppet_names {
         if puppets.contains_key(&name) { continue; }
         let Some(raw) = gobs.read(&name) else { continue };
         let parsed = std::sync::Arc::new(pup::parse(&String::from_utf8_lossy(&raw)));
@@ -20328,7 +20326,7 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
         puppets.insert(name, parsed);
     }
     println!(
-        "{} puppets and {} keyframes parsed for placed actors",
+        "{} puppets and {} keyframes parsed for the level's templates",
         puppets.len(),
         keys.len()
     );
@@ -32254,7 +32252,7 @@ mod registration_tests {
         std::fs::create_dir_all(root.join("misc/snd")).unwrap();
         std::fs::create_dir_all(root.join("sound")).unwrap();
         std::fs::write(root.join("jkl/static.jkl"), "World materials 4\n0: free.mat 1.0 1.0\n1: free-sprite.mat 1.0 1.0\n2: free-particle.mat 1.0 1.0\n3: file-particle.mat 1.0 1.0\nend\nWorld sounds 1\norphan.wav\nend\nWorld models 1\n0: table.3do\nend\nWorld sprites 1\n0: table.spr\nend\nWorld keyframes 1\n0: orphan.key\nend\nWorld puppets 1\n0: table.pup\nend\nWorld aiclasses 1\n0: table.ai\nend\nWorld soundclasses 1\n0: table.snd\nend\nWorld cogs 1\n0: notice.cog\nend\nWorld templates 5\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\n_animated none type=actor model3d=static.3do puppet=static.pup aiclass=static.ai soundclass=static.snd\n_generated none type=particle material=generated.mat count=1 elementsize=0.1 range=1\nend\n").unwrap();
-        std::fs::write(root.join("level.jkl"), "World templates 5\n_base none type=actor cog=shadow.cog\nderived _base\nspark _spark\ncloud _cloud\ngenerated _generated\nend\nWorld things 16\n0: derived one 0 0 0 0 0 0 0\n1: derived two 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::write(root.join("level.jkl"), "World templates 6\n_base none type=actor cog=shadow.cog\nderived _base\nunplaced _base puppet=unplaced.pup\nspark _spark\ncloud _cloud\ngenerated _generated\nend\nWorld things 16\n0: derived one 0 0 0 0 0 0 0\n1: derived two 0 0 0 0 0 0 0\nend\n").unwrap();
         // The player thing is the mixer's listener (`DAT_0082f104`): without one beside the actor
         // its class rows are refused (`004dba60:36-47`).
         std::fs::write(root.join("next.jkl"), "World cogs 2\n0: probe.cog\n1: localvolume.cog\nend\nWorld templates 2\nanimated _animated\nwalkplayer none type=player\nend\nWorld things 16\n0: animated npc 0 0 0 0 0 0 0\n1: walkplayer listener 0 0 0 0 0 0 0\nend\n").unwrap();
@@ -32262,6 +32260,7 @@ mod registration_tests {
         std::fs::write(root.join("next3.jkl"), "World cogs 2\n0: probe.cog\n1: fileprobe.cog\nend\nWorld templates 4\nanimated _animated model3d=dynamic.3do\ntablefx none type=actor sprite=free.spr\ntableparticle none type=particle material=free-particle.mat count=1 elementsize=0.1 range=1\nfileparticle none type=actor particle=free.par\nend\nWorld things 16\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("ai/table.ai"), "alignment=-1, rank=0.5\nLookForTarget 500, 40000\n").unwrap();
         std::fs::write(root.join("table.pup"), "mode=0\nstand table.key 0x00 0 0\nend\n").unwrap();
+        std::fs::write(root.join("unplaced.pup"), "mode=0\nstand table.key 0x00 0 0\njump table.key 0x00 1 1\nend\n").unwrap();
         std::fs::write(root.join("table.key"), "FRAMES 2\nFPS 1\nJOINTS 1\nNODES 1\nNODE 0\nMESH NAME first\nENTRIES 2\n0: 0 0x0 2 0 0 0 0 0\n1: 1 0x0 2 0 0 0 0 0\n").unwrap();
         std::fs::write(root.join("ai/static.ai"), "alignment=-1, rank=0.5\nLookForTarget 500, 40000\n").unwrap();
         std::fs::write(root.join("probe.cog"), "symbols\nmessage startup\nmessage user0\nmessage user1\nmessage user2\nmessage user3\nmessage user4\nmessage user5\nmessage user6\nmessage user7\nmessage user8\nkeyframe clip=orphan.key local\nend\ncode\nstartup:\nAIClearMode(0, 0x4);\nreturn;\nuser0:\nSetInv(0, 130, AIGetMode(0));\nreturn;\nuser1:\nPlaySoundLocal(\"static.wav\", 1, 0, 0);\nreturn;\nuser2:\nSetInv(0, 131, GetKeyLen(clip));\nreturn;\nuser3:\nCreateThing(\"tablefx\", 0);\nreturn;\nuser4:\nCreateThing(\"tableparticle\", 0);\nreturn;\nuser5:\nPlaySoundLocal(\"orphan.wav\", 1, 0, 0);\nreturn;\nuser6:\nPlaySoundThing(\"orphan.wav\", 0, 1, 10, 30, 0);\nreturn;\nuser7:\nPlaySoundThing(\"static.wav\", 0, 1, 10, 30, 0);\nreturn;\nuser8:\nPlaySoundPos(\"orphan.wav\", GetThingPos(0), 1, 10, 30, 0);\nreturn;\nend\n").unwrap();
@@ -32319,6 +32318,10 @@ mod registration_tests {
         std::fs::write(root.join("static.mat"), mat).unwrap();
         let gobs = gob::GobSet::open(&root).unwrap();
         let world = load(&gobs, "level.jkl", None).unwrap();
+        // `sithThing_ParseThingArg` (`0x4cecb0`) loads a template's `puppet=` through
+        // `sithAnimClass_LoadEntry` (`0x4e50a0`) as the template is parsed, placed or not, so a
+        // Cog-created actor finds its puppet as a placed one does.
+        assert!(world.puppets.contains_key("unplaced.pup"), "an unplaced template's puppet was not parsed");
         let mut app = App::new();
         app.insert_resource(world)
             .insert_resource(LevelShader(false))
