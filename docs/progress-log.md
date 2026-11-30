@@ -10311,9 +10311,10 @@ cites the four callers' zeros rather than `sithWeapon_WeaponFire`'s own test: `s
 names no sound (`:85-86`), so the row goes through `sithSoundClass_PlayModeEntry` (`004e6cd0:34-35`)
 and `sithSoundMixer_PlaySoundThing`, whose event is `row[4] × 0.6`: a `move=path` shooter's row
 raises it and a physics actor's is stopped by the `thing+0x10` gate (`004dba60:56`). `queue_shot_sound`
-routes the row there for a shooter with an AI block, the argument `sithAI_FireWeapon` takes; a
-shooter without one, the player's own weapon fire on this path, keeps a plain request, which raises
-nothing. `an_ai_fire_row_raises_the_class_seams_event_for_a_path_mover` holds it, red first (the
+routes the row there for `sithAI_FireWeapon`'s own shot alone, which the aim marks (`fire_class_row`,
+cleared for `BlindFire`'s call, `fl & 0x100`); a scripted `FireProjectile` that names no sound, a
+blind shot and the player's own weapon fire keep a plain request, which raises nothing.
+`an_ai_fire_row_raises_the_class_seams_event_for_a_path_mover` holds it, red first (the
 path mover's row raised none): a `move=path` shooter at `[3, 4, 5]` in sector 7 with a `fire1` row of
 maximum radius 4.0 queues `(sector 7, [3, 4, 5], kind 0, 2.4, the shooter)`, the physics actor's row
 queues nothing, the player's own fire queues nothing, and every request keeps the `source` label the
@@ -10349,7 +10350,8 @@ scripted shot with a sound now queues two events, the verb's kind 1 at 4.0 and t
 2.4, and the physics gunner's scripted shot raises only kind 1. The merge `f690b4a` rewrote those two
 assertions to the engine's rule and changed no runtime code.
 
-**The two thing fields.** Two readings of the same offset were settled against the image while the
+**The two thing fields.** The two thing fields these gates read were settled against the image while
+the merges ran. `thing+0x10` is the move type: `sithThing_ParseThingArg`'s `move=` case writes 1 for
 merges ran. `thing+0x10` is the move type: `sithThing_ParseThingArg`'s `move=` case writes 1 for
 `physics` (`004cee1d`), 2 for `path` (`004cee47`) and 0 for `none` (`004cee75`); there is no
 `move=ai` token. `thing+0x14` is the control type: the `aiclass=` case sets it to 2 (`004ced86`),
@@ -10366,15 +10368,12 @@ deviation sentence: the engine clears the control type, not the move type, when 
 **The review.** The two-axis review of the merged branch found three behaviour differences, a
 fourth that followed from one of them, and the citation and comment corrections recorded in the
 section above; `66b20eb` to `709b141` (merged as `32e084e`) fix them, each behaviour change red
-first. Two differences stay declared, each with its `shortcut:` comment at its site: the
-`0x10000` replay gate of `sithSoundMixer_PlaySoundThing` (`004dba60:49-55`; the port's sound rows
-hold no length, and `sound+0x38` is the wav's length in milliseconds) and the `0x400`/`0x800` early
-return of `sithSoundClass_PlayModeEntry` (`004e6cd0:21-31`; the runtime has no list of the sounds
-the mixer is playing; two shipped rows carry `0x800`). One more is recorded here rather than in a
-comment: `queue_shot_sound` routes a shooter's fire row through the class seam when the shooter has
-an AI block, the argument `sithAI_FireWeapon` takes, so a Cog's `FireProjectile` that names no sound
-for such a shooter would also take the seam where the engine plays nothing; every shipped script
-names a sound.
+first. Three differences stay declared, each with its `shortcut:` comment at its site: the cull of a
+sound whose maximum radius does not reach the listener (`004dba60:36-47`), the `0x10000` replay gate
+of `sithSoundMixer_PlaySoundThing` (`:49-55`; the port's sound rows hold no length, and `sound+0x38`
+is the wav's length in milliseconds) and the `0x400`/`0x800` early return of
+`sithSoundClass_PlayModeEntry` (`004e6cd0:21-31`; the runtime has no list of the sounds the mixer is
+playing; two shipped rows carry `0x800`).
 
 **Checks on `32e084e`.** `cargo test --release` passes 594 tests. The headless battery passes
 (`--force jump`, `--force speed`, `--force healing`, `--weapons`, `--items`, `--save`, `--use-item`,
@@ -10386,5 +10385,10 @@ frozen fixture moved: on level 1 the removed events (the AI's shots and cries of
 the added ones (the player's `FireProjectile` verb) change what the actors hear without changing
 where the player walks or which sounds play.
 
+The commit after `6e27f2a` narrows the class row's routing to `sithAI_FireWeapon`'s own shot (the
+aim's `fire_class_row`, cleared for `BlindFire`'s call), where the review's fix had sent every
+unnamed shot of a shooter with an AI block through the seam; after it the suite, the battery and
+both gates read the same, and the three traces are byte-identical to `32e084e`'s.
+
 Roadmap row 157 names the two producers in place of "firing raises an event", and row 210's
-remainder cell lists the ported producers, their tests and the two declared differences.
+remainder cell lists the ported producers, their tests and the three declared differences.

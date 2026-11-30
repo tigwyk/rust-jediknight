@@ -3008,6 +3008,9 @@ struct AiAim {
     speed_scale: f32,
     /// `ai + 0x82`: the oriented `fireoffset=` point the bolt is born at.
     origin: [f32; 3],
+    /// `sithAI_FireWeapon` plays the shooter's class row (`004eba10:84`) before its shot; the
+    /// `BlindFire` call (`fl & 0x100`, `00509b30`) reaches `WeaponFire` directly and plays none.
+    fire_class_row: bool,
 }
 
 
@@ -11302,7 +11305,7 @@ impl Runtime {
                 dir = Self::jitter_aim(dir, err);
             }
         }
-        let aim = AiAim { dir, speed_scale, origin: eye };
+        let aim = AiAim { dir, speed_scale, origin: eye, fire_class_row: fl & 0x100 == 0 };
         let shot = match dispatch {
             Some(dispatch) => self.fire_toward(index as i64, &weapon, 0.0, None, Some(target), Some(aim), Some(&mut **dispatch)),
             None => self.fire_toward(index as i64, &weapon, 0.0, None, Some(target), Some(aim), None),
@@ -11618,24 +11621,24 @@ impl Runtime {
         // `sithSoundMixer_PlaySoundThing(sound, shooter, 1.0, …)` (`0x4dba60`) — but only when one is
         // named: `weap_bryar.cog` passes `pistol-1.wav`. The AI's own shot names none; its sound is
         // `sithAI_FireWeapon`'s own call, the shooter's class `fire1` row (`gr.snd`: `pistol-1.wav`
-        // at 1.0–4.0 units).
-        self.queue_shot_sound(shooter, pos, sound);
+        // at 1.0–4.0 units), which the aim carries as `fire_class_row`.
+        self.queue_shot_sound(shooter, pos, sound, aim.is_some_and(|a| a.fire_class_row));
         Some(index)
     }
 
     /// The wav a shot plays, on the shooter at volume 1.0, so `play_requested_sounds` applies the
     /// class's own fade radius. A named sound is `sithWeapon_WeaponFireProjectile`'s call
     /// (`004d45a0:80-81`): `PlaySoundThing(sound, shooter, 1.0, 1.0, 4.0, 0x180)`, whose event is
-    /// 4.0 × 0.6 for the player or a path mover (`004dba60:56`). No named sound is the AI's shot:
-    /// `sithAI_FireWeapon` (`004eba10`) plays the class row through
-    /// `sithSoundClass_PlayModeRandom(thing, 0x47 + mode)` (`:84`) before `sithWeapon_WeaponFire`
-    /// names no sound (`:85-86`), so for a shooter with an AI block the row takes the class seam,
-    /// `sithSoundClass_PlayModeEntry` (`004e6cd0:34-35`), and its event at `row[4] × 0.6`: a physics
-    /// actor's is stopped by the `thing+0x10` gate, a `move=path` shooter's is raised. A shooter
-    /// without a block, the player's own weapon fire on this path, keeps a plain request, which
-    /// raises nothing. The trace's `source` label is the one the frozen audio schedule carries for
-    /// these rows.
-    fn queue_shot_sound(&mut self, shooter: i64, at: [f32; 3], sound: Option<&str>) {
+    /// 4.0 × 0.6 for the player or a path mover (`004dba60:56`). An unnamed one on `sithAI_FireWeapon`'s
+    /// own shot (`fire_class_row`) is the class row the function plays through
+    /// `sithSoundClass_PlayModeRandom(thing, 0x47 + mode)` (`004eba10:84`) before `sithWeapon_WeaponFire`
+    /// names no sound (`:85-86`): the row takes the class seam, `sithSoundClass_PlayModeEntry`
+    /// (`004e6cd0:34-35`), and its event at `row[4] × 0.6`, which a physics actor's loses at the
+    /// `thing+0x10` gate and a `move=path` shooter's raises. Every other unnamed shot — the player's
+    /// own weapon fire, a scripted `FireProjectile` that names no sound, `BlindFire`'s — keeps a plain
+    /// request, which raises nothing. The trace's `source` label is the one the frozen audio schedule
+    /// carries for these rows.
+    fn queue_shot_sound(&mut self, shooter: i64, at: [f32; 3], sound: Option<&str>, fire_class_row: bool) {
         const SOURCE: &str = "sithWeapon_WeaponFireProjectile (0x4d45a0) -> sithSoundMixer_PlaySoundThing (0x4dba60)";
         let shooter_index = usize::try_from(shooter).ok();
         if let Some(name) = sound.map(str::trim).filter(|name| !name.is_empty()) {
@@ -11646,7 +11649,7 @@ impl Runtime {
             return;
         }
         let Some(row) = shooter_index.and_then(|index| self.shot_fire_wav(index)) else { return };
-        match shooter_index.filter(|index| self.ai.contains_key(index)) {
+        match shooter_index.filter(|index| fire_class_row && self.ai.contains_key(index)) {
             Some(index) => self.queue_sound_class_entry(index, row, at, 1.0, SOURCE),
             None => self.push_shot_sound(row.wav.clone(), Some(row), at, SOURCE, shooter_index),
         }
@@ -21327,7 +21330,9 @@ mod tests {
     /// names no sound (`:85-86`), so the row takes `sithSoundClass_PlayModeEntry` (`004e6cd0:34-35`)
     /// and `sithSoundMixer_PlaySoundThing`: its event is kind 0 at `row[4] × 0.6` in the shooter's
     /// sector at its position, for a `move=path` shooter only (`004dba60:56`). A physics actor's row
-    /// raises none, and the player's own weapon fire, which names no row on this path, raises none.
+    /// raises none. A shot that is not `sithAI_FireWeapon`'s own raises none either: the player's
+    /// weapon fire, a scripted `FireProjectile` that names no sound, and `BlindFire`'s call
+    /// (`00509b30`), which plays no row.
     #[test]
     fn an_ai_fire_row_raises_the_class_seams_event_for_a_path_mover() {
         let mut rt = door_runtime();
@@ -21345,6 +21350,7 @@ mod tests {
         rt.template_move.insert("greedo".into(), "physics".into());
         for (index, template) in ["turret", "greedo"].iter().enumerate() {
             rt.template_soundclass.insert((*template).into(), "gr.snd".into());
+            rt.template_weapon.insert((*template).into(), "+ebolt".into());
             rt.ai.insert(index + 1, crate::ai::parse("alignment=-1.0\n"));
         }
         rt.sound_classes.insert(
@@ -21355,17 +21361,28 @@ mod tests {
         row.max = 4.0;
         rt.template_vel.insert("+ebolt".into(), [0.0, 6.0, 0.0]);
         rt.template_damage.insert("+ebolt".into(), 12.0);
-        add_spawn_slots(&mut rt, 3);
-        assert!(rt.fire_spread(1, "+ebolt", 0.0).is_some(), "the path mover's shot did not spawn");
+        add_spawn_slots(&mut rt, 5);
+        // `sithAI_FireWeapon` with its readiness, range and facing gates skipped (`fl & 8`).
+        let fire = |rt: &mut Runtime, index: usize, fl: u32| {
+            rt.sith_ai_fire_weapon(index, 0, [0.0, 2.0, 0.0], 0.0, 9.0, 0.0, 0.0, 0, fl, Some(1.0), &mut None)
+        };
+        assert!(matches!(fire(&mut rt, 1, 8), FireOutcome::Shot(_)), "the path mover's shot did not spawn");
         assert_eq!(last_event(&rt), Some((7, [3.0, 4.0, 5.0], 0, 2.4, Some(1))), "the path mover's class row: 4.0 × 0.6");
         rt.awareness_queue.clear();
-        assert!(rt.fire_spread(2, "+ebolt", 0.0).is_some(), "the actor's shot did not spawn");
+        assert!(matches!(fire(&mut rt, 2, 8), FireOutcome::Shot(_)), "the actor's shot did not spawn");
         assert_eq!(last_event(&rt), None, "a physics actor's class row raised an event");
+        // A scripted `FireProjectile` that names no sound is `sithWeapon_WeaponFireProjectile`'s
+        // call alone: the row stays a plain request.
+        assert!(rt.fire_spread(1, "+ebolt", 0.0).is_some(), "the scripted shot did not spawn");
+        assert_eq!(last_event(&rt), None, "a scripted shot raised a kind-0 event");
+        // `BlindFire` reaches `WeaponFire` directly and plays no row.
+        assert!(matches!(fire(&mut rt, 1, 0x108), FireOutcome::Shot(_)), "the blind shot did not spawn");
+        assert_eq!(last_event(&rt), None, "a blind shot raised a kind-0 event");
         // The player's own fire names no sound on this path; its class row stays a plain request.
         rt.template_soundclass.insert("walkplayer".into(), "gr.snd".into());
         assert!(rt.player_fire(0, "+ebolt").is_some(), "the player's shot did not spawn");
         assert_eq!(last_event(&rt), None, "the player's own fire raised a kind-0 event");
-        assert_eq!(rt.sounds.len(), 3, "each shot did not play its row");
+        assert_eq!(rt.sounds.len(), 5, "each shot did not play its row");
         assert!(
             rt.sounds.iter().all(|s| s.source == "sithWeapon_WeaponFireProjectile (0x4d45a0) -> sithSoundMixer_PlaySoundThing (0x4dba60)"),
             "the audio schedule's source label changed"
