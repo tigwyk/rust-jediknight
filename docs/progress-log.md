@@ -10556,3 +10556,31 @@ as #158's section recorded it, not a missing port. The cell now says so.
 After the change `cargo test --release` passes 600 tests, the route gate reads 85/1204 and the
 audio gate 1 drift (tick 180, `01cantinaband02.wav`), 0 failures, both as before. The restarted
 clip itself was not watched in a window.
+
+## A state that starts its own track restarts on entry, and a `basedon=` block takes its base's rows (#156)
+
+Two follow-ups to the previous section, both from the review of `a79650a550`.
+
+The restart rule. `clip_restarts` compared keys alone, so a draw or holster row that shared its
+stride's key kept the stride's phase. In the engine such a row starts its own track:
+`sithPuppet_PlayMode` (`0x4e47d0`) and `PlayKey` always play, as death does through the actor's
+dying flag. The rule is `(own_track && drawn_state != state) || drawn_key != next` now: a
+script's `PlayKey`, a draw or holster row and death restart on entry, and a stride on a key
+change. The staying case of `two_states_that_share_one_key_run_on` was red first, since the old
+entry test restarted a playing draw row every frame.
+
+The state table. An actor's `states` held each move mode's declared rows alone, keyed
+`(name, mode)`, and `animate_actors` fell back to block 0. `ky.pup`'s gun-swim block (Mode 4,
+`BasedOn=3`) declares only `fire` and `fire2`, so a swimming actor with a drawn weapon played
+block 0's land `walk` and `run` (`kywalkF.key`, `kyrun0.key`) where the engine plays the swim
+block's `kysbswim.key`: `sithAnimClass_LoadPupEntry`
+(`0x4e5180`) copies the base mode's 43 slots before the mode's own rows are read. `Pup::rows_in_mode`
+walks the `basedon=` chain - the mode's rows, then the base's rows the mode does not define - and
+the app builds the table from it for every mode. `a_block_takes_the_rows_it_does_not_define_from_its_base`
+was red first on the declared rows alone. The block-0 fallback stays for a name the whole chain
+lacks.
+
+After the change `cargo test --release` passes 601 tests, the eight headless checks (`--force`
+jump, speed and healing, `--weapons`, `--items`, `--save`, `--use-item`, `--pickup`) pass, the
+route gate reads 85/1204 and the audio gate 1 drift (tick 180), 0 failures, all as before. The
+swim and drawn-row clips were not watched in a window.

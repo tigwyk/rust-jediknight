@@ -123,6 +123,25 @@ impl Pup {
         }
         false
     }
+
+    /// Every row move mode `mode` plays: the mode's own rows, then the rows of the mode its
+    /// `basedon=` names that it does not define itself (`sithAnimClass_LoadPupEntry`, `0x4e5180`,
+    /// copies the base mode's slots before the new mode's rows are read).
+    pub fn rows_in_mode(&self, mode: usize) -> Vec<&State> {
+        let mut rows: Vec<&State> = Vec::new();
+        let mut current = Some(mode);
+        // The shipped chains are two deep at most; the bound also stops a malformed file looping.
+        for _ in 0..8 {
+            let Some(m) = current else { break };
+            for state in self.states.iter().filter(|s| s.mode == m) {
+                if !rows.iter().any(|row| row.name == state.name) {
+                    rows.push(state);
+                }
+            }
+            current = self.basedon.iter().find(|(n, _)| *n == m).and_then(|(_, base)| *base);
+        }
+        rows
+    }
 }
 
 /// Parse one `.pup`. Never fails: an unreadable file yields no states.
@@ -239,5 +258,24 @@ mod tests {
         assert!(pup.has_state_in_mode("jump", 1));
         assert!(!pup.has_state_in_mode("jump", 2));
         assert!(!pup.has_state_in_mode("leap", 0));
+    }
+
+    /// `sithAnimClass_LoadPupEntry` (`0x4e5180`) copies a `basedon=` mode's rows before the
+    /// mode's own are read, so `ky.pup`'s gun-swim block (4, based on the swim block 3) plays the
+    /// swim rows under its own `fire`, never the land block's.
+    #[test]
+    fn a_block_takes_the_rows_it_does_not_define_from_its_base() {
+        let pup = parse(
+            "stand\tland.key\t0x00\t0\t0\nwalk\tlandwalk.key\t0x01\t2\t2\n\
+             mode=1, basedon=0\nstand\taim.key\t0x00\t0\t0\n\
+             mode=3\nstand\ttread.key\t0x00\t2\t2\nwalk\tswim.key\t0x00\t2\t2\n\
+             mode=4, basedon=3\nfire\tswimfire.key\t0x28\t1\t3\n",
+        );
+        let keys = |mode: usize| -> Vec<(&str, &str)> {
+            pup.rows_in_mode(mode).iter().map(|row| (row.name.as_str(), row.key.as_str())).collect()
+        };
+        assert_eq!(keys(4), [("fire", "swimfire.key"), ("stand", "tread.key"), ("walk", "swim.key")]);
+        assert_eq!(keys(1), [("stand", "aim.key"), ("walk", "landwalk.key")]);
+        assert_eq!(keys(0), [("stand", "land.key"), ("walk", "landwalk.key")]);
     }
 }

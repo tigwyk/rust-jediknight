@@ -21769,18 +21769,22 @@ fn spawn_models(
             .map(|state| state.key.to_ascii_lowercase())
             .filter(|key| world.keys.get(key).is_some_and(|key| key.is_drawable()));
         // Every animation the puppet can play, so a state name can become a keyfile when the
-        // actor starts moving. Mode 0 is the unarmed set — a `stand` lookup above already takes
-        // the first row, and mode 1 is the same animations with the weapon drawn.
+        // actor starts moving. Each move mode's rows are resolved through `basedon=`, as
+        // `sithAnimClass_LoadPupEntry` (`0x4e5180`) copies a base mode's slots before the mode's
+        // own rows are read: the gun- and saber-swim blocks (4 and 5, based on the swim block 3)
+        // play the swim rows under their own `fire`.
         let states: std::collections::BTreeMap<(String, usize), (String, u32)> = puppet
             .map(|puppet| {
-                puppet
-                    .states
-                    .iter()
-                    .filter(|s| world.keys.get(&s.key.to_ascii_lowercase()).is_some_and(|key| key.is_drawable()))
-                    .map(|s| {
-                        ((s.name.to_ascii_lowercase(), s.mode), (s.key.to_ascii_lowercase(), s.flags))
-                    })
-                    .collect()
+                let mut states = std::collections::BTreeMap::new();
+                for mode in 0..puppet.modes {
+                    for row in puppet.rows_in_mode(mode) {
+                        let key = row.key.to_ascii_lowercase();
+                        if world.keys.get(&key).is_some_and(|key| key.is_drawable()) {
+                            states.insert((row.name.to_ascii_lowercase(), mode), (key, row.flags));
+                        }
+                    }
+                }
+                states
             })
             .unwrap_or_default();
         let mut actor_parts: Vec<(Handle<Mesh>, i32, (f32, f32))> = Vec::new();
@@ -22871,7 +22875,8 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
                 .map(|(key, _)| key.clone())
                 .unwrap_or_else(|| animating_key(actor, actor.dying).to_string()),
         };
-        let restart = clip_restarts(scripted.is_some(), &actor.state, &actor.drawn_key, &next);
+        let own_track = scripted.is_some() || actor.dying || transition.is_some();
+        let restart = clip_restarts(own_track, state, &actor.state, &actor.drawn_key, &next);
         let state_changed = actor.state.as_str() != state;
         if (restart || state_changed) && !state.is_empty() && state != "stand" {
             println!(
@@ -22988,13 +22993,14 @@ fn draw_row(from: usize, to: usize) -> Option<&'static str> {
     }
 }
 
-/// Whether `animate_actors` restarts an actor's clip for the key `next`. `sithPuppet_sub_4E4A20`
-/// (`0x4e4a20`) replays a stride only when the new table entry's key id differs from the last
-/// one's, so two states that share a key — `ky.pup`'s water `walk` and `run`, both `kysbswim.key` —
-/// run on through the state change. A script's `PlayKey` starts its own track: entering a scripted
-/// clip restarts, staying in one does not.
-fn clip_restarts(scripted: bool, drawn_state: &str, drawn_key: &str, next: &str) -> bool {
-    drawn_key != next || (scripted && !drawn_state.is_empty())
+/// Whether `animate_actors` restarts an actor's clip for the state `state` and key `next`.
+/// `sithPuppet_sub_4E4A20` (`0x4e4a20`) replays a stride only when the new table entry's key id
+/// differs from the last one's, so two strides on one key - `ky.pup`'s water `walk` and `run`,
+/// both `kysbswim.key` - run on through the change. A state that starts its own track - a
+/// script's `PlayKey`, a draw or holster row, death (`sithPuppet_PlayMode`, `PlayKey`) - restarts
+/// when it is entered, whatever key it shares with the stride it replaces.
+fn clip_restarts(own_track: bool, state: &str, drawn_state: &str, drawn_key: &str, next: &str) -> bool {
+    (own_track && drawn_state != state) || drawn_key != next
 }
 
 /// The state an actor plays: its action track while it is shooting or reeling, else the stride the
@@ -34335,10 +34341,13 @@ mod rules_tests {
     #[test]
     fn two_states_that_share_one_key_run_on() {
         let swim = "kysbswim.key";
-        assert!(!clip_restarts(false, "walk", swim, swim), "walk to run restarted the swim clip");
-        assert!(clip_restarts(false, "run", swim, "kysbtred.key"), "a new key replays");
-        assert!(clip_restarts(true, "stand", "kystand0.key", "kyusew0.key"), "a script's PlayKey starts its track");
-        assert!(!clip_restarts(true, "", "kyusew0.key", "kyusew0.key"), "a playing script clip runs on");
+        assert!(!clip_restarts(false, "run", "walk", swim, swim), "walk to run restarted the swim clip");
+        assert!(clip_restarts(false, "stand", "run", swim, "kysbtred.key"), "a new key replays");
+        assert!(clip_restarts(true, "", "stand", "kystand0.key", "kyusew0.key"), "a script's PlayKey starts its track");
+        assert!(!clip_restarts(true, "", "", "kyusew0.key", "kyusew0.key"), "a playing script clip runs on");
+        // A draw row starts its own track even when it shares the stride's key, and runs on while it plays.
+        assert!(clip_restarts(true, "drawgun", "walk", swim, swim), "a draw row kept the stride's phase");
+        assert!(!clip_restarts(true, "drawgun", "drawgun", swim, swim), "a playing draw row restarted");
     }
 
     /// A sprite's `.mat` paints the effect on black, and the engine never draws palette entry 0 —
