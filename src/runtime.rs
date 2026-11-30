@@ -11714,10 +11714,10 @@ impl Runtime {
             .map_or(-1, |(bin, _)| *bin)
     }
 
-    /// A bin the weapon walk may stop on: its `items.dat` flags carry `0x4` and the player's bin is
-    /// available (`FUN_004d1180`/`FUN_004d1220`'s test).
+    /// A bin the weapon walk may stop on: its `items.dat` flags carry `0x4` and `0x1`, and the
+    /// player's bin is available (`sithInventory_FindNextTypeID`, `0x4d1180:168,183`).
     fn weapon_walk_stop(&self, bin: i32) -> bool {
-        self.bin_flag(bin, 4) && self.inventory_available(bin)
+        self.bin_flag(bin, 4) && self.bin_flag(bin, 1) && self.inventory_available(bin)
     }
 
     /// `sithInventory_FindNextTypeID` (`0x4d1180`) with mask `0x4`: the first stop above `bin`, then
@@ -11860,8 +11860,11 @@ impl Runtime {
     /// wait is over:
     /// 1. Each pressed weapon key `0xd..0x16` selects `SelectWeaponFollowing(key - 0xc)`; the first
     ///    selection that succeeds ends the callback.
-    /// 2. Each press of next (`0x1c`) or previous (`0x1d`) walks to the next available weapon bin,
-    ///    skipping bins whose Cog answers `autoselect` with exactly -1, and selects it.
+    /// 2. Each press of next (`0x1c`) or previous (`0x1d`) walks to the next weapon bin,
+    ///    skipping bins whose Cog answers `autoselect` with exactly -1, and selects it. A selection
+    ///    that succeeds repeats the walk once from the current weapon (`004d5a0e`), which sends
+    ///    one more `autoselect` to the taken bin and ends when `SelectWeapon` refuses it because a
+    ///    selection is pending (`004d52d0:23`).
     /// 3. With no selection pending, the fire keys: for mode 1 and then mode 0, a released key sends
     ///    `deactivated(mode)` and re-activates the other mode if its key is still down; a new press
     ///    deactivates the other mode first and then sends `activated(mode)`.
@@ -11897,26 +11900,37 @@ impl Runtime {
         }
         for (presses, step) in [(controls.next, Self::find_next_weapon as fn(&Self, i32) -> i32), (controls.prev, Self::find_previous_weapon)] {
             for _ in 0..presses {
-                let mut bin = step(self, self.cur_bin);
-                if bin == -1 {
-                    bin = step(self, 0);
-                }
-                // shortcut: the engine walks until an answer differs from -1 and spins forever when
-                // every weapon answers -1; the port stops after one lap of the 200 bins.
-                for _ in 0..200 {
-                    let answer = match self.bin_cog(bin) {
-                        Some(cog) => send(self, cog, "autoselect", 0, player),
-                        None => COG_NO_ANSWER,
-                    };
-                    if answer != -1.0 {
-                        break;
-                    }
-                    bin = step(self, bin);
+                // `004d5930-004d5a0e`: walk, select, and again while the selection succeeded.
+                loop {
+                    let mut bin = step(self, self.cur_bin);
                     if bin == -1 {
                         bin = step(self, 0);
                     }
+                    // shortcut: 0x4d5830:004d5997-004d59f3 has no counter, sentinel or wrap test and
+                    // spins forever while every stop answers -1.0; the port leaves after one lap of
+                    // the stops and selects nothing, as the engine never reaches SelectWeapon.
+                    let (first, mut taken) = (bin, false);
+                    loop {
+                        let answer = match self.bin_cog(bin) {
+                            Some(cog) => send(self, cog, "autoselect", 0, player),
+                            None => COG_NO_ANSWER,
+                        };
+                        if answer != -1.0 {
+                            taken = true;
+                            break;
+                        }
+                        bin = step(self, bin);
+                        if bin == -1 {
+                            bin = step(self, 0);
+                        }
+                        if bin == first {
+                            break;
+                        }
+                    }
+                    if !taken || !self.sith_weapon_select_weapon(player, bin, false, send) {
+                        break;
+                    }
                 }
-                self.sith_weapon_select_weapon(player, bin, false, send);
             }
         }
         if self.weapon_pending != -1 {
@@ -19751,14 +19765,14 @@ mod tests {
         assert_eq!(rt.weapon_for_bin(2).as_deref(), Some("someblaster"));
     }
 
-    /// A player with weapon bins 0..4 (`items.dat` flag 0x4; 0x20 makes them available): fists with
-    /// no Cog, an empty bin 1, `bryar` and `stlaser` with weapon Cogs 7 and 8, bin 2 current. Bin 5 is
-    /// held but neither a weapon nor available.
+    /// A player with weapon bins 0..4 (`items.dat` flag 0x4 and `sithInventory_RegisterType`'s `| 1`;
+    /// 0x20 makes them available): fists with no Cog, an empty bin 1, `bryar` and `stlaser` with
+    /// weapon Cogs 7 and 8, bin 2 current. Bin 5 is held but neither a weapon nor available.
     fn selection_runtime() -> (Runtime, usize) {
         let mut rt = door_runtime();
         let player = rt.local_player().expect("door_runtime has a player");
         rt.types[player] = 10;
-        for (bin, flags) in [(0, 0x24), (1, 0x24), (2, 0xa4), (3, 0xa4), (5, 0x0)] {
+        for (bin, flags) in [(0, 0x25), (1, 0x25), (2, 0xa5), (3, 0xa5), (5, 0x1)] {
             rt.item_flags.insert(bin, flags);
             rt.inv.insert(bin, 1.0);
         }
@@ -19816,25 +19830,80 @@ mod tests {
     }
 
     /// Next weapon (`0x4d5830`, key `0x1c`) walks `FindNextTypeID`, skipping a bin whose Cog answers
-    /// exactly -1, and wraps past 199; `AutoSelectWeapon` takes the strictly highest answer.
+    /// exactly -1, and wraps past 199; `AutoSelectWeapon` takes the strictly highest answer. The
+    /// engine's `004d5a0e` runs the walk again after a success: the current weapon is still bin 2,
+    /// so the taken bin is asked `autoselect` once more and `SelectWeapon` refuses it.
     #[test]
     fn next_weapon_skips_bins_answering_minus_one() {
         let (mut rt, player) = selection_runtime();
-        rt.item_flags.insert(4, 0xa4);
+        rt.item_flags.insert(4, 0xa5);
         rt.inv.insert(4, 1.0);
         rt.bin_cog_index.insert(4, 9);
         let log = std::cell::RefCell::new(Vec::new());
         let next = WeaponControls { next: 1, ..Default::default() };
         rt.sith_weapon_process_weapon_controls(next, &mut recording_send(&log, &[(8, -1.0), (9, 5.0), (7, 5.0)]));
         assert_eq!(rt.weapon_pending, 4, "bin 3 answered -1 and was still taken");
+        assert_eq!(
+            log.take(),
+            [
+                (8, "autoselect", 0),
+                (9, "autoselect", 0),
+                (9, "autoselect", -1),
+                (7, "deselected", -1),
+                (8, "autoselect", 0),
+                (9, "autoselect", 0),
+            ]
+        );
         rt.weapon_pending = -1;
         rt.cur_bin = 4;
-        log.take();
         // From 4 the walk wraps to bin 0 (fists, no Cog: no answer, so taken), which is held.
         rt.sith_weapon_process_weapon_controls(next, &mut recording_send(&log, &[]));
         assert_eq!(rt.weapon_pending, 0);
         rt.weapon_pending = -1;
         assert_eq!(rt.sith_weapon_auto_select(player, 1, &mut recording_send(&log, &[(7, 500.0), (8, 500.0), (9, -1.0)])), 2);
+    }
+
+    /// `004d5997-004d59f3`: when every stop's Cog answers -1.0 the engine never reaches
+    /// `SelectWeapon`; the port's one lap asks each of the four stops once and sends nothing more.
+    #[test]
+    fn a_lap_of_minus_one_answers_selects_nothing() {
+        let (mut rt, _) = selection_runtime();
+        rt.bin_cog_index.insert(0, 7);
+        rt.bin_cog_index.insert(1, 7);
+        let log = std::cell::RefCell::new(Vec::new());
+        let next = WeaponControls { next: 1, ..Default::default() };
+        rt.sith_weapon_process_weapon_controls(next, &mut recording_send(&log, &[(7, -1.0), (8, -1.0)]));
+        assert_eq!(log.take(), [(8, "autoselect", 0), (7, "autoselect", 0), (7, "autoselect", 0), (7, "autoselect", 0)]);
+        assert_eq!(rt.weapon_pending, -1, "a refused bin went pending");
+        let prev = WeaponControls { prev: 1, ..Default::default() };
+        rt.sith_weapon_process_weapon_controls(prev, &mut recording_send(&log, &[(7, -1.0), (8, -1.0)]));
+        assert_eq!(log.take(), [(7, "autoselect", 0), (7, "autoselect", 0), (8, "autoselect", 0), (7, "autoselect", 0)]);
+        assert_eq!(rt.weapon_pending, -1, "a refused bin went pending on the previous walk");
+    }
+
+    /// `sithInventory_FindNextTypeID` (`004d1180`) stops only on a registered bin whose `items.dat`
+    /// flags carry `0x4` and `0x1` and which is available: bin 3 is skipped for each missing word.
+    #[test]
+    fn the_weapon_walk_skips_a_bin_without_the_engine_stop_flags() {
+        let (mut rt, _) = selection_runtime();
+        let log = std::cell::RefCell::new(Vec::new());
+        let next = WeaponControls { next: 1, ..Default::default() };
+        for flags in [0xa4u32, 0xa1, 0x00] {
+            rt.item_flags.insert(3, flags);
+            rt.weapon_pending = -1;
+            rt.sith_weapon_process_weapon_controls(next, &mut recording_send(&log, &[(8, 5.0)]));
+            assert_eq!(rt.weapon_pending, 0, "bin 3 (flags {flags:#x}) was taken");
+            log.take();
+        }
+        rt.item_flags.insert(3, 0xa5);
+        rt.inv_available.insert(3, false);
+        rt.weapon_pending = -1;
+        rt.sith_weapon_process_weapon_controls(next, &mut recording_send(&log, &[(8, 5.0)]));
+        assert_eq!(rt.weapon_pending, 0, "an unavailable bin 3 was taken");
+        rt.inv_available.remove(&3);
+        rt.weapon_pending = -1;
+        rt.sith_weapon_process_weapon_controls(next, &mut recording_send(&log, &[(8, 5.0)]));
+        assert_eq!(rt.weapon_pending, 3, "bin 3 carries 0x5 and is available");
     }
 
     /// A second borrow by the thread that already holds the world is a wiring mistake, and it used
