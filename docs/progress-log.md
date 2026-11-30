@@ -10065,3 +10065,6 @@ The clock is set to 7.5 first, so a stored time would read 7.5 or 0 and fail.
 
 Roadmap row 210's remainder cell: drop the clause "`listen`'s instinct word keeps the strength
 (the port: the time)".
+
+`cargo test --release` passes 586 tests on `ffdfdf5` (the `spec/164-awareness-producers` tip is
+already an ancestor; the merge was a no-op).
