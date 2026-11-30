@@ -22871,22 +22871,24 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
                 .map(|(key, _)| key.clone())
                 .unwrap_or_else(|| animating_key(actor, actor.dying).to_string()),
         };
-        if actor.state.as_str() != state || actor.drawn_key != next {
-            // A state change restarts the clip: `sithPuppet_PlayMode` resets `animStartedMs`.
+        let restart = clip_restarts(scripted.is_some(), &actor.state, &actor.drawn_key, &next);
+        let state_changed = actor.state.as_str() != state;
+        if (restart || state_changed) && !state.is_empty() && state != "stand" {
+            println!(
+                "actor: thing {} plays `{next}` ({state}, {:.2} u/s at yaw {:.0})",
+                actor.thing,
+                stride_speed.abs(),
+                pose.unwrap_or(0.0)
+            );
+        }
+        if restart || state_changed {
             actor.state.clear();
             actor.state.push_str(state);
+        }
+        if restart {
             actor.drawn_key = next;
             actor.drawn = -1;
             actor.phase = 0.0;
-            if !state.is_empty() && state != "stand" {
-                println!(
-                    "actor: thing {} plays `{}` ({state}, {:.2} u/s at yaw {:.0})",
-                    actor.thing,
-                    actor.drawn_key,
-                    stride_speed.abs(),
-                    pose.unwrap_or(0.0)
-                );
-            }
         }
         let start = scripted.as_ref().map_or(0.0, |(_, _, frame)| *frame as f32);
         let restored = sim.as_deref().and_then(|sim| {
@@ -22984,6 +22986,15 @@ fn draw_row(from: usize, to: usize) -> Option<&'static str> {
         (drawn, 0) if drawn != 0 => Some("holster"),
         _ => None,
     }
+}
+
+/// Whether `animate_actors` restarts an actor's clip for the key `next`. `sithPuppet_sub_4E4A20`
+/// (`0x4e4a20`) replays a stride only when the new table entry's key id differs from the last
+/// one's, so two states that share a key — `ky.pup`'s water `walk` and `run`, both `kysbswim.key` —
+/// run on through the state change. A script's `PlayKey` starts its own track: entering a scripted
+/// clip restarts, staying in one does not.
+fn clip_restarts(scripted: bool, drawn_state: &str, drawn_key: &str, next: &str) -> bool {
+    drawn_key != next || (scripted && !drawn_state.is_empty())
 }
 
 /// The state an actor plays: its action track while it is shooting or reeling, else the stride the
@@ -34316,6 +34327,18 @@ mod rules_tests {
         // A puppet with no death state keeps its stand loop rather than blanking.
         let immortal = Actor { death: None, ..actor };
         assert_eq!(animating_key(&immortal, true), "kystand0.key");
+    }
+
+    /// `sithPuppet_sub_4E4A20` (`0x4e4a20`) replays a stride only when the new table entry's key
+    /// id differs from the last one's: `ky.pup`'s water `walk` and `run` are both `kysbswim.key`,
+    /// so that stride change runs on. A script's `PlayKey` starts its own track.
+    #[test]
+    fn two_states_that_share_one_key_run_on() {
+        let swim = "kysbswim.key";
+        assert!(!clip_restarts(false, "walk", swim, swim), "walk to run restarted the swim clip");
+        assert!(clip_restarts(false, "run", swim, "kysbtred.key"), "a new key replays");
+        assert!(clip_restarts(true, "stand", "kystand0.key", "kyusew0.key"), "a script's PlayKey starts its track");
+        assert!(!clip_restarts(true, "", "kyusew0.key", "kyusew0.key"), "a playing script clip runs on");
     }
 
     /// A sprite's `.mat` paints the effect on black, and the engine never draws palette entry 0 —

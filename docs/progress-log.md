@@ -10524,10 +10524,11 @@ After the change `cargo test --release` passes 599 tests; the headless checks `-
 pass; the route gate reads 85/1204 and the audio gate 1 drift (tick 180, `01cantinaband02.wav`),
 0 failures, both as before.
 
-## Two named differences on rows 207 and 208 are restated as what they are (#156)
+## Row 208's stride compare is ported in `animate_actors`; row 207's blind-shot skip is a limit of a test (#156)
 
 The pick order for the next remainder put row 208's stride compare and row 207's blind-shot skip
-first. Both were read against the engine before any code moved, and neither is open work.
+first. Both were read against the engine before any code moved. The first was a difference in the
+app after all; the second is a limit of a test.
 
 The stride compare. `sithPuppet_UpdateThingMove` (`0x4e4380`) skips `sithPuppet_sub_4E4A20`
 (`0x4e4a20`) while the stride's table entry — `(mode + block × 43 + 2) × 16` bytes into the model's
@@ -10536,10 +10537,15 @@ in water (`sithPuppet_SetMoveMode`, `0x4e4760`, from `sithThing_EnterWater` and 
 the one it last played (`puppet+0x10`). `sithPuppet_sub_4E4A20` then replays only when the new
 entry's key id differs from the last entry's. The port's `changed` compares the index alone and
 gates only the `falling` sound arm: a block change with the index unchanged enters no new `fall`
-(the typeflag is already set) and stops nothing, so the arm reads the same. The app's
-`animate_actors` restarts a clip when its key changes (`drawn_key`), which is the engine's replay
-rule, and the shipped puppets' `BasedOn=` chains give each block its rows. Row 208 and the
-function's doc now say this.
+(the typeflag is already set) and stops nothing, so the arm reads the same. The first reading took
+`animate_actors` to restart a clip when its key changes (`drawn_key`); it restarted on every state
+change as well (`actor.state != state ||`), so `ky.pup`'s water `walk` to `run` — one key,
+`kysbswim.key`, one id from the keyframe hash table (`sithAnimClass_LoadPupEntry`, `0x4e5180`) —
+restarted the swim clip where the engine runs on. The rule is `clip_restarts` now: a key change
+replays, and a script's `PlayKey` restarts on entry; the state name still changes, for the phase
+restore and the log. `two_states_that_share_one_key_run_on` was red first on the old rule. The
+shipped puppets' `BasedOn=` chains give each block their rows. Row 208 and the function's doc say
+this.
 
 The blind shot. Row 207's cell said the `0x202` skip "is not driven at the tick seam".
 `sithAI_Process` (`0x4e9e20`) skips a `0x202`-flagged, dead or `0x3000`-worded actor before any
@@ -10547,4 +10553,6 @@ instinct runs, and the port's `ai_tick_with_dispatch` has the same gates, so
 `sith_ai_cmd_blind_fire`'s own `0x202` refusal can never be reached by a test: a limit of the test,
 as #158's section recorded it, not a missing port. The cell now says so.
 
-Only comments and the two documents changed. `cargo test --release` passes 599 tests on the tree.
+After the change `cargo test --release` passes 600 tests, the route gate reads 85/1204 and the
+audio gate 1 drift (tick 180, `01cantinaband02.wav`), 0 failures, both as before. The restarted
+clip itself was not watched in a window.
