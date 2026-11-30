@@ -10037,3 +10037,68 @@ setup writes it for every placed class actor before any Cog's `loading`/`startup
 before Cog startup"). The gap is an actor created after load, through `CreateThing` with an aiclass or
 through `AISetClass`. The cell says so now and points at #164; spec #158's Further Notes carried the same
 wrong claim and is corrected by a comment there.
+
+## A sound's awareness is the call's maximum radius x 0.6, for the player or a path mover (issue #169)
+
+`sithSoundMixer_PlaySoundThing` (`0x4dba60`) raises one awareness event, and `004dba60:56-59` decides
+it: `if (thing == DAT_008319a4 || thing->moveType == 2) sithAIAwareness_CreateTransmittingEvent(thing->sector
+(+0x5c), &thing->position (+0xb8), 0, param_5 * _DAT_00522f80, thing)`. The gate is the player or a
+thing whose `moveType` (`+0x10`) is 2, the branch `004ceb90:40-46` sends to
+`sithTrackThing_LoadPathParams` (a `move=path` thing). `param_5` is the call's
+maximum radius, the same value the listener-distance test at `004dba60:44-47` compares against; the
+volume (`param_3`) is not read. `_DAT_00522f80` is 0.6. The arm runs after that test and before the
+mixer channel is taken (`004dba60:60`), so a sound the listener is too far to hear raises nothing.
+
+The callers fix the operand. `sithSoundClass_PlayModeRandom` (`0x4e6b70`) calls `PlayModeEntry` at
+volume 1.0 (`004e6b70:36`), and `sithSoundClass_PlayModeEntry` (`0x4e6cd0`) calls
+`PlaySoundThing(row[0], thing, row[2] * volume, row[3], row[4], flags)` (`004e6cd0:34-35`): the
+strength is the `.snd` row's maximum radius, so a 2.5-radius row is a 1.5 event. The shot names 4.0:
+`sithWeapon_WeaponFireProjectile` (`0x4d45a0`) calls `PlaySoundThing(param_5, shooter, 1.0, 1.0,
+0x40800000, 0x180)` only when a sound is named (`004d45a0:80-81`), a 2.4 event. The Cog verb
+`PlaySoundThing` (`0x4ff1b0`) reaches the same function at `0x4ff2d3` with the radii it scaled: a
+negative maximum reads `_DAT_00523220` (2.5, `0x4ff254`), otherwise the script value times
+`_DAT_0052321c` (0.1), raised to the minimum. `PlaySoundPos` (`0x4db880`, the verb's `0x4ff520`) and
+`PlaySound` (`0x4db4f0`, `PlaySoundLocal`'s `0x4ff669`) take no thing and have no such arm. The
+engine has no test for a Cog-created thing: it follows its `moveType` like any other.
+
+The port raised kind 0 at `volume x 0.6` for every thing at its one class-sound entry
+(`queue_sound_class_entry`), with the position the caller passed rather than the thing's own; the Cog
+verb and the named shot raised none. An actor's chatter, hurt cry and footsteps all made events the
+engine never makes, at a strength the volume decided.
+
+Now `sith_sound_mixer_thing_awareness(thing, max_radius)` is the one copy of the arm: it returns unless
+the thing is `local_player()` or its template's `move` is `path`, then queues kind 0 at
+`max_radius * AI_AWARE_SOUND_SCALE` (the constant stays, its doc corrected to the radius) in the
+thing's sector, at the thing's position, sourced to the thing. It is called from three sites:
+`queue_sound_class_entry` with the row's `max`, the verb `PlaySoundThing` with the scaled `max_radius`
+(the loop flag does not spare it, as in the engine), and `queue_shot_sound` with 4.0 when a sound is
+named. The class `fire1` row the port plays for an AI shot that names no sound is a stand-in with no
+engine call and raises nothing. One kept difference carries its `shortcut:` comment: the port queues
+the event at the call and culls by the listener's distance later, in `play_requested_sounds`, so a
+sound culled there still raises its event.
+
+Tests, read from the awareness queue:
+
+- `a_thing_sound_raises_awareness_only_for_the_player_or_a_path_mover` (the Cog verb): the player with
+  the shipped scripts' `-1, -1` radii queues `(sector 7, [1, 2, 3], kind 0, 1.5, player)`; a `move=path`
+  thing at volume 0.25 with radii 10, 40 queues `2.4` (40 x 0.1 x 0.6); a `move=none` thing and two
+  physics actors queue nothing; `PlaySoundPos` and `PlaySoundLocal` queue nothing.
+- `a_class_sound_is_an_event_at_its_max_radius_for_the_player_or_a_path_mover` (the class entry): a row
+  at volume 0.1 with `max = 2.5` queues `1.5` on the player and on a path mover, each at the thing's
+  position rather than the `[50, 50, 50]` the caller passed, and nothing on a physics actor; all three
+  sounds are still requested.
+- `a_shot_queues_the_shooters_fire_sound` keeps its sound checks and adds the engine's event: the
+  gunner's (physics) stand-in and named shots queue nothing, the player's named shot queues `2.4`.
+
+No earlier test asserted the old `volume x 0.6` events; the suite passed unchanged apart from these.
+
+`cargo test --release` passes 587 tests on `fa090e7`.
+
+Roadmap row 210's remainder cell: the queue is the engine's; producer gates outside this row, open as
+#164: AI fire raises no kind-1 event in the engine (the port raises 2.0; the player's `FireProjectile`
+verb raises 4.0, the port none), `listen`'s instinct word keeps the strength (the port: the time), and
+actors created after load (`CreateThing` with an aiclass, `AISetClass`) do not get `sithAI_Create`'s
+`0x1004` seed, which placed class actors do get before any Cog runs; a sound's awareness is the
+engine's (#169: `sithSoundMixer_PlaySoundThing` `0x4dba60` raises kind 0 at the call's maximum radius x
+0.6, in the thing's sector at its position, for the player or a `move=path` thing only; `PlaySoundPos`
+and `PlaySoundLocal` raise none; the event is queued before the port's listener-distance cull)
