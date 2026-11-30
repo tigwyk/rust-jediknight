@@ -11616,37 +11616,44 @@ impl Runtime {
         }
         // `sithWeapon_WeaponFireProjectile` (`0x4d45a0`) plays the sound the caller named through
         // `sithSoundMixer_PlaySoundThing(sound, shooter, 1.0, …)` (`0x4dba60`) — but only when one is
-        // named: `weap_bryar.cog` passes `pistol-1.wav`, while the AI's own shot names none, so an
-        // actor's class `fire1` row stands in (`gr.snd`: `pistol-1.wav` at 1.0–4.0 units).
+        // named: `weap_bryar.cog` passes `pistol-1.wav`. The AI's own shot names none; its sound is
+        // `sithAI_FireWeapon`'s own call, the shooter's class `fire1` row (`gr.snd`: `pistol-1.wav`
+        // at 1.0–4.0 units).
         self.queue_shot_sound(shooter, pos, sound);
         Some(index)
     }
 
-    /// The wav a shot plays, queued the way `sithWeapon_WeaponFireProjectile` plays it: on the
-    /// shooter, at volume 1.0, so `play_requested_sounds` applies the class's own fade radius.
+    /// The wav a shot plays, on the shooter at volume 1.0, so `play_requested_sounds` applies the
+    /// class's own fade radius. A named sound is `sithWeapon_WeaponFireProjectile`'s call
+    /// (`004d45a0:80-81`): `PlaySoundThing(sound, shooter, 1.0, 1.0, 4.0, 0x180)`, whose event is
+    /// 4.0 × 0.6 for the player or a path mover (`004dba60:56`). No named sound is the AI's shot:
+    /// `sithAI_FireWeapon` (`004eba10`) plays the class row through
+    /// `sithSoundClass_PlayModeRandom(thing, 0x47 + mode)` (`:84`) before `sithWeapon_WeaponFire`
+    /// names no sound (`:85-86`), so for a shooter with an AI block the row takes the class seam,
+    /// `sithSoundClass_PlayModeEntry` (`004e6cd0:34-35`), and its event at `row[4] × 0.6`: a physics
+    /// actor's is stopped by the `thing+0x10` gate, a `move=path` shooter's is raised. A shooter
+    /// without a block, the player's own weapon fire on this path, keeps a plain request, which
+    /// raises nothing. The trace's `source` label is the one the frozen audio schedule carries for
+    /// these rows.
     fn queue_shot_sound(&mut self, shooter: i64, at: [f32; 3], sound: Option<&str>) {
-        let named = sound.map(str::trim).filter(|name| !name.is_empty());
-        let (wav, class_row) = match named {
-            Some(name) => (name.to_ascii_lowercase(), None),
-            None => {
-                let Some(index) = usize::try_from(shooter).ok() else { return };
-                let Some(row) = self.shot_fire_wav(index) else { return };
-                (row.wav.clone(), Some(row))
+        const SOURCE: &str = "sithWeapon_WeaponFireProjectile (0x4d45a0) -> sithSoundMixer_PlaySoundThing (0x4dba60)";
+        let shooter_index = usize::try_from(shooter).ok();
+        if let Some(name) = sound.map(str::trim).filter(|name| !name.is_empty()) {
+            if let Some(index) = shooter_index {
+                self.sith_sound_mixer_thing_awareness(index, AI_AWARE_FIRE);
             }
-        };
-        // `004d45a0:80-81`: the named call is `PlaySoundThing(sound, shooter, 1.0, 1.0, 4.0, 0x180)`,
-        // so its event is 4.0 × 0.6 = 2.4. The class row is another call: `sithAI_FireWeapon` plays
-        // it through `sithSoundClass_PlayModeRandom(thing, 0x47 + mode)` (`004eba10:84`) before
-        // `sithWeapon_WeaponFire` names no sound (`:85-86`), so it reaches the same arm through
-        // `sithSoundClass_PlayModeEntry` (`004e6cd0:34-35`). A physics actor is stopped there by the
-        // `thing+0x10` gate (`004dba60:56`), not by a missing call; a `move=path` shooter's row would
-        // raise `row[4] × 0.6`.
-        // shortcut: the port queues the class row here without that event, so a `move=path` shooter's
-        // row raises none; no shipped template pairs `move=path` with `aiclass=`. Upgrade when the
-        // row goes through `queue_sound_class_entry`.
-        if named.is_some() && let Ok(shooter) = usize::try_from(shooter) {
-            self.sith_sound_mixer_thing_awareness(shooter, AI_AWARE_FIRE);
+            self.push_shot_sound(name.to_ascii_lowercase(), None, at, SOURCE, shooter_index);
+            return;
         }
+        let Some(row) = shooter_index.and_then(|index| self.shot_fire_wav(index)) else { return };
+        match shooter_index.filter(|index| self.ai.contains_key(index)) {
+            Some(index) => self.queue_sound_class_entry(index, row, at, 1.0, SOURCE),
+            None => self.push_shot_sound(row.wav.clone(), Some(row), at, SOURCE, shooter_index),
+        }
+    }
+
+    /// A shot's request on a new channel: volume 1.0, at the shot's position, on the shooter.
+    fn push_shot_sound(&mut self, wav: String, class_row: Option<std::sync::Arc<SoundClassRow>>, at: [f32; 3], source: &'static str, thing: Option<usize>) {
         let channel = self.sound_volume.len();
         self.sound_volume.push(1.0);
         self.sound_pitch.push(1.0);
@@ -11658,8 +11665,8 @@ impl Runtime {
             class_row,
             channel,
             pitch: 1.0,
-            source: "sithWeapon_WeaponFireProjectile (0x4d45a0) -> sithSoundMixer_PlaySoundThing (0x4dba60)",
-            thing: usize::try_from(shooter).ok(),
+            source,
+            thing,
         });
     }
 
@@ -21265,6 +21272,7 @@ mod tests {
         rt.things = vec![base, gunner];
         rt.templates = vec!["walkplayer".into(), "greedo".into()];
         rt.types = vec![10, 2];
+        rt.ai.insert(1, crate::ai::parse("alignment=-1.0\n"));
         rt.template_soundclass.insert("greedo".into(), "gr.snd".into());
         rt.sound_classes.insert(
             "gr.snd".into(),
@@ -21312,6 +21320,56 @@ mod tests {
             ],
         );
         assert_eq!(last_event(&rt), Some((7, [0.0, 0.0, 0.0], 0, 2.4, Some(0))), "the player's named shot");
+    }
+
+    /// `sithAI_FireWeapon` (`004eba10`) plays the shooter's class row through
+    /// `sithSoundClass_PlayModeRandom(thing, 0x47 + mode)` (`:84`) before `sithWeapon_WeaponFire`
+    /// names no sound (`:85-86`), so the row takes `sithSoundClass_PlayModeEntry` (`004e6cd0:34-35`)
+    /// and `sithSoundMixer_PlaySoundThing`: its event is kind 0 at `row[4] × 0.6` in the shooter's
+    /// sector at its position, for a `move=path` shooter only (`004dba60:56`). A physics actor's row
+    /// raises none, and the player's own weapon fire, which names no row on this path, raises none.
+    #[test]
+    fn an_ai_fire_row_raises_the_class_seams_event_for_a_path_mover() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut mover = base.clone();
+        mover.pos = [3.0, 4.0, 5.0];
+        mover.sector = 7;
+        let mut actor = base.clone();
+        actor.pos = [7.0, 8.0, 9.0];
+        actor.sector = 7;
+        rt.things = vec![base, mover, actor];
+        rt.templates = vec!["walkplayer".into(), "turret".into(), "greedo".into()];
+        rt.types = vec![10, 2, 2];
+        rt.template_move.insert("turret".into(), "path".into());
+        rt.template_move.insert("greedo".into(), "physics".into());
+        for (index, template) in ["turret", "greedo"].iter().enumerate() {
+            rt.template_soundclass.insert((*template).into(), "gr.snd".into());
+            rt.ai.insert(index + 1, crate::ai::parse("alignment=-1.0\n"));
+        }
+        rt.sound_classes.insert(
+            "gr.snd".into(),
+            std::collections::BTreeMap::from([("fire1".to_string(), vec![sound_row("pistol-1.wav", 1.0)])]),
+        );
+        let row = std::sync::Arc::make_mut(&mut rt.sound_classes.get_mut("gr.snd").unwrap().get_mut("fire1").unwrap()[0]);
+        row.max = 4.0;
+        rt.template_vel.insert("+ebolt".into(), [0.0, 6.0, 0.0]);
+        rt.template_damage.insert("+ebolt".into(), 12.0);
+        add_spawn_slots(&mut rt, 3);
+        assert!(rt.fire_spread(1, "+ebolt", 0.0).is_some(), "the path mover's shot did not spawn");
+        assert_eq!(last_event(&rt), Some((7, [3.0, 4.0, 5.0], 0, 2.4, Some(1))), "the path mover's class row: 4.0 × 0.6");
+        rt.awareness_queue.clear();
+        assert!(rt.fire_spread(2, "+ebolt", 0.0).is_some(), "the actor's shot did not spawn");
+        assert_eq!(last_event(&rt), None, "a physics actor's class row raised an event");
+        // The player's own fire names no sound on this path; its class row stays a plain request.
+        rt.template_soundclass.insert("walkplayer".into(), "gr.snd".into());
+        assert!(rt.player_fire(0, "+ebolt").is_some(), "the player's shot did not spawn");
+        assert_eq!(last_event(&rt), None, "the player's own fire raised a kind-0 event");
+        assert_eq!(rt.sounds.len(), 3, "each shot did not play its row");
+        assert!(
+            rt.sounds.iter().all(|s| s.source == "sithWeapon_WeaponFireProjectile (0x4d45a0) -> sithSoundMixer_PlaySoundThing (0x4dba60)"),
+            "the audio schedule's source label changed"
+        );
     }
 
     /// `sithSoundMixer_PlaySoundThing` (`004dba60:56-59`) raises kind 0 at `maxRadius × 0.6`

@@ -10247,7 +10247,8 @@ fire clause ("AI fire raises no kind-1 event in the engine (the port raises 2.0;
 
 The two-axis review of the integration branch `spec/164-awareness-producers` read the four tickets'
 changes against the engine and found three behaviour differences and a set of comments, citations and
-log sentences to correct. The behaviour changes each went in red first.
+log sentences to correct; a fourth behaviour change followed from the review's finding on the AI's
+class row. Each went in red first.
 
 **The verb's gate.** `sithCogFunctionSound_PlaySoundThing` (`0x4ff1b0`, disassembly only) calls
 `sithSoundMixer_PlaySoundThing`, the one path that raises the awareness event, at `0x4ff2d3` only when
@@ -10305,12 +10306,19 @@ message); the file has 155 lines, and the earlier numbers did not resolve. `fire
 cites the four callers' zeros rather than `sithWeapon_WeaponFire`'s own test: `sithAI_FireWeapon`
 (`004eba10:85-86`, `0x4ebd57 push 0`), the blind-fire handler `FUN_00509b30` (`00509b30:49`,
 `0x509c7c push 0`) and the turret handler `FUN_0050a0f0` (`0050a0f0:74` and `:144`, `0x50a2a3` and
-`0x50a63d push 0`). `queue_shot_sound`'s comment says what the engine does with the AI's class row:
-`sithAI_FireWeapon` plays it through `sithSoundClass_PlayModeRandom(thing, 0x47 + mode)`
-(`004eba10:84`), so a physics actor is stopped by the `thing+0x10` gate (`004dba60:56`), not by a
-missing call, and a `move=path` shooter's row would raise `row[4] × 0.6`; the port keeps that
-difference under a `shortcut:` (no shipped template pairs `move=path` with `aiclass=`). The
-`AISetClass` comment names the control-type test (`005014b2`) and why the port drops it. The
+`0x50a63d push 0`). The AI's class row takes the class seam: `sithAI_FireWeapon` plays it through
+`sithSoundClass_PlayModeRandom(thing, 0x47 + mode)` (`004eba10:84`) before `sithWeapon_WeaponFire`
+names no sound (`:85-86`), so the row goes through `sithSoundClass_PlayModeEntry` (`004e6cd0:34-35`)
+and `sithSoundMixer_PlaySoundThing`, whose event is `row[4] × 0.6`: a `move=path` shooter's row
+raises it and a physics actor's is stopped by the `thing+0x10` gate (`004dba60:56`). `queue_shot_sound`
+routes the row there for a shooter with an AI block, the argument `sithAI_FireWeapon` takes; a
+shooter without one, the player's own weapon fire on this path, keeps a plain request, which raises
+nothing. `an_ai_fire_row_raises_the_class_seams_event_for_a_path_mover` holds it, red first (the
+path mover's row raised none): a `move=path` shooter at `[3, 4, 5]` in sector 7 with a `fire1` row of
+maximum radius 4.0 queues `(sector 7, [3, 4, 5], kind 0, 2.4, the shooter)`, the physics actor's row
+queues nothing, the player's own fire queues nothing, and every request keeps the `source` label the
+frozen audio schedule carries. The `AISetClass` comment names the control-type test (`005014b2`)
+and why the port drops it. The
 `PlaySound` label names `sithSoundMixer_PlaySound` (`0x4db4f0`), the function `PlaySoundLocal`
 (`0x4ff5b0`, `0x4ff669`) and `PlaySoundGlobal` (`0x4ff6a0`, `0x4ff75b`) call. `AI_AWARE_FIRE` (4.0,
 `0x40800000`) replaces the three bare strengths beside `AI_AWARE_KILL` and `AI_AWARE_BLAST`, and
@@ -10321,9 +10329,9 @@ heading form, the #171 merge note sits under #171, the #168 section names the on
 #171 correction names `b5fe2bd` (merged as `6d1d161`), and `docs/gaps.md`'s AI row states the ported
 rule instead of `AI_AWARE_SHOT` through `transmit_awareness`.
 
-`cargo test --release` passes 593 tests on `25ea0ce`.
+`cargo test --release` passes 594 tests on the commit after `25ea0ce`, which routes the AI's row.
 
 Roadmap row 210's remainder cell: the producers the review left declared, each with its `shortcut:`
 comment: the listener cull and the `0x10000` replay gate of `sithSoundMixer_PlaySoundThing`
-(`sith_sound_mixer_thing_awareness`), the `0x400`/`0x800` early return of `sithSoundClass_PlayModeEntry`
-(`queue_sound_class_entry`), and an AI row's event for a `move=path` shooter (`queue_shot_sound`).
+(`sith_sound_mixer_thing_awareness`) and the `0x400`/`0x800` early return of
+`sithSoundClass_PlayModeEntry` (`queue_sound_class_entry`).
