@@ -10479,9 +10479,11 @@ and neither `0x100` nor `0x200` plays nothing while the engine clock (`DAT_00836
 `game_clock`) is under `thing+0x1bc`, and an accepted call sets that to the clock plus the sound's
 length. The length is `sound+0x38` as `sithSound_Load` stores it (`004ef1d0:73-83`): the data size
 over the rate per millisecond, halved for 16-bit samples and again for stereo.
-`runtime::wav_length_ms` reads it from the RIFF header. The engine's `stdSound_ParseWav`
-(`0x437770`) reads `fmt ` and then `data` right after `WAVE`; the port walks the chunk ids, which is
-the same for every shipped wav. Level setup fills `Runtime::wav_length_ms` from the shipped wavs,
+`runtime::wav_length_ms` reads it from the file the way `stdSound_ParseWav` (`0x437770`) does, by
+fixed positions and never a chunk id: `WAVE` at 8, the `fmt ` size at 16, 16 bytes of its body,
+then four bytes and the data size there, whatever chunk they name. Every one of the 644 shipped
+wavs has a 16-byte `fmt ` and then `data` at those positions. Level setup fills
+`Runtime::wav_length_ms` from the shipped wavs,
 and `ThingState::sound_replay_until` holds the gate. A savegame does not carry it
 (`sithDSSThing_FullDescription`, `0x4f4210`, has no `thing+0x1bc`), so `Runtime::restore` clears
 it: the clock goes back to the save's time, and a stamp from after it would refuse the thing's

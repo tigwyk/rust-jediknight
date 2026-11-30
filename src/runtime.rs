@@ -1923,38 +1923,35 @@ pub const AI_AWARE_WEAPON: f32 = 2.0;
 pub const AI_AWARE_SOUND_SCALE: f32 = 0.6;
 
 /// A wav's length in milliseconds as `sithSound_Load` (`004ef1d0:73-83`) stores it at
-/// `sound+0x38`: the data size over the rate per millisecond (`stdSound_ParseWav`, `0x437770`,
-/// answers the data size and the rate, its bits the block align times eight over the channels),
-/// halved for 16-bit samples (`0x10`) and again for stereo. The engine reads `fmt ` and then
-/// `data` right after `WAVE`; this walks the chunk ids, the same for every shipped wav. `None`
-/// when the bytes are not a RIFF file with a `fmt ` and a `data` chunk.
+/// `sound+0x38`: the data size over the rate per millisecond, halved for 16-bit samples (`0x10`)
+/// and again for stereo. `stdSound_ParseWav` (`0x437770`) reads fixed positions, never a chunk
+/// id: `WAVE` at 8 (the `RIFF` tag is not checked), the `fmt ` size at 16 and 16 bytes of its
+/// body (channels at 22, the rate at 24, the block align at 32; the bits are the block align
+/// times eight over the channels), then past the rest of a larger `fmt ` body, four bytes, and
+/// the data size there, whatever chunk those four bytes name. `None` when the file is too short,
+/// is not `WAVE`, or where the engine's divisions would fault.
 pub fn wav_length_ms(bytes: &[u8]) -> Option<u32> {
-    let u32_at = |at: usize| bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
     let u16_at = |at: usize| bytes.get(at..at + 2).and_then(|b| b.try_into().ok()).map(u16::from_le_bytes);
-    if bytes.get(..4)? != b"RIFF" || bytes.get(8..12)? != b"WAVE" {
+    let u32_at = |at: usize| bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
+    if bytes.get(8..12)? != b"WAVE" {
         return None;
     }
-    let (mut at, mut rate, mut bits, mut channels, mut data) = (12, None, None, None, None);
-    while at + 8 <= bytes.len() {
-        let id = bytes.get(at..at + 4)?;
-        let size = u32_at(at + 4)? as usize;
-        let body = at + 8;
-        match id {
-            b"fmt " => {
-                channels = u16_at(body + 2);
-                rate = u32_at(body + 4);
-                bits = u16_at(body + 14);
-            }
-            b"data" => data = Some(size),
-            _ => {}
-        }
-        at = body + size + (size & 1);
+    let fmt_size = u32_at(16)? as usize;
+    let channels = u16_at(22)?;
+    let bits = (u16_at(32)?.checked_div(channels)? as u32) << 3;
+    let per_ms = u32_at(24)?.checked_div(1000).filter(|&per_ms| per_ms != 0)?;
+    let data_size = u32_at(20usize.checked_add(fmt_size)?.checked_add(4)?)?;
+    if data_size == 0 {
+        return Some(0);
     }
-    let per_ms = (rate? / 1000).max(1);
-    let length = data? as u64 / per_ms as u64;
-    let length = if bits? == 0x10 { length >> 1 } else { length };
-    let length = if channels?.max(1) > 1 { length >> 1 } else { length };
-    Some(length.min(u32::MAX as u64) as u32)
+    let mut length = data_size as u64 / per_ms as u64;
+    if bits == 0x10 {
+        length >>= 1;
+    }
+    if channels == 2 {
+        length >>= 1;
+    }
+    Some(length as u32)
 }
 
 /// The strength `sensedanger` gives the awareness event it raises when an awake actor spots the player:
@@ -21691,7 +21688,7 @@ mod tests {
     }
 
     /// `sithSound_Load` (`004ef1d0:73-83`): the data size over the rate per millisecond, halved
-    /// for 16-bit and again for stereo.
+    /// for 16-bit and again for stereo, over `stdSound_ParseWav`'s positional reads.
     #[test]
     fn wav_length_reads_the_riff_header_as_sith_sound_load_does() {
         let wav = |rate: u32, bits: u16, channels: u16, data: usize| -> Vec<u8> {
@@ -21714,8 +21711,22 @@ mod tests {
         assert_eq!(wav_length_ms(&wav(22050, 16, 1, 22050)), Some(501), "22050 / 22 = 1002, halved");
         assert_eq!(wav_length_ms(&wav(22050, 16, 2, 44100)), Some(501), "halved twice");
         assert_eq!(wav_length_ms(&wav(11025, 8, 1, 11025)), Some(1002));
-        assert_eq!(wav_length_ms(&wav(22050, 16, 1, 22050)[..40].to_vec()), None, "no data chunk");
+        assert_eq!(wav_length_ms(&wav(22050, 16, 1, 22050)[..40].to_vec()), None, "too short for the data size");
         assert_eq!(wav_length_ms(b"OGGS"), None);
+        assert_eq!(wav_length_ms(&wav(999, 16, 1, 999)), None, "the engine would divide by zero");
+        // The reads are positional: the `RIFF` tag is not checked.
+        let mut bytes = wav(22050, 16, 1, 22050);
+        bytes[..4].copy_from_slice(b"JUNK");
+        assert_eq!(wav_length_ms(&bytes), Some(501));
+        // A `fmt ` body past 16 bytes is skipped by the size at 16.
+        let mut bytes = wav(22050, 16, 1, 22050);
+        bytes[16..20].copy_from_slice(&18u32.to_le_bytes());
+        bytes.splice(36..36, [0, 0]);
+        assert_eq!(wav_length_ms(&bytes), Some(501), "an 18-byte `fmt ` body");
+        // A chunk between `fmt ` and `data` is read as the data: its size is the data size.
+        let mut bytes = wav(22050, 16, 1, 22050);
+        bytes.splice(36..36, b"fact".iter().copied().chain(4u32.to_le_bytes()).chain([0; 4]));
+        assert_eq!(wav_length_ms(&bytes), Some(0), "the `fact` chunk's size, 4, over 22 is 0");
     }
 
     /// `sithSoundMixer_PlaySoundThing`'s replay gate (`004dba60:49-55`): for a thing of type 2 or
