@@ -28301,6 +28301,12 @@ fn setup(
     // `talk` picks a mood sound from the actor's own `.snd` class. The runtime has no file access, so
     // the loader's parsed classes come over the same way the inventory tables do.
     sim.world.borrow_mut().sound_classes = world.sound_classes.clone();
+    // Each wav's length (`sound+0x38`), for the mixer's replay gate (`004dba60:49-55`).
+    sim.world.borrow_mut().wav_length_ms = world
+        .wav_bytes
+        .iter()
+        .filter_map(|(name, bytes)| runtime::wav_length_ms(bytes).map(|ms| (name.to_ascii_lowercase(), ms)))
+        .collect();
     // A level change's player state goes on **now**, before the incoming level's scripts: the engine's
     // `jkPlayer_*` state outlives the level and the new level's cogs then adjust it (`kyle.cog`'s
     // minimums, `00_secretareas.cog`'s own secret count). Applying it after the scripts — as the
@@ -32232,8 +32238,10 @@ mod registration_tests {
         std::fs::create_dir_all(root.join("sound")).unwrap();
         std::fs::write(root.join("jkl/static.jkl"), "World materials 4\n0: free.mat 1.0 1.0\n1: free-sprite.mat 1.0 1.0\n2: free-particle.mat 1.0 1.0\n3: file-particle.mat 1.0 1.0\nend\nWorld sounds 1\norphan.wav\nend\nWorld models 1\n0: table.3do\nend\nWorld sprites 1\n0: table.spr\nend\nWorld keyframes 1\n0: orphan.key\nend\nWorld puppets 1\n0: table.pup\nend\nWorld aiclasses 1\n0: table.ai\nend\nWorld soundclasses 1\n0: table.snd\nend\nWorld cogs 1\n0: notice.cog\nend\nWorld templates 5\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\n_animated none type=actor model3d=static.3do puppet=static.pup aiclass=static.ai soundclass=static.snd\n_generated none type=particle material=generated.mat count=1 elementsize=0.1 range=1\nend\n").unwrap();
         std::fs::write(root.join("level.jkl"), "World templates 5\n_base none type=actor cog=shadow.cog\nderived _base\nspark _spark\ncloud _cloud\ngenerated _generated\nend\nWorld things 16\n0: derived one 0 0 0 0 0 0 0\n1: derived two 0 0 0 0 0 0 0\nend\n").unwrap();
-        std::fs::write(root.join("next.jkl"), "World cogs 2\n0: probe.cog\n1: localvolume.cog\nend\nWorld templates 1\nanimated _animated\nend\nWorld things 16\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
-        std::fs::write(root.join("next2.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 2\nanimated _animated model3d=table.3do puppet=table.pup aiclass=table.ai soundclass=table.snd health=100\ntablefx none type=actor sprite=table.spr\nend\nWorld things 16\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
+        // The player thing is the mixer's listener (`DAT_0082f104`): without one beside the actor
+        // its class rows are refused (`004dba60:36-47`).
+        std::fs::write(root.join("next.jkl"), "World cogs 2\n0: probe.cog\n1: localvolume.cog\nend\nWorld templates 2\nanimated _animated\nwalkplayer none type=player\nend\nWorld things 16\n0: animated npc 0 0 0 0 0 0 0\n1: walkplayer listener 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::write(root.join("next2.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 3\nanimated _animated model3d=table.3do puppet=table.pup aiclass=table.ai soundclass=table.snd health=100\ntablefx none type=actor sprite=table.spr\nwalkplayer none type=player\nend\nWorld things 16\n0: animated npc 0 0 0 0 0 0 0\n1: walkplayer listener 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("next3.jkl"), "World cogs 2\n0: probe.cog\n1: fileprobe.cog\nend\nWorld templates 4\nanimated _animated model3d=dynamic.3do\ntablefx none type=actor sprite=free.spr\ntableparticle none type=particle material=free-particle.mat count=1 elementsize=0.1 range=1\nfileparticle none type=actor particle=free.par\nend\nWorld things 16\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("ai/table.ai"), "alignment=-1, rank=0.5\nLookForTarget 500, 40000\n").unwrap();
         std::fs::write(root.join("table.pup"), "mode=0\nstand table.key 0x00 0 0\nend\n").unwrap();
@@ -33430,8 +33438,10 @@ mod registration_tests {
         ).expect("Cog parses");
         let cogs = HashMap::from([("floor.cog".to_string(), script)]);
         for had_floor in [false, true] {
-            let mut level = jkl::Level { thing_capacity: 2, gravity: 0.0, ..Default::default() };
-            for (name, kind) in [("actor", "actor"), ("child", "item")] {
+            let mut level = jkl::Level { thing_capacity: 3, gravity: 0.0, ..Default::default() };
+            // The player thing is the mixer's listener (`DAT_0082f104`): without one beside the
+            // actor its landing hurt sound is refused (`004dba60:36-47`).
+            for (name, kind) in [("actor", "actor"), ("child", "item"), ("walkplayer", "player")] {
                 level.templates.push(jkl::Template {
                     name: name.into(), base: None, model3d: None, sprite: None,
                     params: vec![("type".into(), kind.into()), ("move".into(), if name == "actor" { "physics" } else { "none" }.into())],

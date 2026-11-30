@@ -551,6 +551,11 @@ pub struct ThingState {
     /// `0x4fbe10`'s re-touch clock (`thing+0x148`, engine ms): `touched` is suppressed until it
     /// passes, then set 500 ms ahead. 0 = never touched.
     pub next_touch_ms: u32,
+    /// `sithSoundMixer_PlaySoundThing`'s replay gate (`004dba60:49-55`, `thing+0x1bc`): a
+    /// `0x10000` sound on a type 2 or 10 thing is refused while the engine clock (ms) is under
+    /// this, and an accepted call sets it to the clock plus the sound's length.
+    /// `sithSoundClass_StopSound` clears it (`004dd080:51-54`).
+    pub sound_replay_until: u32,
     pub insert: [f32; 3],
     pub pos: [f32; 3],
     pub yaw: f32,
@@ -1916,6 +1921,42 @@ pub const AI_AWARE_WEAPON: f32 = 2.0;
 /// `sithSoundMixer_PlaySoundThing`'s scale (`_DAT_00522f80` = 0.6, `.rdata`): a thing sound's
 /// awareness strength is the call's **maximum radius** times this, never its volume.
 pub const AI_AWARE_SOUND_SCALE: f32 = 0.6;
+
+/// A wav's length in milliseconds as `sithSound_Load` (`004ef1d0:73-83`) stores it at
+/// `sound+0x38`: the data size over the rate per millisecond (`stdSound_ParseWav`, `0x437770`,
+/// answers the data size and the rate, its bits the block align times eight over the channels),
+/// halved for 16-bit samples (`0x10`) and again for stereo. The engine reads `fmt ` and then
+/// `data` right after `WAVE`; this walks the chunk ids, the same for every shipped wav. `None`
+/// when the bytes are not a RIFF file with a `fmt ` and a `data` chunk.
+pub fn wav_length_ms(bytes: &[u8]) -> Option<u32> {
+    let u32_at = |at: usize| bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
+    let u16_at = |at: usize| bytes.get(at..at + 2).and_then(|b| b.try_into().ok()).map(u16::from_le_bytes);
+    if bytes.get(..4)? != b"RIFF" || bytes.get(8..12)? != b"WAVE" {
+        return None;
+    }
+    let (mut at, mut rate, mut bits, mut channels, mut data) = (12, None, None, None, None);
+    while at + 8 <= bytes.len() {
+        let id = bytes.get(at..at + 4)?;
+        let size = u32_at(at + 4)? as usize;
+        let body = at + 8;
+        match id {
+            b"fmt " => {
+                channels = u16_at(body + 2);
+                rate = u32_at(body + 4);
+                bits = u16_at(body + 14);
+            }
+            b"data" => data = Some(size),
+            _ => {}
+        }
+        at = body + size + (size & 1);
+    }
+    let per_ms = (rate? / 1000).max(1);
+    let length = data? as u64 / per_ms as u64;
+    let length = if bits? == 0x10 { length >> 1 } else { length };
+    let length = if channels?.max(1) > 1 { length >> 1 } else { length };
+    Some(length.min(u32::MAX as u64) as u32)
+}
+
 /// The strength `sensedanger` gives the awareness event it raises when an awake actor spots the player:
 /// the handler (`0x50b9b0`) passes `0x40400000` = 3.0, so the same side converges on the fight.
 pub const AI_AWARE_ALERT: f32 = 3.0;
@@ -2317,6 +2358,9 @@ pub struct Runtime {
     /// sound-mode **event name** (`create`, `happy`, `fear`, …), each a list of sound-class rows.
     /// The runtime has no file access, so `setup` hands this over after the loader parses them.
     pub sound_classes: BTreeMap<String, BTreeMap<String, Vec<std::sync::Arc<SoundClassRow>>>>,
+    /// Each wav's length in milliseconds ([`wav_length_ms`], `sound+0x38`), keyed by the lowercase
+    /// file name; the replay gate of `sithSoundMixer_PlaySoundThing` reads it.
+    pub wav_length_ms: BTreeMap<String, u32>,
     /// The stream the **AI's own shot sound** picks from. Every other sound-mode pick draws on
     /// `cog::pseudo_random`, as retail's `rand()` does, because those picks sit in the same stream
     /// as the AI's fire delays and every script's `Rand()`. A shot names no wav in retail, so this
@@ -3437,6 +3481,7 @@ impl Runtime {
                     ai_wait: 0.0,
                     ai_burst: 0.0,
                     arrived: false,
+                    sound_replay_until: 0,
                     phys_flags: template_phys_flags
                         .get(&t.template.to_ascii_lowercase())
                         .copied()
@@ -3637,6 +3682,7 @@ impl Runtime {
                 })
                 .collect(),
             sound_classes: BTreeMap::new(),
+            wav_length_ms: BTreeMap::new(),
             sound_rng: 0x9E37_79B9_7F4A_7C15,
             last_sound: BTreeMap::new(),
             thing_timer: BTreeMap::new(),
@@ -6569,7 +6615,12 @@ impl Runtime {
     fn queue_sound_class_entry(&mut self, index: usize, row: std::sync::Arc<SoundClassRow>, at: [f32; 3], volume: f32, source: &'static str) {
         let on_thing = row.flags & 0x40 == 0;
         if on_thing {
-            self.sith_sound_mixer_thing_awareness(index, row.max, row.flags);
+            // `sithSoundClass_PlayModeEntry` plays every other row through `PlaySoundThing`
+            // (`004e6cd0:34`); a call the mixer refuses plays nothing.
+            let length_ms = self.wav_length_ms.get(&row.wav.to_ascii_lowercase()).copied().unwrap_or(0);
+            if !self.sith_sound_mixer_play_sound_thing(index, row.max, row.flags, length_ms) {
+                return;
+            }
         }
         let channel = self.sound_volume.len();
         self.sound_volume.push(volume);
@@ -6587,29 +6638,36 @@ impl Runtime {
         });
     }
 
-    /// `sithSoundMixer_PlaySoundThing`'s awareness arm (`0x4dba60`, `004dba60:56-59`): when the
-    /// thing is the player (`DAT_008319a4`) or its `moveType` (`+0x10`) is 2 (`move=path`),
+    /// `sithSoundMixer_PlaySoundThing` (`0x4dba60`), the thing-sound path. The listener's cull
+    /// comes first (`004dba60:36-47`): a call without the loop flag (`0x1`) returns when the
+    /// listener is farther than the call's maximum radius; the port's listener is the local
+    /// player's thing, and with none the engine has no listener (`DAT_0082f104`) and plays nothing.
+    /// Then the replay gate (`:49-55`): for a thing of type 2 or 10, a call whose flags carry
+    /// `0x10000` and neither `0x100` nor `0x200` returns while the engine clock (`DAT_00836c14`,
+    /// the port's `game_clock`) is under `thing+0x1bc`, and an accepted one sets it to the clock
+    /// plus the sound's length
+    /// (`sound+0x38`, `sithSound_Load` `004ef1d0:73-83`). Then the awareness arm (`:56-59`): when
+    /// the thing is the player (`DAT_008319a4`) or its `moveType` (`+0x10`) is 2 (`move=path`),
     /// `CreateTransmittingEvent(thing->sector (+0x5c), thing->position (+0xb8), 0, maxRadius ×
-    /// _DAT_00522f80, thing)`. `PlaySoundPos` (`0x4db880`) and `PlaySound` (`0x4db4f0`) have no
-    /// thing and raise nothing. The listener's cull comes first (`004dba60:36-47`): a call without
-    /// the loop flag (`0x1`) returns when the listener is farther than the call's maximum radius.
-    /// The port's listener is the local player's thing; with none, the engine has no listener
-    /// (`DAT_0082f104`) and plays nothing.
-    /// shortcut: the engine reaches this arm past one more cull, a replay gate (`004dba60:49-55`),
-    /// which the port does not run: for a thing of type 2 or 10, when the flags carry `0x10000` and
-    /// neither `0x100` nor `0x200`, the call returns while the clock (`DAT_00836c14`) is under
-    /// `thing+0x1bc`, then sets `thing+0x1bc` to the clock plus the sound's length, `sound+0x38`
-    /// (`sithSound_Load` `004ef1d0:76-83`: the data size over the rate per millisecond, halved for
-    /// 16-bit and again for stereo). 932 of the 1901 shipped rows carry `0x10000`; the port's rows
-    /// hold no length, so a replay inside the length raises again.
-    fn sith_sound_mixer_thing_awareness(&mut self, thing: usize, max_radius: f32, flags: u32) {
-        let Some(state) = self.things.get(thing) else { return };
+    /// _DAT_00522f80, thing)`. Answers whether the sound plays; a refused call queues nothing.
+    /// `PlaySoundPos` (`0x4db880`) and `PlaySound` (`0x4db4f0`) have no thing and run none of it.
+    fn sith_sound_mixer_play_sound_thing(&mut self, thing: usize, max_radius: f32, flags: u32, length_ms: u32) -> bool {
+        let Some(state) = self.things.get(thing) else { return false };
         if flags & 1 == 0 {
-            let Some(listener) = self.local_player().and_then(|p| self.things.get(p).map(|t| t.pos)) else { return };
+            let Some(listener) = self.local_player().and_then(|p| self.things.get(p).map(|t| t.pos)) else { return false };
             let d = [state.pos[0] - listener[0], state.pos[1] - listener[1], state.pos[2] - listener[2]];
             if max_radius < (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() {
-                return;
+                return false;
             }
+        }
+        let (sector, pos, replay_until) = (state.sector, state.pos, state.sound_replay_until);
+        let kind = self.types.get(thing).copied().unwrap_or(0);
+        if (kind == 2 || kind == 10) && flags & 0x10000 != 0 && flags & 0x300 == 0 {
+            let now_ms = self.game_clock.as_millis() as u32;
+            if now_ms < replay_until {
+                return false;
+            }
+            self.things[thing].sound_replay_until = now_ms.wrapping_add(length_ms);
         }
         let path_mover = self
             .templates
@@ -6618,15 +6676,20 @@ impl Runtime {
             .and_then(|name| self.template_move.get(&name))
             .is_some_and(|move_type| move_type == "path");
         if self.local_player() != Some(thing) && !path_mover {
-            return;
+            return true;
         }
-        self.sith_ai_awareness_create_transmitting_event(
-            state.sector,
-            state.pos,
-            0,
-            max_radius * AI_AWARE_SOUND_SCALE,
-            Some(thing),
-        );
+        self.sith_ai_awareness_create_transmitting_event(sector, pos, 0, max_radius * AI_AWARE_SOUND_SCALE, Some(thing));
+        true
+    }
+
+    /// `sithSoundClass_StopSound(thing, mode)`'s gate clear (`004dd080:51-54`): the all-modes
+    /// call (`0`) clears the replay gate of an actor (type 2) and any call clears the player's
+    /// (type 10). The channel release is the app's sound stop.
+    fn sith_sound_class_stop_sound(&mut self, thing: usize, all_modes: bool) {
+        let Some(kind) = self.types.get(thing).copied() else { return };
+        if (all_modes && kind == 2) || kind == 10 {
+            self.things[thing].sound_replay_until = 0;
+        }
     }
 
     /// `sithSoundClass_StopMode` (`0x4e6ca0`): a thing whose sound class carries the mode releases
@@ -6639,6 +6702,7 @@ impl Runtime {
             .is_some_and(|modes| modes.contains_key(mode));
         if has_mode {
             self.sound_stops.push((thing, mode.to_string()));
+            self.sith_sound_class_stop_sound(thing, false);
         }
     }
     /// `dodge`'s damage path (`0x50b360`, event 1): an actor whose class carries the instinct and is
@@ -11074,8 +11138,8 @@ impl Runtime {
     /// single-player game restores the last save or the level's `_JKAUTO_` save
     /// ([`Self::restore_requested`], which the app's `sith_player_restore` answers).
     ///
-    /// shortcut: the sound stop, physflags and puppet sync are not ported; the restore replaces
-    /// the whole thing, so they show only for the frame before it.
+    /// shortcut: the sound stop's channel release, the physflags and the puppet sync are not
+    /// ported; the restore replaces the whole thing, so they show only for the frame before it.
     pub(crate) fn sith_player_kill_player(&mut self) {
         let Some(i) = self.local_player() else { return };
         if self.things[i].flags & 0x400 != 0 {
@@ -11084,6 +11148,8 @@ impl Runtime {
                 return;
             }
         }
+        // `sithSoundClass_StopSound(player, 0)` (`004c91e0:21`) clears the player's replay gate.
+        self.sith_sound_class_stop_sound(i, true);
         while let Some(child) = self.things[i].first_child {
             self.sith_thing_detach_thing(child);
         }
@@ -11615,6 +11681,7 @@ impl Runtime {
             ai_wait: 0.0,
             ai_burst: 0.0,
             arrived: false,
+            sound_replay_until: 0,
             min_damage: self.template_min_damage.get(&key).copied().unwrap_or(damage),
             decay: self.template_rate.get(&key).copied().unwrap_or(0.0),
         };
@@ -11700,8 +11767,12 @@ impl Runtime {
         const SOURCE: &str = "sithWeapon_WeaponFireProjectile (0x4d45a0) -> sithSoundMixer_PlaySoundThing (0x4dba60)";
         let shooter_index = usize::try_from(shooter).ok();
         if let Some(name) = sound.map(str::trim).filter(|name| !name.is_empty()) {
-            if let Some(index) = shooter_index {
-                self.sith_sound_mixer_thing_awareness(index, AI_AWARE_FIRE, 0x180);
+            // `sithWeapon_WeaponFireProjectile` (`004d45a0:80-81`) plays the sound through
+            // `PlaySoundThing` with flags `0x180`; a call the mixer refuses plays nothing.
+            if let Some(index) = shooter_index
+                && !self.sith_sound_mixer_play_sound_thing(index, AI_AWARE_FIRE, 0x180, 0)
+            {
+                return;
             }
             self.push_shot_sound(name.to_ascii_lowercase(), None, at, SOURCE, shooter_index);
             return;
@@ -13417,6 +13488,7 @@ impl Runtime {
             ai_wait: 0.0,
             ai_burst: 0.0,
             arrived: false,
+            sound_replay_until: 0,
         };
         self.templates[index] = explode.clone();
         self.types[index] = kind;
@@ -13764,6 +13836,12 @@ impl Runtime {
                 if self.types.get(index).copied() == Some(10) && !was_dead {
                     self.sith_player_player_killed_action(index, usize::try_from(source).ok().filter(|_| source > 0));
                 }
+            }
+            // `sithActor_KillActor` (`004ecfe0:20`) then stops all the thing's class sounds
+            // (`sithSoundClass_StopSound(thing, 0)`), which clears a type 2 or 10 thing's replay
+            // gate (`004dd080:51-52`): its death sound plays right after a hurt sound stamped it.
+            if !was_dead {
+                self.sith_sound_class_stop_sound(index, true);
             }
         }
         // `SITH_MESSAGE_DAMAGED` (10) and `SITH_MESSAGE_KILLED` (12) go to the cogs linked to the
@@ -16737,6 +16815,23 @@ impl Runtime {
                             (min, if max <= min { min } else { max })
                         }
                     };
+                    // `sithCogFunctionSound_PlaySoundThing` (`0x4ff1b0`) reaches
+                    // `sithSoundMixer_PlaySoundThing` (`004ff2d3`) only when its flags carry `0x80`
+                    // (`004ff2b9 test bl,0x80`, `004ff2bc je 0x4ff2dd`); without the bit the verb calls
+                    // `sithSoundMixer_PlaySoundPos(&thing->pos, thing->sector, …, flags | 0x40)`
+                    // (`004ff2dd`-`004ff2fc`), which has no thing and raises nothing. The mixer
+                    // culls by the listener's distance and the replay gate before it raises its event
+                    // (`004dba60:36-59`); a refused call plays nothing and answers 0, the mixer's
+                    // answer when it opens no channel.
+                    let length_ms = self.wav_length_ms.get(&name.to_ascii_lowercase()).copied().unwrap_or(0);
+                    let mixer_plays = !(lower.contains("thing") && flags & 0x80 != 0)
+                        || match usize::try_from(idx(1)).ok().filter(|t| *t < self.things.len()) {
+                            Some(thing) => self.sith_sound_mixer_play_sound_thing(thing, max_radius, flags as u32, length_ms),
+                            None => true,
+                        };
+                    if !mixer_plays {
+                        return Value::Num(0.0);
+                    }
                     // `PlaySound*` answers the **channel**, which is what `ChangeSoundVol` and
                     // `ChangeSoundPitch` take — `sithSoundMixer_PlaySound` returns one and the shipped
                     // scripts store it (`02_crowstart.cog`).
@@ -16749,19 +16844,6 @@ impl Runtime {
                         "playsound" => "cog PlaySound -> sithSoundMixer_PlaySound (0x4db4f0)",
                         _ => "cog PlaySoundThing -> sithSoundMixer_PlaySoundThing (0x4dba60)",
                     };
-                    // `sithCogFunctionSound_PlaySoundThing` (`0x4ff1b0`) reaches
-                    // `sithSoundMixer_PlaySoundThing` (`0x4ff2d3`), the only path that raises the
-                    // event, only when its flags carry `0x80` (`004ff2b9 test bl,0x80`,
-                    // `004ff2bc je 0x4ff2dd`); the loop flag does not spare the event
-                    // (`004dba60:56` precedes the channel). Without the bit the verb calls
-                    // `sithSoundMixer_PlaySoundPos(&thing->pos, thing->sector, …, flags | 0x40)`
-                    // (`004ff2dd`-`004ff2fc`), which has no thing and raises nothing.
-                    if lower.contains("thing")
-                        && flags & 0x80 != 0
-                        && let Some(thing) = usize::try_from(idx(1)).ok().filter(|t| *t < self.things.len())
-                    {
-                        self.sith_sound_mixer_thing_awareness(thing, max_radius, flags as u32);
-                    }
                     if flags & 0x1 != 0 {
                         // The engine's ambient installs re-issue the same request every 0.5 s; the
                         // mixer holds one loop per name and place, so refresh instead of stacking.
@@ -17723,6 +17805,10 @@ mod tests {
                 vec![sound_row("happy1.wav", 0.8)],
             )]),
         );
+        // The player is 9 units off: the mixer plays a thing sound only within the row's maximum
+        // radius (`004dba60:36-47`).
+        let row = std::sync::Arc::make_mut(&mut rt.sound_classes.get_mut("pednarsh.snd").unwrap().get_mut("happy").unwrap()[0]);
+        row.max = 20.0;
         rt.ai_flags.insert(1, 0x200);
         rt.ai.insert(
             1,
@@ -18241,6 +18327,7 @@ mod tests {
                 ai_wait: 0.0,
                 ai_burst: 0.0,
                 arrived: false,
+                sound_replay_until: 0,
             }];
         rt.templates = vec!["walkplayer".into()];
         rt.types = vec![10];
@@ -21359,8 +21446,21 @@ mod tests {
         assert_eq!(rt.sounds[0].name, "pistol-1.wav");
         assert_eq!(rt.sounds[0].pos, Some([3.0, 4.0, 5.0]), "the sound left the shooter");
         assert_eq!(rt.sounds[0].volume, 1.0);
-        // The script path names its own wav (`weap_bryar.cog`'s `fireSound`).
+        // The script path names its own wav (`weap_bryar.cog`'s `fireSound`). The gunner is 7.07
+        // units off and the call's maximum radius is 4.0: the mixer refuses it (`004dba60:36-47`).
         rt.sounds.clear();
+        rt.call(
+            "FireProjectile",
+            &[
+                super::Value::Num(1.0),
+                super::Value::Str("+ebolt".into()),
+                super::Value::Str("laser03.wav".into()),
+            ],
+        );
+        assert!(rt.sounds.is_empty(), "a named shot past its maximum radius was requested");
+        // The refused sound still left a projectile in a slot.
+        add_spawn_slots(&mut rt, 1);
+        rt.things[1].pos = [1.0, 1.0, 1.0];
         rt.call(
             "FireProjectile",
             &[
@@ -21451,7 +21551,9 @@ mod tests {
         rt.template_soundclass.insert("walkplayer".into(), "gr.snd".into());
         assert!(rt.player_fire(0, "+ebolt").is_some(), "the player's shot did not spawn");
         assert_eq!(last_event(&rt), None, "the player's own fire raised a kind-0 event");
-        assert_eq!(rt.sounds.len(), 5, "each shot did not play its row");
+        // The physics actor is 7.5 units off and its row's radius is 4.0: the mixer refuses that
+        // one (`004dba60:36-47`), so four of the five play.
+        assert_eq!(rt.sounds.len(), 4, "a shot past its row's radius was requested");
         assert!(
             rt.sounds.iter().all(|s| s.source == "sithWeapon_WeaponFireProjectile (0x4d45a0) -> sithSoundMixer_PlaySoundThing (0x4dba60)"),
             "the audio schedule's source label changed"
@@ -21582,6 +21684,116 @@ mod tests {
         rt.awareness_queue.clear();
         play(&mut rt, 40.0, 0x81);
         assert_eq!(last_event(&rt), Some((7, [10.0, 0.0, 0.0], 0, 4.0 * 0.6, Some(1))), "the loop flag spares the cull");
+    }
+
+    /// `sithSound_Load` (`004ef1d0:73-83`): the data size over the rate per millisecond, halved
+    /// for 16-bit and again for stereo.
+    #[test]
+    fn wav_length_reads_the_riff_header_as_sith_sound_load_does() {
+        let wav = |rate: u32, bits: u16, channels: u16, data: usize| -> Vec<u8> {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"RIFF");
+            bytes.extend_from_slice(&((36 + data) as u32).to_le_bytes());
+            bytes.extend_from_slice(b"WAVEfmt ");
+            bytes.extend_from_slice(&16u32.to_le_bytes());
+            bytes.extend_from_slice(&1u16.to_le_bytes());
+            bytes.extend_from_slice(&channels.to_le_bytes());
+            bytes.extend_from_slice(&rate.to_le_bytes());
+            bytes.extend_from_slice(&(rate * channels as u32 * bits as u32 / 8).to_le_bytes());
+            bytes.extend_from_slice(&(channels * bits / 8).to_le_bytes());
+            bytes.extend_from_slice(&bits.to_le_bytes());
+            bytes.extend_from_slice(b"data");
+            bytes.extend_from_slice(&(data as u32).to_le_bytes());
+            bytes.resize(bytes.len() + data, 0);
+            bytes
+        };
+        assert_eq!(wav_length_ms(&wav(22050, 16, 1, 22050)), Some(501), "22050 / 22 = 1002, halved");
+        assert_eq!(wav_length_ms(&wav(22050, 16, 2, 44100)), Some(501), "halved twice");
+        assert_eq!(wav_length_ms(&wav(11025, 8, 1, 11025)), Some(1002));
+        assert_eq!(wav_length_ms(&wav(22050, 16, 1, 22050)[..40].to_vec()), None, "no data chunk");
+        assert_eq!(wav_length_ms(b"OGGS"), None);
+    }
+
+    /// `sithSoundMixer_PlaySoundThing`'s replay gate (`004dba60:49-55`): for a thing of type 2 or
+    /// 10, a call whose flags carry `0x10000` and neither `0x100` nor `0x200` is refused while the
+    /// clock (`DAT_00836c14`) is under `thing+0x1bc`, and an accepted one sets it to the clock plus
+    /// the sound's length (`sound+0x38`); a refused call queues no sound and raises no event.
+    /// `sithSoundClass_StopSound` clears it (`004dd080:51-54`).
+    #[test]
+    fn a_0x10000_sound_does_not_replay_inside_its_length() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut actor = base.clone();
+        actor.pos = [1.0, 0.0, 0.0];
+        rt.things = vec![base, actor];
+        rt.templates = vec!["walkplayer".into(), "greedo".into()];
+        rt.types = vec![10, 2];
+        rt.template_soundclass.insert("greedo".into(), "gr.snd".into());
+        rt.sound_classes.insert(
+            "gr.snd".into(),
+            std::collections::BTreeMap::from([("hurt".to_string(), vec![sound_row("hurt1.wav", 1.0)])]),
+        );
+        let row = |rt: &mut Runtime, flags: u32| {
+            let row = std::sync::Arc::make_mut(&mut rt.sound_classes.get_mut("gr.snd").unwrap().get_mut("hurt").unwrap()[0]);
+            row.flags = flags;
+            row.max = 4.0;
+        };
+        rt.wav_length_ms.insert("hurt1.wav".into(), 1000);
+        row(&mut rt, 0x10000);
+        rt.game_clock = std::time::Duration::from_millis(1000);
+        rt.queue_mode_sound(1, "hurt", [1.0, 0.0, 0.0]);
+        assert_eq!(rt.sounds.len(), 1);
+        assert_eq!(rt.things[1].sound_replay_until, 2000, "the clock plus the length");
+        // Inside the length: refused, and nothing is queued.
+        rt.game_clock = std::time::Duration::from_millis(1500);
+        rt.queue_mode_sound(1, "hurt", [1.0, 0.0, 0.0]);
+        assert_eq!(rt.sounds.len(), 1, "a 0x10000 row replayed inside its length");
+        // The clock reaching the mark accepts the call again.
+        rt.game_clock = std::time::Duration::from_millis(2000);
+        rt.queue_mode_sound(1, "hurt", [1.0, 0.0, 0.0]);
+        assert_eq!(rt.sounds.len(), 2);
+        assert_eq!(rt.things[1].sound_replay_until, 3000);
+        // `0x100` and `0x200` spare the gate.
+        for flags in [0x10100, 0x10200] {
+            row(&mut rt, flags);
+            rt.queue_mode_sound(1, "hurt", [1.0, 0.0, 0.0]);
+            rt.queue_mode_sound(1, "hurt", [1.0, 0.0, 0.0]);
+        }
+        assert_eq!(rt.sounds.len(), 6, "a flagged call was gated");
+        // A thing that is not an actor or the player is not gated.
+        rt.types[1] = 5;
+        row(&mut rt, 0x10000);
+        rt.queue_mode_sound(1, "hurt", [1.0, 0.0, 0.0]);
+        rt.queue_mode_sound(1, "hurt", [1.0, 0.0, 0.0]);
+        assert_eq!(rt.sounds.len(), 8, "a type-5 thing was gated");
+        // `sithSoundClass_StopMode` (`0x4e6ca0`) hands its mode's entries to
+        // `sithSoundClass_StopSound`: a type 10 thing's gate clears on any such call and an
+        // actor's only on the all-modes one (`004dd080:51-52`).
+        rt.types[1] = 2;
+        rt.game_clock = std::time::Duration::from_millis(2100);
+        rt.queue_mode_sound(1, "hurt", [1.0, 0.0, 0.0]);
+        assert_eq!(rt.sounds.len(), 8, "the gate did not hold");
+        rt.sith_sound_class_stop_mode(1, "hurt");
+        assert_eq!(rt.things[1].sound_replay_until, 3000, "StopMode cleared an actor's gate");
+        // `sithActor_KillActor` (`004ecfe0:20`) stops all of a killed thing's class sounds: the
+        // gate clears, so a death sound plays right after a hurt sound that stamped it.
+        rt.damage_typed(1, 200.0, DAMAGE_ENERGY);
+        assert_eq!(rt.things[1].sound_replay_until, 0, "the kill did not clear the gate");
+        rt.queue_mode_sound(1, "hurt", [1.0, 0.0, 0.0]);
+        assert_eq!(rt.sounds.len(), 9, "a 0x10000 row was still gated after the kill");
+        // The player's gate clears on any of its modes.
+        rt.template_soundclass.insert("walkplayer".into(), "test.snd".into());
+        rt.sound_classes.insert(
+            "test.snd".into(),
+            std::collections::BTreeMap::from([("happy".to_string(), vec![sound_row("happy1.wav", 1.0)])]),
+        );
+        let row = std::sync::Arc::make_mut(&mut rt.sound_classes.get_mut("test.snd").unwrap().get_mut("happy").unwrap()[0]);
+        row.flags = 0x10000;
+        rt.wav_length_ms.insert("happy1.wav".into(), 500);
+        rt.queue_mode_sound(0, "happy", [0.0; 3]);
+        assert_eq!(rt.things[0].sound_replay_until, 2600, "the clock plus the length");
+        rt.sith_sound_class_stop_mode(0, "happy");
+        assert_eq!(rt.things[0].sound_replay_until, 0, "StopMode did not clear the player's gate");
     }
 
     /// `FUN_0050aa80`'s find is a **broadcast**: the branch clears the actor's awake bit, sets the
@@ -22201,6 +22413,10 @@ mod tests {
                 vec![sound_row("happy1.wav", 0.8)],
             )]),
         );
+        // The player is 11 units off: the mixer plays a thing sound only within the row's maximum
+        // radius (`004dba60:36-47`).
+        let row = std::sync::Arc::make_mut(&mut rt.sound_classes.get_mut("pednarsh.snd").unwrap().get_mut("happy").unwrap()[0]);
+        row.max = 20.0;
         rt.ai_flags.insert(1, 0x200);
         let class = |chance: &str| {
             crate::ai::parse(&format!(
@@ -22265,9 +22481,11 @@ mod tests {
         rt.queue_mode_sound(mover, "happy", [50.0, 50.0, 50.0]);
         assert_eq!(last_event(&rt), Some((7, [4.0, 5.0, 6.0], 0, 1.5, Some(mover))), "the path mover's class sound");
         rt.awareness_queue.clear();
+        // The actor's sound, 5.83 units off at radius 2.5, is past the listener's reach: the mixer
+        // refuses it (`004dba60:36-47`), so it is neither an event nor a request.
         rt.queue_mode_sound(actor, "happy", [50.0, 50.0, 50.0]);
         assert!(rt.awareness_queue.is_empty(), "a physics actor's class sound raised an event");
-        assert_eq!(rt.sounds.len(), 3, "each sound was still requested");
+        assert_eq!(rt.sounds.len(), 2, "a sound past its maximum radius was requested");
     }
 
     /// `sithSoundClass_PlayModeEntry` (`004e6cd0:39-42`): a row whose flags carry `0x40` is played
@@ -22322,6 +22540,10 @@ mod tests {
                 vec![sound_row("fear1.wav", 1.0)],
             )]),
         );
+        // The actor is a unit off the player: the mixer plays a thing sound only within the row's
+        // maximum radius (`004dba60:36-47`).
+        let row = std::sync::Arc::make_mut(&mut rt.sound_classes.get_mut("mouse.snd").unwrap().get_mut("fear").unwrap()[0]);
+        row.max = 4.0;
         rt.ai_flags.insert(1, 0x4);
         // `sithAIAwareness_ProcessEvent` needs a sector-adjoin table long enough to hold the
         // actor's sector; `door_runtime`'s default level has no adjoins, so give it empty lists.
@@ -23108,6 +23330,10 @@ mod tests {
                 vec![sound_row("surprise1.wav", 1.0)],
             )]),
         );
+        // The actor is a unit off the player: the mixer plays a thing sound only within the row's
+        // maximum radius (`004dba60:36-47`).
+        let row = std::sync::Arc::make_mut(&mut rt.sound_classes.get_mut("grunt.snd").unwrap().get_mut("surprise").unwrap()[0]);
+        row.max = 4.0;
         rt.ai.insert(
             1,
             crate::ai::parse(
@@ -23195,6 +23421,11 @@ mod tests {
                 ("hurtimpact".to_string(), vec![sound_row("hurtimpact1.wav", 1.0)]),
             ]),
         );
+        // The actor is a unit off the player: the mixer plays a thing sound only within the row's
+        // maximum radius (`004dba60:36-47`).
+        for mode in ["hurtenergy", "hurtimpact"] {
+            std::sync::Arc::make_mut(&mut rt.sound_classes.get_mut("grunt.snd").unwrap().get_mut(mode).unwrap()[0]).max = 4.0;
+        }
 
         // Under the engine's 3-point threshold: silent.
         rt.damage_typed(1, 2.0, DAMAGE_ENERGY);
@@ -23299,6 +23530,10 @@ mod tests {
                     vec![sound_row("surprise1.wav", 1.0)],
                 )]),
             );
+            // The actor is a unit off the player: the mixer plays a thing sound only within the
+            // row's maximum radius (`004dba60:36-47`).
+            let row = std::sync::Arc::make_mut(&mut rt.sound_classes.get_mut("grunt.snd").unwrap().get_mut("surprise").unwrap()[0]);
+            row.max = 4.0;
             let lines = if sense_first {
                 "SenseDanger 0.10, 1.00\nDodge 0.3, 0.3\n"
             } else {
@@ -25109,6 +25344,11 @@ mod tests {
         rt.things = vec![body];
         rt.types = vec![2];
         rt.templates = vec!["troop".into()];
+        // The mixer's listener is the local player's thing: one beside the body, or its `falling`
+        // sound is refused (`004dba60:36-47`).
+        rt.things.push(ThingState { ..rt.things[0].clone() });
+        rt.types.push(10);
+        rt.templates.push("walkplayer".into());
         rt.template_puppet.insert("troop".into());
         rt.template_move.insert("troop".into(), "physics".into());
         rt.template_soundclass.insert("troop".into(), "troop.snd".into());
@@ -26029,7 +26269,7 @@ mod tests {
                     class: "walker.snd".into(),
                     event: "moving".into(),
                     min: 0.0,
-                    max: 0.0,
+                    max: 4.0,
                     volume: 1.0,
                     flags: 0,
                 })],

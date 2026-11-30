@@ -10459,3 +10459,61 @@ The row ladder's last arm was corrected red first. A floor inside the `0x1f0000`
 The test now holds `jump`, `jumpearth` and `jumpwater` for the `0x100000`, `0x80000` and `0x20000`
 floors. After it the suite, the battery and both gates read the same, and the three traces are
 byte-identical.
+
+## The mixer's listener cull and replay gate refuse thing sounds (#156, row 210)
+
+`sithSoundMixer_PlaySoundThing` (`0x4dba60`) is one function now,
+`Runtime::sith_sound_mixer_play_sound_thing`, and its answer decides whether a request is queued.
+The port ran only its awareness arm: the listener's cull dropped the event and kept the request, and
+the replay gate did not run. Both are the engine's, in the engine's order.
+
+The listener's cull (`004dba60:36-47`): a call without the loop flag (`0x1`) plays nothing, sound or
+event, while the listener is farther than the call's maximum radius, and with no local player's
+thing there is no listener (`DAT_0082f104`) and nothing plays. Three callers take the answer: the
+class seam (`sithSoundClass_PlayModeEntry`, `004e6cd0:34`), the shot's named sound
+(`sithWeapon_WeaponFireProjectile`, `004d45a0:81`, radius 4.0) and the `PlaySoundThing` verb, whose
+refused call answers 0 before a channel slot is taken.
+
+The replay gate (`004dba60:49-55`): on a thing of type 2 or 10, a call whose flags carry `0x10000`
+and neither `0x100` nor `0x200` plays nothing while the engine clock (`DAT_00836c14`, the port's
+`game_clock`) is under `thing+0x1bc`, and an accepted call sets that to the clock plus the sound's
+length. The length is `sound+0x38` as `sithSound_Load` stores it (`004ef1d0:73-83`): the data size
+over the rate per millisecond, halved for 16-bit samples and again for stereo.
+`runtime::wav_length_ms` reads it from the RIFF header. The engine's `stdSound_ParseWav`
+(`0x437770`) reads `fmt ` and then `data` right after `WAVE`; the port walks the chunk ids, which is
+the same for every shipped wav. Level setup fills `Runtime::wav_length_ms` from the shipped wavs,
+and `ThingState::sound_replay_until` holds the gate, so it travels in a savegame with its thing.
+
+The gate clears where the engine clears it (`004dd080:51-54`): `sithSoundClass_StopSound(thing, 0)`
+clears an actor's gate and any call of it clears the player's. The port runs that clear from
+`sithActor_KillActor` (`004ecfe0:20`; `damage_typed_from` once a thing dies), from
+`sithPlayer_KillPlayer` (`004c91e0:21`) and from `sithSoundClass_StopMode` (`0x4e6ca0`) on the
+player. A kill therefore lets the death sound play right after a hurt sound that stamped the gate.
+The channel release of those calls is still the app's sound stop. The Cog verb `StopSound` is not
+one of the engine's callers and was left as it was.
+
+`a_0x10000_sound_does_not_replay_inside_its_length` was red first: the field stayed at 0 and the
+replay was queued. `wav_length_reads_the_riff_header_as_sith_sound_load_does` holds the length rule.
+
+Thirteen tests had encoded the old behaviour, a request queued whatever the distance.
+`a_class_sound_is_an_event_at_its_max_radius_for_the_player_or_a_path_mover` and
+`an_ai_fire_row_raises_the_class_seams_event_for_a_path_mover` now assert that the request past
+the row's radius is refused, and `a_shot_queues_the_shooters_fire_sound` that a shot 7.07 units off
+is refused while one 1.73 units off plays. The other ten stood on synthetic rows with no radius or
+on fixtures without a local player's thing, which the engine would not have played either:
+`a_hit_that_leaves_the_body_alive_plays_its_hurt_sound`,
+`a_talking_actor_queues_its_mood_sound_on_the_instincts_clock`,
+`an_instinct_fires_on_its_own_armed_interval_not_every_frame`,
+`an_awake_sensedanger_actor_alerts_when_it_sees_the_player`,
+`sensedanger_reacts_to_damage_with_a_surprise_and_an_alert`,
+`an_ai_event_stops_at_the_first_instinct_that_reacts` and
+`an_arriving_actor_releases_its_moving_sound` give their rows a radius that reaches the player;
+`a_puppet_thing_walks_runs_strafes_and_falls_by_its_own_frame`,
+`expiring_actor_delivers_detach_and_floor_messages_before_landing` and
+`static_template_class_cog_is_shared_across_level_things` give the fixture a `walkplayer` thing
+beside the actor.
+
+After the change `cargo test --release` passes 598 tests; the headless checks `--force jump`,
+`--force speed`, `--force healing`, `--weapons`, `--items`, `--save`, `--use-item` and `--pickup`
+pass; the route gate reads 85/1204 and the audio gate 1 drift (tick 180, `01cantinaband02.wav`),
+0 failures, both as before.
