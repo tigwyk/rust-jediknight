@@ -9692,3 +9692,67 @@ way and the lift arrives instead of reporting `blocked`.
 and the audio gate's port traces are byte-identical to the previous run's (`bf8-audio`); its one
 tick-180 `01cantinaband02.wav` drift stands. The windowed encounter gate was not run. Row 96 and
 row 187 drop the leg from their remainders.
+
+## The next/previous weapon walk takes the engine's shape (row 208, #162)
+
+`sithWeapon_ProcessWeaponControls` (`0x4d5830`, disassembly only) handles the next-weapon key
+(`0x1c`, `004d590e`–`004d5a14`) as an outer loop at `004d5930` and an inner loop at
+`004d5997`–`004d59f3`. The outer loop reads the current weapon, finds the first stop above it
+(`sithInventory_FindNextTypeID`, `0x4d1180`; from bin 0 when there is none, `004d594c`), asks the
+stop's Cog `autoselect` with sender ref 0, steps to the next stop while the answer is exactly
+`-1.0` (`fcomp [0x522ee8]`, `test ah,0x40`; a stop without a Cog is taken at once, `004d5988`),
+and calls `sithWeapon_SelectWeapon`; `004d5a0e ja 0x4d5930` runs it again only while that call
+answered nonzero. The previous-weapon key (`0x1d`, `004d5a14`–`004d5b1a`) has the same shape with
+`sithInventory_FindPreviousTypeID` (`0x4d1220`). The inner loop has no counter, no sentinel and
+no wrap test: when every stop answers `-1.0` the engine never reaches `SelectWeapon` and spins.
+
+Two consequences the port did not carry. After a successful selection the outer loop runs once
+more; the current weapon is still the old one (the pending selection is `DAT_008bd024`, not the
+current bin), so the walk reaches the same stop, asks it `autoselect` again, and `SelectWeapon`
+refuses it (`DAT_008bd024 != -1`, `004d52d0.c:23`), ending the walk: one extra `autoselect` query
+to the taken bin after each success. And after a lap of `-1.0` answers the engine selects
+nothing, where the port went on to call `sith_weapon_select_weapon` on the last refused bin.
+
+The port's walk (`Runtime::sith_weapon_process_weapon_controls`, `src/runtime.rs`) now has the
+outer loop's shape: walk, select, and again while the select answered true. The inner loop keeps
+its bound as the named deviation, written as a `shortcut:` comment with the engine addresses: it
+leaves when the step returns to the first stop it asked (one lap of the stops) and selects
+nothing. The old bound of 200 iterations asked a lone `-1.0` stop 200 times; the lap asks every
+stop once.
+
+The finders' stop test (`0x4d1180.c:18-19`, `004d11af`–`004d11cb`) is `flags & mask`, `flags & 1`
+and the player's bin byte `& 4`. The port's `weapon_walk_stop` tested the first and third only.
+The flag word is the registered type's: `sithInventory_RegisterType` (`0x4d1120.c:17`) stores
+`param_6 | 1`, so every registered bin carries bit 0 whatever its row says. A static read of the
+shipped `misc\items.dat` (`Res2.gob`) confirms the file alone would not: of the eleven rows with
+`flags & 4` (`none`, `fists`, `bryar_pistol`, `stormtrooper_rifle`, `thermal_detonator`,
+`tusken_prod`, `repeater`, `rail_detonator`, `sequencer_charge`, `concussion_rifle`, `lightsaber`),
+none carries `0x1` (`0x004`, `0x024`, `0x0a4`). `weapon_walk_stop` tests `flags & 1` now, and the
+two places that fill `item_flags` from `items.dat` (`src/main.rs`) store `flags | 1` as the
+engine's registration does. No reader of `item_flags` tested bit 0 before, so nothing else
+moves.
+
+The tests run the weapon controls with `recording_send` and read the pending weapon and the
+messages sent (`src/runtime.rs`, next to `select_weapon_asks_the_cog_and_waits_for_the_mount`):
+
+- `next_weapon_skips_bins_answering_minus_one` now asserts the engine's six messages: `(8,
+  "autoselect", 0)` and `(9, "autoselect", 0)` from the walk, `(9, "autoselect", -1)` from
+  `SelectWeapon`, `(7, "deselected", -1)`, then the extra lap's `(8, "autoselect", 0)` and `(9,
+  "autoselect", 0)`, which `SelectWeapon` refuses without a message; the pending weapon is 4.
+- `a_lap_of_minus_one_answers_selects_nothing`: with bins 0 and 1 given Cog 7 and every answer
+  `-1.0`, the next walk sends four queries (Cogs 8, 7, 7, 7 for bins 3, 0, 1, 2) and the
+  previous walk four (7, 7, 8, 7 for bins 1, 0, 3, 2); the pending weapon stays -1 and no
+  `deselected` follows.
+- `the_weapon_walk_skips_a_bin_without_the_engine_stop_flags`: bin 3 with flags `0xa4` (no `0x1`),
+  `0xa1` (no `0x4`) or `0x00`, or available false, is skipped for the fists, and with `0xa5` and
+  available it is taken.
+
+`cargo test` passes 574 tests in the ticket's worktree, before and after the merge of
+`spec/158-row-remainders`. Row 208's remainder becomes:
+
+> The next/previous weapon walk (`0x4d5830`) is the engine's outer loop (`004d5930`–`004d5a0e`):
+> one extra `autoselect` query to the taken bin after a success, nothing selected after a lap of
+> `-1.0` answers. The finders stop on `flags & 4`, `flags & 1` and the available bit, the flag
+> word being the registered one (`RegisterType`'s `| 1`). The one-lap bound on the inner loop
+> (`004d5997`–`004d59f3`) stays as a `shortcut:` deviation: the engine spins when every stop
+> answers `-1.0`.
