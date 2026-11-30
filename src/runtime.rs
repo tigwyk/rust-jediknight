@@ -21119,6 +21119,13 @@ mod tests {
             kind: 1,
             strength: 4.0,
         };
+        let sound = super::AwarenessEvent {
+            sector: 7,
+            source: Some(0),
+            pos: [-1.2, 0.04, 0.5],
+            kind: 0,
+            strength: 2.4,
+        };
 
         let shot = rt.call(
             "FireProjectile",
@@ -21129,7 +21136,9 @@ mod tests {
             ],
         );
         assert_ne!(shot.num(), -1.0, "the verb's shot did not spawn");
-        assert_eq!(rt.awareness_queue, vec![event], "the scripted shot raised no kind-1 event at 4.0");
+        // The shooter is the player, so the named sound also raises its kind-0 event at 4.0 × 0.6
+        // (#169, `004dba60:56-59`); the verb's own event is the kind-1 one.
+        assert_eq!(rt.awareness_queue, vec![event, sound], "the scripted shot raised no kind-1 event at 4.0");
 
         // No sound handle: no event, though the shot still spawns.
         rt.awareness_queue.clear();
@@ -21185,9 +21194,13 @@ mod tests {
         assert_eq!(rt.sounds[0].name, "laser03.wav");
         // The named call is `PlaySoundThing(sound, shooter, 1.0, 1.0, 4.0, 0x180)` (`004d45a0:81`):
         // 4.0 × 0.6 = 2.4, and only for the player or a path mover (`004dba60:56`). The gunner is a
-        // physics actor and raises nothing; the stand-in class row has no engine call and none.
+        // physics actor and raises no kind-0 event; its scripted shot still raises #168's kind 1 at
+        // 4.0. The stand-in class row has no engine call and none.
         let event = |rt: &Runtime| rt.awareness_queue.last().map(|e| (e.sector, e.pos, e.kind, e.strength, e.source));
-        assert!(rt.awareness_queue.is_empty(), "a physics actor's shot raised an event");
+        assert!(
+            !rt.awareness_queue.is_empty() && rt.awareness_queue.iter().all(|e| e.kind == 1),
+            "a physics actor's named sound raised an event"
+        );
         add_spawn_slots(&mut rt, 1);
         rt.call(
             "FireProjectile",
