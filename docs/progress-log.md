@@ -9692,3 +9692,38 @@ way and the lift arrives instead of reporting `blocked`.
 and the audio gate's port traces are byte-identical to the previous run's (`bf8-audio`); its one
 tick-180 `01cantinaband02.wav` drift stands. The windowed encounter gate was not run. Row 96 and
 row 187 drop the leg from their remainders.
+
+## The blind shot takes `WeaponFire`'s direct path (#161, row 207)
+
+`sithAICmd_BlindFire` (`0x509b30`) does not go through `sithAI_FireWeapon`: after its own chance,
+lockout, weapon and reach tests it calls `sithWeapon_WeaponFire` (`0x4d44f0`) directly at
+`00509b30:49`, with `param_5 = 0`. So `sithAI_FireWeapon`'s first gates (`004eba10:337-338`, the
+thing flags `0x202` and an actor with typeflag `0x80000` in an underwater sector) are never run for
+a blind shot, and `WeaponFire`'s awareness event, which `004d44f0:13-16` raises only when
+`param_5 != 0`, is not raised either. One fact bounds the first point: `sithAI_Process`
+(`004e9e20`) skips a `0x202`-flagged thing before any instinct runs, so the `0x202` half of the
+gate is unreachable from the tick for either instinct; only the underwater half is observable.
+
+The port sent the blind shot through `sith_ai_fire_weapon` with `fl = 8`, so both refusals applied,
+and raised kind 1 at strength 2.0 from the shooter after the shot. Now `sith_ai_fire_weapon` takes
+one port bit on its `fl` word, `0x100`, the `BlindFire` call, which skips those two refusals; the
+blind call site passes `8 | 0x100` and no longer raises the awareness event. No other caller
+changes: `PrimaryFire` and the deferred re-fire (`fl | 8`) still pass through both refusals.
+
+`a_blind_shot_fires_where_primary_fire_is_refused_underwater` (`src/runtime.rs`, next to
+`blindfire_runs_on_its_own_clock_under_its_own_words`) holds it through `ai_tick`. With the
+actor's sector flagged underwater and the actor's typeflags given `0x80000`, a `BlindFire`-only
+class fires one shot (`ai_tick(0, 0.1) == 1`, from `00509b30:49` running without `004eba10:338`)
+and leaves no awareness record, and a `PrimaryFire`-only class with the target in sight fires
+none (`ai_tick(0, 2.0) == 0`, from `004eba10:338`); the same class fires once without the flood,
+which was checked by a control run with the flag removed. The `0x202` conditions are not tested:
+the tick never reaches `BlindFire` for a `0x202`-flagged thing in the engine or the port, so the
+agreed seam cannot show the difference. `cargo test` passes 573 tests.
+
+Row 207's remainder cell: replace the sentence "FireWeapon's first gates are ported: thing flags
+`0x202` and an actor with typeflag `0x80000` in an underwater sector (sector flag 2) refuse;" by
+"`sithAI_FireWeapon`'s first gates are ported (thing flags `0x202` and an actor with typeflag
+`0x80000` in an underwater sector, sector flag 2, refuse); `BlindFire` reaches `WeaponFire`
+directly (`00509b30:49`), so a blind shot runs past both and raises no awareness event
+(`004d44f0:13-16`, `param_5 == 0`);" and drop the `BlindFire` sentence that names the kept gates
+as the row's limit if the cell carries one.
