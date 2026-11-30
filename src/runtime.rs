@@ -16623,11 +16623,17 @@ fn sith_ai_create(&mut self, index: usize) {
                         "playsound" => "cog PlaySound -> sithSoundMixer_PlaySoundThing (0x4dba60)",
                         _ => "cog PlaySoundThing -> sithSoundMixer_PlaySoundThing (0x4dba60)",
                     };
-                    // Only `PlaySoundThing` (`0x4ff1b0`, `0x4ff2d3`) reaches
-                    // `sithSoundMixer_PlaySoundThing` with the thing (`0x4ff2d3`), so only it
-                    // raises the event; the loop flag does not spare it (`004dba60:56` precedes
-                    // the channel).
-                    if lower.contains("thing") && let Some(thing) = usize::try_from(idx(1)).ok().filter(|t| *t < self.things.len()) {
+                    // `sithCogFunctionSound_PlaySoundThing` (`0x4ff1b0`) reaches
+                    // `sithSoundMixer_PlaySoundThing` (`0x4ff2d3`), the only path that raises the
+                    // event, only when its flags carry `0x80` (`004ff2b9 test bl,0x80`,
+                    // `004ff2bc je 0x4ff2dd`); the loop flag does not spare the event
+                    // (`004dba60:56` precedes the channel). Without the bit the verb calls
+                    // `sithSoundMixer_PlaySoundPos(&thing->pos, thing->sector, …, flags | 0x40)`
+                    // (`004ff2dd`-`004ff2fc`), which has no thing and raises nothing.
+                    if lower.contains("thing")
+                        && flags & 0x80 != 0
+                        && let Some(thing) = usize::try_from(idx(1)).ok().filter(|t| *t < self.things.len())
+                    {
                         self.sith_sound_mixer_thing_awareness(thing, max_radius);
                     }
                     if flags & 0x1 != 0 {
@@ -17218,6 +17224,14 @@ mod tests {
         std::sync::Arc::new(SoundClassRow {
             wav: wav.into(), class: String::new(), event: String::new(), min: 0.0, max: 0.0, volume,
         })
+    }
+
+    /// The newest awareness record, as the tests read it: its sector, position, kind, strength and
+    /// source thing.
+    fn last_event(rt: &Runtime) -> Option<(i32, [f32; 3], u8, f32, Option<usize>)> {
+        rt.awareness_queue
+            .last()
+            .map(|e| (e.sector, e.pos, e.kind, e.strength, e.source))
     }
 
     /// `sithThing_EnterSector` (`0x4cd2c0`) messages a sector only when the sector carries
@@ -21215,21 +21229,18 @@ mod tests {
     /// (`_DAT_00522f80`), in the thing's sector at the thing's position, sourced to the thing, and
     /// only when the thing is the player (`DAT_008319a4`) or its `moveType` (`+0x10`) is 2
     /// (`move=path`). The Cog verb `PlaySoundThing` (`0x4ff1b0`, `0x4ff2d3`) reaches it with the
-    /// call's radii: a negative max reads 2.5, so that call is a 1.5 event; `PlaySoundPos`
-    /// (`0x4ff400`, `0x4ff520` -> `0x4db880`) and `PlaySoundLocal` (`0x4ff5b0`, `0x4ff669` ->
-    /// `0x4db4f0`) play without a thing and raise none.
+    /// call's radii when its flags carry `0x80`: a negative max reads 2.5, so that call is a 1.5
+    /// event; `PlaySoundPos` (`0x4ff400`, `0x4ff520` -> `0x4db880`) and `PlaySoundLocal` (`0x4ff5b0`,
+    /// `0x4ff669` -> `0x4db4f0`) play without a thing and raise none.
     #[test]
     fn a_thing_sound_raises_awareness_only_for_the_player_or_a_path_mover() {
         let mut rt = door_runtime();
         let player = rt.player_thing();
         rt.things[player].pos = [1.0, 2.0, 3.0];
-        let event = |rt: &Runtime| {
-            rt.awareness_queue.last().map(|e| (e.sector, e.pos, e.kind, e.strength, e.source))
-        };
         // The player, the shipped scripts' radii (`-1, -1`): `0x4ff254` reads a negative max as
         // `_DAT_00523220` = 2.5, so 2.5 × 0.6 = 1.5.
-        rt.call("PlaySoundThing", &[super::Value::Str("shot.wav".into()), super::Value::Num(player as f64), super::Value::Num(1.0), super::Value::Num(-1.0), super::Value::Num(-1.0)]);
-        assert_eq!(event(&rt), Some((7, [1.0, 2.0, 3.0], 0, 1.5, Some(player))), "the player's sound");
+        rt.call("PlaySoundThing", &[super::Value::Str("shot.wav".into()), super::Value::Num(player as f64), super::Value::Num(1.0), super::Value::Num(-1.0), super::Value::Num(-1.0), super::Value::Num(0x80 as f64)]);
+        assert_eq!(last_event(&rt), Some((7, [1.0, 2.0, 3.0], 0, 1.5, Some(player))), "the player's sound");
         assert_eq!(rt.sounds.len(), 1, "the sound itself was not requested");
         // A `move=path` thing: the call's max radius, scaled by `_DAT_0052321c` (0.1): 40 × 0.1 × 0.6 = 2.4.
         let mover = rt.things.len();
@@ -21247,9 +21258,10 @@ mod tests {
                 super::Value::Num(0.25),
                 super::Value::Num(10.0),
                 super::Value::Num(40.0),
+                super::Value::Num(0x80 as f64),
             ],
         );
-        assert_eq!(event(&rt), Some((7, [4.0, 5.0, 6.0], 0, 2.4, Some(mover))), "the path mover's sound at a quarter volume");
+        assert_eq!(last_event(&rt), Some((7, [4.0, 5.0, 6.0], 0, 2.4, Some(mover))), "the path mover's sound at a quarter volume");
         // A `move=none` thing and physics actors (Cog-created or placed alike: the engine tests
         // only `+0x10`) queue nothing. Strength never sees the volume (1.5 here would be 0.9).
         for template in ["camera", "greedo", "cogactor"] {
@@ -21259,14 +21271,44 @@ mod tests {
             rt.types.push(2);
             rt.template_move.insert(template.into(), match template { "camera" => "none", _ => "physics" }.into());
             rt.awareness_queue.clear();
-            rt.call("PlaySoundThing", &[super::Value::Str("shot.wav".into()), super::Value::Num(other as f64), super::Value::Num(1.5)]);
-            assert_eq!(event(&rt), None, "{template}'s sound raised an event");
+            rt.call("PlaySoundThing", &[super::Value::Str("shot.wav".into()), super::Value::Num(other as f64), super::Value::Num(1.5), super::Value::Num(-1.0), super::Value::Num(-1.0), super::Value::Num(0x80 as f64)]);
+            assert_eq!(last_event(&rt), None, "{template}'s sound raised an event");
         }
         // No thing: none.
         rt.awareness_queue.clear();
         rt.call("PlaySoundPos", &[super::Value::Str("shot.wav".into()), super::Value::Vec([1.0, 2.0, 3.0])]);
         rt.call("PlaySoundLocal", &[super::Value::Str("shot.wav".into())]);
         assert!(rt.awareness_queue.is_empty(), "a sound without a thing raised an event");
+    }
+
+    /// `sithCogFunctionSound_PlaySoundThing` (`0x4ff1b0`) reaches `sithSoundMixer_PlaySoundThing`
+    /// only when its flags carry `0x80` (`004ff2b9 test bl,0x80`, `004ff2bc je 0x4ff2dd`). Without
+    /// the bit the verb calls `sithSoundMixer_PlaySoundPos` at the thing's position with `flags |
+    /// 0x40` (`004ff2dd`-`004ff2fc`), which has no awareness arm. 97 of the 272 shipped calls in
+    /// `Res2.gob` lack the bit (`00_doorkey.cog`: `PlaySoundThing(key_snd, player, 1.0, -1, -1, 0)`).
+    #[test]
+    fn a_thing_sound_without_flag_0x80_raises_no_event() {
+        let mut rt = door_runtime();
+        let player = rt.player_thing();
+        rt.things[player].pos = [1.0, 2.0, 3.0];
+        for flags in [0u32, 0x40, 0x10100] {
+            rt.awareness_queue.clear();
+            rt.call(
+                "PlaySoundThing",
+                &[
+                    super::Value::Str("shot.wav".into()),
+                    super::Value::Num(player as f64),
+                    super::Value::Num(1.0),
+                    super::Value::Num(-1.0),
+                    super::Value::Num(-1.0),
+                    super::Value::Num(flags as f64),
+                ],
+            );
+            assert_eq!(last_event(&rt), None, "flags {flags:#x}: the call raised an event");
+        }
+        // The sound itself is still requested, at the thing's position.
+        assert_eq!(rt.sounds.len(), 3, "a call without the bit was not requested");
+        assert_eq!(rt.sounds[2].pos, Some([1.0, 2.0, 3.0]));
     }
 
     /// `FUN_0050aa80`'s find is a **broadcast**: the branch clears the actor's awake bit, sets the
