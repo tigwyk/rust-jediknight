@@ -10112,5 +10112,8 @@ Roadmap row 210's remainder cell: drop the clause "`listen`'s instinct word keep
 
 `cargo test --release` passes 586 tests on `ffdfdf5` (the `spec/164-awareness-producers` tip is
 already an ancestor; the merge was a no-op).
-already an ancestor; the merge was a no-op).
+
+#171's section on the merged branch: `cargo test --release` passes 587 tests on `8f87df6`, the merge
+of `spec/164-awareness-producers` (carrying #170) into `spec/171-created-actor-seed`; the two
+tickets touch different functions in `src/runtime.rs` and merged without a code conflict.
 
