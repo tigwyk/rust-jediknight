@@ -6394,14 +6394,14 @@ impl Runtime {
     }
 
     /// `sithPlayerActions_JumpWithVel` (`0x4fc270`): a thing of type 2 or 10 whose typeflag word
-    /// (`thing+0x130`) lacks `0x40000` gets `(0, 0, vel)` (`:22-27`, `_DAT_00522b28..30`); `vel` is
+    /// (`thing+0x130`) lacks `0x40000` (`:17-18`) gets `(0, 0, vel)` (`:28-32`, `_DAT_00522b28..30`); `vel` is
     /// the call's velocity times `thing+0x140`, which the port reads as the template's `jumpspeed=`
     /// as #160 does; `sithAI_Jump` passes 1.0, `0050ad7d`), times 0.7 (`_DAT_00523204`) when crouched
-    /// (`physflags & 0x10000`, `:28-30`). A dry thing (`physflags & 0x100000` clear) must be attached
-    /// (`thing+0x34`, `:31-32`): it hops, plays the jump row its floor's flags pick (`:35-58`; the
+    /// (`physflags & 0x10000`, `:21-23`). A dry thing (`physflags & 0x100000` clear) must be attached
+    /// (`thing+0x34`, `:24-27`): it hops, plays the jump row its floor's flags pick (`:33-63`; the
     /// sound-mode table `004e63e0:15-21` numbers from 1: `0x24` `jump`, `0x25` `jumpmetal`, `0x26`
-    /// `jumpwater`, `0x27` `jumpearth`) and detaches (`:59`). An underwater one hops and the flag
-    /// clears (`:60-66`). `sithAI_Jump` (`0x4eacf0:19-21`) is the AI's call.
+    /// `jumpwater`, `0x27` `jumpearth`) and detaches (`:68`). An underwater one hops and the flag
+    /// clears (`:70-77`). `sithAI_Jump` (`0x4eacf0:19-21`) is the AI's call.
     fn sith_player_actions_jump_with_vel(&mut self, index: usize, vel: f32) {
         let Some(t) = self.things.get(index) else { return };
         let kind = self.types.get(index).copied().unwrap_or(0);
@@ -6420,7 +6420,7 @@ impl Runtime {
             // The row by the floor's flags: metal (`0x10000`) `jumpmetal`, wet (`0x20000`, `0x40000`)
             // `jumpwater`, earthen (`0x80000`) `jumpearth`, any other floor `jump`.
             // shortcut: a thing face carries no surface flags in the port, so it plays `jump` where
-            // the engine reads the face's own (`:50-58`); upgrade when a thing face carries them.
+            // the engine reads the face's own (`:55-63`); upgrade when a thing face carries them.
             let flags = seat.surface.and_then(|s| self.surface_flags.get(s).copied()).unwrap_or(0);
             let mode = if flags & 0x1f0000 == 0 {
                 "jump"
@@ -21825,7 +21825,7 @@ mod tests {
         actor.pos = [0.0, 0.0, 0.0];
         actor.yaw = 180.0;
         // Seated on the floor by its `sithThing_Initialize` (`FindFloor(thing, 1)`): a dry,
-        // free actor gets no hop (`004fc270:31-32`).
+        // free actor gets no hop (`004fc270:25-27`).
         actor.floor_attach = Some(crate::collide::Attach {
             normal: [0.0, 0.0, 1.0],
             point: [0.0, 0.0, 0.0],
@@ -21963,11 +21963,11 @@ mod tests {
     }
 
     /// `sithPlayerActions_JumpWithVel` (`0x4fc270`): only a thing of type 2 or 10 whose typeflag word
-    /// (`thing+0x130`) lacks `0x40000` hops (`:22-23`); the velocity is the call's times the thing's
-    /// jump speed (`thing+0x140`, the template's `jumpspeed=`), times 0.7 (`_DAT_00523204`) when
-    /// crouched (`physflags & 0x10000`, `:25-29`). A dry thing (`physflags & 0x100000` clear) must be
-    /// attached (`:30-32`): it hops, plays the jump row its floor's flags pick (`:35-58`) and detaches
-    /// (`:59`); an underwater one hops and the flag clears (`:60-66`).
+    /// (`thing+0x130`) lacks `0x40000` hops (`:17-18`); the velocity is the call's times the thing's
+    /// jump speed (`thing+0x140`, the template's `jumpspeed=`; `:20`), times 0.7 (`_DAT_00523204`) when
+    /// crouched (`physflags & 0x10000`, `:21-23`). A dry thing (`physflags & 0x100000` clear) must be
+    /// attached (`:24-27`): it hops, plays the jump row its floor's flags pick (`:33-63`) and detaches
+    /// (`:68`); an underwater one hops and the flag clears (`:70-77`).
     #[test]
     fn jump_with_vel_runs_the_engines_type_typeflag_and_physics_gates() {
         fn actor_rt(kind: i32, type_flags: u32, phys_flags: u32, attached: bool, surface_flags: u32) -> Runtime {

@@ -10405,18 +10405,18 @@ from `spec/164-awareness-producers` at `508c241`.
 
 **`sithPlayerActions_JumpWithVel` (`0x4fc270`).** The port added `jumpspeed` straight up for any
 actor whose puppet has no jump row. The engine gates the hop: a thing of type 2 or 10 whose
-typeflag word (`thing+0x130`) lacks `0x40000` (`:22-23`); the velocity is the call's times
+typeflag word (`thing+0x130`) lacks `0x40000` (`:17-18`); the velocity is the call's times
 `thing+0x140`, which the port reads as the template's `jumpspeed=` as #160 does (`sithAI_Jump`
 passes 1.0, `0050ad7d`, and so does the player's jump key, `004d8c7f`), times 0.7
-(`_DAT_00523204`) when crouched (`physflags & 0x10000`, `:25-29`). A dry thing (`physflags &
-0x100000` clear) must be attached (`thing+0x34`, `:31-32`): a free one gets nothing; an attached
-one gets `(0, 0, vel)` (`_DAT_00522b28..30`), plays the jump row its floor's flags pick (`:35-58`)
-and detaches (`:59`). An underwater one gets the hop and the flag clears (`:60-66`). The row
+(`_DAT_00523204`) when crouched (`physflags & 0x10000`, `:20-23`). A dry thing (`physflags &
+0x100000` clear) must be attached (`thing+0x34`, `:25-27`): a free one gets nothing; an attached
+one gets `(0, 0, vel)` (`_DAT_00522b28..30`), plays the jump row its floor's flags pick (`:33-63`)
+and detaches (`:68`). An underwater one gets the hop and the flag clears (`:70-77`). The row
 follows the engine's sound-mode table, which numbers its names from 1 (`004e63e0:15-21`):
 `0x24` is `jump`, `0x25` `jumpmetal` (a `0x10000` floor), `0x26` `jumpwater` (`0x20000` or
 `0x40000`), `0x27` `jumpearth` (`0x80000`). A first reading of that table from 0 was one name off
 and is corrected here. The port's thing faces carry no surface flags, so a jump from one plays
-`jump` where the engine reads the face's own flags (`:50-58`); that is a `shortcut:` at the site
+`jump` where the engine reads the face's own flags (`:55-63`); that is a `shortcut:` at the site
 and an entry on row 207. `sith_player_actions_jump_with_vel` is the function and `ai_jump_move`
 calls it; `jump_with_vel_runs_the_engines_type_typeflag_and_physics_gates` holds every gate, red
 first (the actor stayed attached and a free actor hopped). The two earlier jump tests now seat
