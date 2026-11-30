@@ -9747,7 +9747,7 @@ messages sent (`src/runtime.rs`, next to `select_weapon_asks_the_cog_and_waits_f
   `0xa1` (no `0x4`) or `0x00`, or available false, is skipped for the fists, and with `0xa5` and
   available it is taken.
 
-`cargo test` passes 574 tests in the ticket's worktree, before and after the merge of
+`cargo test` passes 574 tests in the ticket's worktree and 575 after the merge of
 `spec/158-row-remainders`. Row 208's remainder becomes:
 
 > The next/previous weapon walk (`0x4d5830`) is the engine's outer loop (`004d5930`–`004d5a0e`):
