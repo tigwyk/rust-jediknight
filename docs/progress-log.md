@@ -10014,12 +10014,17 @@ be reached at the tick seam, and a template that is neither placed nor static ha
 
 Checks on `5f929da` (the integration tip): `cargo test` passes 585 tests; `--force` (jump, speed and
 healing), `--weapons`, `--items`, `--save`, `--use-item`, `--pickup` and `--ai` pass headless; the
-route gate reads 85 of 1,204, unchanged, and the audio gate's one-shot oracle passes with the port's
-schedule and both traces byte-identical to the previous run's (`target/parity/mv-audio`, the build
-before this spec), so no fixture moved: the level-1 replay's AI shots are driven by sight and by the
-scripts, not by the awareness events the queue now delays by up to one tick. The audio gate's one
-tick-180 `01cantinaband02.wav` retail drift stands as before. `--adjoins` fails on `main`
-(`3adf2ce`) and on this branch alike, at `SetAdjoinFlags(1, 16) did not stop the body`; it is not
+route gate reads 85 of 1,204, unchanged, with both of its traces byte-identical to the previous
+run's (`target/parity/mv-route`); the audio gate passes end to end (exit 0: determinism, the port
+oracle, the one-shot oracle and its four perturbation self-checks, the door checks), its schedule
+and both traces byte-identical to the previous run's (`target/parity/mv-audio`, the build before
+this spec), so no fixture moved. Why the queue moved nothing here: a `BK_AI_TRACE=1` replay of the
+audio route shows every shooter's acquisition (actors 181, 182 and 185) tagged `(sight)` and no
+`heard`, `alerts` or `finds` line, so the awareness events the queue now delays by up to one tick
+take no part in the level-1 shots. The audio gate's one tick-180 `01cantinaband02.wav` retail drift
+stands as before, reported and not failed. `--adjoins` fails at `SetAdjoinFlags(1, 16) did not stop
+the body` on this branch, on `main` (`3adf2ce`) and on `22c4728` (`3adf2ce^`, a same-session A/B of
+two differently hashed binaries), so it predates both the push/crush port and this spec; it is not
 touched here. The windowed encounter gate was not run. Roadmap rows 207, 208 and 210 name what the
 spec closed and what it recorded: row 210's producer gates outside the row (AI fire's event, the
 sound strength, `listen`'s instinct word, the production `0x1004` seed), and row 207's remaining
