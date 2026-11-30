@@ -119,6 +119,9 @@ pub struct Level {
     pub ceiling_sky_offset: [f32; 2],
     /// `Horizon Pixels per Rev`: how many texels the horizon sky travels per full turn.
     pub sky_pixels_per_rev: f32,
+    /// Lowercase `.pup` name -> the parsed puppet, for the puppets the loader read for this level's
+    /// templates and placed things. Empty in a level that was not loaded from disk.
+    pub puppets: std::collections::HashMap<String, std::sync::Arc<crate::pup::Pup>>,
 }
 
 /// A convex room. `center` is inside it by construction, which makes it the one
@@ -269,6 +272,21 @@ impl Level {
             current = template.base.as_deref()?;
         }
         None
+    }
+
+    /// `(lowercase template name, move mode)` for every puppet row named `jump` (`0x1b`) in that
+    /// move mode, through the `basedon=` chain: `sithPuppet_PlayMode` (`0x4e47d0`) answers a track
+    /// for exactly these, and -1 for the rest.
+    pub fn template_jump_keys(&self) -> std::collections::BTreeSet<(String, u32)> {
+        self.templates
+            .iter()
+            .filter_map(|t| {
+                let name = self.template_param(&t.name, "puppet")?.to_ascii_lowercase();
+                let puppet = self.puppets.get(&name)?;
+                Some((0..puppet.modes).filter(move |m| puppet.has_state_in_mode("jump", *m as u32)).map(move |m| (t.name.to_ascii_lowercase(), m as u32)))
+            })
+            .flatten()
+            .collect()
     }
 
     /// A numeric template parameter, following the same chain.

@@ -1870,6 +1870,29 @@ fn turn_blend(forward: [f32; 2], look: [f32; 2], rotthrust: f32, dt: f32) -> ([f
 /// `sithAI_Create` (`0x4e9cb0`) seeds every AI's movespeed (`ai + 0x1bc`) with `0x3fc00000` = 1.5.
 pub const AI_MOVE_SPEED: f32 = 1.5;
 
+/// One record of the awareness queue (`0x855028 + i * 0x1c`, 28 bytes): `+0x00` sector,
+/// `+0x04` source thing, `+0x08..0x10` position, `+0x14` kind, `+0x18` strength.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AwarenessEvent {
+    pub sector: i32,
+    pub source: Option<usize>,
+    pub pos: [f32; 3],
+    pub kind: u8,
+    pub strength: f32,
+}
+
+/// One sector's 100-byte block of the awareness table (`DAT_008553a8 + sector * 100`), 25 dwords:
+/// `[0]` the stamp, and per kind `s = 0..2` the strength at `[1+s]`, the event's position at
+/// `[4+3s..6+3s]`, the arrival point at `[13+3s..15+3s]` and the source thing at `[22+s]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AwarenessBlock {
+    pub stamp: u32,
+    pub strength: [f32; 3],
+    pub pos: [[f32; 3]; 3],
+    pub arrival: [[f32; 3]; 3],
+    pub source: [Option<usize>; 3],
+}
+
 /// `sithAIAwareness_ProcessEvent`'s floor (`0x52315c`): a propagated event stops crossing adjoins
 /// once its remaining strength falls below this. The executable spells the constant **0.0** (read
 /// from `JK.EXE`'s `.rdata`; the port carried an invented `0.00277` until the read), so the guard is
@@ -1890,9 +1913,6 @@ pub const AI_AWARE_WEAPON: f32 = 2.0;
 /// `sithSoundMixer_PlaySoundThing`'s scale (`_DAT_00522f80` = 0.6, `.rdata`): a sound's awareness
 /// strength is its volume times this.
 pub const AI_AWARE_SOUND_SCALE: f32 = 0.6;
-/// How long a record stays fresh. The engine's own fade is not recovered; the flat value keeps the
-/// old stand-in's window.
-pub const AI_AWARE_SECONDS: f32 = 8.0;
 /// The strength `sensedanger` gives the awareness event it raises when an awake actor spots the player:
 /// the handler (`0x50b9b0`) passes `0x40400000` = 3.0, so the same side converges on the fight.
 pub const AI_AWARE_ALERT: f32 = 3.0;
@@ -2580,6 +2600,10 @@ pub struct Runtime {
     /// `sithPuppet_SetMoveMode`: land (0) or water (1), combined with the armed row when drawing.
     pub movement_mode: BTreeMap<usize, u32>,
     template_puppet: BTreeSet<String>,
+    /// `(lowercase template name, move mode)` for every puppet row named `jump` (`0x1b`) in that
+    /// move mode, through the `basedon=` chain: `sithPuppet_PlayMode` (`0x4e47d0`) answers a track
+    /// for exactly these, and -1 for the rest.
+    template_jump_keys: BTreeSet<(String, u32)>,
     /// `GetThingClassCog`: the cog a thing's class names.
     pub thing_class_cog: BTreeMap<usize, i32>,
     /// Lowercase template name to its shared class COG instance.
@@ -2608,7 +2632,8 @@ pub struct Runtime {
     /// `[min, max]`, which is why retail's mana never reads above 100 however often a powerup lands.
     pub item_min: BTreeMap<i32, f32>,
     /// The same table's flag word: bit `0x4` marks a weapon, which `sithWeapon_UpdateActorWeaponState`
-    /// requires before it messages the bin's cog.
+    /// requires before it messages the bin's cog, and every registered row carries bit `0x1`
+    /// ([`registered_item_flags`]).
     pub item_flags: BTreeMap<i32, u32>,
     /// Inventory bin -> the instance running that bin's `items.dat` script. The loader starts every
     /// one as a static Cog (`jkHudInv_ItemDatLoad`); `UseBin` and the weapon code send the bin's
@@ -2838,21 +2863,22 @@ pub struct Runtime {
     /// shipped, on the instinct's scheduler slot) the actor picks a random direction. The port turns
     /// to it at the body's own rate.
     pub ai_randomturn: BTreeMap<usize, f32>,
-    /// `sithAIAwareness`: a position other actors of the same side were told about, and when. A
-    /// shot is the event; the engine keeps per-sector records that propagate through adjoins and
-    /// fade. This build has neither the per-adjoin attenuation nor the recovered reader, so an
-    /// alert lands on buyers within a radius and expires (see `AWARE_RADIUS`/`AWARE_SECONDS`).
-    /// `sithAIAwareness`'s records: **one event per sector and kind**. `CreateTransmittingEvent`'s
-    /// third argument is that kind, not an alignment — every call site passes `0` (a death, a thrown
-    /// weapon, a sound), `1` (a weapon shot, an explosion) or `2`, and `ProcessEvent` (`0x4f2c30`)
-    /// keeps strength, position and the **source thing** in the kind's own slot, replacing it only
-    /// when the new event is stronger. The listener (`0x50a6f0`) scans kind 2, then 1, then 0, and
-    /// turns at the event's source thing when it has one. Keying by alignment instead meant a shot
-    /// could never reach an actor of the other side — and a shot by the player, who has no `.ai`
-    /// class, raised no event at all.
-    pub sector_awareness: BTreeMap<(i32, u8), (f32, [f32; 3], f32, Option<usize>)>,
-    /// When each thing last received AI event 2 (the awareness sweep raises it once per tick).
-    pub awareness_event_at: BTreeMap<usize, f32>,
+    /// `sithAIAwareness`'s table (`DAT_008553a8`, `sithAIAwareness_Startup` `004f29f0:13`): one
+    /// 100-byte block per sector, keyed by the sector's index. `sithAIAwareness_ProcessEvent`
+    /// (`0x4f2c30`) is the only writer: a block holds the strongest event of each kind that
+    /// reached the sector in **the current tick**, zeroed on the tick's first touch. There is no
+    /// fade and no history. The three readers scan the kinds in the order 2, 1, 0 and skip a
+    /// kind whose strength is 0.
+    pub awareness_blocks: BTreeMap<i32, AwarenessBlock>,
+    /// `DAT_008553b4`: the tick stamp. The task `0x4f2b60` increments it at the top of every run,
+    /// also on an empty queue; a block's `[0]` carries the stamp of the tick that last wrote it.
+    pub awareness_stamp: u32,
+    /// The 32-record queue (`0x855028`) `sithAIAwareness_CreateTransmittingEvent` (`0x4f2a90`)
+    /// appends to and the task drains once per 1000 ms.
+    pub awareness_queue: Vec<AwarenessEvent>,
+    /// The task table slot's `lastRun` (`sithEvent_RegisterTask` `004f2860:16` sets it to the clock
+    /// at registration): when the awareness task last ran, in integer milliseconds.
+    pub awareness_last_run_ms: u32,
     /// The adjoin graph the record propagates through: `(neighbour sector, cost)` per sector. The
     /// cost is the adjoin's own `dist` float — the only per-portal number a level carries, and the
     /// field `004f2c30_sithAIAwareness_ProcessEvent.c` reads through the adjoin link.
@@ -2977,6 +3003,14 @@ struct AiAim {
     origin: [f32; 3],
 }
 
+
+/// The flag word `sithInventory_RegisterType` (`0x4d1120`) stores for an `items.dat` row: the row's
+/// flags with bit 0 set (`param_6 | 1`, `004d1120:19`). `sithInventory_FindNextTypeID`, `ActivateBin`
+/// and `DeactivateBin` act only on a registered bin, so the fill sites store this word, not the
+/// file's.
+pub fn registered_item_flags(flags: u32) -> u32 {
+    flags | 1
+}
 
 impl Runtime {
     pub fn new(level: &Level) -> Self {
@@ -3489,6 +3523,7 @@ impl Runtime {
             movement_mode: BTreeMap::new(),
             template_puppet: level.templates.iter().filter(|t| level.template_param(&t.name, "puppet").is_some())
                 .map(|t| t.name.to_ascii_lowercase()).collect(),
+            template_jump_keys: level.template_jump_keys(),
             thing_class_cog: BTreeMap::new(),
             template_class_cog: std::collections::HashMap::new(),
             static_cog_start: None,
@@ -3833,8 +3868,10 @@ impl Runtime {
             ai_move_thing: BTreeMap::new(),
             ai_hitrun: BTreeMap::new(),
             ai_randomturn: BTreeMap::new(),
-            sector_awareness: BTreeMap::new(),
-            awareness_event_at: BTreeMap::new(),
+            awareness_blocks: BTreeMap::new(),
+            awareness_stamp: 0,
+            awareness_queue: Vec::new(),
+            awareness_last_run_ms: 0,
             sector_adjoins,
             ai_fire_target: BTreeMap::new(),
             ai_flee: BTreeMap::new(),
@@ -4115,7 +4152,6 @@ impl Runtime {
         self.ai_view.remove(&index);
         self.ai_move_thing.remove(&index);
         self.ai_inst_word.retain(|(thing, _), _| *thing != index);
-        self.awareness_event_at.remove(&index);
         self.life_left.remove(&index);
         self.life_total.remove(&index);
         self.air_ms.remove(&index);
@@ -4405,6 +4441,16 @@ impl Runtime {
         self.time += dt;
         self.advance_sound_fades(dt);
         self.decay_shake(dt);
+        // `sithEvent_Process`'s task half (`0x4f28b0:14-22`): slot 3 runs the awareness task
+        // (`0x4f2b60`, period `0x3e8` ms) when strictly more than 1000 integer milliseconds
+        // passed since its last run (`period < now - lastRun`, `0x4f28cd`), then `lastRun = now`.
+        // The comparison is on whole milliseconds: the engine's clock `DAT_00836c14` is a sum of
+        // integer frame deltas, and the port's `time` is truncated to match.
+        let now_ms = (self.time * 1000.0) as u32;
+        if 1000 < now_ms.wrapping_sub(self.awareness_last_run_ms) {
+            self.sith_ai_awareness_task();
+            self.awareness_last_run_ms = now_ms;
+        }
     }
 
     /// `sithSurface_Tick`'s slot (`0x4c4c00:34`): surface and material cels, scrolling, sector and
@@ -4668,10 +4714,9 @@ impl Runtime {
             let damage = thing.damage - thing.decay * dt;
             thing.damage = if damage <= thing.min_damage { thing.min_damage } else { damage };
         }
-        // shortcut: awareness is delivered immediately; upgrade when the engine event queue is ported.
         if flags & 0x40000 != 0 && (index as u32).wrapping_add(self.update_frame) & 7 == 0 {
             let (sector, pos) = (thing.sector, thing.pos);
-            self.transmit_awareness(sector, 2, pos, AI_AWARE_WEAPON, Some(index));
+            self.sith_ai_awareness_create_transmitting_event(sector, pos, 2, AI_AWARE_WEAPON, Some(index));
         }
     }
 
@@ -4953,7 +4998,7 @@ impl Runtime {
             self.things[blast].owner = Some(parent).filter(|p| *p != i);
             if Some(parent) == self.local_player() {
                 let (sector, at) = (self.things[blast].sector, self.things[blast].pos);
-                self.transmit_awareness(sector, 0, at, AI_AWARE_WEAPON, Some(parent));
+                self.sith_ai_awareness_create_transmitting_event(sector, at, 0, AI_AWARE_WEAPON, Some(parent));
             }
             if self.things[i].flags & 0x100 != 0 {
                 self.things[blast].flags |= 0x100;
@@ -6082,89 +6127,112 @@ impl Runtime {
         )
     }
 
-    /// `sithAIAwareness_ProcessEvent` (`0x004f2c30`): record the event in its own sector's slot, then
-    /// walk the adjoin graph, subtracting each adjoin's attenuation and stopping under the engine's
-    /// floor. Each sector block (`0x8553a8 + sector * 100`) has **three slots** — strength at `+1/+2/+3`,
-    /// position at `+4..+6` and source at `+0x16` — indexed by the event's third argument (the kind:
-    /// `ProcessEvent`'s `ai[0x14]`), and a slot is replaced only when the new event is stronger. That is
-    /// exactly what `sithAICmd_Listen` scans, in slot order 2 → 1 → 0 (`iVar9` from 2 down), so the
-    /// records here are keyed by sector and kind.
-    pub fn transmit_awareness(
+    /// `sithAIAwareness_CreateTransmittingEvent` (`0x4f2a90`, `004f2a90:12-31`): append one
+    /// record to the 32-slot queue and return true. A full queue (`0x20`, `0x4f2aa2`) returns
+    /// false and the event is dropped. Nothing else happens here: the record reaches the sector
+    /// table and the actors only when the awareness task next runs. The `DAT_0084de48` gate
+    /// (`sithAI_Open`'s flag) has no counterpart: a loaded runtime is open.
+    pub fn sith_ai_awareness_create_transmitting_event(
         &mut self,
         sector: i32,
-        kind: u8,
         pos: [f32; 3],
+        kind: u8,
         strength: f32,
         source: Option<usize>,
-    ) {
-        let mut stack = vec![(sector, strength)];
-        let mut written: Vec<i32> = Vec::new();
-        let mut visited = 0usize;
-        while let Some((at, strength)) = stack.pop() {
-            visited += 1;
-            if visited > 4096 {
-                break; // ponytail: a breadth guard; the strength floor ends real propagation first.
-            }
-            if at < 0 || at as usize >= self.sector_adjoins.len() {
-                continue;
-            }
-            // `ProcessEvent`: `if (stored_strength < new_strength) { store }` — a weaker event does
-            // not replace the one already there, and does not propagate past it either.
-            let stronger = self
-                .sector_awareness
-                .get(&(at, kind))
-                .is_none_or(|(stored, _, _, _)| *stored < strength);
-            if !stronger {
-                continue;
-            }
-            if !written.contains(&at) {
-                written.push(at);
-            }
-            self.sector_awareness
-                .insert((at, kind), (strength, pos, self.time, source));
-            for (next, cost) in &self.sector_adjoins[at as usize] {
-                let next_strength = strength - cost;
-                if next_strength > AI_AWARE_FLOOR {
-                    stack.push((*next, next_strength));
-                }
-            }
+    ) -> bool {
+        if self.awareness_queue.len() == 0x20 {
+            return false;
         }
-        // Fade the records that are past the window, the way the engine's own timer does.
-        self.sector_awareness
-            .retain(|_, (_, _, at, _)| self.time - *at < AI_AWARE_SECONDS);
-        // The per-frame sweep after `ProcessEvent` in the engine's own update (`0x4f2b60`): the tick
-        // counter `DAT_008553b4` is bumped, every `ProcessEvent` call stamps its sector's slot with
-        // it, and then the level's thing table is walked — a thing whose sector's slot carries the
-        // current stamp gets **AI event 2** with argument 0. That is the one event the `0x1000`
-        // one-shot latch lets through (it clears the latch doing so), so this is what re-arms
-        // `dodge`'s shot path after the first dodge. The engine reaches each thing at most once per
-        // tick, which is the same guard here.
-        for at in written {
-            let things: Vec<usize> = self
-                .things
-                .iter()
-                .enumerate()
-                .filter(|(index, thing)| !thing.destroyed && thing.sector == at && {
-                    self.awareness_event_at.get(index) != Some(&self.time)
-                })
-                .map(|(index, _)| index)
-                .collect();
-            for index in things {
-                self.awareness_event_at.insert(index, self.time);
-                let _ = self.emit_ai_event(index, 2, None);
+        self.awareness_queue.push(AwarenessEvent { sector, source, pos, kind, strength });
+        true
+    }
+
+    /// `sithAIAwareness_ProcessEvent` (`0x4f2c30`, `004f2c30:19-54`): write one record into the
+    /// sector's block of the awareness table, zeroed and stamped on the tick's first touch
+    /// (`004f2c30:20-28`), then recurse through every adjoin of the sector's list (`+0x2c`).
+    ///
+    /// `stored` and `reach` are the engine's `param_5` and `param_6`. Two quirks are kept. The
+    /// write comes **before** the guard, so the last sector a path reaches is written and stamped
+    /// although its own guard (`0.0 < reach`, `0x4f2c96`) fails. And `stored` is the parent's
+    /// `reach`: a sector stores the strength **before** its own opening is subtracted, one
+    /// attenuation behind the guard. The replacement test is strict (`block[1+s] < stored`,
+    /// `0x4f2c6a`), which is also what ends a cycle: there is no visited set. Adjoin flags are not
+    /// tested. Each adjoin's cost is the mirror row's `dist` (`+0x18`), as `sector_adjoins` stores
+    /// it.
+    fn sith_ai_awareness_process_event(
+        &mut self,
+        rec: &AwarenessEvent,
+        sector: i32,
+        pos: [f32; 3],
+        arrival: [f32; 3],
+        stored: f32,
+        reach: f32,
+        source: Option<usize>,
+    ) {
+        if sector < 0 || sector as usize >= self.sector_adjoins.len() {
+            return; // No such sector in this level's table.
+        }
+        let stamp = self.awareness_stamp;
+        let block = self.awareness_blocks.entry(sector).or_default();
+        if block.stamp != stamp {
+            *block = AwarenessBlock { stamp, ..Default::default() };
+        }
+        let s = rec.kind as usize;
+        if block.strength[s] < stored {
+            block.strength[s] = stored;
+            block.pos[s] = pos;
+            block.arrival[s] = arrival;
+            block.source[s] = source;
+            if AI_AWARE_FLOOR < reach {
+                let adjoins = self.sector_adjoins[sector as usize].clone();
+                for (next, dist) in adjoins {
+                    // shortcut: the arrival point is the event position; the engine passes the
+                    // adjoin's centre (`iVar2 + 0x1c`, `004f2c30:50`, stored at `004f2c30:37-39`)
+                    // and the port's adjoin table has no centre. Upgrade when a handler reads it.
+                    self.sith_ai_awareness_process_event(rec, next, pos, pos, reach, reach - dist, source);
+                }
             }
         }
     }
 
-    /// What an actor standing in `sector` on `side` would read as the last known enemy position: the
-    /// freshest event in the sector's ring that is still inside the window.
-    pub fn awareness_at(&self, sector: i32) -> Option<[f32; 3]> {
-        // The listener's own order, kind 2 then 1 then 0, and the first record still inside the window
-        // answers — the engine has no "newest across kinds" reader.
-        [2u8, 1, 0].into_iter().find_map(|kind| {
-            let (_, pos, at, _) = self.sector_awareness.get(&(sector, kind))?;
-            (self.time - *at < AI_AWARE_SECONDS).then_some(*pos)
-        })
+    /// The awareness task (`0x4f2b60`, disassembly only; `sithAIAwareness_Startup` registers it
+    /// as `sithEvent_RegisterTask(3, task, 1000, 1)`, `004f29f0:18`). In the engine's order: the
+    /// stamp `DAT_008553b4` is incremented on every run, even with an empty queue (`0x4f2b61`),
+    /// which then returns; each queued record is processed in order (`0x4f2b86-0x4f2bb5`); the
+    /// actor table is swept in index order (`0x4f2bcc-0x4f2c1b`) and an actor whose AI and thing
+    /// are present, whose thing lacks flags `0x202`, whose sector is not 0 and whose sector block
+    /// carries this tick's stamp gets `sithAI_EmitEvent(ai, 2, 0)` (`0x4f2c05`), the health,
+    /// `disableai`, `0x2000` and `0x1000` gates living inside that call; and only then is the
+    /// queue count cleared (`0x4f2c1e`). So an event a handler appends during the sweep
+    /// (`sensedanger`'s 4.0 re-broadcast) is wiped with the rest, as in the engine.
+    fn sith_ai_awareness_task(&mut self) {
+        self.awareness_stamp = self.awareness_stamp.wrapping_add(1);
+        if self.awareness_queue.is_empty() {
+            return;
+        }
+        for rec in self.awareness_queue.clone() {
+            self.sith_ai_awareness_process_event(
+                &rec,
+                rec.sector,
+                rec.pos,
+                rec.pos,
+                rec.strength,
+                rec.strength,
+                rec.source,
+            );
+        }
+        let stamp = self.awareness_stamp;
+        for index in self.ai.keys().copied().collect::<Vec<_>>() {
+            let Some(thing) = self.things.get(index) else { continue };
+            if thing.flags & 0x202 != 0 || thing.sector == 0 {
+                continue;
+            }
+            if !self.awareness_blocks.get(&thing.sector).is_some_and(|block| block.stamp == stamp) {
+                continue;
+            }
+            self.emit_ai_event(index, 2, None);
+        }
+        self.awareness_queue.clear();
     }
 
     /// One random row of an actor's own `.snd` class for a sound-mode event — what
@@ -6242,7 +6310,8 @@ impl Runtime {
     }
 
     /// `sithAI_Jump` (`0x4eacf0`): a move at speed **2.0** (`0x40000000`) toward the stored
-    /// destination, puppet play mode `0x1b`, and — when the puppet cannot drive the body —
+    /// destination, puppet play mode `0x1b`, and — when `sithPuppet_PlayMode` (`0x4e47d0`) answers
+    /// `-1`, i.e. the puppet has no `jump` row for its current move mode —
     /// `sithPlayerActions_JumpWithVel` (`0x4fc270`), which adds `jumpspeed` straight up. The
     /// 2000 ms lockout and the moving flag close it.
     fn ai_jump_move(&mut self, actor: usize, pos: [f32; 3]) {
@@ -6259,11 +6328,24 @@ impl Runtime {
             .unwrap_or(1.5);
         self.ai_move_speed.insert(actor, 2.0);
         self.ai_move.insert(actor, pos);
+        // `sithPuppet_PlayMode`: no puppet class, or an empty slot for `0x1b` in the thing's
+        // move mode (`movement_mode`), answers -1.
+        let has_jump_key = self
+            .templates
+            .get(actor)
+            .is_some_and(|name| {
+                self.template_jump_keys.contains(&(
+                    name.to_ascii_lowercase(),
+                    self.movement_mode.get(&actor).copied().unwrap_or(0),
+                ))
+            });
         self.play_mode.insert(actor, 0x1b);
-        // shortcut: the port's puppet records the mode but has no keyframes to move the body, so
-        // the engine's JumpWithVel fallback runs unconditionally; drop this when puppets animate.
-        if let Some(thing) = self.things.get_mut(actor) {
-            thing.vel[2] += jumpspeed;
+        // shortcut: the recorded 0x1b track is not animated (0x4e47d0:34); the hop comes from
+        // JumpWithVel only when the puppet has no jump key, as the engine's PlayMode < 0 branch.
+        if !has_jump_key {
+            if let Some(thing) = self.things.get_mut(actor) {
+                thing.vel[2] += jumpspeed;
+            }
         }
         self.ai_move_lock.insert(actor, self.time + 2.0);
         *self.ai_flags.entry(actor).or_insert(0) |= 0x1;
@@ -6377,10 +6459,10 @@ impl Runtime {
         // thing is a **kind-0** awareness event at `volume * 0.6` (the constant read out of the EXE's
         // `.rdata`). That is how a shout or a hurt cry carries through a room.
         if let Some(sector) = self.things.get(index).map(|t| t.sector) {
-            self.transmit_awareness(
+            self.sith_ai_awareness_create_transmitting_event(
                 sector,
-                0,
                 at,
+                0,
                 (volume * AI_AWARE_SOUND_SCALE).max(0.0),
                 Some(index),
             );
@@ -6474,13 +6556,14 @@ impl Runtime {
     /// visible thing within its `heardist`, takes that thing as its target, raises the alert word and
     /// re-broadcasts the event at **4.0** (`0x40800000`).
     ///
-    /// The gates, read off the disassembly: the instinct's own weight must beat the record's strength
-    /// (that is why a gunshot usually silences this arm — its awareness is stronger than a 0.3 weight),
-    /// the sector's **kind-1** slot must name a source, and `sithAI_CheckSightThing` (`0x4eb090`) must
-    /// not answer 1 or 3. That call passes the class's `heardist` (`class + 0x18`) with a `-1.0`
-    /// cone, so the check is a range plus a clear line, not a view cone. Two substitutions:
-    /// the cloak rules the helper also applies are not modelled, and the arm's sound (mode `0x4f`) has
-    /// no name in the port's table, so it is not played.
+    /// The gates, in the engine's order: the record's strength must beat the instinct's own weight
+    /// (`0050b9b0:48`, `weight < strength`), so a line weighted above its sector's event hears
+    /// nothing and a shot (2.0) is heard by every line under 2.0; the sector's **kind-1** slot must
+    /// name a source; and `sithAI_CheckSightThing` (`0x4eb090`) must not answer 1 or 3. That call
+    /// passes the class's `heardist` (`class + 0x18`) with a `-1.0` cone, so the check is a range
+    /// plus a clear line, not a view cone. Two substitutions: the cloak rules the helper also
+    /// applies are not modelled, and the arm's sound (mode `0x4f`) has no name in the port's table,
+    /// so it is not played.
     fn sensedanger_from_awareness(&mut self, actor: usize, weight: f32) -> bool {
         let flags = self.ai_flags.get(&actor).copied().unwrap_or(0);
         if flags & 0x4 == 0 || flags & 0x800 != 0 {
@@ -6489,10 +6572,17 @@ impl Runtime {
         let Some(sector) = self.things.get(actor).map(|t| t.sector) else {
             return false;
         };
-        let Some(&(strength, _, _, source)) = self.sector_awareness.get(&(sector, 1)) else {
+        let Some((strength, source)) = self
+            .awareness_blocks
+            .get(&sector)
+            .map(|block| (block.strength[1], block.source[1]))
+        else {
             return false;
         };
-        if weight <= strength {
+        // `0050ba03-0050ba10`: `fld [eax+0xc]; fld [ecx+8]; fcompp; test ah,0x41; jne` runs the arm
+        // only when the block's kind-1 strength is greater than the instinct's weight; an equal or
+        // unordered compare sets C3 or C0 and skips it.
+        if weight >= strength || weight.is_nan() || strength.is_nan() {
             return false;
         }
         let Some(source) = source.filter(|s| *s != actor) else {
@@ -6531,8 +6621,10 @@ impl Runtime {
             self.ai_withdraw.entry(actor).or_insert((source, None));
         }
         // `0x4f2a90(ai->sector, thing.pos, 1, 0x40800000, thing)`: the arm re-broadcasts the event
-        // at **4.0**, which is what pulls the rest of the room out of `sleep`.
-        self.transmit_awareness(sector, 1, from, 4.0, Some(source));
+        // at **4.0**. Raised inside the task's sweep, it is appended after the sweep's read and
+        // wiped by the task's own `count = 0` (`0x4f2c1e`): in the engine it never reaches the
+        // table from here.
+        self.sith_ai_awareness_create_transmitting_event(sector, from, 1, 4.0, Some(source));
         if std::env::var_os("BK_AI_TRACE").is_some() {
             eprintln!("ai: {actor} heard thing {source} in sector {sector} and alerts");
         }
@@ -6752,11 +6844,11 @@ impl Runtime {
     /// Every emit site in the executable is accounted for: `sithActor_DamageActor` raises 1 (this
     /// build calls it from `damage_typed_from`), `sithWeapon_WeaponFireProjectile` raises `0x1000`
     /// (called from `fire_with_spread`), `sithAI_InstinctUpdate`/the two AI-flag helpers raise the
-    /// `0x100` cascade, the track-target helper raises `0x400`/`0x800`, and the per-frame awareness
-    /// sweep (`0x4f2b60`) raises **event 2** on every thing in a sector whose slot ProcessEvent just
-    /// stamped (`transmit_awareness` raises it here). Event 4 comes from the actor/player contact
-    /// test. The handlers' event-2 arms are still unported, so the sweep's only effect today is to
-    /// clear the `0x1000` one-shot latch.
+    /// `0x100` cascade, the track-target helper raises `0x400`/`0x800`, and the awareness
+    /// task (`0x4f2b60`, run every 1000 ms by `sithEvent_Process`) raises **event 2** on every
+    /// actor standing in a sector whose block its `sithAIAwareness_ProcessEvent` calls stamped
+    /// this tick (`sith_ai_awareness_task` raises it here). Event 4 comes from the actor/player
+    /// contact test.
     pub fn emit_ai_event(&mut self, actor: usize, event: u32, source: Option<usize>) -> bool {
         self.emit_ai_event_from(actor, event, source, 0)
     }
@@ -7060,7 +7152,7 @@ impl Runtime {
                     self.ai_withdraw.entry(index).or_insert((player, None));
                 }
                 self.queue_mode_sound(index, "fear", ctx.from);
-                self.transmit_awareness(ctx.sector, 1, ctx.from, AI_AWARE_ALERT, Some(index));
+                self.sith_ai_awareness_create_transmitting_event(ctx.sector, ctx.from, 1, AI_AWARE_ALERT, Some(index));
                 if std::env::var_os("BK_AI_TRACE").is_some() {
                     eprintln!(
                         "ai: {index} senses the danger and alerts sector {} from {:?}",
@@ -7245,7 +7337,7 @@ impl Runtime {
                     .insert(index, (flags & 0xffff_fffb) | 0x232);
                 self.queue_mode_sound(index, "alert", ctx.from);
                 if let Some(sector) = self.things.get(player).map(|t| t.sector) {
-                    self.transmit_awareness(sector, 0, ctx.from, AI_AWARE_SIGHT, Some(player));
+                    self.sith_ai_awareness_create_transmitting_event(sector, ctx.from, 0, AI_AWARE_SIGHT, Some(player));
                 }
                 self.ai_fire_target.insert(index, player);
                 if std::env::var_os("BK_AI_TRACE").is_some() {
@@ -7754,14 +7846,16 @@ impl Runtime {
     }
 
     /// `listen` (`0x50a6f0`, events 1/2/4 — its registry mask `0x7`): awake only. Event 2 walks
-    /// the sector's awareness ring newest-kind-first (2, 1, 0): a record is heard when its time
-    /// is live, the reach test (`sithAI_sub_4EB300`) is 0 **or** the source is nearer than one
+    /// the sector's awareness block in the engine's kind order, 2, then 1, then 0 (`iVar9` from 2
+    /// down, `0050a6f0:40`), skipping a kind whose strength is 0.0 (`0050a6f0:41`); a record is
+    /// heard when the reach test (`sithAI_sub_4EB300`) is 0 **or** the source is nearer than one
     /// unit (`_DAT_005232c8`) and inside a 60° half-cone in front (`_DAT_005232a0` = 0.5), and it
-    /// is inside the class's `heardist`. The first heard record becomes the sound position; a
-    /// newer one than the instinct's word updates it, a `fltArg[0]` roll (with the moving bit
-    /// clear) orders `SetMoveThing(sound, 1.0)` and plays mode `0x4b`, and the look goes at the
-    /// record's source thing when it has one. Events 1 and 4 (`0x50a6f0:38-46`) only play their
-    /// mode (`0x57`/`0x4b`) and set the word to 0.1 when it is still zero. The common tail
+    /// is inside the class's `heardist`. The first heard record becomes the sound position; its
+    /// strength replaces the instinct's word when greater (`0050a6f0:60-62`); a `fltArg[0]` roll
+    /// (with the moving bit clear) orders `SetMoveThing(sound, 1.0)` and plays mode `0x4b`, and the
+    /// look goes at the record's source thing when it has one. Events 1 and 4 (`0050a6f0:89-98`)
+    /// only play their mode (`0x57`/`0x4b`) and set the word to 0.1 when it is still zero. The
+    /// common tail
     /// (`param_5`, the event's source thing): look at it, `SetMovePos` `fltArg[1]` past it at
     /// 2.5 when the class asks and the actor is not moving, and a 0.1 roll on a type-2/10 source
     /// takes it as the fire target with the word `0x232`.
@@ -7794,23 +7888,30 @@ impl Runtime {
                 let yaw = ctx.yaw.to_radians();
                 let forward = [-yaw.sin(), yaw.cos()];
                 for kind in [2u8, 1, 0] {
-                    let Some(&(_strength, pos, at, record_source)) =
-                        self.sector_awareness.get(&(ctx.sector, kind))
+                    let Some((strength, pos, record_source)) = self
+                        .awareness_blocks
+                        .get(&ctx.sector)
+                        .map(|block| {
+                            let s = kind as usize;
+                            (block.strength[s], block.pos[s], block.source[s])
+                        })
+                        .filter(|&(strength, _, _)| strength != 0.0)
                     else {
-                        continue;
+                        continue; // The kind's slot is empty this tick.
                     };
-                    if self.time - at >= AI_AWARE_SECONDS {
-                        continue; // The ring's slot is empty or stale.
-                    }
                     let (code, dir, dist) = self.sith_ai_sub_4eb300(index, ctx.from, pos, sightdist, -1.0, 0.0);
                     let dot = forward[0] * dir[0] + forward[1] * dir[1];
                     if heardist < dist || (code != 0 && (1.0 <= dist || dot <= 0.5)) {
                         continue;
                     }
-                    heard = Some((pos, record_source, at));
+                    heard = Some((pos, record_source, self.time));
                     break;
                 }
                 if let Some((pos, record_source, at)) = heard {
+                    // shortcut: the instinct's word takes the hearing time, where the engine stores
+                    // the heard record's strength when it is the greater (`0050a6f0:60-62`, `fVar3`
+                    // from `0050a6f0:78`); the port tests the word against zero only. Upgrade when
+                    // a reader compares the word with a strength.
                     let word = self.ai_inst_word.entry((index, slot)).or_insert(0.0);
                     if *word < at {
                         *word = at;
@@ -8064,7 +8165,8 @@ impl Runtime {
         let err = if dist != 0.0 { arg(5) / dist } else { 0.0 };
 
         // `WeaponFire` directly: the engine's bit 8 (`sithAI_FireWeapon`'s `param_7 & 8`) skips
-        // its readiness, range, facing and deferral gates.
+        // its readiness, range, facing and deferral gates, and bit `0x100` skips its thing-flag
+        // `0x202` and underwater-actor `0x80000` refusals, which the blind path never runs.
         let outcome = self.sith_ai_fire_weapon(
             index,
             self.ai_fire_target.get(&index).copied().unwrap_or(player),
@@ -8074,7 +8176,7 @@ impl Runtime {
             0.0,
             err,
             mode,
-            8,
+            8 | 0x100,
             None,
             dispatch,
         );
@@ -8089,11 +8191,8 @@ impl Runtime {
             self.last_shot.insert(index, now);
             // `sithCog_ThingSendMessage(shooter, projectile, 0x24)` — the `fired` message.
             self.send_thing_message(index, "fired", [shot as f64, 0.0]);
-            // `sithWeapon_WeaponFire` raises kind 1 at strength 2.0 from the shooter.
-            if let Some(thing) = self.things.get(index) {
-                let (sector, pos) = (thing.sector, thing.pos);
-                self.transmit_awareness(sector, 1, pos, AI_AWARE_SHOT, Some(index));
-            }
+            // No awareness event: `sithWeapon_WeaponFire` (`0x4d44f0`) raises kind 1 only for
+            // `param_5 != 0` (`004d44f0:13-16`), and this call passes 0 (`00509b30:49`).
         }
         false
     }
@@ -8806,10 +8905,10 @@ impl Runtime {
                         if old & 0x200 == 0 {
                             self.ai_flags.insert(index, (old & 0xffff_fffb) | 0x232);
                             if let Some(sector) = self.things.get(player).map(|t| t.sector) {
-                                self.transmit_awareness(
+                                self.sith_ai_awareness_create_transmitting_event(
                                     sector,
-                                    0,
                                     from,
+                                    0,
                                     AI_AWARE_SIGHT,
                                     Some(player),
                                 );
@@ -9397,7 +9496,7 @@ impl Runtime {
             // at strength **2.0** (`0x40800000`) with the weapon/thing as the source. Every shooter
             // raises it — the player has no `.ai` class, and requiring one meant no actor ever heard
             // the player's gunfire.
-            self.transmit_awareness(sector, 1, pos, AI_AWARE_SHOT, Some(shooter));
+            self.sith_ai_awareness_create_transmitting_event(sector, pos, 1, AI_AWARE_SHOT, Some(shooter));
         }
         fired
     }
@@ -9892,55 +9991,15 @@ impl Runtime {
         while let Some(index) = child {
             let flags = contact.with(|rt| rt.things[index].attach_flags);
             if flags & 8 == 0 {
-                let prepared = contact.with(|rt| {
-                    let thing = &rt.things[index];
-                    let sector = usize::try_from(thing.sector).ok()?;
-                    let name = rt.templates.get(index).map(String::as_str).unwrap_or("");
-                    let is_player = rt.local_player() == Some(index);
-                    let eye = if is_player { rt.player_eye } else { 0.0 };
-                    let mut pos = thing.pos;
-                    pos[2] -= eye;
-                    let radius = if is_player { rt.player_radius } else { rt.template_hit.get(name).map_or(0.065, |v| v.0) };
-                    let height = rt.thing_height(Some(index), radius);
-                    let move_type = match rt.template_move.get(name).map(String::as_str) {
-                        Some("physics") => 1, Some("path") => 2, _ => 0,
-                    };
-                    Some((crate::collide::MoveState {
-                        pos, sector, vel: thing.vel, remainder: [0.0; 3], phys_flags: thing.phys_flags,
-                        kind: rt.types.get(index).copied().unwrap_or(0) as u32, move_type,
-                        collide: rt.template_collide.get(name).copied().unwrap_or(0), flags: thing.flags,
-                        attach: thing.floor_attach, attach_flags: thing.attach_flags, owner: thing.owner,
-                        water_surface: None,
-                    }, radius, height, eye, is_player))
-                });
-                if let Some((mut state, radius, height, eye, is_player)) = prepared {
+                if let Some((mut state, radius, height, eye, is_player)) = contact.with(|rt| Self::body_state(rt, index)) {
                     let start = state.pos;
                     let displacement = (direction * distance).to_array();
-                    let traveled = match contact {
-                        ContactRuntime::Player { world, dispatch, .. } | ContactRuntime::Mover { world, dispatch, .. } => {
-                            let mut child_contact = if is_player {
-                                ContactRuntime::Player { world, eye, dispatch: &mut **dispatch }
-                            } else {
-                                ContactRuntime::Mover { world, index, dispatch: &mut **dispatch }
-                            };
-                            Self::move_body_sweep(&mut child_contact, solids, index, &mut state, displacement, radius, height, 0x40)
-                        }
-                        ContactRuntime::Tick(rt) => {
-                            Self::move_body_sweep(&mut ContactRuntime::Tick(rt), solids, index, &mut state, displacement, radius, height, 0x40)
-                        }
+                    let traveled = {
+                        let mut child_contact = Self::body_contact(contact, index, eye, is_player);
+                        Self::move_body_sweep(&mut child_contact, solids, index, &mut state, displacement, radius, height, 0x40)
                     };
                     contact.read_back(parent, parent_state);
-                    contact.with(|rt| {
-                        let thing = &mut rt.things[index];
-                        thing.pos = [state.pos[0], state.pos[1], state.pos[2] + eye];
-                        thing.sector = state.sector as i32;
-                        thing.vel = state.vel;
-                        thing.flags = state.flags;
-                        thing.phys_flags = state.phys_flags;
-                        thing.floor_attach = state.attach;
-                        thing.attach_flags = state.attach_flags;
-                        if state.pos != start && !rt.respawned.contains(&index) { rt.respawned.push(index); }
-                    });
+                    Self::write_back_body(contact, index, &state, eye, start);
                     contact.sync_pose(solids, index);
                     contact.sync_state(solids, parent, parent_state);
                     if traveled < distance {
@@ -9950,17 +10009,7 @@ impl Runtime {
                         if blocks {
                             if contact.with(|rt| rt.things[parent].flags & 0x800 == 0) {
                                 contact.with(|rt| { rt.damage_typed_from(index as i64, (distance - traveled) * 100.0, 1, parent as i64); });
-                                match contact {
-                                    ContactRuntime::Player { world, dispatch, .. } | ContactRuntime::Mover { world, dispatch, .. } => {
-                                        let mut child_contact = if is_player {
-                                            ContactRuntime::Player { world, eye, dispatch: &mut **dispatch }
-                                        } else {
-                                            ContactRuntime::Mover { world, index, dispatch: &mut **dispatch }
-                                        };
-                                        child_contact.dispatch(&mut state);
-                                    }
-                                    ContactRuntime::Tick(_) => {}
-                                }
+                                Self::body_contact(contact, index, eye, is_player).dispatch(&mut state);
                                 contact.read_back(parent, parent_state);
                                 contact.sync_state(solids, parent, parent_state);
                                 contact.sync_pose(solids, index);
@@ -9973,6 +10022,68 @@ impl Runtime {
             child = contact.with(|rt| rt.things[index].next_sibling);
         }
         (direction * distance).to_array()
+    }
+
+    /// A body's own contact inside another thing's move: the player's when the body is the local
+    /// player, a mover's otherwise.
+    fn body_contact<'a>(
+        contact: &'a mut ContactRuntime<'_>, index: usize, eye: f32, is_player: bool,
+    ) -> ContactRuntime<'a> {
+        match contact {
+            ContactRuntime::Player { world, dispatch, .. } | ContactRuntime::Mover { world, dispatch, .. } => {
+                if is_player {
+                    ContactRuntime::Player { world, eye, dispatch: &mut **dispatch }
+                } else {
+                    ContactRuntime::Mover { world, index, dispatch: &mut **dispatch }
+                }
+            }
+            ContactRuntime::Tick(rt) => ContactRuntime::Tick(rt),
+        }
+    }
+
+    /// One body's move state inside another thing's move, read the way `sithCollision_MoveThing`
+    /// reads the thing: the player's eye comes off the position. Returns the state with the body's
+    /// radius, height, eye and whether it is the local player.
+    fn body_state(
+        rt: &Runtime, index: usize,
+    ) -> Option<(crate::collide::MoveState, f32, f32, f32, bool)> {
+        let thing = &rt.things[index];
+        let sector = usize::try_from(thing.sector).ok()?;
+        let name = rt.templates.get(index).map(String::as_str).unwrap_or("");
+        let is_player = rt.local_player() == Some(index);
+        let eye = if is_player { rt.player_eye } else { 0.0 };
+        let mut pos = thing.pos;
+        pos[2] -= eye;
+        let radius = if is_player { rt.player_radius } else { rt.template_hit.get(name).map_or(0.065, |v| v.0) };
+        let height = rt.thing_height(Some(index), radius);
+        let move_type = match rt.template_move.get(name).map(String::as_str) {
+            Some("physics") => 1, Some("path") => 2, _ => 0,
+        };
+        Some((crate::collide::MoveState {
+            pos, sector, vel: thing.vel, remainder: [0.0; 3], phys_flags: thing.phys_flags,
+            kind: rt.types.get(index).copied().unwrap_or(0) as u32, move_type,
+            collide: rt.template_collide.get(name).copied().unwrap_or(0), flags: thing.flags,
+            attach: thing.floor_attach, attach_flags: thing.attach_flags, owner: thing.owner,
+            water_surface: None,
+        }, radius, height, eye, is_player))
+    }
+
+    /// Write a swept body back to its thing as `MoveThing` leaves it; a body that moved joins
+    /// `respawned` so the frame's sync picks it up.
+    fn write_back_body(
+        contact: &mut ContactRuntime<'_>, index: usize, state: &crate::collide::MoveState, eye: f32, start: [f32; 3],
+    ) {
+        contact.with(|rt| {
+            let thing = &mut rt.things[index];
+            thing.pos = [state.pos[0], state.pos[1], state.pos[2] + eye];
+            thing.sector = state.sector as i32;
+            thing.vel = state.vel;
+            thing.flags = state.flags;
+            thing.phys_flags = state.phys_flags;
+            thing.floor_attach = state.attach;
+            thing.attach_flags = state.attach_flags;
+            if state.pos != start && !rt.respawned.contains(&index) { rt.respawned.push(index); }
+        });
     }
 
     fn place_rigid_riders(contact: &mut ContactRuntime<'_>, solids: &crate::collide::Solids, parent: usize, state: &mut crate::collide::MoveState) {
@@ -10132,7 +10243,7 @@ impl Runtime {
             if state.kind == 3 || rt.with(|rt| rt.types.get(target.thing) == Some(&3)) {
                 return solids.probe_contact(state, hit, crease);
             }
-            Self::thing_collision_handler(rt, mover, state, hit, target.thing, crease)
+            Self::thing_collision_handler(rt, solids, mover, state, hit, target.thing, crease)
         } else {
             Self::handle_thing_hit_surface(rt, mover, state, hit, crease)
         }
@@ -10174,8 +10285,9 @@ impl Runtime {
     /// `sithCollision_ThingCollisionHandler` (`0x4e8c50`), in mover/hit order. The pair table's
     /// swapped entries swap the callback arguments back before running this response.
     fn thing_collision_handler(
-        rt: &mut ContactRuntime<'_>, mover: Option<usize>, state: &mut crate::collide::MoveState,
-        hit: crate::collide::Sweep, target: usize, crease: &mut Option<[f32; 3]>,
+        rt: &mut ContactRuntime<'_>, solids: &crate::collide::Solids, mover: Option<usize>,
+        state: &mut crate::collide::MoveState, hit: crate::collide::Sweep, target: usize,
+        crease: &mut Option<[f32; 3]>,
     ) -> bool {
         if let Some(mover) = mover && state.flags & 0x100 == 0 {
             if state.flags & 0x400 != 0 {
@@ -10198,8 +10310,12 @@ impl Runtime {
             let (vel, phys, flags) = rt.things.get(target).map_or(([0.0; 3], 0, 0), |t| (t.vel, t.phys_flags, t.flags));
             (mover_mass, target_mass, vel, phys, flags, rt.types.get(target).copied())
         });
-        // Path movers accept the contact without applying physics impulses.
-        if state.move_type != 1 || mover_mass == 0.0 { return true; }
+        // `0x4e8c50:40-46`: a searcher that is a physics body with mass takes the momentum exchange,
+        // `CollideHurt` and the impact sound; any other searcher (`:99-125`) pushes a physics body
+        // it hits along its own remaining move.
+        if state.move_type != 1 || mover_mass == 0.0 {
+            return Self::push_hit_body(rt, solids, mover, state, hit, target, target_mass != 0.0);
+        }
         let [x, y, z] = hit.normal;
         let speed = -(state.vel[0] * x + state.vel[1] * y + state.vel[2] * z);
         if target_mass != 0.0 {
@@ -10260,6 +10376,58 @@ impl Runtime {
             });
         }
         accepted
+    }
+
+    /// `sithCollision_ThingCollisionHandler` (`0x4e8c50:99-125`): the searcher is not a physics body
+    /// with mass — a path mover — and the thing it hit is. The mover's remaining move (`+0x268`,
+    /// `remainder`) projected on the contact normal scales by `0x52302c` (1.0001) into the push the
+    /// body takes along `-normal` through its own `MoveThing`; a remaining move that does not press
+    /// into the body answers 0. When the body cannot go the whole way, the mover crushes it by
+    /// `100 × (push − traveled)` (`0x523010`, damage type 1) unless it is flagged `0x800`, and its
+    /// remaining move is spent either way. Answers 1.
+    fn push_hit_body(
+        rt: &mut ContactRuntime<'_>, solids: &crate::collide::Solids, mover: Option<usize>,
+        state: &mut crate::collide::MoveState, hit: crate::collide::Sweep, target: usize, is_body: bool,
+    ) -> bool {
+        if !is_body { return true; }
+        let [x, y, z] = hit.normal;
+        let mut press = state.remainder[0] * x + state.remainder[1] * y + state.remainder[2] * z;
+        if press.abs() <= 1e-5 { press = 0.0; } // 0x52300c
+        if press >= 0.0 { return false; }
+        let push = -press * 1.0001; // 0x52302c
+        let Some((mut body, radius, height, eye, is_player)) = rt.with(|rt| Self::body_state(rt, target)) else {
+            return true;
+        };
+        if let Some(mover) = mover {
+            rt.publish(mover, state);
+            rt.sync_state(solids, mover, state);
+        }
+        let start = body.pos;
+        let traveled = {
+            let mut contact = Self::body_contact(rt, target, eye, is_player);
+            Self::move_body_sweep(&mut contact, solids, target, &mut body, [-x * push, -y * push, -z * push], radius, height, 0)
+        };
+        if let Some(mover) = mover {
+            rt.read_back(mover, state);
+            rt.sync_state(solids, mover, state);
+        }
+        Self::write_back_body(rt, target, &body, eye, start);
+        rt.sync_pose(solids, target);
+        if traveled < push {
+            let crush = mover.is_none_or(|m| rt.with(|rt| rt.things.get(m).is_none_or(|t| t.flags & 0x800 == 0)));
+            if crush {
+                let damage = (push - traveled) * 100.0; // 0x523010
+                rt.with(|rt| { rt.damage_typed_from(target as i64, damage, 1, mover.map_or(-1, |m| m as i64)); });
+                Self::body_contact(rt, target, eye, is_player).dispatch(&mut body);
+                if let Some(mover) = mover {
+                    rt.read_back(mover, state);
+                    rt.sync_state(solids, mover, state);
+                }
+                rt.sync_pose(solids, target);
+            }
+            state.remainder = [0.0; 3];
+        }
+        true
     }
 
     /// `sithPhysics_ApplyForce` (`0x4f59b0`) for the physics bodies admitted by the pair handler.
@@ -10905,8 +11073,13 @@ impl Runtime {
     /// A thing flagged `0x20000` (a puppet) defers instead: the engine stores `fl|8`, the error
     /// and the mode, and plays the fire track. The fired direction is the sight line off the
     /// fire point, then the lead (`fl & 1`), the lob (`fl & 2`) and the accuracy-gated jitter in
-    /// the engine's order. `accuracy = None` skips the gate, which is the engine's `BlindFire`
-    /// inline path (`0x509b30` calls `RandomFireVector` directly).
+/// the engine's order. `accuracy = None` skips the gate, which is the engine's `BlindFire`
+/// inline path (`0x509b30` calls `RandomFireVector` directly).
+///
+/// `fl` is the engine's `param_7` word extended by port bits: bit `0x8` is the engine's own
+/// skip of the readiness, range, facing and deferral gates; bit `0x100`: the `BlindFire` call,
+/// which reaches `WeaponFire` without `sithAI_FireWeapon`'s first gates (`00509b30:49` calls it
+/// directly), so the thing-flag `0x202` and underwater-actor `0x80000` refusals do not run.
     fn sith_ai_fire_weapon(
         &mut self,
         index: usize,
@@ -10928,7 +11101,7 @@ impl Runtime {
         let underwater = usize::try_from(t.sector).ok()
             .and_then(|s| self.sector_flags.get(s))
             .is_some_and(|f| f & crate::collide::SECTOR_UNDERWATER != 0);
-        if t.flags & 0x202 != 0 || (underwater && t.type_flags & 0x80000 != 0) {
+        if fl & 0x100 == 0 && (t.flags & 0x202 != 0 || (underwater && t.type_flags & 0x80000 != 0)) {
             return FireOutcome::Refused;
         }
         // `sithAI_FireWeapon`'s puppet branch tests the **actor word** (`thing + 0x130`,
@@ -11642,10 +11815,10 @@ impl Runtime {
             .map_or(-1, |(bin, _)| *bin)
     }
 
-    /// A bin the weapon walk may stop on: its `items.dat` flags carry `0x4` and the player's bin is
-    /// available (`FUN_004d1180`/`FUN_004d1220`'s test).
+    /// A bin the weapon walk may stop on: its flag word carries `0x4` and `0x1` and the player's bin
+    /// is available (`sithInventory_FindNextTypeID`, `004d1180:18-19`).
     fn weapon_walk_stop(&self, bin: i32) -> bool {
-        self.bin_flag(bin, 4) && self.inventory_available(bin)
+        self.bin_flag(bin, 4) && self.bin_flag(bin, 1) && self.inventory_available(bin)
     }
 
     /// `sithInventory_FindNextTypeID` (`0x4d1180`) with mask `0x4`: the first stop above `bin`, then
@@ -11659,6 +11832,15 @@ impl Runtime {
     fn find_previous_weapon(&self, bin: i32) -> i32 {
         (0..bin.min(200)).rev().chain(((bin + 1).max(0)..200).rev())
             .find(|&candidate| self.weapon_walk_stop(candidate)).unwrap_or(-1)
+    }
+
+    /// The walk's step: `FindNextTypeID` after `bin`, and after 0 when that answers -1
+    /// (`004d594c-004d5959`, the next walk; the previous walk repeats the pair at `004d5a52`).
+    fn weapon_walk_step(&self, step: fn(&Self, i32) -> i32, bin: i32) -> i32 {
+        match step(self, bin) {
+            -1 => step(self, 0),
+            next => next,
+        }
     }
 
     /// `sithWeapon_SelectWeapon` (`0x4d52d0`). The bin must differ from the current weapon, be held
@@ -11788,8 +11970,11 @@ impl Runtime {
     /// wait is over:
     /// 1. Each pressed weapon key `0xd..0x16` selects `SelectWeaponFollowing(key - 0xc)`; the first
     ///    selection that succeeds ends the callback.
-    /// 2. Each press of next (`0x1c`) or previous (`0x1d`) walks to the next available weapon bin,
-    ///    skipping bins whose Cog answers `autoselect` with exactly -1, and selects it.
+    /// 2. Each press of next (`0x1c`) or previous (`0x1d`) walks to the next weapon bin,
+    ///    skipping bins whose Cog answers `autoselect` with exactly -1, and selects it. A selection
+    ///    that succeeds repeats the walk once from the current weapon (`004d5a0e`), which sends
+    ///    one more `autoselect` to the taken bin and ends when `SelectWeapon` refuses it because a
+    ///    selection is pending (`004d52d0:23`).
     /// 3. With no selection pending, the fire keys: for mode 1 and then mode 0, a released key sends
     ///    `deactivated(mode)` and re-activates the other mode if its key is still down; a new press
     ///    deactivates the other mode first and then sends `activated(mode)`.
@@ -11825,26 +12010,32 @@ impl Runtime {
         }
         for (presses, step) in [(controls.next, Self::find_next_weapon as fn(&Self, i32) -> i32), (controls.prev, Self::find_previous_weapon)] {
             for _ in 0..presses {
-                let mut bin = step(self, self.cur_bin);
-                if bin == -1 {
-                    bin = step(self, 0);
-                }
-                // shortcut: the engine walks until an answer differs from -1 and spins forever when
-                // every weapon answers -1; the port stops after one lap of the 200 bins.
-                for _ in 0..200 {
-                    let answer = match self.bin_cog(bin) {
-                        Some(cog) => send(self, cog, "autoselect", 0, player),
-                        None => COG_NO_ANSWER,
-                    };
-                    if answer != -1.0 {
+                // `004d5930-004d5a0e`: walk, select, and again while the selection succeeded.
+                loop {
+                    let mut bin = self.weapon_walk_step(step, self.cur_bin);
+                    // shortcut: `004d5997-004d59f3` (in `0x4d5830`, disassembly only) has no
+                    // counter, sentinel or wrap test and spins forever while every stop answers
+                    // -1.0; the port leaves after one lap of the stops and selects nothing, as the
+                    // engine never reaches SelectWeapon.
+                    let (first, mut taken) = (bin, false);
+                    loop {
+                        let answer = match self.bin_cog(bin) {
+                            Some(cog) => send(self, cog, "autoselect", 0, player),
+                            None => COG_NO_ANSWER,
+                        };
+                        if answer != -1.0 {
+                            taken = true;
+                            break;
+                        }
+                        bin = self.weapon_walk_step(step, bin);
+                        if bin == first {
+                            break;
+                        }
+                    }
+                    if !taken || !self.sith_weapon_select_weapon(player, bin, false, send) {
                         break;
                     }
-                    bin = step(self, bin);
-                    if bin == -1 {
-                        bin = step(self, 0);
-                    }
                 }
-                self.sith_weapon_select_weapon(player, bin, false, send);
             }
         }
         if self.weapon_pending != -1 {
@@ -12679,7 +12870,7 @@ impl Runtime {
         let (pos, sector) = (self.things[index].pos, self.things[index].sector);
         // `_DAT_005231f0` is 0.0.
         if range > 0.0 && (damage > 0.0 || force > 0.0) {
-            self.transmit_awareness(sector, 1, pos, AI_AWARE_BLAST, Some(index));
+            self.sith_ai_awareness_create_transmitting_event(sector, pos, 1, AI_AWARE_BLAST, Some(index));
             let mut records = Vec::new();
             if let Some(solids) = self.solids.clone()
                 && let Ok(here) = usize::try_from(sector)
@@ -13392,7 +13583,7 @@ impl Runtime {
             if let Some(t) = self.things.get(index) {
                 let (sector, at) = (t.sector, t.pos);
                 let killer = usize::try_from(source).ok().filter(|k| *k != index);
-                self.transmit_awareness(sector, 0, at, AI_AWARE_KILL, killer);
+                self.sith_ai_awareness_create_transmitting_event(sector, at, 0, AI_AWARE_KILL, killer);
                 // `sithActor_KillActor`'s player arm; the `0x200` guard is its first test.
                 if self.types.get(index).copied() == Some(10) && !was_dead {
                     self.sith_player_player_killed_action(index, usize::try_from(source).ok().filter(|_| source > 0));
@@ -17385,9 +17576,11 @@ mod tests {
         }
         assert!(rt.sounds.is_empty(), "a latched (0x1000) actor ran an instinct");
         assert!(!rt.ai_inst.contains_key(&1), "a latched actor got scheduler slots");
-        // Event 2 clears the latch and the next pass runs.
+        // Event 2 clears the latch, but only when the awareness task next runs: the event is
+        // queued here and 1.1 s of steps carry the clock past the strict 1000 ms.
         rt.sector_adjoins = vec![Vec::new(); 8];
-        rt.transmit_awareness(7, 0, [0.0, 0.0, 0.0], 3.0, None);
+        rt.sith_ai_awareness_create_transmitting_event(7, [0.0, 0.0, 0.0], 0, 3.0, None);
+        run_awareness_tick(&mut rt);
         assert_eq!(rt.ai_flags.get(&1).copied().unwrap_or(0) & 0x1000, 0);
         rt.ai_tick(0, 1.0 / 30.0);
         assert!(
@@ -18761,31 +18954,42 @@ mod tests {
         rt.things[1].pos = [1.0, 2.0, 3.0];
         rt.things[1].sector = 0;
         rt.sector_adjoins = vec![vec![]];
-        for _ in 0..6 {
+        // `sithWeapon_Update` (`004d3530:29-32`) queues on the frames `(index + frame) & 7 == 0`
+        // (`0x4d35d6`): 7, 15, 23 and 31 for index 1. `sithEvent_Process` (`0x4f28b0`) runs the task
+        // when strictly more than 1000 ms passed since its last run: frames 11 and 22 at 0.1 s,
+        // never frame 10 or 21 (`1000 < 1000` is false). The impact (`0x2000`) and beam (`0x10000`)
+        // arms queue nothing.
+        for frame in 1..=31 {
+            let before = rt.awareness_queue.len();
+            let queues = matches!(frame, 7 | 15 | 23 | 31);
             rt.step(None, 0.1);
-            assert!(!rt.sector_awareness.contains_key(&(0, 2)));
+            assert_eq!(
+                rt.awareness_queue.len(),
+                before + usize::from(queues) - usize::from(matches!(frame, 11 | 22)),
+                "frame {frame}"
+            );
+            if queues {
+                assert_eq!(
+                    rt.awareness_queue.last(),
+                    Some(&AwarenessEvent { sector: 0, source: Some(1), pos: [1.0, 2.0, 3.0], kind: 2, strength: 2.0 })
+                );
+            }
         }
-        rt.step(None, 0.1);
-        let event = rt.sector_awareness.get(&(0, 2)).unwrap();
-        assert_eq!((event.0, event.1, event.3), (2.0, [1.0, 2.0, 3.0], Some(1)));
-        rt.sector_awareness.clear();
-        for _ in 0..7 {
-            rt.step(None, 0.1);
-            assert!(!rt.sector_awareness.contains_key(&(0, 2)));
-        }
+        let block = rt.awareness_blocks[&0];
+        assert_eq!((block.strength[2], block.source[2]), (2.0, Some(1)), "the tick did not write the record");
         rt.things[1].type_flags = 0x42000;
-        rt.step(None, 0.1);
-        assert!(!rt.sector_awareness.contains_key(&(0, 2)));
+        for _ in 0..16 {
+            rt.step(None, 0.1);
+        }
         rt.things[1].type_flags = 0x50000;
         for _ in 0..8 {
             rt.step(None, 0.1);
         }
-        assert!(!rt.sector_awareness.contains_key(&(0, 2)));
         rt.things[1].type_flags = 0;
         for _ in 0..8 {
             rt.step(None, 0.1);
         }
-        assert!(!rt.sector_awareness.contains_key(&(0, 2)));
+        assert!(rt.awareness_queue.is_empty(), "an impact, beam or unflagged update queued an event");
     }
 
     #[test]
@@ -19679,15 +19883,15 @@ mod tests {
         assert_eq!(rt.weapon_for_bin(2).as_deref(), Some("someblaster"));
     }
 
-    /// A player with weapon bins 0..4 (`items.dat` flag 0x4; 0x20 makes them available): fists with
-    /// no Cog, an empty bin 1, `bryar` and `stlaser` with weapon Cogs 7 and 8, bin 2 current. Bin 5 is
-    /// held but neither a weapon nor available.
+    /// A player with weapon bins 0..4 (`items.dat` flags 0x4, stored as the registered word; 0x20
+    /// makes them available): fists with no Cog, an empty bin 1, `bryar` and `stlaser` with
+    /// weapon Cogs 7 and 8, bin 2 current. Bin 5 is held but neither a weapon nor available.
     fn selection_runtime() -> (Runtime, usize) {
         let mut rt = door_runtime();
         let player = rt.local_player().expect("door_runtime has a player");
         rt.types[player] = 10;
         for (bin, flags) in [(0, 0x24), (1, 0x24), (2, 0xa4), (3, 0xa4), (5, 0x0)] {
-            rt.item_flags.insert(bin, flags);
+            rt.item_flags.insert(bin, registered_item_flags(flags));
             rt.inv.insert(bin, 1.0);
         }
         rt.inv.insert(1, 0.0);
@@ -19744,25 +19948,80 @@ mod tests {
     }
 
     /// Next weapon (`0x4d5830`, key `0x1c`) walks `FindNextTypeID`, skipping a bin whose Cog answers
-    /// exactly -1, and wraps past 199; `AutoSelectWeapon` takes the strictly highest answer.
+    /// exactly -1, and wraps past 199; `AutoSelectWeapon` takes the strictly highest answer. The
+    /// engine's `004d5a0e` runs the walk again after a success: the current weapon is still bin 2,
+    /// so the taken bin is asked `autoselect` once more and `SelectWeapon` refuses it.
     #[test]
     fn next_weapon_skips_bins_answering_minus_one() {
         let (mut rt, player) = selection_runtime();
-        rt.item_flags.insert(4, 0xa4);
+        rt.item_flags.insert(4, registered_item_flags(0xa4));
         rt.inv.insert(4, 1.0);
         rt.bin_cog_index.insert(4, 9);
         let log = std::cell::RefCell::new(Vec::new());
         let next = WeaponControls { next: 1, ..Default::default() };
         rt.sith_weapon_process_weapon_controls(next, &mut recording_send(&log, &[(8, -1.0), (9, 5.0), (7, 5.0)]));
         assert_eq!(rt.weapon_pending, 4, "bin 3 answered -1 and was still taken");
+        assert_eq!(
+            log.take(),
+            [
+                (8, "autoselect", 0),
+                (9, "autoselect", 0),
+                (9, "autoselect", -1),
+                (7, "deselected", -1),
+                (8, "autoselect", 0),
+                (9, "autoselect", 0),
+            ]
+        );
         rt.weapon_pending = -1;
         rt.cur_bin = 4;
-        log.take();
         // From 4 the walk wraps to bin 0 (fists, no Cog: no answer, so taken), which is held.
         rt.sith_weapon_process_weapon_controls(next, &mut recording_send(&log, &[]));
         assert_eq!(rt.weapon_pending, 0);
         rt.weapon_pending = -1;
         assert_eq!(rt.sith_weapon_auto_select(player, 1, &mut recording_send(&log, &[(7, 500.0), (8, 500.0), (9, -1.0)])), 2);
+    }
+
+    /// `004d5997-004d59f3`: when every stop's Cog answers -1.0 the engine never reaches
+    /// `SelectWeapon`; the port's one lap asks each of the four stops once and sends nothing more.
+    #[test]
+    fn a_lap_of_minus_one_answers_selects_nothing() {
+        let (mut rt, _) = selection_runtime();
+        rt.bin_cog_index.insert(0, 7);
+        rt.bin_cog_index.insert(1, 7);
+        let log = std::cell::RefCell::new(Vec::new());
+        let next = WeaponControls { next: 1, ..Default::default() };
+        rt.sith_weapon_process_weapon_controls(next, &mut recording_send(&log, &[(7, -1.0), (8, -1.0)]));
+        assert_eq!(log.take(), [(8, "autoselect", 0), (7, "autoselect", 0), (7, "autoselect", 0), (7, "autoselect", 0)]);
+        assert_eq!(rt.weapon_pending, -1, "a refused bin went pending");
+        let prev = WeaponControls { prev: 1, ..Default::default() };
+        rt.sith_weapon_process_weapon_controls(prev, &mut recording_send(&log, &[(7, -1.0), (8, -1.0)]));
+        assert_eq!(log.take(), [(7, "autoselect", 0), (7, "autoselect", 0), (8, "autoselect", 0), (7, "autoselect", 0)]);
+        assert_eq!(rt.weapon_pending, -1, "a refused bin went pending on the previous walk");
+    }
+
+    /// `sithInventory_FindNextTypeID` (`004d1180`) stops only on a registered bin whose `items.dat`
+    /// flags carry `0x4` and `0x1` and which is available: bin 3 is skipped for each missing word.
+    #[test]
+    fn the_weapon_walk_skips_a_bin_without_the_engine_stop_flags() {
+        let (mut rt, _) = selection_runtime();
+        let log = std::cell::RefCell::new(Vec::new());
+        let next = WeaponControls { next: 1, ..Default::default() };
+        for flags in [0xa4u32, 0xa1, 0x00] {
+            rt.item_flags.insert(3, flags);
+            rt.weapon_pending = -1;
+            rt.sith_weapon_process_weapon_controls(next, &mut recording_send(&log, &[(8, 5.0)]));
+            assert_eq!(rt.weapon_pending, 0, "bin 3 (flags {flags:#x}) was taken");
+            log.take();
+        }
+        rt.item_flags.insert(3, registered_item_flags(0xa4));
+        rt.inv_available.insert(3, false);
+        rt.weapon_pending = -1;
+        rt.sith_weapon_process_weapon_controls(next, &mut recording_send(&log, &[(8, 5.0)]));
+        assert_eq!(rt.weapon_pending, 0, "an unavailable bin 3 was taken");
+        rt.inv_available.remove(&3);
+        rt.weapon_pending = -1;
+        rt.sith_weapon_process_weapon_controls(next, &mut recording_send(&log, &[(8, 5.0)]));
+        assert_eq!(rt.weapon_pending, 3, "bin 3 carries 0x5 and is available");
     }
 
     /// A second borrow by the thread that already holds the world is a wiring mistake, and it used
@@ -20082,7 +20341,7 @@ mod tests {
         rt.types[player] = 10;
         rt.cur_bin = 2;
         rt.bin_cog_index.insert(2, 7);
-        rt.item_flags.insert(2, 0xa4);
+        rt.item_flags.insert(2, registered_item_flags(0xa4));
         let sent = |rt: &mut Runtime| -> Vec<(&'static str, i32)> {
             std::mem::take(&mut rt.pending_messages)
                 .into_iter()
@@ -20801,9 +21060,10 @@ mod tests {
                 "alignment=1.0, rank=0.5, fov=90, sightdist=2.0, heardist=4.0\n\nListen 1.0\nFollow 0.5, 0.1\n",
             ),
         );
-        rt.transmit_awareness(7, 1, [-1.2, 0.0, 0.0], super::AI_AWARE_SHOT, Some(2));
-        let (_, _, _, source) = rt.sector_awareness.get(&(7, 1)).copied().expect("no record");
-        assert_eq!(source, Some(2), "the event did not keep its source thing");
+        rt.sith_ai_awareness_create_transmitting_event(7, [-1.2, 0.0, 0.0], 1, super::AI_AWARE_SHOT, Some(2));
+        run_awareness_tick(&mut rt);
+        let block = rt.awareness_blocks.get(&7).expect("no record");
+        assert_eq!((block.strength[1], block.source[1]), (super::AI_AWARE_SHOT, Some(2)), "the event did not keep its source thing");
     }
 
     /// `sithWeapon_WeaponFireProjectile` (`0x4d45a0`) plays the sound the caller named through
@@ -20880,15 +21140,13 @@ mod tests {
         assert_eq!(flags & 0x4, 0, "the find kept the awake bit: flags {flags:#x}");
         assert_eq!(flags & 0x200, 0x200, "the find did not set the searching bit: {flags:#x}");
         let sector = rt.things[0].sector;
-        let (strength, pos, _, source) = rt
-            .sector_awareness
-            .get(&(sector, 0))
-            .copied()
-            .expect("the find raised no awareness event");
-        assert_eq!((strength, source), (super::AI_AWARE_SIGHT, Some(0)));
-        assert_eq!(pos, [0.0, 0.0, 0.0], "the event belongs at the spotter's position");
+        // The find only queues the event (`0x4f2a90`); the task writes it at its next run.
+        run_awareness_tick(&mut rt);
+        let block = rt.awareness_blocks.get(&sector).expect("the find raised no awareness event");
+        assert_eq!((block.strength[0], block.source[0]), (super::AI_AWARE_SIGHT, Some(0)));
+        assert_eq!(block.pos[0], [0.0, 0.0, 0.0], "the event belongs at the spotter's position");
         assert!(
-            rt.awareness_at(sector).is_some(),
+            block.strength[0] != 0.0,
             "a listener in the player's sector reads no record"
         );
     }
@@ -21146,6 +21404,81 @@ mod tests {
         );
     }
 
+    /// `sithPuppet_PlayMode` (`0x4e47d0:17-21`) finds the row at `mode + move_mode * 0x2b + 2`
+    /// and answers -1 when that slot is empty, which is the only case where `sithAI_Jump`
+    /// (`0x4eacf0:19-21`) adds `jumpspeed` through `JumpWithVel`. The puppet rows come from the
+    /// parsed `.pup` at runtime creation; the mode is the puppet's move mode (`thing+300+8`).
+    #[test]
+    fn a_jump_adds_velocity_only_when_the_puppet_has_no_jump_row() {
+        fn blocked_actor_rt(pup: &str) -> Runtime {
+            let mut level = Level::default();
+            level.templates.push(crate::jkl::Template {
+                name: "tuskan".into(),
+                base: None,
+                params: vec![("puppet".into(), "walker.pup".into())],
+                model3d: None,
+                sprite: None,
+            });
+            level.puppets
+                .insert("walker.pup".into(), std::sync::Arc::new(crate::pup::parse(pup)));
+            let mut rt = door_runtime();
+            rt.template_jump_keys = level.template_jump_keys();
+            let base = rt.things[0].clone();
+            let mut actor = base.clone();
+            actor.pos = [0.0, 0.0, 0.0];
+            actor.yaw = 180.0;
+            let mut player = base.clone();
+            player.pos = [6.0, 0.0, 0.0];
+            rt.things = vec![player, actor];
+            rt.templates = vec!["walkplayer".into(), "tuskan".into()];
+            rt.types = vec![10, 2];
+            rt.template_speed.insert("tuskan".into(), 1.0);
+            rt.ai.insert(
+                1,
+                crate::ai::parse(
+                    "alignment=-1.0, rank=0.5, fov=180, sightdist=5.0\n\nJump 2000.0, 3.0, 3.0\n",
+                ),
+            );
+            rt.ai_flags.insert(1, 0x1);
+            rt.ai_move.insert(1, [3.0, 0.0, 0.0]);
+            rt
+        }
+        let stand = "stand\twalker.key\t0x00\t0\t0\n";
+        // A `jump` row in the land mode (0): PlayMode answers a track, so no velocity is added.
+        let mut rt = blocked_actor_rt(&format!("{stand}jump\tbojump.key\t0x00\t0\t0\n"));
+        assert!(rt.emit_ai_event(1, 0x400, None));
+        assert_eq!(rt.things[1].vel[2], 0.0, "vel {:?}", rt.things[1].vel);
+        assert_eq!(rt.play_mode.get(&1), Some(&0x1b));
+        assert_eq!(rt.ai_move_lock.get(&1), Some(&2.0));
+        assert_eq!(rt.ai_flags.get(&1), Some(&0x1));
+        assert_eq!(rt.ai_move_speed.get(&1), Some(&2.0));
+
+        // No `jump` row at all: PlayMode answers -1, and `jumpspeed` 1.5 goes straight up.
+        let mut rt = blocked_actor_rt(stand);
+        assert!(rt.emit_ai_event(1, 0x400, None));
+        assert!((rt.things[1].vel[2] - 1.5).abs() < 1e-5, "vel {:?}", rt.things[1].vel);
+        assert_eq!(rt.play_mode.get(&1), Some(&0x1b));
+        assert_eq!(rt.ai_move_lock.get(&1), Some(&2.0));
+        assert_eq!(rt.ai_flags.get(&1), Some(&0x1));
+
+        // The row is looked up in the puppet's *current* move mode (`mode + move_mode * 0x2b`):
+        // a `jump` row in the water mode (1) only does not serve an actor on land.
+        let wet = "mode=1\njump\tbojump.key\t0x00\t0\t0\n";
+        let mut rt = blocked_actor_rt(&format!("{stand}{wet}"));
+        assert!(rt.emit_ai_event(1, 0x400, None));
+        assert!((rt.things[1].vel[2] - 1.5).abs() < 1e-5, "vel {:?}", rt.things[1].vel);
+        let mut rt = blocked_actor_rt(&format!("{stand}{wet}"));
+        rt.movement_mode.insert(1, 1);
+        assert!(rt.emit_ai_event(1, 0x400, None));
+        assert_eq!(rt.things[1].vel[2], 0.0, "vel {:?}", rt.things[1].vel);
+
+        // No puppet at all: `thing+0x128` is 0, PlayMode answers -1.
+        let mut rt = blocked_actor_rt(stand);
+        rt.template_jump_keys.clear();
+        assert!(rt.emit_ai_event(1, 0x400, None));
+        assert!((rt.things[1].vel[2] - 1.5).abs() < 1e-5, "vel {:?}", rt.things[1].vel);
+    }
+
     /// The leap point is tested with the engine's walkability helper (`FUN_004eb4b0`), not with a
     /// clear line: a point three units ahead over a void is refused even though nothing blocks the
     /// segment, and the same event lands the nudge when there is ground under it.
@@ -21346,8 +21679,8 @@ mod tests {
             )]),
         );
         rt.ai_flags.insert(1, 0x4);
-        // `transmit_awareness` needs a sector-adjoin table long enough to hold the actor's sector;
-        // `door_runtime`'s default level has no adjoins, so give it empty lists.
+        // `sithAIAwareness_ProcessEvent` needs a sector-adjoin table long enough to hold the
+        // actor's sector; `door_runtime`'s default level has no adjoins, so give it empty lists.
         rt.sector_adjoins = vec![Vec::new(); 8];
         rt.ai.insert(
             1,
@@ -21368,15 +21701,12 @@ mod tests {
             Some([2.0, 0.0, 0.0]),
             "the alert did not take the player as its target"
         );
+        run_awareness_tick(&mut rt);
+        let block = rt.awareness_blocks.get(&7).expect("the alert raised no awareness event");
         assert_eq!(
-            rt.awareness_at(7),
-            Some([1.0, 0.0, 0.0]),
-            "the alert raised no awareness event"
-        );
-        let record = rt.sector_awareness.get(&(7, 1)).expect("no kind-1 record");
-        assert_eq!(
-            record.0, super::AI_AWARE_ALERT,
-            "the awareness event is not the handler's 3.0 strength"
+            (block.strength[1], block.pos[1]),
+            (super::AI_AWARE_ALERT, [1.0, 0.0, 0.0]),
+            "the awareness event is not the handler's 3.0 strength at the actor"
         );
     }
 
@@ -21410,7 +21740,7 @@ mod tests {
             (
                 rt.ai_flags.get(&1).copied().unwrap_or(0) & 0x800,
                 rt.sounds.len(),
-                rt.sector_awareness.len(),
+                rt.awareness_queue.iter().filter(|event| event.kind == 1).count(),
             )
         };
         assert_ne!(sample(0x4, "0.10, 1.00").0, 0, "awake and enabled did not alert");
@@ -21606,9 +21936,37 @@ mod tests {
         rt
     }
 
-    /// The awareness sweep raises **event 2**, the one event the `0x1000` one-shot latch lets through,
-    /// and clears the latch doing so. Without it an actor dodges exactly one shot per level: the shot
-    /// arms the latch, nothing ever disarms it, and every later `0x1000` is dropped by the gate.
+    /// A runtime for the awareness queue's checks: player thing 0 and one actor (thing 1, a
+    /// `.ai` class with one `Talk` line) both in sector 7 of `door_runtime`, and an empty adjoin
+    /// table that reaches sector 7. From `time` 0, eleven `step(None, 0.1)` run the task exactly
+    /// once (frame 11: `1000 < 1100`), and eleven more run it once more (frame 22: `1000 < 1100`
+    /// again, where frame 21 gives `1000 < 1000`).
+    fn awareness_runtime() -> Runtime {
+        let mut rt = door_runtime();
+        let actor = rt.things[0].clone();
+        rt.things = vec![actor.clone(), actor];
+        rt.templates = vec!["walkplayer".into(), "grunt".into()];
+        rt.types = vec![10, 2];
+        rt.ai.insert(
+            1,
+            crate::ai::parse("alignment=-1.0, rank=0.5, fov=90, sightdist=2.0\n\nTalk 100.0, 1.0\n"),
+        );
+        rt.sector_adjoins = vec![Vec::new(); 8];
+        rt
+    }
+
+    /// Eleven 0.1 s steps: from a rest clock, or from a step that just ran the awareness task, the
+    /// strict `1000 < now - lastRun` first holds at the eleventh, so the task runs exactly once.
+    fn run_awareness_tick(rt: &mut Runtime) {
+        for _ in 0..11 {
+            rt.step(None, 0.1);
+        }
+    }
+
+    /// The awareness task raises **event 2**, the one event the `0x1000` one-shot latch lets
+    /// through, and clears the latch doing so — at its next run, never in the frame the event is
+    /// raised. Without it an actor dodges exactly one shot per level: the shot arms the latch,
+    /// nothing ever disarms it, and every later `0x1000` is dropped by the gate.
     #[test]
     fn the_awareness_sweep_re_arms_the_one_shot_dodge_latch() {
         let mut rt = shot_dodge_runtime(0x200, 90.0, 0x20440d, 5.0);
@@ -21616,22 +21974,244 @@ mod tests {
         // A latched actor drops every event but 2 — the engine's own rate limit.
         rt.ai_flags.insert(1, 0x200 | 0x1000);
         assert!(!rt.emit_ai_event(1, 0x1000, Some(0)), "the latch let a shot through");
-        // Awareness in the actor's sector is the event-2 producer; it disarms the latch.
-        rt.time += 0.5;
-        rt.transmit_awareness(7, 0, [2.0, 0.0, 0.0], 3.0, None);
-        assert_eq!(
-            rt.ai_flags.get(&1).copied().unwrap_or(0) & 0x1000,
-            0,
-            "event 2 must clear the one-shot latch"
-        );
-        // And the sweep reaches a thing at most once per tick.
-        rt.ai_flags.insert(1, 0x200 | 0x1000);
-        rt.transmit_awareness(7, 0, [2.0, 0.0, 0.0], 3.5, None);
+        // Awareness in the actor's sector is the event-2 producer; it is only queued here.
+        rt.sith_ai_awareness_create_transmitting_event(7, [2.0, 0.0, 0.0], 0, 3.0, None);
         assert_eq!(
             rt.ai_flags.get(&1).copied().unwrap_or(0) & 0x1000,
             0x1000,
-            "a second awareness event in the same tick must not re-raise event 2"
+            "event 2 reached the actor before the task ran"
         );
+        run_awareness_tick(&mut rt);
+        assert_eq!(
+            rt.ai_flags.get(&1).copied().unwrap_or(0) & 0x1000,
+            0,
+            "event 2 must clear the one-shot latch at the tick"
+        );
+    }
+
+    /// `sithAIAwareness_CreateTransmittingEvent` (`0x4f2a90`) only appends. The record is
+    /// written and delivered by the task (`0x4f2b60`) at the first run of `sithEvent_Process`'s
+    /// slot 3, strictly more than 1000 ms after the last one (`0x4f28cd-0x4f28cf`). Two 0.5 s
+    /// steps reach exactly 1000 ms: still queued, no block, the actor's `0x1000` latch set. One
+    /// more frame at 1/60 s (1016 ms) runs the task: the queue is empty, sector 7's block holds
+    /// the 4.0 kind-1 event, the stamp is 1 and the sweep's event 2 (`0x4f2c05`) cleared the
+    /// latch; `0x4f2c1e` emptied the queue.
+    #[test]
+    fn an_awareness_event_is_queued_not_delivered() {
+        let mut rt = awareness_runtime();
+        rt.ai_flags.insert(1, 0x1000);
+        assert!(rt.sith_ai_awareness_create_transmitting_event(7, [2.0, 0.0, 0.0], 1, 4.0, Some(0)));
+        for _ in 0..2 {
+            rt.step(None, 0.5);
+        }
+        assert_eq!(rt.time, 1.0);
+        assert_eq!(rt.awareness_queue.len(), 1, "the event was delivered at exactly 1000 ms");
+        assert!(rt.awareness_blocks.is_empty(), "a block was written before the tick");
+        assert_eq!(rt.awareness_stamp, 0);
+        assert_eq!(
+            rt.ai_flags.get(&1).copied().unwrap_or(0) & 0x1000,
+            0x1000,
+            "event 2 reached the actor before the tick"
+        );
+        rt.step(None, 1.0 / 60.0);
+        assert!(rt.awareness_queue.is_empty(), "the tick did not drain the queue");
+        let block = rt.awareness_blocks[&7];
+        assert_eq!((block.stamp, rt.awareness_stamp), (1, 1));
+        assert_eq!((block.strength[1], block.source[1], block.pos[1]), (4.0, Some(0), [2.0, 0.0, 0.0]));
+        assert_eq!(
+            rt.ai_flags.get(&1).copied().unwrap_or(0) & 0x1000,
+            0,
+            "the sweep's event 2 did not clear the latch"
+        );
+    }
+
+    /// `CreateTransmittingEvent`'s cap (`0x4f2aa2-0x4f2aa9`): the queue holds 32 records; the
+    /// 33rd returns 0 and is dropped. The task's last store (`0x4f2c1e`) clears the count.
+    #[test]
+    fn the_awareness_queue_holds_32_events() {
+        let mut rt = awareness_runtime();
+        for i in 0..32 {
+            assert!(
+                rt.sith_ai_awareness_create_transmitting_event(7, [0.0; 3], 0, 1.0, None),
+                "record {i} was refused"
+            );
+        }
+        assert!(
+            !rt.sith_ai_awareness_create_transmitting_event(7, [0.0; 3], 0, 1.0, None),
+            "the 33rd record was not dropped"
+        );
+        assert_eq!(rt.awareness_queue.len(), 0x20);
+        run_awareness_tick(&mut rt);
+        assert!(rt.awareness_queue.is_empty(), "the tick did not clear the queue");
+    }
+
+    /// `sithAIAwareness_ProcessEvent` (`004f2c30:20-28`, `0x4f2c4c-0x4f2c61`): the first touch
+    /// of a sector in a tick zeroes its 25 dwords and stamps them. Tick 1 writes a 4.0 kind-1
+    /// event and a 2.5 kind-0 event; tick 2's 1.0 kind-1 event is stored against a zeroed block,
+    /// so it replaces the 4.0 and the kind-0 slot is 0.0 again.
+    #[test]
+    fn a_sector_block_resets_on_its_first_touch_each_tick() {
+        let mut rt = awareness_runtime();
+        rt.sith_ai_awareness_create_transmitting_event(7, [1.0, 0.0, 0.0], 1, 4.0, Some(0));
+        rt.sith_ai_awareness_create_transmitting_event(7, [1.0, 0.0, 0.0], 0, 2.5, None);
+        run_awareness_tick(&mut rt);
+        let block = rt.awareness_blocks[&7];
+        assert_eq!((block.stamp, block.strength, block.source[1]), (1, [2.5, 4.0, 0.0], Some(0)));
+        rt.sith_ai_awareness_create_transmitting_event(7, [9.0, 0.0, 0.0], 1, 1.0, None);
+        run_awareness_tick(&mut rt);
+        let block = rt.awareness_blocks[&7];
+        assert_eq!(rt.awareness_stamp, 2);
+        assert_eq!(
+            (block.stamp, block.strength, block.source[1], block.pos[1]),
+            (2, [0.0, 1.0, 0.0], None, [9.0, 0.0, 0.0])
+        );
+    }
+
+    /// `sithAIAwareness_ProcessEvent` stores `param_5`, the parent's `param_6` (`004f2c30:30-31`,
+    /// `0x4f2c8d`), and writes before it tests the guard (`0x4f2c8d` then `0x4f2c96`). Along
+    /// `0 -1.0- 1 -1.0- 2 -3.0- 3 -5.0- 4` a 4.0 kind-1 event leaves 4.0 in sectors 0 and 1
+    /// (sector 1's own opening is not subtracted yet), 3.0 in 2 and 2.0 in 3, whose own guard
+    /// value is `-1.0`; sector 3 does not recurse, so sector 4 has no block.
+    #[test]
+    fn an_event_crosses_an_adjoin_one_attenuation_behind() {
+        let mut rt = awareness_runtime();
+        rt.sector_adjoins = vec![
+            vec![(1, 1.0)],
+            vec![(2, 1.0)],
+            vec![(3, 3.0)],
+            vec![(4, 5.0)],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ];
+        rt.sith_ai_awareness_create_transmitting_event(0, [0.0; 3], 1, 4.0, None);
+        run_awareness_tick(&mut rt);
+        let strength = |rt: &Runtime, sector: i32| rt.awareness_blocks.get(&sector).map(|block| block.strength[1]);
+        assert_eq!(strength(&rt, 0), Some(4.0));
+        assert_eq!(strength(&rt, 1), Some(4.0), "sector 1 must store the strength it was reached with");
+        assert_eq!(strength(&rt, 2), Some(3.0));
+        assert_eq!(strength(&rt, 3), Some(2.0), "the write precedes the guard");
+        assert_eq!(strength(&rt, 4), None, "sector 3's guard failed: no recursion into sector 4");
+    }
+
+    /// `ProcessEvent`'s replacement test is strict (`block[1+s] < param_5`, `0x4f2c6e-0x4f2c77`):
+    /// two events of one kind queued in the same tick keep the stronger, with its position and
+    /// source; another kind is another slot.
+    #[test]
+    fn a_weaker_event_does_not_replace_a_stronger_one_in_the_same_tick() {
+        let mut rt = awareness_runtime();
+        rt.sith_ai_awareness_create_transmitting_event(7, [1.0, 0.0, 0.0], 1, 4.0, Some(0));
+        rt.sith_ai_awareness_create_transmitting_event(7, [2.0, 0.0, 0.0], 1, 2.0, Some(1));
+        rt.sith_ai_awareness_create_transmitting_event(7, [3.0, 0.0, 0.0], 0, 2.0, None);
+        run_awareness_tick(&mut rt);
+        let block = rt.awareness_blocks[&7];
+        assert_eq!(
+            (block.strength, block.pos[1], block.source[1]),
+            ([2.0, 4.0, 0.0], [1.0, 0.0, 0.0], Some(0))
+        );
+    }
+
+    /// `sithEvent_Process`'s slot rule (`0x4f28cd-0x4f28cf`) on whole milliseconds: the first run
+    /// is the first frame whose clock exceeds 1000 ms — frame 31 at 1/30 s (frame 30 is 1000 ms),
+    /// frame 61 at 1/60 s (frame 60 is 999 ms), frame 11 at 0.1 s — and the next is a strict
+    /// 1000 ms after that (frames 62, 122 and 22).
+    #[test]
+    fn the_awareness_task_runs_on_whole_milliseconds() {
+        for (dt, first, second) in [(1.0 / 30.0, 31, 62), (1.0 / 60.0, 61, 122), (0.1, 11, 22)] {
+            let mut rt = awareness_runtime();
+            let mut ticked = Vec::new();
+            for frame in 1..=second {
+                let before = rt.awareness_last_run_ms;
+                rt.step(None, dt);
+                if rt.awareness_last_run_ms != before {
+                    ticked.push(frame);
+                }
+            }
+            assert_eq!(ticked, [first, second], "dt {dt}");
+        }
+    }
+
+    /// The task's sweep (`0x4f2bcc-0x4f2c1b`) walks the actor table once per run: an actor whose
+    /// thing lacks flags `0x202` (`0x4f2bd9`), whose sector is not 0 and whose sector block carries
+    /// this tick's stamp gets event 2. Two queued events are one tick, so one raise; a latch set
+    /// again stays until the next run; a thing in sector 0 (its block stamped by an event of its
+    /// own) and a thing in an unstamped sector keep theirs. The gate's `0x200` half is driven at
+    /// the frame seam: a probe flagged after a step meets the sweep flagged, because the task runs
+    /// at the update head, before `sithThing_Update` (`004c4c00:26,37`), and keeps its latch. The
+    /// `0x2` half is a named limit: the same frame's thing update then frees a flag-2 thing's AI
+    /// (`sithAI_Free`), which returns the mode word with it, so the latch cannot be read after the
+    /// step; `sithAI_EmitEvent` (`004e9f80:27`) repeats the test inside the call.
+    #[test]
+    fn the_sweep_raises_event_2_once_per_tick() {
+        let mut rt = awareness_runtime();
+        let actor = rt.things[1].clone();
+        let mut in_zero = actor.clone();
+        in_zero.sector = 0;
+        let mut elsewhere = actor.clone();
+        elsewhere.sector = 5;
+        // Index 4 is the flagged probe; it stays in sector 7, like the actor.
+        rt.things.extend([in_zero, elsewhere, actor]);
+        rt.templates.extend(["grunt"; 3].map(String::from));
+        rt.types.extend([2, 2, 2]);
+        let class = rt.ai.get(&1).cloned().expect("no class");
+        for index in 2..5 {
+            rt.ai.insert(index, class.clone());
+        }
+        let latch = |rt: &Runtime, index: usize| rt.ai_flags.get(&index).copied().unwrap_or(0) & 0x1000;
+        rt.sith_ai_awareness_create_transmitting_event(7, [1.0, 0.0, 0.0], 1, 4.0, None);
+        rt.sith_ai_awareness_create_transmitting_event(7, [2.0, 0.0, 0.0], 0, 4.0, None);
+        rt.sith_ai_awareness_create_transmitting_event(0, [0.0; 3], 1, 4.0, None);
+        for index in 1..5 {
+            rt.ai_flags.insert(index, 0x1000);
+        }
+        for _ in 0..10 {
+            rt.step(None, 0.1); // frames 1..10: the clock stands at 1000 ms, which is not past it
+        }
+        rt.things[4].flags |= 0x200;
+        rt.step(None, 0.1); // frame 11: the sweep at the update head, then the thing update
+        assert_eq!(latch(&rt, 1), 0, "two events in one tick: the actor's latch was not cleared");
+        assert_eq!(
+            (rt.awareness_blocks[&0].stamp, latch(&rt, 2), latch(&rt, 3)),
+            (1, 0x1000, 0x1000),
+            "a thing in sector 0 or in an unstamped sector received event 2"
+        );
+        assert_eq!(latch(&rt, 4), 0x1000, "a dead (0x200) thing in a stamped sector received event 2");
+        rt.ai_flags.insert(1, 0x1000);
+        rt.sith_ai_awareness_create_transmitting_event(7, [1.0, 0.0, 0.0], 1, 4.0, None);
+        for _ in 0..10 {
+            rt.step(None, 0.1); // frames 12..21: the clock reaches 2100 - 1100 = 1000 ms, not more
+        }
+        assert_eq!(latch(&rt, 1), 0x1000, "a queued event raised event 2 before the next run");
+        rt.step(None, 0.1); // frame 22
+        assert_eq!(latch(&rt, 1), 0, "the next run did not raise event 2");
+    }
+
+    /// The task clears the queue **after** the sweep (`0x4f2c1e` follows `0x4f2c05`), so the
+    /// 4.0 kind-1 event `sensedanger`'s event-2 arm appends while the sweep runs it
+    /// (`0050b9b0:48-58`) is wiped with the rest: the actor alerted, but the table keeps the 1.0
+    /// event and the queue is empty. The arm runs because the record's 1.0 beats the line's 0.3
+    /// weight (`0050b9b0:48`).
+    #[test]
+    fn an_event_raised_during_the_sweep_is_discarded() {
+        let mut rt = awareness_runtime();
+        rt.things[1].pos = [1.0, 0.0, 0.0];
+        rt.things[0].pos = [2.0, 0.0, 0.0];
+        rt.ai.insert(
+            1,
+            crate::ai::parse(
+                "alignment=-1.0, rank=0.5, fov=90, sightdist=2.0, heardist=20.0\n\nSenseDanger 0.30, 1.00\n",
+            ),
+        );
+        rt.ai_flags.insert(1, 0x4);
+        rt.sith_ai_awareness_create_transmitting_event(7, [2.0, 0.0, 0.0], 1, 1.0, Some(0));
+        run_awareness_tick(&mut rt);
+        let flags = rt.ai_flags.get(&1).copied().unwrap_or(0);
+        assert_ne!(flags & 0x800, 0, "the sweep's event 2 did not run the arm");
+        assert_eq!(flags & 0x4, 0, "the arm did not clear the hurt word");
+        assert_eq!(rt.ai_last_seen.get(&1).copied(), Some([2.0, 0.0, 0.0]), "the heard thing did not become the target");
+        assert_eq!(rt.awareness_blocks[&7].strength[1], 1.0, "the arm's 4.0 re-broadcast reached the table");
+        assert!(rt.awareness_queue.is_empty(), "the arm's re-broadcast survived the task's count = 0");
     }
 
     /// `dodge`'s shot-passing path (`0x50b360`, event `0x1000`): the **player's** shot with
@@ -21908,69 +22488,45 @@ mod tests {
 
     /// `sensedanger`'s **event-2** arm (`0x50b9ff`): a hurt, unalerted actor whose sector holds a
     /// kind-1 record names that record's source as its target, sets the alert word and re-broadcasts
-    /// the event at 8.0 — but only when the instinct's own weight beats the record's strength and the
-    /// source is inside `heardist` through a clear line (the engine's `0x4eb090` with a `-1.0` cone).
+    /// the event at 4.0 — but only when the record's strength beats the instinct's own weight
+    /// (`0050b9b0:48`, `weight < strength`; `0050ba0d`'s `test ah,0x41` also skips an equal pair)
+    /// and the source is inside `heardist` through a clear line (the engine's `0x4eb090` with a
+    /// `-1.0` cone).
     #[test]
     fn sensedanger_alerts_to_a_heard_source_the_event_two_arm_names() {
-        let mut rt = door_runtime();
-        let base = rt.things[0].clone();
-        let mut actor = base.clone();
-        actor.pos = [1.0, 0.0, 0.0];
-        let mut heard = base.clone();
-        heard.pos = [2.0, 0.0, 0.0];
-        rt.things = vec![base, actor, heard];
-        rt.templates = vec!["walkplayer".into(), "grunt".into(), "grunt".into()];
-        rt.types = vec![10, 2, 2];
-        rt.things[1].health = 100.0;
-        rt.things[2].health = 100.0;
-        rt.ai.insert(
-            1,
-            crate::ai::parse(
-                "alignment=-1.0, rank=0.5, fov=90, sightdist=5.0, heardist=2.0\n\n\
-                 SenseDanger 3.00, 1.00\n",
-            ),
-        );
-        rt.sector_adjoins = vec![Vec::new(); 8]; // the arm re-broadcasts into sector 7
-        rt.ai_flags.insert(1, 0x4);
-        // A whisper of an event (`strength 1.0`) against the line's 3.0 weight: the arm runs.
-        rt.sector_awareness
-            .insert((7, 1), (1.0, [2.0, 0.0, 0.0], rt.time, Some(2)));
-        assert!(rt.emit_ai_event(1, 2, None), "the heard source did not alert the actor");
-        let flags = rt.ai_flags.get(&1).copied().unwrap_or(0);
-        assert_eq!(flags & 0x4, 0, "the arm did not clear the hurt word");
-        assert_ne!(flags & 0x800, 0, "the arm did not set the alert bit");
-        assert_eq!(
-            rt.ai_last_seen.get(&1).copied(),
-            Some([2.0, 0.0, 0.0]),
-            "the heard thing did not become the target"
-        );
-        assert_eq!(
-            rt.sector_awareness.get(&(7, 1)).map(|(s, _, _, _)| *s),
-            Some(4.0),
-            "the arm did not re-broadcast the event at 4.0"
-        );
-        // The engine's own order is weight > strength: a louder record silences the arm.
-        let mut quiet = door_runtime();
-        let base = quiet.things[0].clone();
-        let mut actor = base.clone();
-        actor.pos = [1.0, 0.0, 0.0];
-        let mut heard = base.clone();
-        heard.pos = [2.0, 0.0, 0.0];
-        quiet.things = vec![base, actor, heard];
-        quiet.templates = vec!["walkplayer".into(), "grunt".into(), "grunt".into()];
-        quiet.types = vec![10, 2, 2];
-        quiet.ai.insert(
-            1,
-            crate::ai::parse(
-                "alignment=-1.0, rank=0.5, fov=90, sightdist=5.0, heardist=2.0\n\n\
-                 SenseDanger 0.30, 1.00\n",
-            ),
-        );
-        quiet.ai_flags.insert(1, 0x4);
-        quiet
-            .sector_awareness
-            .insert((7, 1), (1.0, [2.0, 0.0, 0.0], quiet.time, Some(2)));
-        assert!(!quiet.emit_ai_event(1, 2, None), "a 0.3 weight beat a 1.0 record");
+        // The engine's own order is strength > weight: a 1.0 record against a 1.0 line is silent.
+        for (weight, alerts) in [(3.00, false), (1.00, false), (0.30, true)] {
+            let mut rt = door_runtime();
+            let base = rt.things[0].clone();
+            let mut actor = base.clone();
+            actor.pos = [1.0, 0.0, 0.0];
+            let mut heard = base.clone();
+            heard.pos = [2.0, 0.0, 0.0];
+            rt.things = vec![base, actor, heard];
+            rt.templates = vec!["walkplayer".into(), "grunt".into(), "grunt".into()];
+            rt.types = vec![10, 2, 2];
+            rt.things[1].health = 100.0;
+            rt.ai.insert(
+                1,
+                crate::ai::parse(&format!(
+                    "alignment=-1.0, rank=0.5, fov=90, sightdist=5.0, heardist=2.0\n\nSenseDanger {weight:.2}, 1.00\n"
+                )),
+            );
+            rt.sector_adjoins = vec![Vec::new(); 8]; // the arm's sweep runs in sector 7
+            rt.ai_flags.insert(1, 0x4);
+            // The task's sweep raises event 2. The arm's 4.0 re-broadcast is raised inside that
+            // sweep and wiped by the same tick (`0x4f2c1e`), so the table keeps the 1.0 event.
+            rt.sith_ai_awareness_create_transmitting_event(7, [2.0, 0.0, 0.0], 1, 1.0, Some(2));
+            run_awareness_tick(&mut rt);
+            let flags = rt.ai_flags.get(&1).copied().unwrap_or(0);
+            assert_eq!(flags & 0x800 != 0, alerts, "a {weight:.2} weight against a 1.0 record alerted {alerts}");
+            assert_eq!(flags & 0x4 != 0, !alerts, "the awake word did not follow the arm");
+            assert_eq!(rt.awareness_blocks[&7].strength[1], 1.0, "the arm's 4.0 re-broadcast reached the table");
+            assert!(rt.awareness_queue.is_empty(), "the arm's re-broadcast survived the tick");
+            if alerts {
+                assert_eq!(rt.ai_last_seen.get(&1).copied(), Some([2.0, 0.0, 0.0]), "the heard thing did not become the target");
+            }
+        }
     }
 
     /// `sithActor_PlayDamageSoundFx` (`0x4ece90`): the hurt row for the damage kind, at
@@ -23246,7 +23802,10 @@ mod tests {
         assert!(rt.shots_fired > 0, "the turret never fired");
         assert_eq!(rt.things[1].pos, emplaced, "the turret walked");
         // The shot raises kind 1; kind 2 belongs to a flagged weapon's own update.
-        assert!(rt.sector_awareness.contains_key(&(7, 1)), "firing raised no kind-1 awareness record");
+        assert!(
+            rt.awareness_queue.iter().any(|event| event.kind == 1),
+            "firing queued no kind-1 awareness event"
+        );
     }
 
     /// `turretfire`'s **damaged** arm (`FUN_0050a0f0`): below `arg5` (0.20) of full health the handler
@@ -24262,6 +24821,69 @@ mod tests {
         assert_eq!(rt.ai_tick(0, 0.1), 0, "a blind shot left while a shot was still owed");
     }
 
+    /// `sithAICmd_BlindFire` (`0x509b30`) calls `sithWeapon_WeaponFire` (`0x4d44f0`) directly
+    /// (`00509b30:49`), not `sithAI_FireWeapon`: the underwater-actor `0x80000` refusal of
+    /// `004eba10:33` never runs for a blind shot, and with `param_5 == 0` the awareness event of
+    /// `004d44f0:13-16` is not raised. `PrimaryFire` keeps the refusal. (The thing-flag `0x202`
+    /// refusal of `004eba10:32` is unreachable from the tick for either instinct: `sithAI_Process`
+    /// (`004e9e20`) skips a `0x202`-flagged thing before any instinct runs.)
+    #[test]
+    fn a_blind_shot_fires_where_primary_fire_is_refused_underwater() {
+        // Flags the actor's sector underwater (flag 2); the door room's table stops at sector 0.
+        let flood = |rt: &mut Runtime| {
+            let sector = rt.things[1].sector as usize;
+            rt.sector_flags.resize(sector + 1, 0);
+            rt.sector_flags[sector] |= crate::collide::SECTOR_UNDERWATER;
+            rt.things[1].type_flags |= 0x80000;
+        };
+        // The blind class: `BlindFire` only, so the one shot can come from nowhere else.
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut actor = base.clone();
+        actor.pos = [0.0, 0.0, 0.0];
+        actor.yaw = -90.0; // faces +x
+        let mut player = base.clone();
+        player.pos = [-5.0, 0.0, 0.0];
+        rt.things = vec![player, actor];
+        rt.templates = vec!["walkplayer".into(), "tuskan".into()];
+        rt.types = vec![10, 2];
+        rt.template_weapon.insert("tuskan".into(), "blaster".into());
+        rt.ai.insert(
+            1,
+            crate::ai::parse("alignment=-1.0, rank=0.5, fov=180, maxstep=0.3, sightdist=2.0, heardist=2.0\n\nBlindFire 750.0, 1.0, 0, 0.8, 0.0, 0.30\n"),
+        );
+        rt.ai_flags.insert(1, 0x232);
+        add_spawn_slots(&mut rt, 1);
+        rt.ai_last_seen.insert(1, [3.0, 0.0, 0.0]);
+        flood(&mut rt);
+        assert_eq!(rt.ai_tick(0, 0.1), 1, "the blind shot was refused underwater");
+        assert!(rt.awareness_queue.is_empty(), "the blind shot raised an awareness event");
+        assert!(rt.awareness_blocks.is_empty(), "the blind shot reached the awareness table");
+
+        // The same condition on a `PrimaryFire`-only class with the target in sight: refused.
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut actor = base.clone();
+        actor.pos = [0.0, 0.0, 0.0];
+        actor.yaw = -90.0; // faces +x
+        let mut player = base.clone();
+        player.pos = [3.0, 0.0, 0.0];
+        rt.things = vec![player, actor];
+        rt.templates = vec!["walkplayer".into(), "tuskan".into()];
+        rt.types = vec![10, 2];
+        rt.template_weapon.insert("tuskan".into(), "blaster".into());
+        rt.ai.insert(
+            1,
+            crate::ai::parse("alignment=-1.0, rank=0.5, fov=180, maxstep=0.3, sightdist=5.0, heardist=2.0, accuracy=0.15\n\nPrimaryFire 1500.0, 0.8, 4.0, 0.20, 0.0, 500.0, 0.00, 0.20, 0.00, 0.00\n"),
+        );
+        rt.ai_flags.insert(1, 0x232);
+        add_spawn_slots(&mut rt, 1);
+        rt.ai_detected.insert(1);
+        rt.ai_last_seen.insert(1, [3.0, 0.0, 0.0]);
+        flood(&mut rt);
+        assert_eq!(rt.ai_tick(0, 2.0), 0, "`PrimaryFire` fired underwater");
+    }
+
     /// `sithAI_FireWeapon` (`0x4eba10`) runs `sithAI_sub_4EAD60` (`0x4ead60`) first: with the
     /// target in sight it copies the target's position to `ai + 0x1f8` and the time to `ai + 0x81`,
     /// the point `BlindFire` later fires at. The port wrote it at acquisition only, so an actor
@@ -24955,18 +25577,20 @@ mod tests {
                 )),
             );
             rt.ai_flags.insert(1, 0x4); // awake
+            rt.sector_adjoins = vec![Vec::new(); 8];
             rt
         };
         let mut rt = listener("1.00");
-        rt.sector_awareness.insert((7, 2), (4.0, [1.5, 0.0, 0.0], rt.time, None));
-        rt.emit_ai_event(1, 2, None); // `listen` returns 0 in the engine; the state is the proof
+        rt.sith_ai_awareness_create_transmitting_event(7, [1.5, 0.0, 0.0], 2, 4.0, None);
+        // The task's sweep raises event 2; `listen` returns 0, the state is the proof.
+        run_awareness_tick(&mut rt);
         assert_eq!(rt.ai_move.get(&1), Some(&[1.5, 0.0, 0.0]), "the roll did not order the walk");
         assert_eq!(rt.ai_move_speed.get(&1), Some(&1.0));
         assert_eq!(rt.ai_look_dir.get(&1), Some(&[1.0, 0.0]), "the look did not go at the sound");
 
         let mut deaf = listener("0.00");
-        deaf.sector_awareness.insert((7, 2), (4.0, [1.5, 0.0, 0.0], deaf.time, None));
-        deaf.emit_ai_event(1, 2, None);
+        deaf.sith_ai_awareness_create_transmitting_event(7, [1.5, 0.0, 0.0], 2, 4.0, None);
+        run_awareness_tick(&mut deaf);
         assert!(deaf.ai_move.get(&1).is_none(), "a zero-chance class walked at a sound");
         assert_eq!(deaf.ai_look_dir.get(&1), Some(&[1.0, 0.0]), "a failed roll did not turn at the sound");
     }

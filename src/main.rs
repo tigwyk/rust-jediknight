@@ -6182,12 +6182,13 @@ fn main() {
         // damage to heal, so start the player hurt.
         {
             let mut rt = sim_world.borrow_mut();
-            // The bins `items.dat` registers, as level setup loads them: `ActivateBin` and
-            // `DeactivateBin` act only on a registered bin.
+            // The bins `items.dat` registers, as level setup loads them, with the registered flag
+            // word (`runtime::registered_item_flags`): `ActivateBin`, `DeactivateBin` and the
+            // weapon finders (`flags & 1`) act only on a registered bin.
             rt.item_flags = world
                 .item_defs
                 .iter()
-                .filter_map(|def| u32::from_str_radix(def.flags.trim_start_matches("0x"), 16).ok().map(|flags| (def.id, flags)))
+                .filter_map(|def| u32::from_str_radix(def.flags.trim_start_matches("0x"), 16).ok().map(|flags| (def.id, runtime::registered_item_flags(flags))))
                 .collect();
             rt.call("ChangeInv", &[cog::Value::Num(0.0), cog::Value::Num(21.0), cog::Value::Num(2.0)]);
             // Enough for any power's `cost=`: jump and speed charge 20, healing 200.
@@ -11125,9 +11126,12 @@ fn main() {
             "adjoins: SetSectorAdjoins({across}, 0) shuts the far room's openings too - the body stops at the same plane and cannot enter"
         );
 
-        // `sithAIAwareness_ProcessEvent` (`0x004f2c30`) against the level's own adjoin graph: the
-        // event is recorded per sector and side, its strength decays by the adjoin's `dist`, and the
-        // walk stops under the engine's floor (`0x52315c` = 0.0).
+        // `sithAIAwareness_CreateTransmittingEvent` (`0x4f2a90`) against the level's own adjoin
+        // graph, written by `sithAIAwareness_ProcessEvent` (`0x004f2c30`) when the awareness task
+        // next runs: the event is recorded per sector and kind, a neighbour stores the strength it
+        // was reached with (the engine lags one opening behind its guard) and stops recursing when
+        // the guard value is at the floor (`0x52315c` = 0.0). Eleven 0.1 s steps are more than the
+        // task's strict 1000 ms, so they run it exactly once.
         let connected = rt
             .sector_adjoins
             .iter()
@@ -11142,43 +11146,37 @@ fn main() {
             .expect("no opening costs less than a shot's awareness budget");
         let (from, to, cost) = connected;
         assert!(cost < runtime::AI_AWARE_SHOT, "an adjoin costs more than a shot is worth");
-        rt.transmit_awareness(from, 1, [1.0, 2.0, 3.0], runtime::AI_AWARE_SHOT, Some(0));
+        rt.sith_ai_awareness_create_transmitting_event(from, [1.0, 2.0, 3.0], 1, runtime::AI_AWARE_SHOT, Some(0));
+        // A weaker event of the same kind in the same tick does not replace the stronger one.
+        rt.sith_ai_awareness_create_transmitting_event(from, [9.0, 9.0, 9.0], 1, runtime::AI_AWARE_SHOT * 0.5, Some(0));
+        // Different kinds are separate slots, and the listener reads kind 2 before 1 and 0.
+        rt.sith_ai_awareness_create_transmitting_event(from, [7.0, 7.0, 7.0], 0, runtime::AI_AWARE_KILL, Some(0));
+        // An event at the floor is not stored (`0.0 < 0.0` is false) and crosses no opening at all.
+        rt.sith_ai_awareness_create_transmitting_event(from, [4.0, 5.0, 6.0], 2, runtime::AI_AWARE_FLOOR, None);
+        for _ in 0..11 {
+            rt.step(None, 0.1);
+        }
+        let block = |rt: &runtime::Runtime, sector: i32| rt.awareness_blocks.get(&sector).copied();
+        let from_block = block(&rt, from).expect("the event was not recorded in its own sector");
         assert_eq!(
-            rt.awareness_at(from),
-            Some([1.0, 2.0, 3.0]),
-            "the event was not recorded in its own sector"
-        );
-        assert!(
-            rt.awareness_at(to).is_some(),
-            "the event did not cross the adjoin into sector {to}"
-        );
-        // A weaker event does not replace the stronger one already in its kind's slot.
-        rt.transmit_awareness(from, 1, [9.0, 9.0, 9.0], runtime::AI_AWARE_SHOT * 0.5, Some(0));
-        assert_eq!(
-            rt.awareness_at(from),
-            Some([1.0, 2.0, 3.0]),
+            (from_block.strength[1], from_block.pos[1], from_block.source[1]),
+            (runtime::AI_AWARE_SHOT, [1.0, 2.0, 3.0], Some(0)),
             "a weaker event replaced the stronger one in the same kind"
         );
-        // Different kinds are separate records, and the listener reads kind 2 before 1 and 0.
-        rt.transmit_awareness(from, 0, [7.0, 7.0, 7.0], runtime::AI_AWARE_KILL, Some(0));
         assert_eq!(
-            rt.awareness_at(from),
-            Some([1.0, 2.0, 3.0]),
-            "kind 0 outranked the kind-1 shot the listener should read first"
+            block(&rt, to).map(|block| block.strength[1]),
+            Some(runtime::AI_AWARE_SHOT),
+            "the event did not cross the adjoin into sector {to}"
         );
-        // A strength that starts below the engine's floor is recorded where it happened and crosses
-        // no opening at all (rooms can share more than one adjoin, so this is per-opening, not
-        // per-pair).
-        rt.transmit_awareness(from, 2, [4.0, 5.0, 6.0], runtime::AI_AWARE_FLOOR * 0.5, None);
-        assert_eq!(rt.awareness_at(from), Some([4.0, 5.0, 6.0]), "the weak event was not recorded");
+        assert_eq!(from_block.strength[0], runtime::AI_AWARE_KILL, "kind 0 was not kept in its own slot");
         for (next, _) in &rt.sector_adjoins[from as usize] {
             assert!(
-                rt.sector_awareness.get(&(*next, 2)).is_none(),
-                "an event below the floor crossed the opening {from} -> {next}"
+                block(&rt, *next).map(|block| block.strength[2]).is_none_or(|strength| strength == 0.0),
+                "an event at the floor crossed the opening {from} -> {next}"
             );
         }
         println!(
-            "adjoins: awareness sector {from} -> {to} costs {cost:.2} (a shot carries {}, the floor is {}); a below-floor event crosses no opening, a weaker event cannot displace a kind's record, and kind 2 answers before 1",
+            "adjoins: awareness sector {from} -> {to} costs {cost:.2} (a shot carries {}, the floor is {}); an event at the floor crosses no opening, a weaker event cannot displace a kind's slot, and kind 2 answers before 1",
             runtime::AI_AWARE_SHOT,
             runtime::AI_AWARE_FLOOR
         );
@@ -20465,6 +20463,9 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
             .collect(),
     );
 
+    // The runtime's AI reads puppet rows (`sithPuppet_PlayMode`), so the level carries the puppets.
+    level.puppets = puppets.clone();
+
     Ok(World {
         palette: <[[u8; 3]; 256]>::try_from(palette.0).unwrap_or([[0u8; 3]; 256]),
         level,
@@ -28287,11 +28288,12 @@ fn setup(
         world.item_defs.iter().map(|def| (def.id, def.max as f32)).collect();
     sim.world.borrow_mut().item_min =
         world.item_defs.iter().map(|def| (def.id, def.min as f32)).collect();
-    // The flag word: `sithWeapon_UpdateActorWeaponState` messages only a weapon bin (`0x4`).
+    // The flag word: `sithWeapon_UpdateActorWeaponState` messages only a weapon bin (`0x4`), and
+    // the word is the registered one (`runtime::registered_item_flags`).
     sim.world.borrow_mut().item_flags = world
         .item_defs
         .iter()
-        .filter_map(|def| u32::from_str_radix(def.flags.trim_start_matches("0x"), 16).ok().map(|flags| (def.id, flags)))
+        .filter_map(|def| u32::from_str_radix(def.flags.trim_start_matches("0x"), 16).ok().map(|flags| (def.id, runtime::registered_item_flags(flags))))
         .collect();
     // `talk` picks a mood sound from the actor's own `.snd` class. The runtime has no file access, so
     // the loader's parsed classes come over the same way the inventory tables do.
@@ -33490,6 +33492,84 @@ mod registration_tests {
         assert_eq!(handle.borrow().adjoin_flags[0] & 2, 0);
     }
 
+    /// `sithCollision_ThingCollisionHandler` (`0x4e8c50:99-125`): a path mover that meets a physics
+    /// body pushes it along its own remaining move, projected on the contact normal and scaled by
+    /// `0x52302c` (1.0001); a body that cannot go the whole way is crushed by `100 × (push −
+    /// traveled)` (`0x523010`) unless the mover is flagged `0x800`, and the mover's remaining move
+    /// is spent either way. The lift travels 1 unit to its frame and meets the player's sphere 0.5
+    /// into it, so the push is 0.50005.
+    #[test]
+    fn a_path_mover_pushes_a_physics_body_and_crushes_it_when_pinned() {
+        let run = |wall_x: f64, mover_flags: u32| {
+            let mut level = jkl::Level { thing_capacity: 16, gravity: 0.0, ..Default::default() };
+            for (name, kind, movement, pos) in [
+                ("lift", "cog", "path", [-2.0, 0.0, 0.0]),
+                ("walkplayer", "player", "physics", [-1.3, 0.0, 0.0]),
+            ] {
+                level.templates.push(jkl::Template {
+                    name: name.into(), base: None, model3d: None, sprite: None,
+                    params: vec![
+                        ("type".into(), kind.into()), ("move".into(), movement.into()),
+                        ("collide".into(), "1".into()), ("size".into(), "0.1".into()),
+                    ],
+                });
+                level.things.push(jkl::Thing {
+                    template: name.into(), pos, sector: 0, flags: 0, type_flags: None,
+                    explosion_type_flags: 0, pitch: 0.0, yaw: 0.0, roll: 0.0,
+                    frames: Vec::new(), vel: [0.0; 3], aiclass: None, cogs: Vec::new(),
+                });
+            }
+            let plane = collide::Plane { normal: [1.0, 0.0, 0.0], point: [wall_x as f32, 0.0, 0.0], surface: 0 };
+            let face = collide::Face {
+                normal: plane.normal, point: plane.point,
+                verts: vec![
+                    [wall_x as f32, 3.0, -3.0], [wall_x as f32, -3.0, -3.0],
+                    [wall_x as f32, -3.0, 3.0], [wall_x as f32, 3.0, 3.0],
+                ],
+                surface: 0,
+            };
+            let solids = collide::Solids {
+                sectors: vec![vec![plane]], hull: vec![vec![plane]], portals: vec![Vec::new()],
+                walls: vec![face.clone()], faces: vec![face],
+                wall_of: [(0, 0)].into_iter().collect(), face_of: [(0, 0)].into_iter().collect(),
+                surface_owner: vec![0], ..Default::default()
+            };
+            let solid = |index: usize, centre: [f32; 3], kind: u32| collide::ThingSolid {
+                index, centre, origin: centre, radius: 0.1, z_min: centre[2] - 0.1, z_max: centre[2] + 0.1,
+                sector: 0, half: None, yaw: 0.0, angles: [0.0; 3], mesh: None, thing_flags: 0, collide: 1,
+                kind, owner: None, item: false,
+            };
+            solids.set_things(vec![solid(0, [-2.0, 0.0, 0.0], 7), solid(1, [-1.3, 0.0, 0.0], 10)]);
+            let handle = runtime::Runtime::handle(&level);
+            let health;
+            {
+                let mut rt = handle.borrow_mut();
+                // The player's collision sphere, as the app sizes it from the walkplayer template.
+                rt.set_player_collision(0.0, 0.1);
+                rt.things[0].flags = mover_flags;
+                rt.things[1].health = 100.0;
+                rt.things[0].frames = vec![[-2.0, 0.0, 0.0, 0.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0, 0.0, 0.0]];
+                health = rt.things[1].health;
+                rt.call("MoveToFrame", &[cog::Value::Num(0.0), cog::Value::Num(1.0), cog::Value::Num(10.0)]);
+            }
+            runtime::Runtime::sith_thing_update(&handle, Some(&solids), 1.0, |_| {});
+            let rt = handle.borrow();
+            (rt.things[0].pos[0], rt.things[1].pos[0], health - rt.things[1].health)
+        };
+        // In the open the body takes the whole push and the lift completes its frame.
+        let (lift, body, damage) = run(1.0, 0);
+        assert!((body - -0.79995).abs() < 1e-3, "the body was pushed to {body}");
+        assert!((lift - -1.0).abs() < 1e-3, "the lift stopped at {lift}");
+        assert_eq!(damage, 0.0);
+        // Pinned against a wall 0.2 ahead: the body stops at the wall and takes the rest as crush.
+        for (flags, crush) in [(0, 30.005), (0x800, 0.0)] {
+            let (lift, body, damage) = run(-1.0, flags);
+            assert!((body - -1.1).abs() < 1e-3, "the pinned body came to rest at {body}");
+            assert!((lift - -1.5).abs() < 1e-3, "the lift did not spend its remaining move: {lift}");
+            assert!((damage - crush).abs() < 1e-2, "mover flags {flags:#x}: crush {damage}");
+        }
+    }
+
     #[test]
     fn non_rigid_riders_move_in_attachment_order_before_their_parent() {
         for free_first in [true, false] {
@@ -33840,6 +33920,10 @@ mod registration_tests {
         {
             let mut rt = handle.borrow_mut();
             rt.things[0].flags |= 0x400;
+            // `0x4e8c50:99-125` pushes a physics body with mass out of a path mover's way, so the
+            // standing player blocks the lift only without mass; `a_path_mover_pushes_a_physics_body_and_crushes_it_when_pinned`
+            // covers the push.
+            if blocked { rt.mass.insert(1, 0.0); }
             rt.things[1].pos = [0.4, 0.0, 0.0];
             rt.thing_links.push((0, 0, 0));
             rt.things[0].move_to_frame(1, 1.0);
