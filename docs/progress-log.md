@@ -10037,3 +10037,46 @@ setup writes it for every placed class actor before any Cog's `loading`/`startup
 before Cog startup"). The gap is an actor created after load, through `CreateThing` with an aiclass or
 through `AISetClass`. The cell says so now and points at #164; spec #158's Further Notes carried the same
 wrong claim and is corrected by a comment there.
+
+## Ticket #168: an AI's shot raises no awareness event; the `FireProjectile` verb raises kind 1 at 4.0
+
+`sithWeapon_WeaponFire` (`0x4d44f0`) raises its awareness event before anything else: when its fifth
+argument is non-zero it calls `sithAIAwareness_CreateTransmittingEvent` with the weapon thing's sector
+(`+0x5c`), its position (`+0xb8`), kind 1, strength `0x40800000` = 4.0 and the weapon thing as the source
+(`004d44f0:13-16`). That argument is the sound handle `sithWeapon_WeaponFireProjectile` plays, and all four
+callers pass 0: `sithAI_FireWeapon` (`004eba10:85-86`), the blind-fire handler (`0x509c7c`), the turret
+handler (`0x50a2a3`) and `0x50a63d`. So an AI's shot — primary, blind or turret — raises no event in the
+engine. The verb `FireProjectile` (`0x507650`) reaches `sithWeapon_FireProjectile` (`0x4d5f20`) instead,
+which raises the same event — the firing thing's sector and position, kind 1, `0x40800000`, the firing
+thing as the source — only when its third argument, the verb's popped sound handle, is non-zero, and
+before the projectile spawns (`004d5f20:99-102`).
+
+The port did the reverse. The AI tick collected every shooter, AI or player, and raised kind 1 at
+`AI_AWARE_SHOT` — the constant read 2.0 under a doc that said 4.0 — at the shooter's position; the verb's
+path (`fire_projectile` → `fire_with_spread` → `fire_toward`), the one that receives the sound handle,
+raised nothing.
+
+Now the AI tick's loop and the constant are gone, and `fire_toward` queues the event before the
+projectile's slot is allocated: kind 1, 4.0, the shooter's sector and position, the shooter as the
+source, only when the sound name is present and not blank. Only the verb's path names a sound; every other
+caller of `fire_toward` passes none, which is the engine's handle of 0.
+
+Tests, read from the awareness queue at the runtime's fire entries (`src/runtime.rs`):
+`an_actors_primary_fire_queues_no_awareness_event` (an actor's `PrimaryFire` shot leaves the queue empty),
+`a_turret_fires_and_does_not_walk` and `a_blind_shot_fires_where_primary_fire_is_refused_underwater`
+(rewritten from expecting a kind-1 event to expecting none), and
+`fire_projectile_queues_a_kind_1_event_only_with_a_sound` (the verb through `Runtime::call` with a sound
+queues exactly `{sector 7, source 0, position [-1.2, 0.04, 0.5], kind 1, 4.0}` — the sector, position and
+index the test gives the shooter, 4.0 from `004d5f20:101` — and without a sound queues nothing while the
+bolt still spawns). It replaces
+`a_shot_raises_an_awareness_record_across_alignments_with_its_source`, which raised the 2.0 event by hand.
+The `--adjoins` check's propagation event, which used the constant, now uses a local 4.0.
+
+Suite on `4947760`: `cargo test --release` passes 586 tests, none failed.
+
+Roadmap row 210's remainder cell: the queue is the engine's; producer gates outside this row, open as
+#164: a sound's strength is the sound's maximum radius × 0.6 for the player or a path mover only (the
+port: volume × 0.6 for every thing), `listen`'s instinct word keeps the strength (the port: the time),
+and actors created after load (`CreateThing` with an aiclass, `AISetClass`) do not get `sithAI_Create`'s
+`0x1004` seed, which placed class actors do get before any Cog runs. AI fire's event is the engine's
+(#168).
