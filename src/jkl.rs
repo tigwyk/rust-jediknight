@@ -119,6 +119,9 @@ pub struct Level {
     pub ceiling_sky_offset: [f32; 2],
     /// `Horizon Pixels per Rev`: how many texels the horizon sky travels per full turn.
     pub sky_pixels_per_rev: f32,
+    /// Lowercase `.pup` name -> the parsed puppet, for the puppets the loader read for this level's
+    /// templates and placed things. Empty in a level that was not loaded from disk.
+    pub puppets: std::collections::HashMap<String, std::sync::Arc<crate::pup::Pup>>,
 }
 
 /// A convex room. `center` is inside it by construction, which makes it the one

@@ -20465,6 +20465,9 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
             .collect(),
     );
 
+    // The runtime's AI reads puppet rows (`sithPuppet_PlayMode`), so the level carries the puppets.
+    level.puppets = puppets.clone();
+
     Ok(World {
         palette: <[[u8; 3]; 256]>::try_from(palette.0).unwrap_or([[0u8; 3]; 256]),
         level,

@@ -9692,3 +9692,56 @@ way and the lift arrives instead of reporting `blocked`.
 and the audio gate's port traces are byte-identical to the previous run's (`bf8-audio`); its one
 tick-180 `01cantinaband02.wav` drift stands. The windowed encounter gate was not run. Row 96 and
 row 187 drop the leg from their remainders.
+
+
+## `sithAI_Jump` adds the velocity only when the puppet has no jump key (row 207)
+
+The engine's `sithAI_Jump` (`0x4eacf0`) first moves the actor at speed 2.0 toward its stored
+destination, then calls `sithPuppet_PlayMode(thing, 0x1b, 0)`. Only when that answers a negative
+value does it call `sithPlayerActions_JumpWithVel`, which adds `jumpspeed` straight up; the 2000 ms
+lockout and the moving bit are set either way. `sithPuppet_PlayMode` (`0x4e47d0:16-21`) refuses when
+the thing has no puppet class, and otherwise reads the class slot at
+`mode + move_mode * 0x2b + 2` (`move_mode` is the puppet's word at `thing+300+8`): an empty slot
+answers -1. The `+ 2` is two header slots, not a 1-based mode number: `sithAnimClass_LoadPupEntry`
+(`0x4e5180`) stores each row with the same expression, `(row + mode * 0x2b + 2) * 0x10`, so mode m
+and animation a is slot `m * 0x2b + a`. The same loader copies a `basedon=` mode's 43 slots into
+the new mode before its own rows are read, so a row is also found through that chain. The shipped
+image agrees (`0x4e4803-0x4e4819`: `eax = mode*43 + 2`, entry `+ class`).
+
+The port added the velocity unconditionally with a shortcut saying the puppet cannot drive the body.
+The `play_mode` entry was written but never read for this decision.
+
+Now `Level` carries the puppets the loader already parses (`level.puppets`, filled in `load`), and
+`Runtime::new` builds `template_jump_keys`, the `(template, move mode)` pairs whose puppet has a
+`jump` row in that move mode, through the `basedon=` chain (`pup::Pup::has_state_in_mode`, which
+records `basedon=` where the parser dropped it). `ai_jump_move` reads it with the actor's
+`movement_mode` and adds `jumpspeed` only when the pair is missing: no puppet, or no `jump` row for
+the current move mode. The order is the engine's: move, play mode `0x1b`, the gated velocity, then
+the lockout and the moving bit. The remaining limit is written as the shortcut: the recorded `0x1b`
+track is not animated, so an actor whose puppet has a `jump` row now gets no hop at all from the
+AI jump (it relies on the animation the port does not play).
+
+Tests: `a_jump_adds_velocity_only_when_the_puppet_has_no_jump_row` (`src/runtime.rs`) raises event
+`0x400` on the blocked actor through the parsed puppet and asserts, for a `jump` row in mode 0,
+`vel[2] == 0.0`, `play_mode == 0x1b`, `ai_move_lock == 2.0`, `ai_move_speed == 2.0` and the moving
+bit; with no `jump` row, `vel[2] == 1.5` (the default `jumpspeed`, the engine's
+`thing+0x140 * 1.0`) with the same mode and lockout; a `jump` row in mode 1 only serves an actor
+whose `movement_mode` is 1; and a template with no puppet parsed gets 1.5.
+`finds_a_row_through_the_basedon_chain` (`src/pup.rs`) pins the chain. The existing
+`a_blocked_actor_nudges_toward_its_target_with_jump` is unchanged: its template has no puppet, so
+it still reads 1.5.
+
+Static read of the shipped `.pup` files (49 puppets; the GOB was unpacked to text, the game was not
+run): a `jump` row is in `bo.pup`, `bs.pup`, `go.pup`, `ic.pup`, `je.pup`, `pi.pup`, `ry.pup`,
+`ryfist.pup`, `rystr.pup`, `sa.pup`, `tk.pup`, `tkstr.pup` and `yu.pup`, each authored in mode 0
+and inherited by every later mode through `basedon=`. The other 36 have none. Level 1's
+`_humanactor` names `rystr.pup`, so every human actor on Nar Shaddaa that jumps now gets no velocity
+from the AI jump; `tuskan`-like templates without a puppet row and the droid and civilian actors
+(`pd`, `gr`, `m2`, `mn`, `wm`, `r5`, `cr`, `8t`) keep the fallback.
+
+`cargo test` passes 574 tests.
+
+Roadmap row 207 remainder cell: replace the first clause with "`sithAI_Jump` adds the velocity only
+when the puppet has no `jump` row for its current move mode (`sithPuppet_PlayMode` `0x4e47d0`, rows
+from the parsed `.pup` through `basedon=`); shortcut: the recorded `0x1b` track is not animated, so
+a puppet with a `jump` row gets no hop".
