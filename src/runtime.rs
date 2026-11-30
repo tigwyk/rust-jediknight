@@ -2226,6 +2226,9 @@ pub struct Runtime {
     /// A template's `move=`: `physics` goods fall and slide, `path` things follow keyframes, and a
     /// projectile flies its own `vel=`. Gravity applies only to the first kind.
     pub template_move: BTreeMap<String, String>,
+    /// A template's `aiclass=` (the template's `+0x274`, which `sithThing_SetThingBasedOn` copies to
+    /// a created thing): what `sithAI_Create` reads.
+    pub template_aiclass: BTreeMap<String, String>,
     /// A template's `collide=` mode, read by `MoveThing` when it selects search flags.
     pub template_collide: BTreeMap<String, u32>,
     /// A template's `physflags=`: a created thing starts with it (the engine copies the template word),
@@ -3478,6 +3481,14 @@ impl Runtime {
                         .map(|m| (t.name.to_ascii_lowercase(), m.to_string()))
                 })
                 .collect(),
+            template_aiclass: level
+                .templates
+                .iter()
+                .filter_map(|t| {
+                    level.template_param(&t.name, "aiclass")
+                        .map(|c| (t.name.to_ascii_lowercase(), c.to_string()))
+                })
+                .collect(),
             template_phys_flags,
             template_mass,
             template_drag: level
@@ -4240,6 +4251,28 @@ impl Runtime {
         self.initialize_explosion(index, self.things[index].type_flags);
         self.sith_particle_initialize(index);
         self.register_collision_thing(index);
+        self.sith_ai_create(index);
+    }
+
+    /// `sithAI_Create` (`0x4e9cb0`): a thing whose `moveType` is `AI` (`sithThing_Initialize`
+    /// `0x4cd100:24-26`, `sithThing_CreateThingAtPos` `0x4cd9e0:165-167`) gets an AI block when its
+    /// class loaded, and the block's mode word is `0x1004` (`004e9cb0_sithAI_Create.c:45`): the awake
+    /// bit `sensedanger` needs plus the one-shot latch only the awareness sweep's event 2 clears.
+    /// It runs before the `created` message (`004cd9e0:181-183`).
+    /// shortcut: with no class the engine clears the thing's `moveType` to 0 (`004e9cb0:16,30`); the
+    /// port derives `moveType` from the template name and leaves it.
+    fn sith_ai_create(&mut self, index: usize) {
+        let key = self.templates[index].to_ascii_lowercase();
+        if !self.template_move.get(&key).is_some_and(|m| m.eq_ignore_ascii_case("ai")) {
+            return;
+        }
+        let class = self.template_aiclass.get(&key).and_then(|c| {
+            let c = c.trim().to_ascii_lowercase();
+            self.ai_classes.get(&c).or_else(|| c.strip_suffix(".ai").and_then(|n| self.ai_classes.get(n)))
+        });
+        let Some(class) = class else { return };
+        self.ai.insert(index, crate::ai::parse(class));
+        self.ai_flags.insert(index, 0x1004);
     }
 
     fn stage_created(&mut self, index: usize, pos: [f32; 3], sector: i32, angles: [f32; 3]) {
@@ -14793,8 +14826,11 @@ impl Runtime {
                 }
                 Value::Nil
             }
-            // `AISetClass(actor, class)`: the argument is the `.ai` file name the cog bound
-            // (`ai picup_ai=picup.ai`), so the actor's instincts are replaced wholesale.
+            // `AISetClass(actor, class)` (`0x501490`): the argument is the `.ai` file name the cog bound
+            // (`ai picup_ai=picup.ai`). The verb swaps the class of a thing that already has an AI
+            // block (`thing+0x278 != 0`, `005014b8-005014c0`): it writes `thing+0x274`, `ai+4` and
+            // `ai+0x18c` = the class's instinct count (`005014c2-005014ce`) and never touches the mode
+            // word `ai+8`. Without a block it does nothing; it does not create one.
             "aisetclass" => {
                 let name = match args.get(1) {
                     Some(Value::Str(s)) => s.trim().to_ascii_lowercase(),
@@ -14805,8 +14841,10 @@ impl Runtime {
                     .get(&name)
                     .or_else(|| name.strip_suffix(".ai").and_then(|n| self.ai_classes.get(n)))
                     .cloned();
-                if let (Ok(actor), Some(raw)) = (usize::try_from(idx(0)), raw) {
-                    self.ai.insert(actor, crate::ai::parse(&raw));
+                if let (Ok(actor), Some(raw)) = (usize::try_from(idx(0)), raw)
+                    && let Some(class) = self.ai.get_mut(&actor)
+                {
+                    *class = crate::ai::parse(&raw);
                 }
                 Value::Nil
             }
