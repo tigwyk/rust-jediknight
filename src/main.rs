@@ -11133,7 +11133,7 @@ fn main() {
         // the guard value is at the floor (`0x52315c` = 0.0). Eleven 0.1 s steps are more than the
         // task's strict 1000 ms, so they run it exactly once.
         // The event's strength: `sithWeapon_FireProjectile`'s (`0x40800000`), kind 1.
-        let strength = 4.0;
+        let strength = runtime::AI_AWARE_FIRE;
         let connected = rt
             .sector_adjoins
             .iter()
@@ -33012,8 +33012,8 @@ mod registration_tests {
         assert_eq!(sim.world.borrow().things[2].health, 95.0);
     }
 
-/// `sithThing_CreateThingAtPos` (`0x4cd9e0:165-167`) calls `sithAI_Create` (`0x4e9cb0`) for a
-/// thing whose control type (`thing+0x14`) is 2, before the `created` message (`:181-183`); the
+/// `sithThing_CreateThingAtPos` (`004cd9e0:128-130`) calls `sithAI_Create` (`0x4e9cb0`) for a
+/// thing whose control type (`thing+0x14`) is 2, before the `created` message (`:144-146`); the
 /// create gives a thing with a class pointer an AI block and writes `ai+8 = 0x1004`
 /// (`004e9cb0_sithAI_Create.c:45`). The `AISetClass` verb (`0x501490`) writes `thing+0x274`, `ai+4`
 /// and `ai+0x18c` only (`005014c2`-`005014ce`) and leaves the mode word alone; with no AI block it

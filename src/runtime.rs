@@ -1905,6 +1905,11 @@ pub const AI_AWARE_FLOOR: f32 = 0.0;
 pub const AI_AWARE_KILL: f32 = 5.0;
 /// `sithExplosion_MakeBlast`'s strength (`0x40400000`), kind 1.
 pub const AI_AWARE_BLAST: f32 = 3.0;
+/// `sithWeapon_WeaponFire`'s and `sithWeapon_FireProjectile`'s strength (`0x40800000` = 4.0), kind 1,
+/// raised only when the call's sound handle is non-zero. `sithWeapon_WeaponFireProjectile` passes
+/// the same word as its named sound's maximum radius (`004d45a0:81`), which is why that sound's
+/// event is 4.0 × `AI_AWARE_SOUND_SCALE`.
+pub const AI_AWARE_FIRE: f32 = 4.0;
 /// `sithWeapon_Update`'s strength while the weapon keeps firing (`0x40000000` = 2.0), kind 2 — the
 /// kind `listen` scans first.
 pub const AI_AWARE_WEAPON: f32 = 2.0;
@@ -11478,14 +11483,17 @@ impl Runtime {
         // `sithWeapon_FireProjectile` (`0x4d5f20`, `004d5f20:99-102`) raises kind 1 at strength
         // `0x40800000` = 4.0 with the firing thing as the source, in its sector (`+0x5c`) at its
         // position (`+0xb8`), before the projectile spawns — and only when its third argument, the
-        // sound handle, is non-zero. Only the `FireProjectile` verb's path names a sound: every AI
-        // caller of `sithWeapon_WeaponFire` (`0x4d44f0`) passes 0 (`004d44f0:13-16`).
+        // sound handle, is non-zero. Only the `FireProjectile` verb's path names a sound: the four
+        // callers of `sithWeapon_WeaponFire` (`0x4d44f0`) pass 0 for it — `sithAI_FireWeapon`
+        // (`004eba10:85-86`, `0x4ebd57 push 0`), the blind-fire handler `FUN_00509b30` (`00509b30:49`,
+        // `0x509c7c push 0`) and the turret handler `FUN_0050a0f0` (`0050a0f0:74` and `:144`,
+        // `0x50a2a3` and `0x50a63d push 0`).
         if sound.is_some_and(|name| !name.trim().is_empty()) {
             self.sith_ai_awareness_create_transmitting_event(
                 sector,
                 pos,
                 1,
-                4.0,
+                AI_AWARE_FIRE,
                 usize::try_from(shooter).ok(),
             );
         }
@@ -11627,9 +11635,17 @@ impl Runtime {
             }
         };
         // `004d45a0:80-81`: the named call is `PlaySoundThing(sound, shooter, 1.0, 1.0, 4.0, 0x180)`,
-        // so its event is 4.0 × 0.6 = 2.4. The stand-in row has no engine call and raises none.
+        // so its event is 4.0 × 0.6 = 2.4. The class row is another call: `sithAI_FireWeapon` plays
+        // it through `sithSoundClass_PlayModeRandom(thing, 0x47 + mode)` (`004eba10:84`) before
+        // `sithWeapon_WeaponFire` names no sound (`:85-86`), so it reaches the same arm through
+        // `sithSoundClass_PlayModeEntry` (`004e6cd0:34-35`). A physics actor is stopped there by the
+        // `thing+0x10` gate (`004dba60:56`), not by a missing call; a `move=path` shooter's row would
+        // raise `row[4] × 0.6`.
+        // shortcut: the port queues the class row here without that event, so a `move=path` shooter's
+        // row raises none; no shipped template pairs `move=path` with `aiclass=`. Upgrade when the
+        // row goes through `queue_sound_class_entry`.
         if named.is_some() && let Ok(shooter) = usize::try_from(shooter) {
-            self.sith_sound_mixer_thing_awareness(shooter, 4.0);
+            self.sith_sound_mixer_thing_awareness(shooter, AI_AWARE_FIRE);
         }
         let channel = self.sound_volume.len();
         self.sound_volume.push(1.0);
@@ -14881,10 +14897,13 @@ impl Runtime {
                 Value::Nil
             }
             // `AISetClass(actor, class)` (`0x501490`): the argument is the `.ai` file name the cog bound
-            // (`ai picup_ai=picup.ai`). The verb swaps the class of a thing that already has an AI
-            // block (`thing+0x278 != 0`, `005014b8-005014c0`): it writes `thing+0x274`, `ai+4` and
-            // `ai+0x18c` = the class's instinct count (`005014c2-005014ce`) and never touches the mode
-            // word `ai+8`. Without a block it does nothing; it does not create one.
+            // (`ai picup_ai=picup.ai`). The verb requires the thing's control type to be 2
+            // (`005014b2 cmp [eax+0x14], 2`) and an AI block (`thing+0x278 != 0`,
+            // `005014b8-005014c0`): it writes `thing+0x274`, `ai+4` and `ai+0x18c` = the class's
+            // instinct count (`005014c2-005014ce`) and never touches the mode word `ai+8`. Without a
+            // block it does nothing; it does not create one. The port drops the control-type test
+            // because an AI block implies it: `sith_ai_create` makes the block, and the control type
+            // is what gates the create.
             "aisetclass" => {
                 let name = match args.get(1) {
                     Some(Value::Str(s)) => s.trim().to_ascii_lowercase(),
@@ -16654,7 +16673,7 @@ impl Runtime {
                     let source = match lower.as_str() {
                         "playsoundlocal" => "cog PlaySoundLocal -> sithSoundMixer_PlaySound (0x4db4f0)",
                         "playsoundpos" => "cog PlaySoundPos -> sithSoundMixer_PlaySoundPos (0x4db880)",
-                        "playsound" => "cog PlaySound -> sithSoundMixer_PlaySoundThing (0x4dba60)",
+                        "playsound" => "cog PlaySound -> sithSoundMixer_PlaySound (0x4db4f0)",
                         _ => "cog PlaySoundThing -> sithSoundMixer_PlaySoundThing (0x4dba60)",
                     };
                     // `sithCogFunctionSound_PlaySoundThing` (`0x4ff1b0`) reaches
@@ -21277,8 +21296,8 @@ mod tests {
         // The named call is `PlaySoundThing(sound, shooter, 1.0, 1.0, 4.0, 0x180)` (`004d45a0:81`):
         // 4.0 × 0.6 = 2.4, and only for the player or a path mover (`004dba60:56`). The gunner is a
         // physics actor and raises no kind-0 event; its scripted shot still raises #168's kind 1 at
-        // 4.0. The stand-in class row has no engine call and none.
-        let event = |rt: &Runtime| rt.awareness_queue.last().map(|e| (e.sector, e.pos, e.kind, e.strength, e.source));
+        // 4.0. Its class `fire1` row is `sithAI_FireWeapon`'s own call (`004eba10:84`), and the same
+        // `thing+0x10` gate stops that one.
         assert!(
             !rt.awareness_queue.is_empty() && rt.awareness_queue.iter().all(|e| e.kind == 1),
             "a physics actor's named sound raised an event"
@@ -21292,7 +21311,7 @@ mod tests {
                 super::Value::Str("laser03.wav".into()),
             ],
         );
-        assert_eq!(event(&rt), Some((7, [0.0, 0.0, 0.0], 0, 2.4, Some(0))), "the player's named shot");
+        assert_eq!(last_event(&rt), Some((7, [0.0, 0.0, 0.0], 0, 2.4, Some(0))), "the player's named shot");
     }
 
     /// `sithSoundMixer_PlaySoundThing` (`004dba60:56-59`) raises kind 0 at `maxRadius × 0.6`
