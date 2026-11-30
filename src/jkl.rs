@@ -274,6 +274,21 @@ impl Level {
         None
     }
 
+    /// `(lowercase template name, move mode)` for every puppet row named `jump` (`0x1b`) in that
+    /// move mode, through the `basedon=` chain: `sithPuppet_PlayMode` (`0x4e47d0`) answers a track
+    /// for exactly these, and -1 for the rest.
+    pub fn template_jump_keys(&self) -> std::collections::BTreeSet<(String, u32)> {
+        self.templates
+            .iter()
+            .filter_map(|t| {
+                let name = self.template_param(&t.name, "puppet")?.to_ascii_lowercase();
+                let puppet = self.puppets.get(&name)?;
+                Some((0..puppet.modes).filter(move |m| puppet.has_state_in_mode("jump", *m as u32)).map(move |m| (t.name.to_ascii_lowercase(), m as u32)))
+            })
+            .flatten()
+            .collect()
+    }
+
     /// A numeric template parameter, following the same chain.
     pub fn template_f32(&self, name: &str, key: &str) -> Option<f32> {
         self.template_param(name, key).and_then(|v| v.parse().ok())
