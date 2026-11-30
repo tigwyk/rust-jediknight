@@ -9653,3 +9653,42 @@ at the end of this session: row 210's awareness queue (the immediate-delivery sh
 row 207's `sithAI_Jump` vel fallback (it needs puppets that drive the body, which only a windowed
 run can check) and the blind shot's shared first gates, and row 208's one-lap bound on the
 next/previous weapon walk (deliberate: the engine's loop hangs when every weapon answers -1).
+
+## The path-mover push/crush leg is ported (row 187, row 96)
+
+`sithCollision_ThingCollisionHandler` (`0x4e8c50:99-125`) has one branch the port did not carry:
+a searcher that is not a physics body with mass — a path mover — that meets a physics body with
+mass. The port answered "blocked" for it without moving the hit thing, so a lift stopped at a
+standing player instead of shoving it. The branch is `Runtime::push_hit_body` (`src/runtime.rs`)
+now, reached from the handler's former early return:
+
+- The gate is the hit thing's `moveType == physics` and `mass != 0` (the handler's `target_mass`);
+  any other hit thing still answers 1 without a push.
+- The press is the mover's remaining move (`+0x268`, `MoveState::remainder`) dotted with the
+  contact normal; a magnitude under `0x52300c` is 0 and a press of 0 or more answers 0.
+- The push is `-press × 0x52302c` (1.0001) along `-normal`, through the body's own
+  `sithCollision_MoveThing` (`move_body_sweep` with flags 0): the body's contact is the player's
+  when it is the local player (`set_player_collision`'s eye and radius) and a mover's otherwise.
+- When the body travels less than the push, the mover damages it by
+  `(push − traveled) × 0x523010` (100) as type 1 unless the mover's flags carry `0x800`, and the
+  mover's remaining move is zeroed either way. The branch answers 1, so the sweep goes on with
+  the remaining move: a body pushed clear does not hold the mover up, and a body that cannot move
+  spends the move and does (`sithTrackThing`'s `blocked` counter).
+
+`body_state`, `body_contact` and `write_back_body` are the three pieces the branch shares with
+`move_riders`, which had them inline; the rider tests pass unchanged.
+
+`a_path_mover_pushes_a_physics_body_and_crushes_it_when_pinned` (`src/main.rs`) holds the branch's
+arithmetic: a lift (type 7, path, radius 0.1) travels 1 unit to its frame and meets the player's
+sphere (radius 0.1) 0.5 into the move. In the open the player is pushed to −0.79995 (0.50005) and
+the lift completes its frame; with a wall 0.2 ahead the player stops at −1.1, the lift at the
+contact (−1.5) and the player takes 30.005; with the lift flagged `0x800` the positions are the
+same and the player takes nothing. `path_blocked_callback_runs_before_the_next_thing` gives its
+standing player mass 0 for the blocked variant now: a player with mass is pushed out of the lift's
+way and the lift arrives instead of reporting `blocked`.
+
+`cargo test` passes 572 tests. `--force` (jump, speed and healing), `--weapons`, `--items`,
+`--save`, `--use-item` and `--pickup` pass headless, the route gate reads 85 of 1,204, unchanged,
+and the audio gate's port traces are byte-identical to the previous run's (`bf8-audio`); its one
+tick-180 `01cantinaband02.wav` drift stands. The windowed encounter gate was not run. Row 96 and
+row 187 drop the leg from their remainders.

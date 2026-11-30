@@ -9892,55 +9892,15 @@ impl Runtime {
         while let Some(index) = child {
             let flags = contact.with(|rt| rt.things[index].attach_flags);
             if flags & 8 == 0 {
-                let prepared = contact.with(|rt| {
-                    let thing = &rt.things[index];
-                    let sector = usize::try_from(thing.sector).ok()?;
-                    let name = rt.templates.get(index).map(String::as_str).unwrap_or("");
-                    let is_player = rt.local_player() == Some(index);
-                    let eye = if is_player { rt.player_eye } else { 0.0 };
-                    let mut pos = thing.pos;
-                    pos[2] -= eye;
-                    let radius = if is_player { rt.player_radius } else { rt.template_hit.get(name).map_or(0.065, |v| v.0) };
-                    let height = rt.thing_height(Some(index), radius);
-                    let move_type = match rt.template_move.get(name).map(String::as_str) {
-                        Some("physics") => 1, Some("path") => 2, _ => 0,
-                    };
-                    Some((crate::collide::MoveState {
-                        pos, sector, vel: thing.vel, remainder: [0.0; 3], phys_flags: thing.phys_flags,
-                        kind: rt.types.get(index).copied().unwrap_or(0) as u32, move_type,
-                        collide: rt.template_collide.get(name).copied().unwrap_or(0), flags: thing.flags,
-                        attach: thing.floor_attach, attach_flags: thing.attach_flags, owner: thing.owner,
-                        water_surface: None,
-                    }, radius, height, eye, is_player))
-                });
-                if let Some((mut state, radius, height, eye, is_player)) = prepared {
+                if let Some((mut state, radius, height, eye, is_player)) = contact.with(|rt| Self::body_state(rt, index)) {
                     let start = state.pos;
                     let displacement = (direction * distance).to_array();
-                    let traveled = match contact {
-                        ContactRuntime::Player { world, dispatch, .. } | ContactRuntime::Mover { world, dispatch, .. } => {
-                            let mut child_contact = if is_player {
-                                ContactRuntime::Player { world, eye, dispatch: &mut **dispatch }
-                            } else {
-                                ContactRuntime::Mover { world, index, dispatch: &mut **dispatch }
-                            };
-                            Self::move_body_sweep(&mut child_contact, solids, index, &mut state, displacement, radius, height, 0x40)
-                        }
-                        ContactRuntime::Tick(rt) => {
-                            Self::move_body_sweep(&mut ContactRuntime::Tick(rt), solids, index, &mut state, displacement, radius, height, 0x40)
-                        }
+                    let traveled = {
+                        let mut child_contact = Self::body_contact(contact, index, eye, is_player);
+                        Self::move_body_sweep(&mut child_contact, solids, index, &mut state, displacement, radius, height, 0x40)
                     };
                     contact.read_back(parent, parent_state);
-                    contact.with(|rt| {
-                        let thing = &mut rt.things[index];
-                        thing.pos = [state.pos[0], state.pos[1], state.pos[2] + eye];
-                        thing.sector = state.sector as i32;
-                        thing.vel = state.vel;
-                        thing.flags = state.flags;
-                        thing.phys_flags = state.phys_flags;
-                        thing.floor_attach = state.attach;
-                        thing.attach_flags = state.attach_flags;
-                        if state.pos != start && !rt.respawned.contains(&index) { rt.respawned.push(index); }
-                    });
+                    Self::write_back_body(contact, index, &state, eye, start);
                     contact.sync_pose(solids, index);
                     contact.sync_state(solids, parent, parent_state);
                     if traveled < distance {
@@ -9950,17 +9910,7 @@ impl Runtime {
                         if blocks {
                             if contact.with(|rt| rt.things[parent].flags & 0x800 == 0) {
                                 contact.with(|rt| { rt.damage_typed_from(index as i64, (distance - traveled) * 100.0, 1, parent as i64); });
-                                match contact {
-                                    ContactRuntime::Player { world, dispatch, .. } | ContactRuntime::Mover { world, dispatch, .. } => {
-                                        let mut child_contact = if is_player {
-                                            ContactRuntime::Player { world, eye, dispatch: &mut **dispatch }
-                                        } else {
-                                            ContactRuntime::Mover { world, index, dispatch: &mut **dispatch }
-                                        };
-                                        child_contact.dispatch(&mut state);
-                                    }
-                                    ContactRuntime::Tick(_) => {}
-                                }
+                                Self::body_contact(contact, index, eye, is_player).dispatch(&mut state);
                                 contact.read_back(parent, parent_state);
                                 contact.sync_state(solids, parent, parent_state);
                                 contact.sync_pose(solids, index);
@@ -9973,6 +9923,68 @@ impl Runtime {
             child = contact.with(|rt| rt.things[index].next_sibling);
         }
         (direction * distance).to_array()
+    }
+
+    /// A body's own contact inside another thing's move: the player's when the body is the local
+    /// player, a mover's otherwise.
+    fn body_contact<'a>(
+        contact: &'a mut ContactRuntime<'_>, index: usize, eye: f32, is_player: bool,
+    ) -> ContactRuntime<'a> {
+        match contact {
+            ContactRuntime::Player { world, dispatch, .. } | ContactRuntime::Mover { world, dispatch, .. } => {
+                if is_player {
+                    ContactRuntime::Player { world, eye, dispatch: &mut **dispatch }
+                } else {
+                    ContactRuntime::Mover { world, index, dispatch: &mut **dispatch }
+                }
+            }
+            ContactRuntime::Tick(rt) => ContactRuntime::Tick(rt),
+        }
+    }
+
+    /// One body's move state inside another thing's move, read the way `sithCollision_MoveThing`
+    /// reads the thing: the player's eye comes off the position. Returns the state with the body's
+    /// radius, height, eye and whether it is the local player.
+    fn body_state(
+        rt: &Runtime, index: usize,
+    ) -> Option<(crate::collide::MoveState, f32, f32, f32, bool)> {
+        let thing = &rt.things[index];
+        let sector = usize::try_from(thing.sector).ok()?;
+        let name = rt.templates.get(index).map(String::as_str).unwrap_or("");
+        let is_player = rt.local_player() == Some(index);
+        let eye = if is_player { rt.player_eye } else { 0.0 };
+        let mut pos = thing.pos;
+        pos[2] -= eye;
+        let radius = if is_player { rt.player_radius } else { rt.template_hit.get(name).map_or(0.065, |v| v.0) };
+        let height = rt.thing_height(Some(index), radius);
+        let move_type = match rt.template_move.get(name).map(String::as_str) {
+            Some("physics") => 1, Some("path") => 2, _ => 0,
+        };
+        Some((crate::collide::MoveState {
+            pos, sector, vel: thing.vel, remainder: [0.0; 3], phys_flags: thing.phys_flags,
+            kind: rt.types.get(index).copied().unwrap_or(0) as u32, move_type,
+            collide: rt.template_collide.get(name).copied().unwrap_or(0), flags: thing.flags,
+            attach: thing.floor_attach, attach_flags: thing.attach_flags, owner: thing.owner,
+            water_surface: None,
+        }, radius, height, eye, is_player))
+    }
+
+    /// Write a swept body back to its thing as `MoveThing` leaves it; a body that moved joins
+    /// `respawned` so the frame's sync picks it up.
+    fn write_back_body(
+        contact: &mut ContactRuntime<'_>, index: usize, state: &crate::collide::MoveState, eye: f32, start: [f32; 3],
+    ) {
+        contact.with(|rt| {
+            let thing = &mut rt.things[index];
+            thing.pos = [state.pos[0], state.pos[1], state.pos[2] + eye];
+            thing.sector = state.sector as i32;
+            thing.vel = state.vel;
+            thing.flags = state.flags;
+            thing.phys_flags = state.phys_flags;
+            thing.floor_attach = state.attach;
+            thing.attach_flags = state.attach_flags;
+            if state.pos != start && !rt.respawned.contains(&index) { rt.respawned.push(index); }
+        });
     }
 
     fn place_rigid_riders(contact: &mut ContactRuntime<'_>, solids: &crate::collide::Solids, parent: usize, state: &mut crate::collide::MoveState) {
@@ -10132,7 +10144,7 @@ impl Runtime {
             if state.kind == 3 || rt.with(|rt| rt.types.get(target.thing) == Some(&3)) {
                 return solids.probe_contact(state, hit, crease);
             }
-            Self::thing_collision_handler(rt, mover, state, hit, target.thing, crease)
+            Self::thing_collision_handler(rt, solids, mover, state, hit, target.thing, crease)
         } else {
             Self::handle_thing_hit_surface(rt, mover, state, hit, crease)
         }
@@ -10174,8 +10186,9 @@ impl Runtime {
     /// `sithCollision_ThingCollisionHandler` (`0x4e8c50`), in mover/hit order. The pair table's
     /// swapped entries swap the callback arguments back before running this response.
     fn thing_collision_handler(
-        rt: &mut ContactRuntime<'_>, mover: Option<usize>, state: &mut crate::collide::MoveState,
-        hit: crate::collide::Sweep, target: usize, crease: &mut Option<[f32; 3]>,
+        rt: &mut ContactRuntime<'_>, solids: &crate::collide::Solids, mover: Option<usize>,
+        state: &mut crate::collide::MoveState, hit: crate::collide::Sweep, target: usize,
+        crease: &mut Option<[f32; 3]>,
     ) -> bool {
         if let Some(mover) = mover && state.flags & 0x100 == 0 {
             if state.flags & 0x400 != 0 {
@@ -10198,8 +10211,12 @@ impl Runtime {
             let (vel, phys, flags) = rt.things.get(target).map_or(([0.0; 3], 0, 0), |t| (t.vel, t.phys_flags, t.flags));
             (mover_mass, target_mass, vel, phys, flags, rt.types.get(target).copied())
         });
-        // Path movers accept the contact without applying physics impulses.
-        if state.move_type != 1 || mover_mass == 0.0 { return true; }
+        // `0x4e8c50:40-46`: a searcher that is a physics body with mass takes the momentum exchange,
+        // `CollideHurt` and the impact sound; any other searcher (`:99-125`) pushes a physics body
+        // it hits along its own remaining move.
+        if state.move_type != 1 || mover_mass == 0.0 {
+            return Self::push_hit_body(rt, solids, mover, state, hit, target, target_mass != 0.0);
+        }
         let [x, y, z] = hit.normal;
         let speed = -(state.vel[0] * x + state.vel[1] * y + state.vel[2] * z);
         if target_mass != 0.0 {
@@ -10260,6 +10277,58 @@ impl Runtime {
             });
         }
         accepted
+    }
+
+    /// `sithCollision_ThingCollisionHandler` (`0x4e8c50:99-125`): the searcher is not a physics body
+    /// with mass — a path mover — and the thing it hit is. The mover's remaining move (`+0x268`,
+    /// `remainder`) projected on the contact normal scales by `0x52302c` (1.0001) into the push the
+    /// body takes along `-normal` through its own `MoveThing`; a remaining move that does not press
+    /// into the body answers 0. When the body cannot go the whole way, the mover crushes it by
+    /// `100 × (push − traveled)` (`0x523010`, damage type 1) unless it is flagged `0x800`, and its
+    /// remaining move is spent either way. Answers 1.
+    fn push_hit_body(
+        rt: &mut ContactRuntime<'_>, solids: &crate::collide::Solids, mover: Option<usize>,
+        state: &mut crate::collide::MoveState, hit: crate::collide::Sweep, target: usize, is_body: bool,
+    ) -> bool {
+        if !is_body { return true; }
+        let [x, y, z] = hit.normal;
+        let mut press = state.remainder[0] * x + state.remainder[1] * y + state.remainder[2] * z;
+        if press.abs() <= 1e-5 { press = 0.0; } // 0x52300c
+        if press >= 0.0 { return false; }
+        let push = -press * 1.0001; // 0x52302c
+        let Some((mut body, radius, height, eye, is_player)) = rt.with(|rt| Self::body_state(rt, target)) else {
+            return true;
+        };
+        if let Some(mover) = mover {
+            rt.publish(mover, state);
+            rt.sync_state(solids, mover, state);
+        }
+        let start = body.pos;
+        let traveled = {
+            let mut contact = Self::body_contact(rt, target, eye, is_player);
+            Self::move_body_sweep(&mut contact, solids, target, &mut body, [-x * push, -y * push, -z * push], radius, height, 0)
+        };
+        if let Some(mover) = mover {
+            rt.read_back(mover, state);
+            rt.sync_state(solids, mover, state);
+        }
+        Self::write_back_body(rt, target, &body, eye, start);
+        rt.sync_pose(solids, target);
+        if traveled < push {
+            let crush = mover.is_none_or(|m| rt.with(|rt| rt.things.get(m).is_none_or(|t| t.flags & 0x800 == 0)));
+            if crush {
+                let damage = (push - traveled) * 100.0; // 0x523010
+                rt.with(|rt| { rt.damage_typed_from(target as i64, damage, 1, mover.map_or(-1, |m| m as i64)); });
+                Self::body_contact(rt, target, eye, is_player).dispatch(&mut body);
+                if let Some(mover) = mover {
+                    rt.read_back(mover, state);
+                    rt.sync_state(solids, mover, state);
+                }
+                rt.sync_pose(solids, target);
+            }
+            state.remainder = [0.0; 3];
+        }
+        true
     }
 
     /// `sithPhysics_ApplyForce` (`0x4f59b0`) for the physics bodies admitted by the pair handler.
