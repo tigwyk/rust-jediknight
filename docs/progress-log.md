@@ -9997,3 +9997,30 @@ shot's `0x2`/`0x200` refusals at the tick seam (`sithAI_Process` skips such a th
 templates that are neither placed nor static having no parsed puppet. The sweep's `0x2` probe is a
 limit of the test, not of the port: the port skips the probe and frees it in the same frame, as the
 engine does, so it is named here and in the test's doc comment and needs no row.
+
+## Spec #158 on one branch: the four remainders and the integration checks
+
+Spec #158 resolved the remainders rows 207, 208 and 210 still named, as four independent tickets on
+one integration branch, `spec/158-row-remainders`: #159 the awareness event queue and its task
+(`1cdfc56`), #160 `sithAI_Jump`'s puppet gate (`c545eb6`), #161 the blind shot's direct `WeaponFire`
+path (`28080b6`) and #162 the weapon walk (`67f28ea`), merged in that order with the review's fixes
+(`344a118`, which also corrects `sensedanger`'s event-2 gate to the engine's branch). Each ticket's
+section above carries its engine function, the port's former behaviour and its tests. The two-axis
+review of the branch found the inverted gate, nine citations whose decomp line numbers did not
+resolve (the exploration notes had listed them from a different numbering), two kept deviations
+without a `shortcut:` comment and three stale comments from the replaced code; all are fixed in the
+review commit. Its two limits stand named on row 207: the blind shot's `0x2`/`0x200` refusals cannot
+be reached at the tick seam, and a template that is neither placed nor static has no parsed puppet.
+
+Checks on `5f929da` (the integration tip): `cargo test` passes 585 tests; `--force` (jump, speed and
+healing), `--weapons`, `--items`, `--save`, `--use-item`, `--pickup` and `--ai` pass headless; the
+route gate reads 85 of 1,204, unchanged, and the audio gate's one-shot oracle passes with the port's
+schedule and both traces byte-identical to the previous run's (`target/parity/mv-audio`, the build
+before this spec), so no fixture moved: the level-1 replay's AI shots are driven by sight and by the
+scripts, not by the awareness events the queue now delays by up to one tick. The audio gate's one
+tick-180 `01cantinaband02.wav` retail drift stands as before. `--adjoins` fails on `main`
+(`3adf2ce`) and on this branch alike, at `SetAdjoinFlags(1, 16) did not stop the body`; it is not
+touched here. The windowed encounter gate was not run. Roadmap rows 207, 208 and 210 name what the
+spec closed and what it recorded: row 210's producer gates outside the row (AI fire's event, the
+sound strength, `listen`'s instinct word, the production `0x1004` seed), and row 207's remaining
+limits.
