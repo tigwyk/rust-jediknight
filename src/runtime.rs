@@ -7899,17 +7899,17 @@ impl Runtime {
                     if heardist < dist || (code != 0 && (1.0 <= dist || dot <= 0.5)) {
                         continue;
                     }
-                    heard = Some((pos, record_source, self.time));
+                    heard = Some((pos, record_source, strength));
                     break;
                 }
-                if let Some((pos, record_source, at)) = heard {
-                    // shortcut: the instinct's word takes the hearing time, where the engine stores
-                    // the heard record's strength when it is the greater (`0050a6f0:60-62`, `fVar3`
-                    // from `0050a6f0:78`); the port tests the word against zero only. Upgrade when
-                    // a reader compares the word with a strength.
+                if let Some((pos, record_source, strength)) = heard {
+                    // `0050a6f0:60-62`: `if (word < fVar3) word = fVar3`, `fVar3` the heard kind's
+                    // strength (`0050a6f0:78`). The word's only later read is the events-1/4
+                    // zero test (`0050a6f0:89`); the roll reads the instinct's own weight
+                    // (`param_2 + 0xc`, `0050a6f0:64`).
                     let word = self.ai_inst_word.entry((index, slot)).or_insert(0.0);
-                    if *word < at {
-                        *word = at;
+                    if *word < strength {
+                        *word = strength;
                     }
                     let chance = instinct.weight as f64;
                     if crate::cog::pseudo_random() < chance
@@ -25632,6 +25632,38 @@ mod tests {
         run_awareness_tick(&mut deaf);
         assert!(deaf.ai_move.get(&1).is_none(), "a zero-chance class walked at a sound");
         assert_eq!(deaf.ai_look_dir.get(&1), Some(&[1.0, 0.0]), "a failed roll did not turn at the sound");
+    }
+
+    /// `listen` (`0x50a6f0`), event 2: the instinct word is `max(word, strength)` (`0050a6f0:60-62`,
+    /// `fVar3` the heard kind's strength, `0050a6f0:78`). A weaker record leaves it, a stronger one
+    /// raises it.
+    #[test]
+    fn listen_keeps_the_greater_strength_in_its_word() {
+        let mut rt = door_runtime();
+        let mut actor = rt.things[0].clone();
+        actor.pos = [0.0, 0.0, 0.0];
+        actor.sector = 7;
+        let mut player = rt.things[0].clone();
+        player.pos = [-9.0, 0.0, 0.0];
+        rt.things = vec![player, actor];
+        rt.templates = vec!["walkplayer".into(), "tuskan".into()];
+        rt.types = vec![10, 2];
+        rt.ai.insert(
+            1,
+            crate::ai::parse("alignment=-1.0, rank=0.5, sightdist=2.0, heardist=4.0\n\nListen 1.00, 3.0\n"),
+        );
+        rt.ai_flags.insert(1, 0x4); // awake
+        rt.sector_adjoins = vec![Vec::new(); 8];
+        rt.time = 7.5; // not a strength: a stored clock would read 7.5 or 0
+
+        let hear = |rt: &mut Runtime, strength: f32| {
+            rt.sith_ai_awareness_create_transmitting_event(7, [1.5, 0.0, 0.0], 2, strength, None);
+            run_awareness_tick(rt);
+            rt.ai_inst_word.get(&(1, 0)).copied()
+        };
+        assert_eq!(hear(&mut rt, 4.0), Some(4.0), "0 < 4: the word takes the strength");
+        assert_eq!(hear(&mut rt, 2.0), Some(4.0), "4 < 2 is false: a weaker record leaves the word");
+        assert_eq!(hear(&mut rt, 6.0), Some(6.0), "4 < 6: a stronger record raises the word");
     }
 
     /// `withdraw` (`0x50b150`): the alert bit and a live target walk the body away — the view
