@@ -11133,7 +11133,7 @@ fn main() {
         // the guard value is at the floor (`0x52315c` = 0.0). Eleven 0.1 s steps are more than the
         // task's strict 1000 ms, so they run it exactly once.
         // The event's strength: `sithWeapon_FireProjectile`'s (`0x40800000`), kind 1.
-        let strength = 4.0;
+        let strength = runtime::AI_AWARE_FIRE;
         let connected = rt
             .sector_adjoins
             .iter()
@@ -20257,6 +20257,7 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
                     min: entry.min_radius,
                     max: entry.max_radius,
                     volume: entry.max_volume,
+                    flags: entry.playflags,
                 }));
             if initial_static && is_static {
                 let retained = std::sync::Arc::get_mut(&mut static_assets).unwrap();
@@ -28581,28 +28582,17 @@ fn setup(
         rt.ai_classes = world.ai_classes.clone().into_iter().collect();
         for (index, thing) in level.things.iter().enumerate() {
             // A placement's own `aiclass=` is what the engine loads (level 1's door powerdroid
-            // overrides its template); the template chain is only the fallback.
-            let class = thing
+            // overrides its template); the template chain is only the fallback. The placed thing
+            // goes through the same create as a Cog-made one (`sithThing_Initialize`, `0x4cd100`):
+            // the mode word `0x1004`, and the home anchor and facing at the placed pose, which is
+            // why the create runs now, while the level's things are still where they spawned.
+            // Retail's own `aistatus` at load prints the same `Flags=0x1004` for `gonkroam.ai` and
+            // `rydefault.ai` alike.
+            let aiclass = thing
                 .aiclass
                 .as_deref()
                 .or_else(|| level.template_param(&thing.template, "aiclass"));
-            if let Some(class) = class
-                && let Some(raw) = world.ai_classes.get(&class.to_ascii_lowercase())
-            {
-                rt.ai.insert(index, ai::parse(raw));
-                // `sithAI_Create` (`0x4e9cb0`) writes `ai+8 = 0x1004` for every placed class actor:
-                // the awake bit `0x4` `sensedanger` requires, plus the one-shot latch `0x1000`.
-                // Retail's own `aistatus` at load prints the same `Flags=0x1004` for `gonkroam.ai`
-                // and `rydefault.ai` alike.
-                let prior = rt.ai_flags.get(&index).copied().unwrap_or(0);
-                rt.ai_flags.insert(index, prior | 0x1004);
-                // `returnhome` walks the actor back to its own anchor (`ai + 0x93`), which is the
-                // placed position: record it now, while the level's things are still where they spawned.
-                let (home, yaw) = (rt.things[index].pos, rt.things[index].yaw.to_radians());
-                rt.ai_home.insert(index, home);
-                rt.ai_home_look.insert(index, [-yaw.sin(), yaw.cos(), 0.0]);
-                attached += 1;
-            }
+            attached += rt.sith_ai_create(index, aiclass) as usize;
         }
         if attached > 0 {
             println!("ai: {attached} actors with an instinct class");
@@ -32465,6 +32455,7 @@ mod registration_tests {
             min: 0.0,
             max: 0.0,
             volume: 1.0,
+            flags: 0,
         });
         app.world_mut().resource_scope(|_, mut sim: Mut<Sim>| {
             let mut rt = sim.world.borrow_mut();
@@ -33021,8 +33012,8 @@ mod registration_tests {
         assert_eq!(sim.world.borrow().things[2].health, 95.0);
     }
 
-/// `sithThing_CreateThingAtPos` (`0x4cd9e0:165-167`) calls `sithAI_Create` (`0x4e9cb0`) for a
-/// thing whose control type (`thing+0x14`) is 2, before the `created` message (`:181-183`); the
+/// `sithThing_CreateThingAtPos` (`004cd9e0:128-130`) calls `sithAI_Create` (`0x4e9cb0`) for a
+/// thing whose control type (`thing+0x14`) is 2, before the `created` message (`:144-146`); the
 /// create gives a thing with a class pointer an AI block and writes `ai+8 = 0x1004`
 /// (`004e9cb0_sithAI_Create.c:45`). The `AISetClass` verb (`0x501490`) writes `thing+0x274`, `ai+4`
 /// and `ai+0x18c` only (`005014c2`-`005014ce`) and leaves the mode word alone; with no AI block it
@@ -33474,7 +33465,7 @@ mod registration_tests {
                 rt.template_soundclass.insert("actor".into(), "actor.snd".into());
                 let row = runtime::SoundClassRow {
                     wav: "hurt.wav".into(), class: "actor.snd".into(), event: "landhurt".into(),
-                    min: 0.0, max: 1.0, volume: 1.0,
+                    min: 0.0, max: 1.0, volume: 1.0, flags: 0,
                 };
                 rt.sound_classes.entry("actor.snd".into()).or_default()
                     .insert("landhurt".into(), vec![std::sync::Arc::new(row)]);
