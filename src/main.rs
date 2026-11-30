@@ -6182,13 +6182,13 @@ fn main() {
         // damage to heal, so start the player hurt.
         {
             let mut rt = sim_world.borrow_mut();
-            // The bins `items.dat` registers, as level setup loads them, with the `| 1` that
-            // `sithInventory_RegisterType` (`0x4d1120`) adds to every row's flags: `ActivateBin`,
-            // `DeactivateBin` and the weapon finders (`flags & 1`) act only on a registered bin.
+            // The bins `items.dat` registers, as level setup loads them, with the registered flag
+            // word (`runtime::registered_item_flags`): `ActivateBin`, `DeactivateBin` and the
+            // weapon finders (`flags & 1`) act only on a registered bin.
             rt.item_flags = world
                 .item_defs
                 .iter()
-                .filter_map(|def| u32::from_str_radix(def.flags.trim_start_matches("0x"), 16).ok().map(|flags| (def.id, flags | 1)))
+                .filter_map(|def| u32::from_str_radix(def.flags.trim_start_matches("0x"), 16).ok().map(|flags| (def.id, runtime::registered_item_flags(flags))))
                 .collect();
             rt.call("ChangeInv", &[cog::Value::Num(0.0), cog::Value::Num(21.0), cog::Value::Num(2.0)]);
             // Enough for any power's `cost=`: jump and speed charge 20, healing 200.
@@ -28289,11 +28289,11 @@ fn setup(
     sim.world.borrow_mut().item_min =
         world.item_defs.iter().map(|def| (def.id, def.min as f32)).collect();
     // The flag word: `sithWeapon_UpdateActorWeaponState` messages only a weapon bin (`0x4`), and
-    // every registered row carries `sithInventory_RegisterType`'s (`0x4d1120`) `| 1`.
+    // the word is the registered one (`runtime::registered_item_flags`).
     sim.world.borrow_mut().item_flags = world
         .item_defs
         .iter()
-        .filter_map(|def| u32::from_str_radix(def.flags.trim_start_matches("0x"), 16).ok().map(|flags| (def.id, flags | 1)))
+        .filter_map(|def| u32::from_str_radix(def.flags.trim_start_matches("0x"), 16).ok().map(|flags| (def.id, runtime::registered_item_flags(flags))))
         .collect();
     // `talk` picks a mood sound from the actor's own `.snd` class. The runtime has no file access, so
     // the loader's parsed classes come over the same way the inventory tables do.
