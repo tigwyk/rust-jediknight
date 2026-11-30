@@ -9841,3 +9841,77 @@ Row 207's remainder cell: replace the sentence "FireWeapon's first gates are por
 directly (`00509b30:49`), so a blind shot runs past both and raises no awareness event
 (`004d44f0:13-16`, `param_5 == 0`);" and drop the `BlindFire` sentence that names the kept gates
 as the row's limit if the cell carries one.
+
+## The awareness event queue and its 1000 ms task are ported (row 210, #159)
+
+The engine's awareness is three pieces, and the port had none of them. The first is
+`sithAIAwareness_CreateTransmittingEvent` (`0x4f2a90`, `004f2a90:12-31`): it only appends one
+28-byte record to the 32-slot queue at `0x855028`, or returns 0 when the count is already `0x20`
+(`0x4f2aa2`). The second is `sithAIAwareness_ProcessEvent` (`0x4f2c30`, `004f2c30:19-54`): it
+writes the record into the sector's 100-byte block of the table `DAT_008553a8`, zeroing the 25
+dwords when the block's stamp differs from the tick stamp (`004f2c30:20-28`), then recurses
+through every adjoin. Two lines decide what a block means. The stored and compared value is
+`param_5`, the parent's `param_6` (`004f2c30:30-31`), so a sector stores the strength it was
+reached with, before its own opening is subtracted; and the write precedes the guard
+`0.0 < param_6` (`0x4f2c96`), so the last sector a path reaches is written although its own guard
+fails. The replacement test is strict (`block[1+s] < param_5`, `0x4f2c6a`); there is no visited
+set, no fade and no history. The third is the task at `0x4f2b60` (disassembly only), registered
+by `sithAIAwareness_Startup` as `sithEvent_RegisterTask(3, task, 1000, 1)` (`004f29f0:18`) and run
+by `sithEvent_Process` (`0x4f28b0:14-22`) when `period < now - lastRun` on whole milliseconds,
+before `sithAI_Process` and `sithThing_Update` (`004c4c00:23-41`). It increments the stamp
+`DAT_008553b4` on every run, also on an empty queue (`0x4f2b61`), processes the records in
+order, sweeps the actor table and raises `sithAI_EmitEvent(ai, 2, 0)` (`0x4f2c05`) on each actor
+whose AI and thing are present, whose thing lacks flags `0x202`, whose sector is not 0 and whose
+sector block carries the stamp, and only then clears the queue count (`0x4f2c1e`).
+
+The port delivered everything at once. `transmit_awareness` walked the adjoin graph in the frame
+of the call, stored the fully attenuated strength, kept the record for eight seconds
+(`AI_AWARE_SECONDS`) and raised event 2 on every thing of each written sector at once, with a
+per-frame guard (`awareness_event_at`).
+
+Now `sith_ai_awareness_create_transmitting_event` appends to `awareness_queue` and returns
+whether it did; the ten producers (the flagged weapon's update, `DestroyWeapon`, every sound
+class entry, `sensedanger`'s alert and its event-2 arm, the spotter's find, the AI shooters'
+shots,
+blast and the kill) call it and nothing else. `sith_ai_awareness_process_event` writes
+`awareness_blocks` (stamp, three strengths, positions, arrival points and sources). The private
+`sith_ai_awareness_task` is the `0x4f2b60` order above. The dispatcher is the last lines of
+`sith_update_head`: `1000 < now_ms - awareness_last_run_ms`, with `now_ms` the runtime's `time`
+truncated to whole milliseconds, which is where the engine runs `sithEvent_Process` in the
+frame. `listen` reads kinds 2, 1, 0 and skips a strength of 0.0 (`0050a6f0:41`), and
+`sensedanger`'s event-2 arm reads the kind-1 strength and source. Two consequences are kept
+without code: the arm's 4.0 re-broadcast is appended during the sweep and wiped by the same
+tick's clear, as in the engine, and the port's `listen` word takes the hearing time (the engine
+stores the greater strength, `0050a6f0:60-62`; outside this ticket).
+
+The tests, with the values the engine arithmetic gives (`1000 < now_ms - lastRun`, strict, on the
+integer clock; `lastRun` 0 at load; `step(None, dt)` adds `dt` before the task runs):
+`the_awareness_task_runs_on_whole_milliseconds` finds the runs at frames 31 and 62 for 1/30 s, 61
+and 122 for 1/60 s, 11 and 22 for 0.1 s (frame 30 is 1000 ms, frame 60 is 999 ms, frame 21 is
+`2100 - 1100`). `an_awareness_event_is_queued_not_delivered` has the record still queued at
+1.0 s and written, stamped 1 and delivered at 1.0167 s. `the_awareness_queue_holds_32_events`
+refuses the 33rd record. `a_sector_block_resets_on_its_first_touch_each_tick` reads
+`[2.5, 4.0, 0.0]` then `[0.0, 1.0, 0.0]`. `an_event_crosses_an_adjoin_one_attenuation_behind`
+reads 4.0, 4.0, 3.0 and 2.0 along `0 -1- 1 -1- 2 -3- 3 -5- 4` and no block in 4.
+`a_weaker_event_does_not_replace_a_stronger_one_in_the_same_tick` keeps the 4.0 record.
+`the_sweep_raises_event_2_once_per_tick` clears one latch for two events, holds a re-armed latch
+until frame 22, and leaves a sector-0 actor and an unstamped-sector actor latched.
+`an_event_raised_during_the_sweep_is_discarded` finds the actor alerted, the block at 1.0 and the
+queue empty. Eight existing tests moved from the immediate record to queue, step and block:
+`weapon_awareness_uses_staggered_projectile_ticks` (records on frames 7, 15, 23 and 31, drained
+at 11 and 22), `the_scheduler_skips_the_0x3000_family`,
+`a_shot_raises_an_awareness_record_across_alignments_with_its_source`,
+`a_spotter_broadcasts_the_find_and_leaves_the_awake_state`,
+`an_awake_sensedanger_actor_alerts_when_it_sees_the_player`,
+`sensedanger_needs_the_awake_bit_and_an_enabled_class`, `sensedanger_alerts_to_a_heard_source_the_event_two_arm_names`
+and `listen_walks_to_a_heard_sound_on_a_passed_roll`; the awareness part of the `--adjoins`
+check's probe in `src/main.rs` queues and steps the same way. On the branch merged with
+`spec/158-row-remainders` (#161 removes the blind shot's event) `cargo test` passes 585 tests.
+The audio gate was not run: the
+first reaction to a noise can now arrive up to one tick later, so the four `trprsht1.wav` rows of
+`level1-audio-schedule.tsv` (ticks 273, 277, 303 and 491) are expected to move and need a
+re-derivation from the engine clock.
+
+Row 210's remainder cell, new text: none — the awareness event queue and its 1000 ms task are
+ported (`0x4f2a90`, `0x4f2c30`, `0x4f2b60`).
+

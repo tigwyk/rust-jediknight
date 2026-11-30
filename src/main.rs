@@ -11126,9 +11126,12 @@ fn main() {
             "adjoins: SetSectorAdjoins({across}, 0) shuts the far room's openings too - the body stops at the same plane and cannot enter"
         );
 
-        // `sithAIAwareness_ProcessEvent` (`0x004f2c30`) against the level's own adjoin graph: the
-        // event is recorded per sector and side, its strength decays by the adjoin's `dist`, and the
-        // walk stops under the engine's floor (`0x52315c` = 0.0).
+        // `sithAIAwareness_CreateTransmittingEvent` (`0x4f2a90`) against the level's own adjoin
+        // graph, written by `sithAIAwareness_ProcessEvent` (`0x004f2c30`) when the awareness task
+        // next runs: the event is recorded per sector and kind, a neighbour stores the strength it
+        // was reached with (the engine lags one opening behind its guard) and stops recursing when
+        // the guard value is at the floor (`0x52315c` = 0.0). Eleven 0.1 s steps are more than the
+        // task's strict 1000 ms, so they run it exactly once.
         let connected = rt
             .sector_adjoins
             .iter()
@@ -11143,43 +11146,37 @@ fn main() {
             .expect("no opening costs less than a shot's awareness budget");
         let (from, to, cost) = connected;
         assert!(cost < runtime::AI_AWARE_SHOT, "an adjoin costs more than a shot is worth");
-        rt.transmit_awareness(from, 1, [1.0, 2.0, 3.0], runtime::AI_AWARE_SHOT, Some(0));
+        rt.sith_ai_awareness_create_transmitting_event(from, [1.0, 2.0, 3.0], 1, runtime::AI_AWARE_SHOT, Some(0));
+        // A weaker event of the same kind in the same tick does not replace the stronger one.
+        rt.sith_ai_awareness_create_transmitting_event(from, [9.0, 9.0, 9.0], 1, runtime::AI_AWARE_SHOT * 0.5, Some(0));
+        // Different kinds are separate slots, and the listener reads kind 2 before 1 and 0.
+        rt.sith_ai_awareness_create_transmitting_event(from, [7.0, 7.0, 7.0], 0, runtime::AI_AWARE_KILL, Some(0));
+        // An event at the floor is not stored (`0.0 < 0.0` is false) and crosses no opening at all.
+        rt.sith_ai_awareness_create_transmitting_event(from, [4.0, 5.0, 6.0], 2, runtime::AI_AWARE_FLOOR, None);
+        for _ in 0..11 {
+            rt.step(None, 0.1);
+        }
+        let block = |rt: &runtime::Runtime, sector: i32| rt.awareness_blocks.get(&sector).copied();
+        let from_block = block(&rt, from).expect("the event was not recorded in its own sector");
         assert_eq!(
-            rt.awareness_at(from),
-            Some([1.0, 2.0, 3.0]),
-            "the event was not recorded in its own sector"
-        );
-        assert!(
-            rt.awareness_at(to).is_some(),
-            "the event did not cross the adjoin into sector {to}"
-        );
-        // A weaker event does not replace the stronger one already in its kind's slot.
-        rt.transmit_awareness(from, 1, [9.0, 9.0, 9.0], runtime::AI_AWARE_SHOT * 0.5, Some(0));
-        assert_eq!(
-            rt.awareness_at(from),
-            Some([1.0, 2.0, 3.0]),
+            (from_block.strength[1], from_block.pos[1], from_block.source[1]),
+            (runtime::AI_AWARE_SHOT, [1.0, 2.0, 3.0], Some(0)),
             "a weaker event replaced the stronger one in the same kind"
         );
-        // Different kinds are separate records, and the listener reads kind 2 before 1 and 0.
-        rt.transmit_awareness(from, 0, [7.0, 7.0, 7.0], runtime::AI_AWARE_KILL, Some(0));
         assert_eq!(
-            rt.awareness_at(from),
-            Some([1.0, 2.0, 3.0]),
-            "kind 0 outranked the kind-1 shot the listener should read first"
+            block(&rt, to).map(|block| block.strength[1]),
+            Some(runtime::AI_AWARE_SHOT),
+            "the event did not cross the adjoin into sector {to}"
         );
-        // A strength that starts below the engine's floor is recorded where it happened and crosses
-        // no opening at all (rooms can share more than one adjoin, so this is per-opening, not
-        // per-pair).
-        rt.transmit_awareness(from, 2, [4.0, 5.0, 6.0], runtime::AI_AWARE_FLOOR * 0.5, None);
-        assert_eq!(rt.awareness_at(from), Some([4.0, 5.0, 6.0]), "the weak event was not recorded");
+        assert_eq!(from_block.strength[0], runtime::AI_AWARE_KILL, "kind 0 was not kept in its own slot");
         for (next, _) in &rt.sector_adjoins[from as usize] {
             assert!(
-                rt.sector_awareness.get(&(*next, 2)).is_none(),
-                "an event below the floor crossed the opening {from} -> {next}"
+                block(&rt, *next).map(|block| block.strength[2]).is_none_or(|strength| strength == 0.0),
+                "an event at the floor crossed the opening {from} -> {next}"
             );
         }
         println!(
-            "adjoins: awareness sector {from} -> {to} costs {cost:.2} (a shot carries {}, the floor is {}); a below-floor event crosses no opening, a weaker event cannot displace a kind's record, and kind 2 answers before 1",
+            "adjoins: awareness sector {from} -> {to} costs {cost:.2} (a shot carries {}, the floor is {}); an event at the floor crosses no opening, a weaker event cannot displace a kind's slot, and kind 2 answers before 1",
             runtime::AI_AWARE_SHOT,
             runtime::AI_AWARE_FLOOR
         );
