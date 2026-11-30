@@ -401,6 +401,9 @@ pub struct SoundClassRow {
     pub min: f32,
     pub max: f32,
     pub volume: f32,
+    /// The row's `playflags` word (`sithSoundClass_LoadEntry` `004e67d0` stores it at entry `+4`):
+    /// `sithSoundClass_PlayModeEntry` reads its `0x40`, `0x400` and `0x800` bits.
+    pub flags: u32,
 }
 
 /// One sound a script asked for.
@@ -6479,11 +6482,22 @@ fn sith_ai_create(&mut self, index: usize) {
         self.queue_sound_class_entry(index, wav, at, volume, "sithSoundClass_PlayModeFirstEx (0x4e6af0)");
     }
 
+    /// `sithSoundClass_PlayModeEntry` (`0x4e6cd0`): the row's flags (`[1]`) decide the call. A row
+    /// whose flags carry `0x40` goes to `sithSoundMixer_PlaySoundPos` at the thing's position in its
+    /// sector, a sound that belongs to no thing and has no awareness arm (`004e6cd0:38-41`). Every
+    /// other row goes to `sithSoundMixer_PlaySoundThing` with the row, which hands the row's `[4]`,
+    /// its maximum radius, to the event as `param_5` (`:34-35`); the volume (`[2] × param_3`) never
+    /// reaches the event.
+    /// shortcut: a row carrying `0x400` returns early while its sound plays on any thing, and one
+    /// carrying `0x800` while it plays on this thing (`sithSoundMixer_GetThingSoundIdx` `0x4dc750`,
+    /// `004e6cd0:21-31`). The runtime has no list of the sounds the mixer is playing, so those rows
+    /// are queued again; two shipped rows carry `0x800`, the probe droids' `activate` rows in
+    /// `pb.snd` and `rs.snd`.
     fn queue_sound_class_entry(&mut self, index: usize, row: std::sync::Arc<SoundClassRow>, at: [f32; 3], volume: f32, source: &'static str) {
-        // `sithSoundClass_PlayModeEntry` (`004e6cd0:34-35`) hands the row's `[4]`, its maximum
-        // radius, to `sithSoundMixer_PlaySoundThing` as `param_5`; the volume (`[2] × param_3`)
-        // never reaches the event.
-        self.sith_sound_mixer_thing_awareness(index, row.max);
+        let on_thing = row.flags & 0x40 == 0;
+        if on_thing {
+            self.sith_sound_mixer_thing_awareness(index, row.max);
+        }
         let channel = self.sound_volume.len();
         self.sound_volume.push(volume);
         self.sound_pitch.push(1.0);
@@ -6496,7 +6510,7 @@ fn sith_ai_create(&mut self, index: usize) {
             channel,
             pitch: 1.0,
             source,
-            thing: Some(index),
+            thing: on_thing.then_some(index),
         });
     }
 
@@ -17222,7 +17236,7 @@ mod tests {
 
     fn sound_row(wav: &str, volume: f32) -> std::sync::Arc<SoundClassRow> {
         std::sync::Arc::new(SoundClassRow {
-            wav: wav.into(), class: String::new(), event: String::new(), min: 0.0, max: 0.0, volume,
+            wav: wav.into(), class: String::new(), event: String::new(), min: 0.0, max: 0.0, volume, flags: 0,
         })
     }
 
@@ -21878,16 +21892,38 @@ mod tests {
         );
         let row = std::sync::Arc::make_mut(&mut rt.sound_classes.get_mut("test.snd").unwrap().get_mut("happy").unwrap()[0]);
         row.max = 2.5;
-        let event = |rt: &Runtime| rt.awareness_queue.last().map(|e| (e.sector, e.pos, e.kind, e.strength, e.source));
         rt.queue_mode_sound(player, "happy", [50.0, 50.0, 50.0]);
-        assert_eq!(event(&rt), Some((7, [1.0, 2.0, 3.0], 0, 1.5, Some(player))), "the player's class sound");
+        assert_eq!(last_event(&rt), Some((7, [1.0, 2.0, 3.0], 0, 1.5, Some(player))), "the player's class sound");
         rt.awareness_queue.clear();
         rt.queue_mode_sound(mover, "happy", [50.0, 50.0, 50.0]);
-        assert_eq!(event(&rt), Some((7, [4.0, 5.0, 6.0], 0, 1.5, Some(mover))), "the path mover's class sound");
+        assert_eq!(last_event(&rt), Some((7, [4.0, 5.0, 6.0], 0, 1.5, Some(mover))), "the path mover's class sound");
         rt.awareness_queue.clear();
         rt.queue_mode_sound(actor, "happy", [50.0, 50.0, 50.0]);
         assert!(rt.awareness_queue.is_empty(), "a physics actor's class sound raised an event");
         assert_eq!(rt.sounds.len(), 3, "each sound was still requested");
+    }
+
+    /// `sithSoundClass_PlayModeEntry` (`004e6cd0:39-42`): a row whose flags carry `0x40` is played
+    /// through `sithSoundMixer_PlaySoundPos` at the thing's position and in its sector, so the sound
+    /// belongs to no thing and the call has no awareness arm. No shipped row carries the bit.
+    #[test]
+    fn a_class_sound_row_with_flag_0x40_raises_no_event() {
+        let mut rt = door_runtime();
+        let player = rt.player_thing();
+        rt.things[player].pos = [1.0, 2.0, 3.0];
+        rt.template_soundclass.insert("walkplayer".into(), "test.snd".into());
+        rt.sound_classes.insert(
+            "test.snd".into(),
+            std::collections::BTreeMap::from([("happy".to_string(), vec![sound_row("happy1.wav", 1.0)])]),
+        );
+        let row = std::sync::Arc::make_mut(&mut rt.sound_classes.get_mut("test.snd").unwrap().get_mut("happy").unwrap()[0]);
+        row.max = 2.5;
+        row.flags = 0x40;
+        rt.queue_mode_sound(player, "happy", [50.0, 50.0, 50.0]);
+        assert!(last_event(&rt).is_none(), "a 0x40 row raised an event");
+        assert_eq!(rt.sounds.len(), 1, "the 0x40 row's sound was not requested");
+        assert_eq!(rt.sounds[0].pos, Some([50.0, 50.0, 50.0]));
+        assert_eq!(rt.sounds[0].thing, None, "a 0x40 row's sound was attached to the thing");
     }
 
     /// `sensedanger` (`0x50b9b0`, 14 classes): an **awake** actor (`AISetMode(..., 0x4)`, which the
@@ -24692,6 +24728,7 @@ mod tests {
                     min: 0.0,
                     max: 0.0,
                     volume: 1.0,
+                    flags: 0,
                 })],
             )]),
         );
@@ -25599,6 +25636,7 @@ mod tests {
                     min: 0.0,
                     max: 0.0,
                     volume: 1.0,
+                    flags: 0,
                 })],
             )]),
         );

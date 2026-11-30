@@ -20257,6 +20257,7 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
                     min: entry.min_radius,
                     max: entry.max_radius,
                     volume: entry.max_volume,
+                    flags: entry.playflags,
                 }));
             if initial_static && is_static {
                 let retained = std::sync::Arc::get_mut(&mut static_assets).unwrap();
@@ -32465,6 +32466,7 @@ mod registration_tests {
             min: 0.0,
             max: 0.0,
             volume: 1.0,
+            flags: 0,
         });
         app.world_mut().resource_scope(|_, mut sim: Mut<Sim>| {
             let mut rt = sim.world.borrow_mut();
@@ -33474,7 +33476,7 @@ mod registration_tests {
                 rt.template_soundclass.insert("actor".into(), "actor.snd".into());
                 let row = runtime::SoundClassRow {
                     wav: "hurt.wav".into(), class: "actor.snd".into(), event: "landhurt".into(),
-                    min: 0.0, max: 1.0, volume: 1.0,
+                    min: 0.0, max: 1.0, volume: 1.0, flags: 0,
                 };
                 rt.sound_classes.entry("actor.snd".into()).or_default()
                     .insert("landhurt".into(), vec![std::sync::Arc::new(row)]);
