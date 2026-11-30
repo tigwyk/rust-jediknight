@@ -10037,3 +10037,47 @@ setup writes it for every placed class actor before any Cog's `loading`/`startup
 before Cog startup"). The gap is an actor created after load, through `CreateThing` with an aiclass or
 through `AISetClass`. The cell says so now and points at #164; spec #158's Further Notes carried the same
 wrong claim and is corrected by a comment there.
+
+## Actors created after load start at 0x1004, and AISetClass keeps the mode word (#171)
+
+`sithAI_Create` (`0x4e9cb0`) allocates an actor-table entry for a thing whose class pointer
+(`thing + 0x274`) is set and writes its mode word `ai + 8 = 0x1004`
+(`decomp/004e9cb0_sithAI_Create.c:45`). Two things create it for a thing made at play:
+`sithThing_CreateThingAtPos` (`0x4cd9e0`), which copies the template's class in
+`sithThing_SetThingBasedOn` (`004cd9e0:130`) and calls `sithAI_Create` when the thing's `moveType`
+is `AI` (`004cd9e0:165-167`), before the `created` message (`004cd9e0:181-183`); and
+`sithThing_Initialize` (`0x4cd100`), which makes the same call at the same place for a placed thing
+(`004cd100:24-26`). With no class, or a full table, the create clears the thing's `moveType` to 0
+(`004e9cb0:15-17`, `004e9cb0:29-32`). The `AISetClass` verb (`0x501490`, no decomp file; the
+disassembly) pops the class, requires the thing's `moveType == 2` (`005014b2`) and an AI block
+(`thing + 0x278 != 0`, `005014b8-005014c0`), then writes `thing + 0x274`, `ai + 4` and
+`ai + 0x18c` = the class's instinct count (`005014c2-005014ce`). It frees nothing and never touches
+`ai + 8`: the mode word stays as it was, and on a thing without an AI block the verb does nothing.
+
+The port seeded placed class actors at level setup in `src/main.rs` and left it there; `CreateThing`
+and its `CreateThingAtPos`/`CreateThingNR` siblings attach no class at all, so a spawned
+`move=ai` template never ran an instinct, and `aisetclass` inserted the class into any thing, with
+no mode word. Now `Runtime::sith_ai_create` runs at the end of `initialize_created_thing`, which
+every `spawn_at` calls before `stage_created`: a template whose `move=` is `ai` and whose
+`aiclass=` is in the class table gets its parsed class and `ai_flags = 0x1004`. `aisetclass`
+replaces the class of a thing that already has one and otherwise does nothing. The level-setup seed
+stays: a placed thing never goes through `spawn_at`, and the engine runs the same create for it.
+The save needs no change: `save_ai` already stores `ai_flags` per thing.
+
+One kept difference: with no class the engine clears the created thing's `moveType` to 0; the port
+derives `moveType` from the template name and leaves it (`shortcut:` at `sith_ai_create`).
+
+`created_actor_starts_at_0x1004_and_aisetclass_keeps_the_mode_word` (`src/main.rs`, beside the
+`created`-handler tests) drives a driver Cog's `CreateThing("enemy", 0)` through the verb dispatch
+into `probe.cog`'s `created` handler. The probe prints `AIGetMode` (`4100` = `0x1004`, from
+`004e9cb0:45`), calls `AISetClass` and prints again (`4100`: the verb leaves the word), calls
+`AISetMode(…, 0x200)`, calls `AISetClass` back and prints `4612` (`0x1204`). The driver's own
+`AISetClass(0, "probe.ai")` on its class-less thing leaves `AIGetMode(0)` at `0` and attaches
+nothing (`005014c0`). A `snapshot` taken after the creation, clobbered and `restore`d, reads
+`0x1204` and the `Jump` class again. `cargo test --release` passes 586 tests on `555e798`.
+
+Roadmap row 210's remainder cell: "awareness uses the existing immediate-delivery shortcut rather
+than the engine event queue" is closed by #159; of its named producers, the `0x1004` seed of actors
+created after load is now the engine's (#171: `sithAI_Create` at `CreateThing`, `AISetClass` keeps
+the mode word). Remaining on the row: AI fire's event, the sound strength and `listen`'s instinct
+word.
