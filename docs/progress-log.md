@@ -10242,3 +10242,88 @@ strength (the port: the time), and actors created after load (`CreateThing` with
 do not get `sithAI_Create`'s `0x1004` seed, which placed class actors do get before any Cog runs. The AI
 fire clause ("AI fire raises no kind-1 event in the engine (the port raises 2.0; the player's
 `FireProjectile` verb raises 4.0, the port none)") is dropped.
+
+## The review of #164: `PlaySoundThing`'s `0x80` gate, the class row's flags and `sithAI_Create`'s seeds (#164)
+
+The two-axis review of the integration branch `spec/164-awareness-producers` read the four tickets'
+changes against the engine and found three behaviour differences and a set of comments, citations and
+log sentences to correct. The behaviour changes each went in red first.
+
+**The verb's gate.** `sithCogFunctionSound_PlaySoundThing` (`0x4ff1b0`, disassembly only) calls
+`sithSoundMixer_PlaySoundThing`, the one path that raises the awareness event, at `0x4ff2d3` only when
+its flags carry `0x80` (`004ff2b9 test bl,0x80`, `004ff2bc je 0x4ff2dd`), clearing the bit first
+(`004ff2ca and ebx,0xffffffbf`). Without the bit the verb calls
+`sithSoundMixer_PlaySoundPos(&thing->pos, thing->sector, …, flags | 0x40)` (`004ff2dd`-`004ff2fc`),
+which has no awareness arm. 97 of the 272 shipped calls in `Res2.gob` lack the bit
+(`00_doorkey.cog`: `PlaySoundThing(key_snd, player, 1.0, -1, -1, 0)`). The port raised for every call,
+and its two raising tests pinned the invented rule by passing no flags. Now the verb seam in
+`Runtime::call` raises only with `0x80`. The two raising calls of
+`a_thing_sound_raises_awareness_only_for_the_player_or_a_path_mover` pass the bit (`1.5` and `2.4`
+as before), and `a_thing_sound_without_flag_0x80_raises_no_event` holds the gate: flags `0`, `0x40`
+and `0x10100` on the player queue nothing while the sound is still requested at the thing's position.
+
+**The class row's flags.** `sithSoundClass_PlayModeEntry` (`decomp/004e6cd0`) reads the row's
+`playflags` word (`[1]`). A row carrying `0x40` goes to `sithSoundMixer_PlaySoundPos` at the thing's
+position in its sector (`:38-41`), a sound that belongs to no thing; every other row goes to
+`sithSoundMixer_PlaySoundThing` with the row (`:34-35`), whose `[4]`, the maximum radius, is the
+event's strength scale. A row carrying `0x400` returns early while its sound plays on any thing, and
+one carrying `0x800` while it plays on this thing (`sithSoundMixer_GetThingSoundIdx` `0x4dc750`,
+`:21-31`). The loader dropped the word and `queue_sound_class_entry` raised for every row. Now
+`SoundClassRow` carries the flags, the entry raises and attaches the request to the thing only
+without `0x40`, and `a_class_sound_row_with_flag_0x40_raises_no_event` holds it: a `0x40` row of
+maximum radius 2.5 on the player queues no event, its sound at the caller's position, attached to
+nothing. The early return stays a declared difference (`shortcut:` at the entry): the runtime has no
+list of the sounds the mixer is playing, so the two shipped `0x800` rows (`pb.snd` and `rs.snd`, the
+probe droids' `activate` rows) are queued again. No shipped row carries `0x40` or `0x400`.
+
+**The replay gate, declared.** `sithSoundMixer_PlaySoundThing` reaches its awareness arm past two
+culls (`decomp/004dba60`). The first is the listener's distance (`:44-47`). The second is a replay
+gate (`:49-55`): for a thing of type 2 or 10 with `0x10000` set and neither `0x100` nor `0x200`, the
+call returns while the clock (`DAT_00836c14`) is under `thing+0x1bc`, then sets it to the clock plus
+the sound's length, `sound+0x38`, which `sithSound_Load` (`004ef1d0:76-83`) writes as the data size
+over the rate per millisecond, halved for 16-bit and again for stereo. 932 of the 1901 shipped rows
+carry `0x10000`. The port's rows hold no length, so the `shortcut:` on
+`sith_sound_mixer_thing_awareness` now names both culls instead of porting the gate.
+
+**`sithAI_Create`'s seeds.** `sithAI_Create` (`decomp/004e9cb0_sithAI_Create.c:35-41`, `:45-46`)
+seeds the new block from the thing: its position (`thing+0xb8`) is the home anchor `ai+0x24c`, its
+look vector (`thing+0x94`) the anchor's facing `ai+0x258`, the mode word is `0x1004` and the
+movespeed `ai+0x1bc` is 1.5. `sithThing_Initialize` (`004cd100:24-26`) runs it for a placed thing and
+`sithThing_CreateThingAtPos` (`004cd9e0:128-130`) for a made one, before the `created` message
+(`:144-146`). The port wrote the anchor and facing only in the level-setup seed in `src/main.rs`, so
+a Cog-created actor had no `returnhome` anchor. Now `Runtime::sith_ai_create(index, aiclass)` writes
+all four seeds; `initialize_created_thing` passes the template's `aiclass` and the level-setup seed
+the placement's, so both paths share the function as the engine's two callers do.
+`a_cog_created_actor_is_anchored_where_it_was_created` holds it: a `CreateThingAtPos` actor at
+`[3, 4, 5]` with a yaw of 90 degrees gets that anchor, the facing `[-1, 0, 0]` (`forward_of_yaw`),
+movespeed `1.5` and the mode word `0x1004`. `ai_class_named` is the one `.ai` class lookup, which
+`AISetClass` used to repeat.
+
+**Comments and citations.** The citations into `004cd9e0_sithThing_CreateThingAtPos.c` name its lines
+93 (`sithThing_SetThingBasedOn`), 128-130 (the `sithAI_Create` call) and 144-146 (the `created`
+message); the file has 155 lines, and the earlier numbers did not resolve. `fire_toward`'s comment
+cites the four callers' zeros rather than `sithWeapon_WeaponFire`'s own test: `sithAI_FireWeapon`
+(`004eba10:85-86`, `0x4ebd57 push 0`), the blind-fire handler `FUN_00509b30` (`00509b30:49`,
+`0x509c7c push 0`) and the turret handler `FUN_0050a0f0` (`0050a0f0:74` and `:144`, `0x50a2a3` and
+`0x50a63d push 0`). `queue_shot_sound`'s comment says what the engine does with the AI's class row:
+`sithAI_FireWeapon` plays it through `sithSoundClass_PlayModeRandom(thing, 0x47 + mode)`
+(`004eba10:84`), so a physics actor is stopped by the `thing+0x10` gate (`004dba60:56`), not by a
+missing call, and a `move=path` shooter's row would raise `row[4] × 0.6`; the port keeps that
+difference under a `shortcut:` (no shipped template pairs `move=path` with `aiclass=`). The
+`AISetClass` comment names the control-type test (`005014b2`) and why the port drops it. The
+`PlaySound` label names `sithSoundMixer_PlaySound` (`0x4db4f0`), the function `PlaySoundLocal`
+(`0x4ff5b0`, `0x4ff669`) and `PlaySoundGlobal` (`0x4ff6a0`, `0x4ff75b`) call. `AI_AWARE_FIRE` (4.0,
+`0x40800000`) replaces the three bare strengths beside `AI_AWARE_KILL` and `AI_AWARE_BLAST`, and
+`last_event` is the tests' one reader of the newest awareness record. "stand-in" leaves the changed
+comments and this log's #169 section for the glossary's terms. The four sections above carry one
+heading form, the #171 merge note sits under #171, the #168 section names the one test it rewrote
+(`a_blind_shot_fires_where_primary_fire_is_refused_underwater` has expected none since #161), the
+#171 correction names `b5fe2bd` (merged as `6d1d161`), and `docs/gaps.md`'s AI row states the ported
+rule instead of `AI_AWARE_SHOT` through `transmit_awareness`.
+
+`cargo test --release` passes 593 tests on `25ea0ce`.
+
+Roadmap row 210's remainder cell: the producers the review left declared, each with its `shortcut:`
+comment: the listener cull and the `0x10000` replay gate of `sithSoundMixer_PlaySoundThing`
+(`sith_sound_mixer_thing_awareness`), the `0x400`/`0x800` early return of `sithSoundClass_PlayModeEntry`
+(`queue_sound_class_entry`), and an AI row's event for a `move=path` shooter (`queue_shot_sound`).
