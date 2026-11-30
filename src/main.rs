@@ -33021,6 +33021,80 @@ mod registration_tests {
         assert_eq!(sim.world.borrow().things[2].health, 95.0);
     }
 
+    /// `sithThing_CreateThingAtPos` (`0x4cd9e0:165-167`) calls `sithAI_Create` (`0x4e9cb0`) for a
+    /// thing whose `moveType` is `AI`, before the `created` message (`:181-183`); the create writes
+    /// `ai+8 = 0x1004` (`004e9cb0_sithAI_Create.c:45`). The `AISetClass` verb (`0x501490`) writes
+    /// `thing+0x274`, `ai+4` and `ai+0x18c` only (`005014c2`-`005014ce`) and leaves the mode word
+    /// alone; with no AI block it returns at `005014c0`. A probe Cog reads the word through
+    /// `AIGetMode` in its `created` handler, then after a save and restore.
+    #[test]
+    fn created_actor_starts_at_0x1004_and_aisetclass_keeps_the_mode_word() {
+        let driver = cog::parse(
+            "symbols\nmessage activated\nend\ncode\nactivated:\nCreateThing(\"enemy\", 0); AISetClass(0, \"probe.ai\"); Print(AIGetMode(0));\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let probe = cog::parse(
+            "symbols\nmessage created\nend\ncode\ncreated:\nPrint(AIGetMode(GetSenderRef())); AISetClass(GetSenderRef(), \"other.ai\"); Print(AIGetMode(GetSenderRef())); AISetMode(GetSenderRef(), 0x200); AISetClass(GetSenderRef(), \"probe.ai\"); Print(AIGetMode(GetSenderRef()));\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let mut world = bare_world(HashMap::from([("driver.cog".into(), driver), ("probe.cog".into(), probe)]));
+        for (name, kind, script, extra) in [
+            ("driver", "actor", "driver.cog", vec![]),
+            ("enemy", "actor", "probe.cog", vec![("move".into(), "ai".into()), ("aiclass".into(), "probe.ai".into())]),
+        ] {
+            let mut params = vec![("type".into(), kind.into()), ("cog".into(), script.into())];
+            params.extend(extra);
+            world.level.templates.push(jkl::Template { name: name.into(), base: None, params, model3d: None, sprite: None });
+        }
+        world.level.things.push(jkl::Thing {
+            template: "driver".into(), pos: [0.0; 3], pitch: 0.0, yaw: 0.0, roll: 0.0,
+            sector: 0, flags: 0, type_flags: None, explosion_type_flags: 0,
+            frames: Vec::new(), vel: [0.0; 3], aiclass: None, cogs: Vec::new(),
+        });
+        world.ai_classes.insert("probe.ai".into(), "alignment=-1.0\nJump 2, 3\n".into());
+        world.ai_classes.insert("other.ai".into(), "alignment=-1.0\nSearch 2, 3\n".into());
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(LevelShader(false))
+            .insert_resource(FadeTest(false))
+            .insert_resource(Overview { overview: false, capture: false })
+            .insert_resource(Near(None))
+            .insert_resource(Stand(None))
+            .insert_resource(Look(0.0))
+            .insert_resource(Deliver(false))
+            .insert_resource(AiDisabled(false))
+            .insert_resource(Ambience::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<level_mat::LevelMaterial>::default())
+            .insert_resource(Assets::<Image>::default())
+            .insert_resource(Assets::<AudioSource>::default())
+            .add_systems(Startup, setup);
+        app.update();
+        let mut sim = app.world_mut().remove_resource::<Sim>().expect("simulation");
+        let driver = sim.world.borrow().thing_class_cog[&0] as usize;
+        let world = app.world().resource::<World>();
+        sim.world.borrow_mut().messages.push(("activated".into(), Some(0), Some(driver as i32), [0.0; 2]));
+        assert_eq!(pump_cog_messages(&world.cogs, &mut sim), 1);
+        let mode = |rt: &runtime::Runtime, thing: usize| rt.ai_flags.get(&thing).copied().unwrap_or(0);
+        {
+            let rt = sim.world.borrow();
+            assert_eq!(mode(&rt, 1), 0x1204, "the last AISetClass must keep the 0x200 AISetMode wrote over 0x1004");
+            assert!(rt.ai.get(&1).is_some_and(|class| class.instincts[0].name == "Jump"), "the class must be probe.ai again");
+            assert!(!rt.ai.contains_key(&0), "AISetClass on a thing without an AI block must do nothing");
+        }
+        let save = sim.world.borrow().snapshot();
+        {
+            let mut rt = sim.world.borrow_mut();
+            rt.ai_flags.insert(1, 0);
+            rt.ai.remove(&1);
+            rt.restore(&save);
+            assert_eq!(mode(&rt, 1), 0x1204, "the save must carry the mode word");
+            assert!(rt.ai.get(&1).is_some_and(|class| class.instincts[0].name == "Jump"));
+        }
+        assert_eq!(sim.instances[driver].1.trace.prints, vec!["0"]);
+        let probe = sim.world.borrow().thing_class_cog[&1] as usize;
+        assert_eq!(sim.instances[probe].1.trace.prints, vec!["4100", "4100", "4612"]);
+    }
+
     #[test]
     fn projectile_and_explosion_created_precede_caller_continuation() {
         let driver = cog::parse(
