@@ -2600,6 +2600,10 @@ pub struct Runtime {
     /// `sithPuppet_SetMoveMode`: land (0) or water (1), combined with the armed row when drawing.
     pub movement_mode: BTreeMap<usize, u32>,
     template_puppet: BTreeSet<String>,
+    /// `(lowercase template name, move mode)` for every puppet row named `jump` (`0x1b`) in that
+    /// move mode, through the `basedon=` chain: `sithPuppet_PlayMode` (`0x4e47d0`) answers a track
+    /// for exactly these, and -1 for the rest.
+    template_jump_keys: BTreeSet<(String, u32)>,
     /// `GetThingClassCog`: the cog a thing's class names.
     pub thing_class_cog: BTreeMap<usize, i32>,
     /// Lowercase template name to its shared class COG instance.
@@ -3510,6 +3514,16 @@ impl Runtime {
             movement_mode: BTreeMap::new(),
             template_puppet: level.templates.iter().filter(|t| level.template_param(&t.name, "puppet").is_some())
                 .map(|t| t.name.to_ascii_lowercase()).collect(),
+            template_jump_keys: level
+                .templates
+                .iter()
+                .filter_map(|t| {
+                    let name = level.template_param(&t.name, "puppet")?.to_ascii_lowercase();
+                    let puppet = level.puppets.get(&name)?;
+                    Some((0..puppet.modes).filter(move |m| puppet.has_state_in_mode("jump", *m as u32)).map(move |m| (t.name.to_ascii_lowercase(), m as u32)))
+                })
+                .flatten()
+                .collect(),
             thing_class_cog: BTreeMap::new(),
             template_class_cog: std::collections::HashMap::new(),
             static_cog_start: None,
@@ -6293,7 +6307,8 @@ impl Runtime {
     }
 
     /// `sithAI_Jump` (`0x4eacf0`): a move at speed **2.0** (`0x40000000`) toward the stored
-    /// destination, puppet play mode `0x1b`, and — when the puppet cannot drive the body —
+    /// destination, puppet play mode `0x1b`, and — when `sithPuppet_PlayMode` (`0x4e47d0`) answers
+    /// `-1`, i.e. the puppet has no `jump` row for its current move mode —
     /// `sithPlayerActions_JumpWithVel` (`0x4fc270`), which adds `jumpspeed` straight up. The
     /// 2000 ms lockout and the moving flag close it.
     fn ai_jump_move(&mut self, actor: usize, pos: [f32; 3]) {
@@ -6310,11 +6325,24 @@ impl Runtime {
             .unwrap_or(1.5);
         self.ai_move_speed.insert(actor, 2.0);
         self.ai_move.insert(actor, pos);
+        // `sithPuppet_PlayMode`: no puppet class, or an empty slot for `0x1b` in the thing's
+        // move mode (`movement_mode`), answers -1.
+        let has_jump_key = self
+            .templates
+            .get(actor)
+            .is_some_and(|name| {
+                self.template_jump_keys.contains(&(
+                    name.to_ascii_lowercase(),
+                    self.movement_mode.get(&actor).copied().unwrap_or(0),
+                ))
+            });
         self.play_mode.insert(actor, 0x1b);
-        // shortcut: the port's puppet records the mode but has no keyframes to move the body, so
-        // the engine's JumpWithVel fallback runs unconditionally; drop this when puppets animate.
-        if let Some(thing) = self.things.get_mut(actor) {
-            thing.vel[2] += jumpspeed;
+        // shortcut: the recorded 0x1b track is not animated (0x4e47d0:34); the hop comes from
+        // JumpWithVel only when the puppet has no jump key, as the engine's PlayMode < 0 branch.
+        if !has_jump_key {
+            if let Some(thing) = self.things.get_mut(actor) {
+                thing.vel[2] += jumpspeed;
+            }
         }
         self.ai_move_lock.insert(actor, self.time + 2.0);
         *self.ai_flags.entry(actor).or_insert(0) |= 0x1;
@@ -8124,7 +8152,8 @@ impl Runtime {
         let err = if dist != 0.0 { arg(5) / dist } else { 0.0 };
 
         // `WeaponFire` directly: the engine's bit 8 (`sithAI_FireWeapon`'s `param_7 & 8`) skips
-        // its readiness, range, facing and deferral gates.
+        // its readiness, range, facing and deferral gates, and bit `0x100` skips its thing-flag
+        // `0x202` and underwater-actor `0x80000` refusals, which the blind path never runs.
         let outcome = self.sith_ai_fire_weapon(
             index,
             self.ai_fire_target.get(&index).copied().unwrap_or(player),
@@ -8134,7 +8163,7 @@ impl Runtime {
             0.0,
             err,
             mode,
-            8,
+            8 | 0x100,
             None,
             dispatch,
         );
@@ -8149,11 +8178,8 @@ impl Runtime {
             self.last_shot.insert(index, now);
             // `sithCog_ThingSendMessage(shooter, projectile, 0x24)` — the `fired` message.
             self.send_thing_message(index, "fired", [shot as f64, 0.0]);
-            // `sithWeapon_WeaponFire` raises kind 1 at strength 2.0 from the shooter.
-            if let Some(thing) = self.things.get(index) {
-                let (sector, pos) = (thing.sector, thing.pos);
-                self.sith_ai_awareness_create_transmitting_event(sector, pos, 1, AI_AWARE_SHOT, Some(index));
-            }
+            // No awareness event: `sithWeapon_WeaponFire` (`0x4d44f0`) raises kind 1 only for
+            // `param_5 != 0` (`004d44f0:13-16`), and this call passes 0 (`00509b30:49`).
         }
         false
     }
@@ -11034,8 +11060,13 @@ impl Runtime {
     /// A thing flagged `0x20000` (a puppet) defers instead: the engine stores `fl|8`, the error
     /// and the mode, and plays the fire track. The fired direction is the sight line off the
     /// fire point, then the lead (`fl & 1`), the lob (`fl & 2`) and the accuracy-gated jitter in
-    /// the engine's order. `accuracy = None` skips the gate, which is the engine's `BlindFire`
-    /// inline path (`0x509b30` calls `RandomFireVector` directly).
+/// the engine's order. `accuracy = None` skips the gate, which is the engine's `BlindFire`
+/// inline path (`0x509b30` calls `RandomFireVector` directly).
+///
+/// `fl` is the engine's `param_7` word extended by port bits: bit `0x8` is the engine's own
+/// skip of the readiness, range, facing and deferral gates; bit `0x100`: the `BlindFire` call,
+/// which reaches `WeaponFire` without `sithAI_FireWeapon`'s first gates (`00509b30:49` calls it
+/// directly), so the thing-flag `0x202` and underwater-actor `0x80000` refusals do not run.
     fn sith_ai_fire_weapon(
         &mut self,
         index: usize,
@@ -11057,7 +11088,7 @@ impl Runtime {
         let underwater = usize::try_from(t.sector).ok()
             .and_then(|s| self.sector_flags.get(s))
             .is_some_and(|f| f & crate::collide::SECTOR_UNDERWATER != 0);
-        if t.flags & 0x202 != 0 || (underwater && t.type_flags & 0x80000 != 0) {
+        if fl & 0x100 == 0 && (t.flags & 0x202 != 0 || (underwater && t.type_flags & 0x80000 != 0)) {
             return FireOutcome::Refused;
         }
         // `sithAI_FireWeapon`'s puppet branch tests the **actor word** (`thing + 0x130`,
@@ -11771,10 +11802,10 @@ impl Runtime {
             .map_or(-1, |(bin, _)| *bin)
     }
 
-    /// A bin the weapon walk may stop on: its `items.dat` flags carry `0x4` and the player's bin is
-    /// available (`FUN_004d1180`/`FUN_004d1220`'s test).
+    /// A bin the weapon walk may stop on: its `items.dat` flags carry `0x4` and `0x1`, and the
+    /// player's bin is available (`sithInventory_FindNextTypeID`, `0x4d1180:168,183`).
     fn weapon_walk_stop(&self, bin: i32) -> bool {
-        self.bin_flag(bin, 4) && self.inventory_available(bin)
+        self.bin_flag(bin, 4) && self.bin_flag(bin, 1) && self.inventory_available(bin)
     }
 
     /// `sithInventory_FindNextTypeID` (`0x4d1180`) with mask `0x4`: the first stop above `bin`, then
@@ -11917,8 +11948,11 @@ impl Runtime {
     /// wait is over:
     /// 1. Each pressed weapon key `0xd..0x16` selects `SelectWeaponFollowing(key - 0xc)`; the first
     ///    selection that succeeds ends the callback.
-    /// 2. Each press of next (`0x1c`) or previous (`0x1d`) walks to the next available weapon bin,
-    ///    skipping bins whose Cog answers `autoselect` with exactly -1, and selects it.
+    /// 2. Each press of next (`0x1c`) or previous (`0x1d`) walks to the next weapon bin,
+    ///    skipping bins whose Cog answers `autoselect` with exactly -1, and selects it. A selection
+    ///    that succeeds repeats the walk once from the current weapon (`004d5a0e`), which sends
+    ///    one more `autoselect` to the taken bin and ends when `SelectWeapon` refuses it because a
+    ///    selection is pending (`004d52d0:23`).
     /// 3. With no selection pending, the fire keys: for mode 1 and then mode 0, a released key sends
     ///    `deactivated(mode)` and re-activates the other mode if its key is still down; a new press
     ///    deactivates the other mode first and then sends `activated(mode)`.
@@ -11954,26 +11988,37 @@ impl Runtime {
         }
         for (presses, step) in [(controls.next, Self::find_next_weapon as fn(&Self, i32) -> i32), (controls.prev, Self::find_previous_weapon)] {
             for _ in 0..presses {
-                let mut bin = step(self, self.cur_bin);
-                if bin == -1 {
-                    bin = step(self, 0);
-                }
-                // shortcut: the engine walks until an answer differs from -1 and spins forever when
-                // every weapon answers -1; the port stops after one lap of the 200 bins.
-                for _ in 0..200 {
-                    let answer = match self.bin_cog(bin) {
-                        Some(cog) => send(self, cog, "autoselect", 0, player),
-                        None => COG_NO_ANSWER,
-                    };
-                    if answer != -1.0 {
-                        break;
-                    }
-                    bin = step(self, bin);
+                // `004d5930-004d5a0e`: walk, select, and again while the selection succeeded.
+                loop {
+                    let mut bin = step(self, self.cur_bin);
                     if bin == -1 {
                         bin = step(self, 0);
                     }
+                    // shortcut: 0x4d5830:004d5997-004d59f3 has no counter, sentinel or wrap test and
+                    // spins forever while every stop answers -1.0; the port leaves after one lap of
+                    // the stops and selects nothing, as the engine never reaches SelectWeapon.
+                    let (first, mut taken) = (bin, false);
+                    loop {
+                        let answer = match self.bin_cog(bin) {
+                            Some(cog) => send(self, cog, "autoselect", 0, player),
+                            None => COG_NO_ANSWER,
+                        };
+                        if answer != -1.0 {
+                            taken = true;
+                            break;
+                        }
+                        bin = step(self, bin);
+                        if bin == -1 {
+                            bin = step(self, 0);
+                        }
+                        if bin == first {
+                            break;
+                        }
+                    }
+                    if !taken || !self.sith_weapon_select_weapon(player, bin, false, send) {
+                        break;
+                    }
                 }
-                self.sith_weapon_select_weapon(player, bin, false, send);
             }
         }
         if self.weapon_pending != -1 {
@@ -19823,14 +19868,14 @@ mod tests {
         assert_eq!(rt.weapon_for_bin(2).as_deref(), Some("someblaster"));
     }
 
-    /// A player with weapon bins 0..4 (`items.dat` flag 0x4; 0x20 makes them available): fists with
-    /// no Cog, an empty bin 1, `bryar` and `stlaser` with weapon Cogs 7 and 8, bin 2 current. Bin 5 is
-    /// held but neither a weapon nor available.
+    /// A player with weapon bins 0..4 (`items.dat` flag 0x4 and `sithInventory_RegisterType`'s `| 1`;
+    /// 0x20 makes them available): fists with no Cog, an empty bin 1, `bryar` and `stlaser` with
+    /// weapon Cogs 7 and 8, bin 2 current. Bin 5 is held but neither a weapon nor available.
     fn selection_runtime() -> (Runtime, usize) {
         let mut rt = door_runtime();
         let player = rt.local_player().expect("door_runtime has a player");
         rt.types[player] = 10;
-        for (bin, flags) in [(0, 0x24), (1, 0x24), (2, 0xa4), (3, 0xa4), (5, 0x0)] {
+        for (bin, flags) in [(0, 0x25), (1, 0x25), (2, 0xa5), (3, 0xa5), (5, 0x1)] {
             rt.item_flags.insert(bin, flags);
             rt.inv.insert(bin, 1.0);
         }
@@ -19888,25 +19933,80 @@ mod tests {
     }
 
     /// Next weapon (`0x4d5830`, key `0x1c`) walks `FindNextTypeID`, skipping a bin whose Cog answers
-    /// exactly -1, and wraps past 199; `AutoSelectWeapon` takes the strictly highest answer.
+    /// exactly -1, and wraps past 199; `AutoSelectWeapon` takes the strictly highest answer. The
+    /// engine's `004d5a0e` runs the walk again after a success: the current weapon is still bin 2,
+    /// so the taken bin is asked `autoselect` once more and `SelectWeapon` refuses it.
     #[test]
     fn next_weapon_skips_bins_answering_minus_one() {
         let (mut rt, player) = selection_runtime();
-        rt.item_flags.insert(4, 0xa4);
+        rt.item_flags.insert(4, 0xa5);
         rt.inv.insert(4, 1.0);
         rt.bin_cog_index.insert(4, 9);
         let log = std::cell::RefCell::new(Vec::new());
         let next = WeaponControls { next: 1, ..Default::default() };
         rt.sith_weapon_process_weapon_controls(next, &mut recording_send(&log, &[(8, -1.0), (9, 5.0), (7, 5.0)]));
         assert_eq!(rt.weapon_pending, 4, "bin 3 answered -1 and was still taken");
+        assert_eq!(
+            log.take(),
+            [
+                (8, "autoselect", 0),
+                (9, "autoselect", 0),
+                (9, "autoselect", -1),
+                (7, "deselected", -1),
+                (8, "autoselect", 0),
+                (9, "autoselect", 0),
+            ]
+        );
         rt.weapon_pending = -1;
         rt.cur_bin = 4;
-        log.take();
         // From 4 the walk wraps to bin 0 (fists, no Cog: no answer, so taken), which is held.
         rt.sith_weapon_process_weapon_controls(next, &mut recording_send(&log, &[]));
         assert_eq!(rt.weapon_pending, 0);
         rt.weapon_pending = -1;
         assert_eq!(rt.sith_weapon_auto_select(player, 1, &mut recording_send(&log, &[(7, 500.0), (8, 500.0), (9, -1.0)])), 2);
+    }
+
+    /// `004d5997-004d59f3`: when every stop's Cog answers -1.0 the engine never reaches
+    /// `SelectWeapon`; the port's one lap asks each of the four stops once and sends nothing more.
+    #[test]
+    fn a_lap_of_minus_one_answers_selects_nothing() {
+        let (mut rt, _) = selection_runtime();
+        rt.bin_cog_index.insert(0, 7);
+        rt.bin_cog_index.insert(1, 7);
+        let log = std::cell::RefCell::new(Vec::new());
+        let next = WeaponControls { next: 1, ..Default::default() };
+        rt.sith_weapon_process_weapon_controls(next, &mut recording_send(&log, &[(7, -1.0), (8, -1.0)]));
+        assert_eq!(log.take(), [(8, "autoselect", 0), (7, "autoselect", 0), (7, "autoselect", 0), (7, "autoselect", 0)]);
+        assert_eq!(rt.weapon_pending, -1, "a refused bin went pending");
+        let prev = WeaponControls { prev: 1, ..Default::default() };
+        rt.sith_weapon_process_weapon_controls(prev, &mut recording_send(&log, &[(7, -1.0), (8, -1.0)]));
+        assert_eq!(log.take(), [(7, "autoselect", 0), (7, "autoselect", 0), (8, "autoselect", 0), (7, "autoselect", 0)]);
+        assert_eq!(rt.weapon_pending, -1, "a refused bin went pending on the previous walk");
+    }
+
+    /// `sithInventory_FindNextTypeID` (`004d1180`) stops only on a registered bin whose `items.dat`
+    /// flags carry `0x4` and `0x1` and which is available: bin 3 is skipped for each missing word.
+    #[test]
+    fn the_weapon_walk_skips_a_bin_without_the_engine_stop_flags() {
+        let (mut rt, _) = selection_runtime();
+        let log = std::cell::RefCell::new(Vec::new());
+        let next = WeaponControls { next: 1, ..Default::default() };
+        for flags in [0xa4u32, 0xa1, 0x00] {
+            rt.item_flags.insert(3, flags);
+            rt.weapon_pending = -1;
+            rt.sith_weapon_process_weapon_controls(next, &mut recording_send(&log, &[(8, 5.0)]));
+            assert_eq!(rt.weapon_pending, 0, "bin 3 (flags {flags:#x}) was taken");
+            log.take();
+        }
+        rt.item_flags.insert(3, 0xa5);
+        rt.inv_available.insert(3, false);
+        rt.weapon_pending = -1;
+        rt.sith_weapon_process_weapon_controls(next, &mut recording_send(&log, &[(8, 5.0)]));
+        assert_eq!(rt.weapon_pending, 0, "an unavailable bin 3 was taken");
+        rt.inv_available.remove(&3);
+        rt.weapon_pending = -1;
+        rt.sith_weapon_process_weapon_controls(next, &mut recording_send(&log, &[(8, 5.0)]));
+        assert_eq!(rt.weapon_pending, 3, "bin 3 carries 0x5 and is available");
     }
 
     /// A second borrow by the thread that already holds the world is a wiring mistake, and it used
@@ -21291,6 +21391,81 @@ mod tests {
             !rt.emit_ai_event(1, 0x400, None),
             "a standing actor took the jump event"
         );
+    }
+
+    /// `sithPuppet_PlayMode` (`0x4e47d0:17-21`) finds the row at `mode + move_mode * 0x2b + 2`
+    /// and answers -1 when that slot is empty, which is the only case where `sithAI_Jump`
+    /// (`0x4eacf0:19-21`) adds `jumpspeed` through `JumpWithVel`. The puppet rows come from the
+    /// parsed `.pup` at runtime creation; the mode is the puppet's move mode (`thing+300+8`).
+    #[test]
+    fn a_jump_adds_velocity_only_when_the_puppet_has_no_jump_row() {
+        fn blocked_actor_rt(pup: &str) -> Runtime {
+            let mut level = Level::default();
+            level.templates.push(crate::jkl::Template {
+                name: "tuskan".into(),
+                base: None,
+                params: vec![("puppet".into(), "walker.pup".into())],
+                model3d: None,
+                sprite: None,
+            });
+            level.puppets
+                .insert("walker.pup".into(), std::sync::Arc::new(crate::pup::parse(pup)));
+            let mut rt = door_runtime();
+            rt.template_jump_keys = Runtime::new(&level).template_jump_keys;
+            let base = rt.things[0].clone();
+            let mut actor = base.clone();
+            actor.pos = [0.0, 0.0, 0.0];
+            actor.yaw = 180.0;
+            let mut player = base.clone();
+            player.pos = [6.0, 0.0, 0.0];
+            rt.things = vec![player, actor];
+            rt.templates = vec!["walkplayer".into(), "tuskan".into()];
+            rt.types = vec![10, 2];
+            rt.template_speed.insert("tuskan".into(), 1.0);
+            rt.ai.insert(
+                1,
+                crate::ai::parse(
+                    "alignment=-1.0, rank=0.5, fov=180, sightdist=5.0\n\nJump 2000.0, 3.0, 3.0\n",
+                ),
+            );
+            rt.ai_flags.insert(1, 0x1);
+            rt.ai_move.insert(1, [3.0, 0.0, 0.0]);
+            rt
+        }
+        let stand = "stand\twalker.key\t0x00\t0\t0\n";
+        // A `jump` row in the land mode (0): PlayMode answers a track, so no velocity is added.
+        let mut rt = blocked_actor_rt(&format!("{stand}jump\tbojump.key\t0x00\t0\t0\n"));
+        assert!(rt.emit_ai_event(1, 0x400, None));
+        assert_eq!(rt.things[1].vel[2], 0.0, "vel {:?}", rt.things[1].vel);
+        assert_eq!(rt.play_mode.get(&1), Some(&0x1b));
+        assert_eq!(rt.ai_move_lock.get(&1), Some(&2.0));
+        assert_eq!(rt.ai_flags.get(&1), Some(&0x1));
+        assert_eq!(rt.ai_move_speed.get(&1), Some(&2.0));
+
+        // No `jump` row at all: PlayMode answers -1, and `jumpspeed` 1.5 goes straight up.
+        let mut rt = blocked_actor_rt(stand);
+        assert!(rt.emit_ai_event(1, 0x400, None));
+        assert!((rt.things[1].vel[2] - 1.5).abs() < 1e-5, "vel {:?}", rt.things[1].vel);
+        assert_eq!(rt.play_mode.get(&1), Some(&0x1b));
+        assert_eq!(rt.ai_move_lock.get(&1), Some(&2.0));
+        assert_eq!(rt.ai_flags.get(&1), Some(&0x1));
+
+        // The row is looked up in the puppet's *current* move mode (`mode + move_mode * 0x2b`):
+        // a `jump` row in the water mode (1) only does not serve an actor on land.
+        let wet = "mode=1\njump\tbojump.key\t0x00\t0\t0\n";
+        let mut rt = blocked_actor_rt(&format!("{stand}{wet}"));
+        assert!(rt.emit_ai_event(1, 0x400, None));
+        assert!((rt.things[1].vel[2] - 1.5).abs() < 1e-5, "vel {:?}", rt.things[1].vel);
+        let mut rt = blocked_actor_rt(&format!("{stand}{wet}"));
+        rt.movement_mode.insert(1, 1);
+        assert!(rt.emit_ai_event(1, 0x400, None));
+        assert_eq!(rt.things[1].vel[2], 0.0, "vel {:?}", rt.things[1].vel);
+
+        // No puppet at all: `thing+0x128` is 0, PlayMode answers -1.
+        let mut rt = blocked_actor_rt(stand);
+        rt.template_jump_keys.clear();
+        assert!(rt.emit_ai_event(1, 0x400, None));
+        assert!((rt.things[1].vel[2] - 1.5).abs() < 1e-5, "vel {:?}", rt.things[1].vel);
     }
 
     /// The leap point is tested with the engine's walkability helper (`FUN_004eb4b0`), not with a
@@ -24663,6 +24838,68 @@ mod tests {
         rt.ai_last_seen.insert(1, [3.0, 0.0, 0.0]);
         rt.ai_flags.insert(1, 0x232 | 0x400);
         assert_eq!(rt.ai_tick(0, 0.1), 0, "a blind shot left while a shot was still owed");
+    }
+
+    /// `sithAICmd_BlindFire` (`0x509b30`) calls `sithWeapon_WeaponFire` (`0x4d44f0`) directly
+    /// (`00509b30:49`), not `sithAI_FireWeapon`: the underwater-actor `0x80000` refusal of
+    /// `004eba10:338` never runs for a blind shot, and with `param_5 == 0` the awareness event of
+    /// `004d44f0:13-16` is not raised. `PrimaryFire` keeps the refusal. (The thing-flag `0x202`
+    /// refusal of `004eba10:337` is unreachable from the tick for either instinct: `sithAI_Process`
+    /// (`004e9e20`) skips a `0x202`-flagged thing before any instinct runs.)
+    #[test]
+    fn a_blind_shot_fires_where_primary_fire_is_refused_underwater() {
+        // Flags the actor's sector underwater (flag 2); the door room's table stops at sector 0.
+        let flood = |rt: &mut Runtime| {
+            let sector = rt.things[1].sector as usize;
+            rt.sector_flags.resize(sector + 1, 0);
+            rt.sector_flags[sector] |= crate::collide::SECTOR_UNDERWATER;
+            rt.things[1].type_flags |= 0x80000;
+        };
+        // The blind class: `BlindFire` only, so the one shot can come from nowhere else.
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut actor = base.clone();
+        actor.pos = [0.0, 0.0, 0.0];
+        actor.yaw = -90.0; // faces +x
+        let mut player = base.clone();
+        player.pos = [-5.0, 0.0, 0.0];
+        rt.things = vec![player, actor];
+        rt.templates = vec!["walkplayer".into(), "tuskan".into()];
+        rt.types = vec![10, 2];
+        rt.template_weapon.insert("tuskan".into(), "blaster".into());
+        rt.ai.insert(
+            1,
+            crate::ai::parse("alignment=-1.0, rank=0.5, fov=180, maxstep=0.3, sightdist=2.0, heardist=2.0\n\nBlindFire 750.0, 1.0, 0, 0.8, 0.0, 0.30\n"),
+        );
+        rt.ai_flags.insert(1, 0x232);
+        add_spawn_slots(&mut rt, 1);
+        rt.ai_last_seen.insert(1, [3.0, 0.0, 0.0]);
+        flood(&mut rt);
+        assert_eq!(rt.ai_tick(0, 0.1), 1, "the blind shot was refused underwater");
+        assert!(!rt.awareness_queue.iter().any(|event| event.kind == 1), "the blind shot raised an awareness event");
+
+        // The same condition on a `PrimaryFire`-only class with the target in sight: refused.
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut actor = base.clone();
+        actor.pos = [0.0, 0.0, 0.0];
+        actor.yaw = -90.0; // faces +x
+        let mut player = base.clone();
+        player.pos = [3.0, 0.0, 0.0];
+        rt.things = vec![player, actor];
+        rt.templates = vec!["walkplayer".into(), "tuskan".into()];
+        rt.types = vec![10, 2];
+        rt.template_weapon.insert("tuskan".into(), "blaster".into());
+        rt.ai.insert(
+            1,
+            crate::ai::parse("alignment=-1.0, rank=0.5, fov=180, maxstep=0.3, sightdist=5.0, heardist=2.0, accuracy=0.15\n\nPrimaryFire 1500.0, 0.8, 4.0, 0.20, 0.0, 500.0, 0.00, 0.20, 0.00, 0.00\n"),
+        );
+        rt.ai_flags.insert(1, 0x232);
+        add_spawn_slots(&mut rt, 1);
+        rt.ai_detected.insert(1);
+        rt.ai_last_seen.insert(1, [3.0, 0.0, 0.0]);
+        flood(&mut rt);
+        assert_eq!(rt.ai_tick(0, 2.0), 0, "`PrimaryFire` fired underwater");
     }
 
     /// `sithAI_FireWeapon` (`0x4eba10`) runs `sithAI_sub_4EAD60` (`0x4ead60`) first: with the

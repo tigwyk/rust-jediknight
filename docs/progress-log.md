@@ -9721,8 +9721,9 @@ of the call, stored the fully attenuated strength, kept the record for eight sec
 per-frame guard (`awareness_event_at`).
 
 Now `sith_ai_awareness_create_transmitting_event` appends to `awareness_queue` and returns
-whether it did; the eleven producers (the flagged weapon's update, `DestroyWeapon`, every sound
-class entry, `sensedanger`'s alert and its event-2 arm, the spotter's find, the AI shots, the
+whether it did; the ten producers (the flagged weapon's update, `DestroyWeapon`, every sound
+class entry, `sensedanger`'s alert and its event-2 arm, the spotter's find, the AI shooters'
+shots,
 blast and the kill) call it and nothing else. `sith_ai_awareness_process_event` writes
 `awareness_blocks` (stamp, three strengths, positions, arrival points and sources). The private
 `sith_ai_awareness_task` is the `0x4f2b60` order above. The dispatcher is the last lines of
@@ -9754,11 +9755,162 @@ at 11 and 22), `the_scheduler_skips_the_0x3000_family`,
 `a_spotter_broadcasts_the_find_and_leaves_the_awake_state`,
 `an_awake_sensedanger_actor_alerts_when_it_sees_the_player`,
 `sensedanger_needs_the_awake_bit_and_an_enabled_class`, `sensedanger_alerts_to_a_heard_source_the_event_two_arm_names`
-and `listen_walks_to_a_heard_sound_on_a_passed_roll`; the `--check-adjoins` probe in `src/main.rs`
-queues and steps the same way. `cargo test` passes 580 tests. The audio gate was not run: the
+and `listen_walks_to_a_heard_sound_on_a_passed_roll`; the awareness part of the `--adjoins`
+check's probe in `src/main.rs` queues and steps the same way. On the branch merged with
+`spec/158-row-remainders` (#161 removes the blind shot's event) `cargo test` passes 585 tests.
+The audio gate was not run: the
 first reaction to a noise can now arrive up to one tick later, so the four `trprsht1.wav` rows of
 `level1-audio-schedule.tsv` (ticks 273, 277, 303 and 491) are expected to move and need a
 re-derivation from the engine clock.
 
 Row 210's remainder cell, new text: none — the awareness event queue and its 1000 ms task are
 ported (`0x4f2a90`, `0x4f2c30`, `0x4f2b60`).
+
+## `sithAI_Jump` adds the velocity only when the puppet has no jump key (row 207)
+
+The engine's `sithAI_Jump` (`0x4eacf0`) first moves the actor at speed 2.0 toward its stored
+destination, then calls `sithPuppet_PlayMode(thing, 0x1b, 0)`. Only when that answers a negative
+value does it call `sithPlayerActions_JumpWithVel`, which adds `jumpspeed` straight up; the 2000 ms
+lockout and the moving bit are set either way. `sithPuppet_PlayMode` (`0x4e47d0:16-21`) refuses when
+the thing has no puppet class, and otherwise reads the class slot at
+`mode + move_mode * 0x2b + 2` (`move_mode` is the puppet's word at `thing+300+8`): an empty slot
+answers -1. The `+ 2` is two header slots, not a 1-based mode number: `sithAnimClass_LoadPupEntry`
+(`0x4e5180`) stores each row with the same expression, `(row + mode * 0x2b + 2) * 0x10`, so mode m
+and animation a is slot `m * 0x2b + a`. The same loader copies a `basedon=` mode's 43 slots into
+the new mode before its own rows are read, so a row is also found through that chain. The shipped
+image agrees (`0x4e4803-0x4e4819`: `eax = mode*43 + 2`, entry `+ class`).
+
+The port added the velocity unconditionally with a shortcut saying the puppet cannot drive the body.
+The `play_mode` entry was written but never read for this decision.
+
+Now `Level` carries the puppets the loader already parses (`level.puppets`, filled in `load`), and
+`Runtime::new` builds `template_jump_keys`, the `(template, move mode)` pairs whose puppet has a
+`jump` row in that move mode, through the `basedon=` chain (`pup::Pup::has_state_in_mode`, which
+records `basedon=` where the parser dropped it). `ai_jump_move` reads it with the actor's
+`movement_mode` and adds `jumpspeed` only when the pair is missing: no puppet, or no `jump` row for
+the current move mode. The order is the engine's: move, play mode `0x1b`, the gated velocity, then
+the lockout and the moving bit. The remaining limit is written as the shortcut: the recorded `0x1b`
+track is not animated, so an actor whose puppet has a `jump` row now gets no hop at all from the
+AI jump (it relies on the animation the port does not play).
+
+Tests: `a_jump_adds_velocity_only_when_the_puppet_has_no_jump_row` (`src/runtime.rs`) raises event
+`0x400` on the blocked actor through the parsed puppet and asserts, for a `jump` row in mode 0,
+`vel[2] == 0.0`, `play_mode == 0x1b`, `ai_move_lock == 2.0`, `ai_move_speed == 2.0` and the moving
+bit; with no `jump` row, `vel[2] == 1.5` (the default `jumpspeed`, the engine's
+`thing+0x140 * 1.0`) with the same mode and lockout; a `jump` row in mode 1 only serves an actor
+whose `movement_mode` is 1; and a template with no puppet parsed gets 1.5.
+`finds_a_row_through_the_basedon_chain` (`src/pup.rs`) pins the chain. The existing
+`a_blocked_actor_nudges_toward_its_target_with_jump` is unchanged: its template has no puppet, so
+it still reads 1.5.
+
+Static read of the shipped `.pup` files (49 puppets; the GOB was unpacked to text, the game was not
+run): a `jump` row is in `bo.pup`, `bs.pup`, `go.pup`, `ic.pup`, `je.pup`, `pi.pup`, `ry.pup`,
+`ryfist.pup`, `rystr.pup`, `sa.pup`, `tk.pup`, `tkstr.pup` and `yu.pup`, each authored in mode 0
+and inherited by every later mode through `basedon=`. The other 36 have none. Level 1's
+`_humanactor` names `rystr.pup`, so every human actor on Nar Shaddaa that jumps now gets no velocity
+from the AI jump; `tuskan`-like templates without a puppet row and the droid and civilian actors
+(`pd`, `gr`, `m2`, `mn`, `wm`, `r5`, `cr`, `8t`) keep the fallback.
+
+`cargo test` passes 574 tests.
+
+Roadmap row 207 remainder cell: replace the first clause with "`sithAI_Jump` adds the velocity only
+when the puppet has no `jump` row for its current move mode (`sithPuppet_PlayMode` `0x4e47d0`, rows
+
+## The next/previous weapon walk takes the engine's shape (row 208, #162)
+
+`sithWeapon_ProcessWeaponControls` (`0x4d5830`, disassembly only) handles the next-weapon key
+(`0x1c`, `004d590e`–`004d5a14`) as an outer loop at `004d5930` and an inner loop at
+`004d5997`–`004d59f3`. The outer loop reads the current weapon, finds the first stop above it
+(`sithInventory_FindNextTypeID`, `0x4d1180`; from bin 0 when there is none, `004d594c`), asks the
+stop's Cog `autoselect` with sender ref 0, steps to the next stop while the answer is exactly
+`-1.0` (`fcomp [0x522ee8]`, `test ah,0x40`; a stop without a Cog is taken at once, `004d5988`),
+and calls `sithWeapon_SelectWeapon`; `004d5a0e ja 0x4d5930` runs it again only while that call
+answered nonzero. The previous-weapon key (`0x1d`, `004d5a14`–`004d5b1a`) has the same shape with
+`sithInventory_FindPreviousTypeID` (`0x4d1220`). The inner loop has no counter, no sentinel and
+no wrap test: when every stop answers `-1.0` the engine never reaches `SelectWeapon` and spins.
+
+Two consequences the port did not carry. After a successful selection the outer loop runs once
+more; the current weapon is still the old one (the pending selection is `DAT_008bd024`, not the
+current bin), so the walk reaches the same stop, asks it `autoselect` again, and `SelectWeapon`
+refuses it (`DAT_008bd024 != -1`, `004d52d0.c:23`), ending the walk: one extra `autoselect` query
+to the taken bin after each success. And after a lap of `-1.0` answers the engine selects
+nothing, where the port went on to call `sith_weapon_select_weapon` on the last refused bin.
+
+The port's walk (`Runtime::sith_weapon_process_weapon_controls`, `src/runtime.rs`) now has the
+outer loop's shape: walk, select, and again while the select answered true. The inner loop keeps
+its bound as the named deviation, written as a `shortcut:` comment with the engine addresses: it
+leaves when the step returns to the first stop it asked (one lap of the stops) and selects
+nothing. The old bound of 200 iterations asked a lone `-1.0` stop 200 times; the lap asks every
+stop once.
+
+The finders' stop test (`0x4d1180.c:18-19`, `004d11af`–`004d11cb`) is `flags & mask`, `flags & 1`
+and the player's bin byte `& 4`. The port's `weapon_walk_stop` tested the first and third only.
+The flag word is the registered type's: `sithInventory_RegisterType` (`0x4d1120.c:17`) stores
+`param_6 | 1`, so every registered bin carries bit 0 whatever its row says. A static read of the
+shipped `misc\items.dat` (`Res2.gob`) confirms the file alone would not: of the eleven rows with
+`flags & 4` (`none`, `fists`, `bryar_pistol`, `stormtrooper_rifle`, `thermal_detonator`,
+`tusken_prod`, `repeater`, `rail_detonator`, `sequencer_charge`, `concussion_rifle`, `lightsaber`),
+none carries `0x1` (`0x004`, `0x024`, `0x0a4`). `weapon_walk_stop` tests `flags & 1` now, and the
+two places that fill `item_flags` from `items.dat` (`src/main.rs`) store `flags | 1` as the
+engine's registration does. No reader of `item_flags` tested bit 0 before, so nothing else
+moves.
+
+The tests run the weapon controls with `recording_send` and read the pending weapon and the
+messages sent (`src/runtime.rs`, next to `select_weapon_asks_the_cog_and_waits_for_the_mount`):
+
+- `next_weapon_skips_bins_answering_minus_one` now asserts the engine's six messages: `(8,
+  "autoselect", 0)` and `(9, "autoselect", 0)` from the walk, `(9, "autoselect", -1)` from
+  `SelectWeapon`, `(7, "deselected", -1)`, then the extra lap's `(8, "autoselect", 0)` and `(9,
+  "autoselect", 0)`, which `SelectWeapon` refuses without a message; the pending weapon is 4.
+- `a_lap_of_minus_one_answers_selects_nothing`: with bins 0 and 1 given Cog 7 and every answer
+  `-1.0`, the next walk sends four queries (Cogs 8, 7, 7, 7 for bins 3, 0, 1, 2) and the
+  previous walk four (7, 7, 8, 7 for bins 1, 0, 3, 2); the pending weapon stays -1 and no
+  `deselected` follows.
+- `the_weapon_walk_skips_a_bin_without_the_engine_stop_flags`: bin 3 with flags `0xa4` (no `0x1`),
+  `0xa1` (no `0x4`) or `0x00`, or available false, is skipped for the fists, and with `0xa5` and
+  available it is taken.
+
+`cargo test` passes 574 tests in the ticket's worktree and 575 after the merge of
+`spec/158-row-remainders`. Row 208's remainder becomes:
+
+> The next/previous weapon walk (`0x4d5830`) is the engine's outer loop (`004d5930`–`004d5a0e`):
+> one extra `autoselect` query to the taken bin after a success, nothing selected after a lap of
+> `-1.0` answers. The finders stop on `flags & 4`, `flags & 1` and the available bit, the flag
+> word being the registered one (`RegisterType`'s `| 1`). The one-lap bound on the inner loop
+> (`004d5997`–`004d59f3`) stays as a `shortcut:` deviation: the engine spins when every stop
+> answers `-1.0`.
+
+## The blind shot takes `WeaponFire`'s direct path (#161, row 207)
+
+`sithAICmd_BlindFire` (`0x509b30`) does not go through `sithAI_FireWeapon`: after its own chance,
+lockout, weapon and reach tests it calls `sithWeapon_WeaponFire` (`0x4d44f0`) directly at
+`00509b30:49`, with `param_5 = 0`. So `sithAI_FireWeapon`'s first gates (`004eba10:337-338`, the
+thing flags `0x202` and an actor with typeflag `0x80000` in an underwater sector) are never run for
+a blind shot, and `WeaponFire`'s awareness event, which `004d44f0:13-16` raises only when
+`param_5 != 0`, is not raised either. One fact bounds the first point: `sithAI_Process`
+(`004e9e20`) skips a `0x202`-flagged thing before any instinct runs, so the `0x202` half of the
+gate is unreachable from the tick for either instinct; only the underwater half is observable.
+
+The port sent the blind shot through `sith_ai_fire_weapon` with `fl = 8`, so both refusals applied,
+and raised kind 1 at strength 2.0 from the shooter after the shot. Now `sith_ai_fire_weapon` takes
+one port bit on its `fl` word, `0x100`, the `BlindFire` call, which skips those two refusals; the
+blind call site passes `8 | 0x100` and no longer raises the awareness event. No other caller
+changes: `PrimaryFire` and the deferred re-fire (`fl | 8`) still pass through both refusals.
+
+`a_blind_shot_fires_where_primary_fire_is_refused_underwater` (`src/runtime.rs`, next to
+`blindfire_runs_on_its_own_clock_under_its_own_words`) holds it through `ai_tick`. With the
+actor's sector flagged underwater and the actor's typeflags given `0x80000`, a `BlindFire`-only
+class fires one shot (`ai_tick(0, 0.1) == 1`, from `00509b30:49` running without `004eba10:338`)
+and leaves no awareness record, and a `PrimaryFire`-only class with the target in sight fires
+none (`ai_tick(0, 2.0) == 0`, from `004eba10:338`); the same class fires once without the flood,
+which was checked by a control run with the flag removed. The `0x202` conditions are not tested:
+the tick never reaches `BlindFire` for a `0x202`-flagged thing in the engine or the port, so the
+agreed seam cannot show the difference. `cargo test` passes 573 tests.
+
+Row 207's remainder cell: replace the sentence "FireWeapon's first gates are ported: thing flags
+`0x202` and an actor with typeflag `0x80000` in an underwater sector (sector flag 2) refuse;" by
+"`sithAI_FireWeapon`'s first gates are ported (thing flags `0x202` and an actor with typeflag
+`0x80000` in an underwater sector, sector flag 2, refuse); `BlindFire` reaches `WeaponFire`
+directly (`00509b30:49`), so a blind shot runs past both and raises no awareness event
+(`004d44f0:13-16`, `param_5 == 0`);" and drop the `BlindFire` sentence that names the kept gates
+as the row's limit if the cell carries one.
