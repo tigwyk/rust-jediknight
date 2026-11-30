@@ -4249,18 +4249,16 @@ impl Runtime {
         self.sith_ai_create(index);
     }
 
-    /// `sithAI_Create` (`0x4e9cb0`): a thing whose `moveType` is `AI` (`sithThing_Initialize`
-    /// `0x4cd100:24-26`, `sithThing_CreateThingAtPos` `0x4cd9e0:165-167`) gets an AI block when its
-    /// class loaded, and the block's mode word is `0x1004` (`004e9cb0_sithAI_Create.c:45`): the awake
-    /// bit `sensedanger` needs plus the one-shot latch only the awareness sweep's event 2 clears.
-    /// It runs before the `created` message (`004cd9e0:181-183`).
-    /// shortcut: with no class the engine clears the thing's `moveType` to 0 (`004e9cb0:16,30`); the
-    /// port derives `moveType` from the template name and leaves it.
-    fn sith_ai_create(&mut self, index: usize) {
-        let key = self.templates[index].to_ascii_lowercase();
-        if !self.template_move.get(&key).is_some_and(|m| m.eq_ignore_ascii_case("ai")) {
-            return;
-        }
+/// `sithAI_Create` (`0x4e9cb0`): a thing whose control type (`thing+0x14`, set by the `aiclass=` case
+/// of `sithThing_ParseThingArg`, `0x4ced86`) is 2 (`sithThing_Initialize` `0x4cd100:24-26`,
+/// `sithThing_CreateThingAtPos` `0x4cd9e0:165-167`) gets an AI block when its class loaded, and the
+/// block's mode word is `0x1004` (`004e9cb0_sithAI_Create.c:45`): the awake bit `sensedanger` needs
+/// plus the one-shot latch only the awareness sweep's event 2 clears. It runs before the `created`
+/// message (`004cd9e0:181-183`). The move type (`thing+0x10`, `move=`) plays no part.
+/// shortcut: with no class the engine clears the thing's control type (`thing+0x14`) to 0
+/// (`004e9cb0:16,30`); the port keeps no control type and derives `moveType` from the template name.
+fn sith_ai_create(&mut self, index: usize) {
+    let key = self.templates[index].to_ascii_lowercase();
         let class = self.template_aiclass.get(&key).and_then(|c| {
             let c = c.trim().to_ascii_lowercase();
             self.ai_classes.get(&c).or_else(|| c.strip_suffix(".ai").and_then(|n| self.ai_classes.get(n)))

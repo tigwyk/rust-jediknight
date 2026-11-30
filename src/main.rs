@@ -33021,24 +33021,27 @@ mod registration_tests {
         assert_eq!(sim.world.borrow().things[2].health, 95.0);
     }
 
-    /// `sithThing_CreateThingAtPos` (`0x4cd9e0:165-167`) calls `sithAI_Create` (`0x4e9cb0`) for a
-    /// thing whose `moveType` is `AI`, before the `created` message (`:181-183`); the create writes
-    /// `ai+8 = 0x1004` (`004e9cb0_sithAI_Create.c:45`). The `AISetClass` verb (`0x501490`) writes
-    /// `thing+0x274`, `ai+4` and `ai+0x18c` only (`005014c2`-`005014ce`) and leaves the mode word
-    /// alone; with no AI block it returns at `005014c0`. A probe Cog reads the word through
-    /// `AIGetMode` in its `created` handler, then after a save and restore.
+/// `sithThing_CreateThingAtPos` (`0x4cd9e0:165-167`) calls `sithAI_Create` (`0x4e9cb0`) for a
+/// thing whose control type (`thing+0x14`) is 2, before the `created` message (`:181-183`); the
+/// create gives a thing with a class pointer an AI block and writes `ai+8 = 0x1004`
+/// (`004e9cb0_sithAI_Create.c:45`). The `AISetClass` verb (`0x501490`) writes `thing+0x274`, `ai+4`
+/// and `ai+0x18c` only (`005014c2`-`005014ce`) and leaves the mode word alone; with no AI block it
+/// returns at `005014c0`. A probe Cog reads the word through `AIGetMode` in its `created` handler,
+/// then after a save and restore.
     #[test]
     fn created_actor_starts_at_0x1004_and_aisetclass_keeps_the_mode_word() {
         let driver = cog::parse(
-            "symbols\nmessage activated\nend\ncode\nactivated:\nCreateThing(\"enemy\", 0); AISetClass(0, \"probe.ai\"); Print(AIGetMode(0));\nreturn;\nend\n",
+            "symbols\nmessage activated\nend\ncode\nactivated:\nCreateThing(\"enemy\", 0); CreateThing(\"plain\", 0); AISetClass(0, \"probe.ai\"); Print(AIGetMode(0));\nreturn;\nend\n",
         ).expect("Cog parses");
         let probe = cog::parse(
             "symbols\nmessage created\nend\ncode\ncreated:\nPrint(AIGetMode(GetSenderRef())); AISetClass(GetSenderRef(), \"other.ai\"); Print(AIGetMode(GetSenderRef())); AISetMode(GetSenderRef(), 0x200); AISetClass(GetSenderRef(), \"probe.ai\"); Print(AIGetMode(GetSenderRef()));\nreturn;\nend\n",
         ).expect("Cog parses");
-        let mut world = bare_world(HashMap::from([("driver.cog".into(), driver), ("probe.cog".into(), probe)]));
+        let plain = cog::parse("symbols\nmessage created\nend\ncode\ncreated:\nPrint(AIGetMode(GetSenderRef()));\nreturn;\nend\n").expect("Cog parses");
+        let mut world = bare_world(HashMap::from([("driver.cog".into(), driver), ("probe.cog".into(), probe), ("plain.cog".into(), plain)]));
         for (name, kind, script, extra) in [
             ("driver", "actor", "driver.cog", vec![]),
-            ("enemy", "actor", "probe.cog", vec![("move".into(), "ai".into()), ("aiclass".into(), "probe.ai".into())]),
+            ("enemy", "actor", "probe.cog", vec![("move".into(), "physics".into()), ("aiclass".into(), "probe.ai".into())]),
+            ("plain", "actor", "plain.cog", vec![("move".into(), "physics".into())]),
         ] {
             let mut params = vec![("type".into(), kind.into()), ("cog".into(), script.into())];
             params.extend(extra);
@@ -33080,6 +33083,8 @@ mod registration_tests {
             assert_eq!(mode(&rt, 1), 0x1204, "the last AISetClass must keep the 0x200 AISetMode wrote over 0x1004");
             assert!(rt.ai.get(&1).is_some_and(|class| class.instincts[0].name == "Jump"), "the class must be probe.ai again");
             assert!(!rt.ai.contains_key(&0), "AISetClass on a thing without an AI block must do nothing");
+            assert!(!rt.ai.contains_key(&2), "a template without an aiclass gets no AI block");
+            assert_eq!(mode(&rt, 2), 0, "and no mode word");
         }
         let save = sim.world.borrow().snapshot();
         {
@@ -33093,6 +33098,8 @@ mod registration_tests {
         assert_eq!(sim.instances[driver].1.trace.prints, vec!["0"]);
         let probe = sim.world.borrow().thing_class_cog[&1] as usize;
         assert_eq!(sim.instances[probe].1.trace.prints, vec!["4100", "4100", "4612"]);
+        let plain = sim.world.borrow().thing_class_cog[&2] as usize;
+        assert_eq!(sim.instances[plain].1.trace.prints, vec!["0"]);
     }
 
     #[test]
