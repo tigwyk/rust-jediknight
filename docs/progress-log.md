@@ -10482,7 +10482,11 @@ over the rate per millisecond, halved for 16-bit samples and again for stereo.
 `runtime::wav_length_ms` reads it from the RIFF header. The engine's `stdSound_ParseWav`
 (`0x437770`) reads `fmt ` and then `data` right after `WAVE`; the port walks the chunk ids, which is
 the same for every shipped wav. Level setup fills `Runtime::wav_length_ms` from the shipped wavs,
-and `ThingState::sound_replay_until` holds the gate, so it travels in a savegame with its thing.
+and `ThingState::sound_replay_until` holds the gate. A savegame does not carry it
+(`sithDSSThing_FullDescription`, `0x4f4210`, has no `thing+0x1bc`), so `Runtime::restore` clears
+it: the clock goes back to the save's time, and a stamp from after it would refuse the thing's
+`0x10000` rows until the clock caught up. `a_restore_clears_the_replay_gate` holds that; it was red
+first, the stamp from after the save surviving the restore.
 
 The gate clears where the engine clears it (`004dd080:51-54`): `sithSoundClass_StopSound(thing, 0)`
 clears an actor's gate and any call of it clears the player's. The port runs that clear from
@@ -10513,7 +10517,7 @@ on fixtures without a local player's thing, which the engine would not have play
 `static_template_class_cog_is_shared_across_level_things` give the fixture a `walkplayer` thing
 beside the actor.
 
-After the change `cargo test --release` passes 598 tests; the headless checks `--force jump`,
+After the change `cargo test --release` passes 599 tests; the headless checks `--force jump`,
 `--force speed`, `--force healing`, `--weapons`, `--items`, `--save`, `--use-item` and `--pickup`
 pass; the route gate reads 85/1204 and the audio gate 1 drift (tick 180, `01cantinaband02.wav`),
 0 failures, both as before.

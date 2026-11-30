@@ -14321,6 +14321,10 @@ impl Runtime {
             thing.jk_flags = saved.jk_flags;
             thing.destroyed = saved.destroyed;
             thing.next_touch_ms = 0;
+            // A savegame carries no replay gate (`sithDSSThing_FullDescription`, `0x4f4210`), and
+            // the clock above went back to the save's time: a stamp from after it would refuse the
+            // thing's `0x10000` rows until the clock caught up.
+            thing.sound_replay_until = 0;
             thing.frame = saved.frame;
             if let Some((path, target, paused, spin)) = &saved.path {
                 thing.path = path.clone();
@@ -21794,6 +21798,43 @@ mod tests {
         assert_eq!(rt.things[0].sound_replay_until, 2600, "the clock plus the length");
         rt.sith_sound_class_stop_mode(0, "happy");
         assert_eq!(rt.things[0].sound_replay_until, 0, "StopMode did not clear the player's gate");
+    }
+
+    /// A savegame carries no replay gate (`sithDSSThing_FullDescription`, `0x4f4210`, has no
+    /// `thing+0x1bc`), so a restore clears it: the clock goes back to the save's time, and a stamp
+    /// taken after that would refuse the thing's `0x10000` rows until it caught up.
+    #[test]
+    fn a_restore_clears_the_replay_gate() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut actor = base.clone();
+        actor.pos = [1.0, 0.0, 0.0];
+        rt.things = vec![base, actor];
+        rt.templates = vec!["walkplayer".into(), "greedo".into()];
+        rt.types = vec![10, 2];
+        rt.template_soundclass.insert("greedo".into(), "gr.snd".into());
+        rt.sound_classes.insert(
+            "gr.snd".into(),
+            std::collections::BTreeMap::from([("hurt".to_string(), vec![sound_row("hurt1.wav", 1.0)])]),
+        );
+        let row = std::sync::Arc::make_mut(&mut rt.sound_classes.get_mut("gr.snd").unwrap().get_mut("hurt").unwrap()[0]);
+        row.flags = 0x10000;
+        row.max = 4.0;
+        rt.wav_length_ms.insert("hurt1.wav".into(), 600_000);
+        // Saved at 10 s. The stamp at 60 s runs to 660 s.
+        rt.time = 10.0;
+        rt.game_clock = std::time::Duration::from_secs(10);
+        let save = rt.snapshot();
+        rt.time = 60.0;
+        rt.game_clock = std::time::Duration::from_secs(60);
+        rt.queue_mode_sound(1, "hurt", [1.0, 0.0, 0.0]);
+        assert_eq!(rt.things[1].sound_replay_until, 660_000);
+        let queued = rt.sounds.len();
+        rt.restore(&save);
+        assert_eq!(rt.things[1].sound_replay_until, 0, "the restore kept a stamp from after the save");
+        rt.queue_mode_sound(1, "hurt", [1.0, 0.0, 0.0]);
+        assert_eq!(rt.sounds.len(), queued + 1, "a stamp from before the restore refused the row");
+        assert_eq!(rt.things[1].sound_replay_until, 610_000, "stamped on the rewound clock");
     }
 
     /// `FUN_0050aa80`'s find is a **broadcast**: the branch clears the actor's awake bit, sets the
