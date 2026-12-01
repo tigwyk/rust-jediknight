@@ -406,6 +406,18 @@ pub struct SoundClassRow {
     pub flags: u32,
 }
 
+/// A mixer channel as the runtime can know it (`DAT_00836030`, stride 0x5c): the sound, the thing
+/// it is bound to (`0x80`; `None` for `sithSoundMixer_PlaySoundPos`), the class row that started it
+/// and the engine clock it ends at (`u32::MAX` for a loop). The app plays the request; the runtime
+/// times the channel by the wav's length, as it times the replay gate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SoundChannel {
+    pub thing: Option<usize>,
+    pub wav: String,
+    pub row: Option<std::sync::Arc<SoundClassRow>>,
+    pub until: u32,
+}
+
 /// One sound a script asked for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoundRequest {
@@ -2760,6 +2772,10 @@ pub struct Runtime {
     /// `(thing, sound-class mode)` pairs whose playing channels `sithSoundClass_StopMode` released
     /// this frame; the mixer drops the one-shots it started for them.
     pub sound_stops: Vec<(usize, String)>,
+    /// The mixer's channels as the runtime times them ([`SoundChannel`]): what
+    /// `sithSoundMixer_GetThingSoundIdx` reads for `sithSoundClass_PlayModeEntry`'s `0x400`/`0x800`
+    /// rows.
+    pub sound_channels: Vec<SoundChannel>,
     /// Pending timers, summed — enough to show scripts driving a clock.
     pub timers: f32,
     pub inv: BTreeMap<i32, f32>,
@@ -3837,6 +3853,7 @@ impl Runtime {
             sounds: Vec::new(),
             sound_loops: Vec::new(),
             sound_stops: Vec::new(),
+            sound_channels: Vec::new(),
             timers: 0.0,
             inv: BTreeMap::new(),
             inv_available: BTreeMap::new(),
@@ -5191,6 +5208,12 @@ impl Runtime {
     /// the loops have work to do.
     fn sith_sound_mixer_free_thing(&mut self, i: usize) {
         self.sound_loops.retain(|l| l.thing != Some(i));
+        self.sound_channels.retain(|c| !(c.thing == Some(i) && c.until == u32::MAX));
+        for channel in &mut self.sound_channels {
+            if channel.thing == Some(i) {
+                channel.thing = None;
+            }
+        }
     }
 
     /// `sithAI_Free` (`0x4e9d80`): the AI block is zeroed and returned.
@@ -6632,27 +6655,63 @@ impl Runtime {
         self.queue_sound_class_entry(index, wav, at, volume, "sithSoundClass_PlayModeFirstEx (0x4e6af0)");
     }
 
+    /// `sithSoundMixer_GetThingSoundIdx` (`0x4dc750`): the first channel playing `wav` (lower case)
+    /// on `thing`, or on any thing for `None`; -1 for none. A channel whose end the clock has passed
+    /// is dropped first: the app's playback ends with the wav's length, which is when the engine
+    /// frees the channel.
+    fn sith_sound_mixer_get_thing_sound_idx(&mut self, thing: Option<usize>, wav: &str) -> i32 {
+        let now_ms = self.game_clock.as_millis() as u32;
+        self.sound_channels.retain(|c| c.until == u32::MAX || now_ms < c.until);
+        self.sound_channels
+            .iter()
+            .position(|c| c.wav == wav && thing.is_none_or(|thing| c.thing == Some(thing)))
+            .map_or(-1, |index| index as i32)
+    }
+
     /// `sithSoundClass_PlayModeEntry` (`0x4e6cd0`): the row's flags (`[1]`) decide the call. A row
     /// whose flags carry `0x40` goes to `sithSoundMixer_PlaySoundPos` at the thing's position in its
     /// sector, a sound that belongs to no thing and has no awareness arm (`004e6cd0:38-41`). Every
     /// other row goes to `sithSoundMixer_PlaySoundThing` with the row, which hands the row's `[4]`,
     /// its maximum radius, to the event as `param_5` (`:34-35`); the volume (`[2] × param_3`) never
     /// reaches the event.
-    /// shortcut: a row carrying `0x400` returns early while its sound plays on any thing, and one
-    /// carrying `0x800` while it plays on this thing (`sithSoundMixer_GetThingSoundIdx` `0x4dc750`,
-    /// `004e6cd0:21-31`). The runtime has no list of the sounds the mixer is playing, so those rows
-    /// are queued again; two shipped rows carry `0x800`, the probe droids' `activate` rows in
-    /// `pb.snd` and `rs.snd`.
+    /// A row carrying `0x400` returns while its sound plays on any thing, and one carrying `0x800`
+    /// while it plays on this thing (`sithSoundMixer_GetThingSoundIdx` `0x4dc750`,
+    /// `004e6cd0:21-31`), read from the channels the runtime times ([`Runtime::sound_channels`];
+    /// two shipped rows carry `0x800`, the probe droids' `activate` rows in `pb.snd` and `rs.snd`).
+    /// The call's channel is kept on acceptance: bound to the thing through `PlaySoundThing`, to
+    /// none through `PlaySoundPos`, ending with the wav's length.
     fn queue_sound_class_entry(&mut self, index: usize, row: std::sync::Arc<SoundClassRow>, at: [f32; 3], volume: f32, source: &'static str) {
+        let wav = row.wav.to_ascii_lowercase();
+        let playing_on = if row.flags & 0x400 != 0 {
+            Some(None)
+        } else if row.flags & 0x800 != 0 {
+            Some(Some(index))
+        } else {
+            None
+        };
+        if playing_on.is_some_and(|thing| self.sith_sound_mixer_get_thing_sound_idx(thing, &wav) >= 0) {
+            return;
+        }
         let on_thing = row.flags & 0x40 == 0;
+        let length_ms = self.wav_length_ms.get(&wav).copied().unwrap_or(0);
         if on_thing {
             // `sithSoundClass_PlayModeEntry` plays every other row through `PlaySoundThing`
             // (`004e6cd0:34`); a call the mixer refuses plays nothing.
-            let length_ms = self.wav_length_ms.get(&row.wav.to_ascii_lowercase()).copied().unwrap_or(0);
             if !self.sith_sound_mixer_play_sound_thing(index, row.max, row.flags, length_ms) {
                 return;
             }
         }
+        let until = if row.flags & 0x1 != 0 {
+            u32::MAX
+        } else {
+            (self.game_clock.as_millis() as u32).wrapping_add(length_ms)
+        };
+        self.sound_channels.push(SoundChannel {
+            thing: on_thing.then_some(index),
+            wav,
+            row: Some(row.clone()),
+            until,
+        });
         let channel = self.sound_volume.len();
         self.sound_volume.push(volume);
         self.sound_pitch.push(1.0);
@@ -6718,6 +6777,9 @@ impl Runtime {
     /// (type 10). The channel release is the app's sound stop.
     fn sith_sound_class_stop_sound(&mut self, thing: usize, all_modes: bool) {
         let Some(kind) = self.types.get(thing).copied() else { return };
+        if all_modes {
+            self.sound_channels.retain(|c| c.thing != Some(thing));
+        }
         if (all_modes && kind == 2) || kind == 10 {
             self.things[thing].sound_replay_until = 0;
         }
@@ -6733,6 +6795,8 @@ impl Runtime {
             .is_some_and(|modes| modes.contains_key(mode));
         if has_mode {
             self.sound_stops.push((thing, mode.to_string()));
+            self.sound_channels
+                .retain(|c| !(c.thing == Some(thing) && c.row.as_ref().is_some_and(|r| r.event == mode)));
             self.sith_sound_class_stop_sound(thing, false);
         }
     }
@@ -14440,6 +14504,8 @@ impl Runtime {
         self.player_dead = false;
         self.restore_requested = false;
         self.death_prompt_at = None;
+        // and no channel either: the clock went back, so every timed channel is dropped.
+        self.sound_channels.clear();
         if let Some(blade) = &save.saber {
             let player = self.player_thing();
             self.saber.insert(player, blade.clone());
@@ -16897,14 +16963,26 @@ impl Runtime {
                     // (`004dba60:36-59`); a refused call plays nothing and answers 0, the mixer's
                     // answer when it opens no channel.
                     let length_ms = self.wav_length_ms.get(&name.to_ascii_lowercase()).copied().unwrap_or(0);
-                    let mixer_plays = !(lower.contains("thing") && flags & 0x80 != 0)
-                        || match usize::try_from(idx(1)).ok().filter(|t| *t < self.things.len()) {
-                            Some(thing) => self.sith_sound_mixer_play_sound_thing(thing, max_radius, flags as u32, length_ms),
-                            None => true,
-                        };
+                    let on_thing = lower.contains("thing") && flags & 0x80 != 0;
+                    let bound = usize::try_from(idx(1)).ok().filter(|t| *t < self.things.len());
+                    let mixer_plays = !on_thing
+                        || bound.is_none_or(|thing| self.sith_sound_mixer_play_sound_thing(thing, max_radius, flags as u32, length_ms));
                     if !mixer_plays {
                         return Value::Num(0.0);
                     }
+                    // The channel the call opened, for `sithSoundMixer_GetThingSoundIdx`: bound to
+                    // the thing through `PlaySoundThing`, to none through `PlaySoundPos`.
+                    let until = if flags & 0x1 != 0 {
+                        u32::MAX
+                    } else {
+                        (self.game_clock.as_millis() as u32).wrapping_add(length_ms)
+                    };
+                    self.sound_channels.push(SoundChannel {
+                        thing: on_thing.then_some(bound).flatten(),
+                        wav: name.to_ascii_lowercase(),
+                        row: None,
+                        until,
+                    });
                     // `PlaySound*` answers the **channel**, which is what `ChangeSoundVol` and
                     // `ChangeSoundPitch` take — `sithSoundMixer_PlaySound` returns one and the shipped
                     // scripts store it (`02_crowstart.cog`).
@@ -21902,6 +21980,71 @@ mod tests {
         assert_eq!(rt.things[0].sound_replay_until, 2600, "the clock plus the length");
         rt.sith_sound_class_stop_mode(0, "happy");
         assert_eq!(rt.things[0].sound_replay_until, 0, "StopMode did not clear the player's gate");
+    }
+
+    /// `sithSoundClass_PlayModeEntry`'s `0x400`/`0x800` rows return while their sound plays
+    /// (`004e6cd0:21-31` over `sithSoundMixer_GetThingSoundIdx` `0x4dc750`): `0x800` on the thing,
+    /// `0x400` on any thing. A channel ends with the wav's length, with `StopSound(thing, 0)` and
+    /// with `StopMode` for its own mode; `FreeThing` unbinds it.
+    #[test]
+    fn a_0x800_row_does_not_restart_while_its_sound_plays_on_the_thing() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        rt.things = vec![base.clone(), base.clone(), base];
+        rt.templates = vec!["walkplayer".into(), "probe".into(), "probe".into()];
+        rt.types = vec![10, 2, 2];
+        rt.template_soundclass.insert("probe".into(), "pb.snd".into());
+        rt.sound_classes.insert(
+            "pb.snd".into(),
+            std::collections::BTreeMap::from([
+                ("activate".to_string(), vec![sound_row("act1.wav", 1.0)]),
+                ("moving".to_string(), vec![sound_row("move1.wav", 1.0)]),
+            ]),
+        );
+        let row = |rt: &mut Runtime, mode: &str, flags: u32| {
+            let row = std::sync::Arc::make_mut(&mut rt.sound_classes.get_mut("pb.snd").unwrap().get_mut(mode).unwrap()[0]);
+            row.flags = flags;
+            row.max = 4.0;
+            row.event = mode.to_string();
+        };
+        rt.wav_length_ms.insert("act1.wav".into(), 1000);
+        rt.wav_length_ms.insert("move1.wav".into(), 1000);
+        row(&mut rt, "activate", 0x800);
+        rt.game_clock = std::time::Duration::from_millis(1000);
+        rt.queue_mode_sound(1, "activate", [0.0; 3]);
+        assert_eq!(rt.sounds.len(), 1);
+        assert_eq!((rt.sound_channels[0].thing, rt.sound_channels[0].until), (Some(1), 2000), "bound to the thing until the length passes");
+        // On the same thing inside the length the row is refused; on another thing it plays.
+        rt.game_clock = std::time::Duration::from_millis(1500);
+        rt.queue_mode_sound(1, "activate", [0.0; 3]);
+        assert_eq!(rt.sounds.len(), 1, "a 0x800 row restarted on the thing");
+        rt.queue_mode_sound(2, "activate", [0.0; 3]);
+        assert_eq!(rt.sounds.len(), 2, "a 0x800 row is bound to its own thing");
+        // The length passed on thing 1: its channel is gone and the row plays again.
+        rt.game_clock = std::time::Duration::from_millis(2500);
+        rt.queue_mode_sound(1, "activate", [0.0; 3]);
+        assert_eq!(rt.sounds.len(), 3);
+        // `0x400`: the sound on any thing refuses the row, so thing 2 waits for thing 1's channel.
+        row(&mut rt, "activate", 0x400);
+        rt.queue_mode_sound(2, "activate", [0.0; 3]);
+        assert_eq!(rt.sounds.len(), 3, "a 0x400 row played while its sound played on another thing");
+        // `StopMode` releases its own mode's channel alone.
+        row(&mut rt, "moving", 0x800);
+        rt.queue_mode_sound(1, "moving", [0.0; 3]);
+        assert_eq!(rt.sounds.len(), 4);
+        rt.sith_sound_class_stop_mode(1, "moving");
+        assert_eq!(rt.sith_sound_mixer_get_thing_sound_idx(Some(1), "move1.wav"), -1, "StopMode left its mode's channel");
+        assert!(rt.sith_sound_mixer_get_thing_sound_idx(Some(1), "act1.wav") >= 0, "StopMode released another mode's channel");
+        // `FreeThing` unbinds the thing's one-shots: nothing plays on it, the sound still plays.
+        rt.sith_sound_mixer_free_thing(1);
+        assert_eq!(rt.sith_sound_mixer_get_thing_sound_idx(Some(1), "act1.wav"), -1);
+        assert!(rt.sith_sound_mixer_get_thing_sound_idx(None, "act1.wav") >= 0, "FreeThing ended a one-shot");
+        // `StopSound(thing, 0)` releases what is bound to the thing.
+        row(&mut rt, "activate", 0x800);
+        rt.queue_mode_sound(2, "activate", [0.0; 3]);
+        assert!(rt.sith_sound_mixer_get_thing_sound_idx(Some(2), "act1.wav") >= 0, "the row did not play on thing 2");
+        rt.sith_sound_class_stop_sound(2, true);
+        assert_eq!(rt.sith_sound_mixer_get_thing_sound_idx(Some(2), "act1.wav"), -1, "StopSound left the thing's channel");
     }
 
     /// A savegame carries no replay gate (`sithDSSThing_FullDescription`, `0x4f4210`, has no

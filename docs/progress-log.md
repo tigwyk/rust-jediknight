@@ -10790,3 +10790,37 @@ type's is still the port's 1 unit, since the port's sprite and particle records 
 After the change `cargo test --release` passes 604 tests, the eight headless checks pass, the
 route gate reads 85/1204 and the audio gate 1 drift (tick 180), 0 failures, all on a fresh build
 through the gates' guard.
+
+## The mixer's channels, timed by the runtime, gate the `0x400`/`0x800` rows (#156, row 210)
+
+Row 210's first declared difference was `sithSoundClass_PlayModeEntry`'s early return
+(`004e6cd0:21-31`): a row whose flags carry `0x400` returns while `sithSoundMixer_GetThingSoundIdx(0,
+sound)` finds a channel, one carrying `0x800` while `GetThingSoundIdx(thing, sound)` does. The
+lookup (`0x4dc750`) walks the mixer's channel table (`DAT_00836030`, stride 0x5c): a channel matches
+when its sound is the one asked for and, when a thing is given, its bound thing is that thing.
+`sithSoundClass_StopSound(thing, mode)` (`0x4dd080`) releases the thing's channels (`0x80`) whose
+class entry is `mode`, every one for mode 0; `sithSoundMixer_FreeThing` (`0x4dcf20`) ends the
+thing's loops and unbinds its one-shots, which play on where they were requested. The port had no
+list of what the mixer is playing, so those rows queued again.
+
+The runtime now keeps the channels it can time (`Runtime::sound_channels`,
+`SoundChannel { thing, wav, row, until }`): `queue_sound_class_entry` and the `PlaySound*` verb
+push one when the mixer accepts the call, bound to the thing through `PlaySoundThing` and to none
+through `PlaySoundPos`, ending at the engine clock plus the wav's length (`u32::MAX` for a loop),
+the same length the replay gate reads. `sith_sound_mixer_get_thing_sound_idx` drops the channels
+the clock has passed and answers the engine's index or -1; `stop_sound(thing, 0)` drops the thing's
+channels, `stop_mode` the ones its own mode's rows started, `free_thing` the loops and the binding,
+and `restore` all of them. `queue_sound_class_entry` returns early as the engine does before any
+call. Two shipped rows carry `0x800`, the probe droids' `activate` rows in `pb.snd` and `rs.snd`.
+
+What the model cannot see: a channel the app ends early for a reason the runtime does not know
+(the audio schedule's own cull) counts as playing until its length passes, as the replay gate
+already does.
+
+`a_0x800_row_does_not_restart_while_its_sound_plays_on_the_thing` holds the same-thing refusal,
+the other thing playing, the length passing, the `0x400` refusal from another thing's channel,
+`StopMode` releasing its own mode alone, `FreeThing` unbinding and `StopSound(thing, 0)`.
+
+After the change `cargo test --release` passes 605 tests, the eight headless checks pass, the
+route gate reads 85/1204 and the audio gate 1 drift (tick 180), 0 failures, all on a fresh build
+through the gates' guard.
