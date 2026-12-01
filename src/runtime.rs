@@ -5762,7 +5762,12 @@ impl Runtime {
             && thing.arrived
         {
             thing.arrived = false;
+            let at = thing.pos;
             pass.arrived.push(index);
+            // `sithTrackThing_Arrivedidk`'s last branch (`004faac0:41-42`) and `sithTrackThing_Stop`
+            // (`004fb5f0:14-15`): mode 5 `moving` stops and mode 4 `stopmove` plays first.
+            self.sith_sound_class_stop_mode(index, "moving");
+            self.queue_first_mode_sound(index, "stopmove", at, 1.0);
             for instance in self.thing_instances(index) {
                 self.pending_messages.push((instance, "arrived", [0.0; 2], None, None));
             }
@@ -15322,6 +15327,8 @@ impl Runtime {
                 match self.things.get_mut(index) {
                     Some(t) if t.target.is_some() || t.spin.is_some() => {
                         t.paused = true;
+                        // `sithTrackThing_PathMovePause` (`004fb650:12`): mode 5 stops with the move.
+                        self.sith_sound_class_stop_mode(index, "moving");
                         Value::Num(index as f64)
                     }
                     _ => Value::Num(-1.0),
@@ -15333,6 +15340,10 @@ impl Runtime {
                 match self.things.get_mut(index) {
                     Some(t) if t.paused => {
                         t.paused = false;
+                        // `sithTrackThing_PathMoveResume` (`004fb690:12`): mode 5 plays first again.
+                        if let Some(at) = self.things.get(index).map(|t| t.pos) {
+                            self.queue_first_mode_sound(index, "moving", at, 1.0);
+                        }
                         Value::Num(index as f64)
                     }
                     _ => Value::Num(-1.0),
@@ -16817,11 +16828,15 @@ impl Runtime {
             "movetoframe" => {
                 if let (Ok(index), Ok(goal)) = (usize::try_from(idx(0)), usize::try_from(idx(1)))
                     && self.floor_parent_move(index) == 2
-                    && let Some(t) = self.things.get_mut(index)
-                    && goal < t.frames.len()
+                    && goal < self.things[index].frames.len()
                 {
+                    // `sithTrackThing_MoveToFrame` (`004fa840:13-14`): mode 3 `startmove`, then mode
+                    // 5 `moving`, play first; the arrival check that follows may stop the latter.
+                    let at = self.things[index].pos;
+                    self.queue_first_mode_sound(index, "startmove", at, 1.0);
+                    self.queue_first_mode_sound(index, "moving", at, 1.0);
                     let speed = num(2) as f32 * 0.1;
-                    t.move_to_frame(goal, if speed == 0.0 { 0.5 } else { speed });
+                    self.things[index].move_to_frame(goal, if speed == 0.0 { 0.5 } else { speed });
                     self.things_moved += 1;
                 }
                 Value::Nil
@@ -26621,6 +26636,70 @@ mod tests {
         // A mover whose class has no `moving` row releases nothing.
         let (mut rt, solids) = ai_walker_runtime(-1.0, "alignment=-1.0, rank=0.5\n\nReturnHome\n");
         arrive(&mut rt, &solids);
+        assert!(rt.sound_stops.is_empty());
+    }
+
+    /// The path movers' sound modes: `sithTrackThing_MoveToFrame` (`004fa840:13-14`) plays `startmove`
+    /// (3) then `moving` (5) first; `sithTrackThing_Arrivedidk`'s last branch (`004faac0:41-42`) and
+    /// `sithTrackThing_Stop` (`004fb5f0:14-15`) stop `moving` and play `stopmove` (4);
+    /// `PathMovePause` (`004fb650:12`) stops `moving` and `PathMoveResume` (`004fb690:12`) plays it again.
+    #[test]
+    fn a_path_mover_plays_and_stops_its_moving_modes() {
+        let row = |wav: &str, event: &str| {
+            std::sync::Arc::new(SoundClassRow {
+                wav: wav.into(),
+                class: "door.snd".into(),
+                event: event.into(),
+                min: 0.0,
+                max: 4.0,
+                volume: 1.0,
+                flags: 1,
+            })
+        };
+        let mut rt = door_runtime();
+        rt.templates = vec!["door1".into()];
+        rt.template_move.insert("door1".into(), "path".into());
+        rt.template_soundclass.insert("door1".into(), "door.snd".into());
+        rt.sound_classes.insert(
+            "door.snd".into(),
+            std::collections::BTreeMap::from([
+                ("startmove".to_string(), vec![row("start.wav", "startmove")]),
+                ("moving".to_string(), vec![row("move.wav", "moving")]),
+                ("stopmove".to_string(), vec![row("stop.wav", "stopmove")]),
+            ]),
+        );
+        rt.thing_links = vec![(5, 0, 0)];
+        rt.things[0].frames = vec![[0.0; 6], [0.0, 0.0, 4.0, 0.0, 0.0, 0.0]];
+        let played = |rt: &Runtime| {
+            rt.sounds.iter().filter(|s| s.class_row.is_some()).map(|s| s.class_row.as_ref().unwrap().event.clone()).collect::<Vec<_>>()
+        };
+        rt.call("MoveToFrame", &[Value::Num(0.0), Value::Num(1.0), Value::Num(10.0)]);
+        assert_eq!(played(&rt), ["startmove", "moving"], "MoveToFrame plays modes 3 then 5");
+        assert_eq!(rt.call("PathMovePause", &[Value::Num(0.0)]), Value::Num(0.0));
+        assert_eq!(rt.sound_stops, [(0, "moving".to_string())], "a pause releases mode 5");
+        assert_eq!(rt.call("PathMoveResume", &[Value::Num(0.0)]), Value::Num(0.0));
+        assert_eq!(played(&rt), ["startmove", "moving", "moving"], "a resume plays mode 5 again");
+        // A goal already reached stops at once: `StopThing`'s `stop_path` is read by the next step.
+        rt.call("StopThing", &[Value::Num(0.0)]);
+        for _ in 0..3 {
+            rt.step(None, 0.1);
+        }
+        assert_eq!(rt.sound_stops, [(0, "moving".to_string()), (0, "moving".to_string())], "a stop releases mode 5");
+        assert_eq!(played(&rt).last().map(String::as_str), Some("stopmove"), "a stop plays mode 4");
+        // So does the arrival at a frame the door travels to.
+        rt.call("MoveToFrame", &[Value::Num(0.0), Value::Num(0.0), Value::Num(10.0)]);
+        for _ in 0..60 {
+            rt.step(None, 0.1);
+        }
+        assert_eq!(rt.things[0].frame, 0.0, "the door never arrived");
+        assert_eq!(rt.sound_stops.len(), 3, "the arrival did not release mode 5: {:?}", rt.sound_stops);
+        assert_eq!(played(&rt).last().map(String::as_str), Some("stopmove"), "the arrival did not play mode 4");
+        // A mover whose class has no such rows releases and plays nothing.
+        let mut rt = door_runtime();
+        rt.templates = vec!["door1".into()];
+        rt.template_move.insert("door1".into(), "path".into());
+        rt.call("StopThing", &[Value::Num(0.0)]);
+        rt.step(None, 0.1);
         assert!(rt.sound_stops.is_empty());
     }
 

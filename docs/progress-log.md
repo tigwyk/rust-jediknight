@@ -10889,3 +10889,31 @@ face wound with its normal and a face with no normal row. `cargo test --release`
 the eight headless checks pass, the route gate reads 85/1204 and the audio gate 1 drift (tick
 180), 0 failures. The spawn capture and the goal-sight third-person capture show the body and the
 patrons; no retail pair was captured for this change.
+
+## The path movers' sound modes (#156, row 207)
+
+The AI move arm's arrival stops sound mode 5 (`43a8954`), but the engine's other
+`sithSoundClass_StopMode` callers are the path movers, and none of them was ported. The retail
+sound-mode table (`.rdata` at `0x54b408`, 96 names, which is `StopMode`'s `mode < 0x60`) names
+mode 3 `startmove`, mode 4 `stopmove` and mode 5 `moving`.
+
+- `sithTrackThing_MoveToFrame` (`004fa840:13-14`): with the frame in range, `PlayModeFirst(thing, 3)`
+  then `PlayModeFirst(thing, 5)`, before the arrival check, which may stop the latter at once.
+- `sithTrackThing_Arrivedidk` (`004faac0:41-42`) and `sithTrackThing_Stop` (`004fb5f0:14-15`):
+  `StopMode(thing, 5)`, `PlayModeFirst(thing, 4)`, then `arrived` to the thing's Cogs.
+- `sithTrackThing_PathMovePause` (`004fb650:12`): `StopMode(thing, 5)` and flag `0x80`;
+  `sithTrackThing_PathMoveResume` (`004fb690:12`): `PlayModeFirst(thing, 5)` and the flag cleared.
+
+The port: `MoveToFrame` queues `startmove` then `moving` through `queue_first_mode_sound` before
+`move_to_frame`. `sith_track_thing_arrived`, the one place `ThingState::stop_path` is read (a path's
+arrival and `StopThing` both end there), stops `moving` and queues `stopmove`. The pause and
+resume verbs stop and replay `moving`. A class without the rows queues nothing.
+
+`a_path_mover_plays_and_stops_its_moving_modes` holds the two plays of `MoveToFrame`, the pause's
+release, the resume's replay, `StopThing`'s release and `stopmove`, the travelled arrival's pair,
+and a class without the rows. `cargo test --release` passes 607 tests and the eight headless checks
+pass. The route gate reads 89/1204, four more than before: rows 720, 828, 864 and 1116 now carry
+`df_door1-1/-2/-3.wav`, the `sm_door.snd` foley of the door the route opens, which the committed
+port oracle predates (the retail audio trace ends at tick 684 and has no sample there). The fixtures
+are frozen; refreshing the port oracle is the user's call. The audio gate reads 1 drift (tick 180),
+0 failures.
