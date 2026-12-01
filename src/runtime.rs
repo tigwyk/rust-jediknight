@@ -2523,6 +2523,10 @@ pub struct Runtime {
     pub key_base: std::collections::BTreeMap<usize, ([f32; 3], f32, f32, f32)>,
     /// `PlayMode`: which animation a script asked a thing to play.
     pub play_mode: std::collections::BTreeMap<usize, i32>,
+    /// A row `sithPuppet_PlayMode` (`0x4e47d0`) started this step, `(thing, mode)`, for the app
+    /// to play in the puppet's mode slot (`puppet+0x1c`): the runtime knows a row's presence,
+    /// not its key's frames. `animate_actors` drains it.
+    pub mode_tracks: Vec<(usize, i32)>,
     /// `sithPuppet_UpdateThingMove`'s (`0x4e4380`) stride per puppet thing: the engine's animation
     /// index (`puppet+0x2c`) and the speed it returned, which `sithPuppet_UpdatePuppet` advances a
     /// stride key flagged `1` by.
@@ -3705,6 +3709,7 @@ impl Runtime {
             user_data: Default::default(),
             actor_weapon: Default::default(),
             play_mode: Default::default(),
+            mode_tracks: Vec::new(),
             puppet_stride: Default::default(),
             render_animation: BTreeMap::new(),
             restored_animation: BTreeMap::new(),
@@ -4226,6 +4231,7 @@ impl Runtime {
         self.play_key.remove(&index);
         self.key_base.remove(&index);
         self.play_mode.remove(&index);
+        self.mode_tracks.retain(|(thing, _)| *thing != index);
         self.puppet_stride.remove(&index);
         self.render_animation.remove(&index);
         self.restored_animation.remove(&index);
@@ -5163,6 +5169,7 @@ impl Runtime {
             self.sith_ai_free(i);
         }
         self.play_key.remove(&i);
+        self.mode_tracks.retain(|(thing, _)| *thing != i);
         self.key_base.remove(&i);
         self.render_animation.remove(&i);
         self.restored_animation.remove(&i);
@@ -6414,7 +6421,9 @@ impl Runtime {
     /// `sithAI_Jump` (`0x4eacf0`): a move at speed **2.0** (`0x40000000`) toward the stored
     /// destination, puppet play mode `0x1b`, and — when `sithPuppet_PlayMode` (`0x4e47d0`) answers
     /// `-1`, i.e. the puppet has no `jump` row for its current move mode —
-    /// `sithPlayerActions_JumpWithVel` (`0x4fc270`), which adds `jumpspeed` straight up. The
+    /// `sithPlayerActions_JumpWithVel` (`0x4fc270`), which adds `jumpspeed` straight up. With a
+    /// row the `jump` key takes the mode slot (`mode_tracks`) and the body adds no velocity: the
+    /// track moves only a path mover (`sithPuppet_UpdatePuppet`, `004e3de0:95-125`). The
     /// 2000 ms lockout and the moving flag close it.
     fn ai_jump_move(&mut self, actor: usize, pos: [f32; 3]) {
         self.ai_move_speed.insert(actor, 2.0);
@@ -6431,9 +6440,13 @@ impl Runtime {
                 ))
             });
         self.play_mode.insert(actor, 0x1b);
-        // shortcut: the recorded 0x1b track is not animated (0x4e47d0:34); the hop comes from
-        // JumpWithVel only when the puppet has no jump key, as the engine's PlayMode < 0 branch.
-        if !has_jump_key {
+        // With a row, `sithPuppet_PlayMode` (`0x4e47d0:24-36`) replaces the puppet's mode slot
+        // (`puppet+0x1c`) with the `jump` key and no velocity is added; the app plays the row
+        // (`animate_actors` takes `mode_tracks`). Without one it answers -1 and the hop comes
+        // from `sithPlayerActions_JumpWithVel`.
+        if has_jump_key {
+            self.mode_tracks.push((actor, 0x1b));
+        } else {
             self.sith_player_actions_jump_with_vel(actor, 1.0);
         }
         self.ai_move_lock.insert(actor, self.time + 2.0);
@@ -22229,12 +22242,14 @@ mod tests {
         assert_eq!(rt.ai_move_lock.get(&1), Some(&2.0));
         assert_eq!(rt.ai_flags.get(&1), Some(&0x1));
         assert_eq!(rt.ai_move_speed.get(&1), Some(&2.0));
+        assert_eq!(rt.mode_tracks, vec![(1, 0x1b)], "a jump row starts the 0x1b track");
 
         // No `jump` row at all: PlayMode answers -1, and `jumpspeed` 1.5 goes straight up.
         let mut rt = blocked_actor_rt(stand);
         assert!(rt.emit_ai_event(1, 0x400, None));
         assert!((rt.things[1].vel[2] - 1.5).abs() < 1e-5, "vel {:?}", rt.things[1].vel);
         assert_eq!(rt.play_mode.get(&1), Some(&0x1b));
+        assert!(rt.mode_tracks.is_empty(), "no row, no track");
         assert_eq!(rt.ai_move_lock.get(&1), Some(&2.0));
         assert_eq!(rt.ai_flags.get(&1), Some(&0x1));
 

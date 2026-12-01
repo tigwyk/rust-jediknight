@@ -10683,3 +10683,37 @@ seat over a `0x400000`, a `0x800000` and an unflagged thing; the first two were 
 After the change `cargo test --release` passes 601 tests, the eight headless checks pass, the
 route gate reads 85/1204 and the audio gate 1 drift (tick 180), 0 failures, all on a fresh build
 through the gates' guard.
+
+## The `0x1b` jump track plays its row in the puppet's mode slot (#156, row 207)
+
+Row 207's last shortcut on the jump said the recorded `0x1b` track was not animated. Reading
+the engine first corrected the premise: the track does not move a physics body at all.
+`sithAI_Jump` (`0x4eacf0`) sets the move at 2.0 toward the point and calls
+`sithPuppet_PlayMode(thing, 0x1b, 0)`; with a `jump` row the call answers a track and
+`sithPlayerActions_JumpWithVel` is not called, so no velocity is added, and
+`sithPuppet_UpdatePuppet` (`004e3de0:95-125`) moves a thing by its keyframes only when
+`moveType` is 2, a path mover. A puppet with a row therefore dashes under the track and one
+without hops, in the engine as in the port. What the port lacked was the row itself:
+`Runtime::play_mode` recorded the mode and nothing played it.
+
+`sithPuppet_PlayMode` (`0x4e47d0:24-36`) takes the puppet's mode slot (`puppet+0x1c`): it
+removes the track there — a draw or holster row still playing — and plays the row's key at
+once (the shipped `jump` rows carry flags `0x38`: reuse, no fade-in, status `0x80`). The
+runtime now publishes each track it starts (`Runtime::mode_tracks`, `(thing, mode)`;
+`ai_jump_move` only when `has_jump_key`, since without a row the call answers -1), and
+`animate_actors` drains the list and sets the actor's mode slot — the same `drawing` field a
+draw row uses — to the row and its key's playtime.
+`a_jump_adds_velocity_only_when_the_puppet_has_no_jump_row` asserts the publication with a row
+and its absence without one; `static_template_class_cog_is_shared_across_level_things` pushes a
+`0x1b` track at its puppet actor and reads `jump` in the slot for the key's two seconds.
+
+Windowed check, with the user's leave: a temporary hook fired event `0x400` on level 1's thing
+144 (`reeyeesfist`, `ryfist.pup`) at AI tick 90 of a `--shot` capture at 1/30 s from a vantage
+aimed at the actor, with the goal placed behind it so the leap's gates pass. The log read
+`thing 144 plays `ryjumpa.key` (jump, 0.13 u/s at yaw 105)`; frame 97 differs from the same
+capture without the hook in 452 pixels, all in that actor, which stands with an arm raised
+without the track and is crouched with both arms forward with it. The hook is not in the tree.
+
+After the change `cargo test --release` passes 601 tests, the eight headless checks pass, the
+route gate reads 85/1204 and the audio gate 1 drift (tick 180), 0 failures, all on a fresh
+build through the gates' guard.
