@@ -357,9 +357,11 @@ pwsh -NoProfile -File tools/parity/route-gate.ps1 -Manifest tools/parity/routes/
 ```
 
 The route gate and the audio gate find the executable through `cargo metadata`
-(`target_directory\release\bevi-knight.exe`), so a `CARGO_TARGET_DIR` in the environment cannot leave
-them replaying another tree's build, and they refuse an executable older than the newest file under
-`src/` or `Cargo.toml`/`Cargo.lock`: a stale build fails before the first replay, not in a verdict.
+(`target_directory\release\bevi-knight.exe`) and refuse two kinds of wrong build before the first
+replay: one older than the newest file under `src/` or `Cargo.toml`/`Cargo.lock` (`stale build`),
+and one compiled from another tree (`foreign build`): `--build-id` prints the executable's own
+`CARGO_MANIFEST_DIR`, fixed at compile time, because a checkout sharing cargo's target directory
+can write a newer executable of its own. Each gate prints the path it replays and its build time.
 
 Files:
 

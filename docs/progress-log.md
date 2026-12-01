@@ -10637,13 +10637,23 @@ own output, and the user chose to regenerate them: both files are the current tr
 door oracle did not change), and the audio gate reads 14 one-shots with every oracle stage
 passing, 1 drift (tick 180), 0 failures.
 
-## The route and audio gates resolve their executable through cargo and refuse a stale build
+## The route and audio gates resolve their executable through cargo and refuse a stale or foreign build
 
 `route-gate.ps1` and `audio-gate.ps1` took `target\release\bevi-knight.exe` whatever `cargo build
 --release` had written, which is how the readings above went stale. Each takes the executable from
-`cargo metadata`'s `target_directory` now, refuses one older than the newest file under `src/` or
-`Cargo.toml`/`Cargo.lock` before the first replay, and prints the path and its build time. With
-`CARGO_TARGET_DIR` set in the shell, the route gate printed
-`G:\GameDev\bevi-knight\target\release\bevi-knight.exe (built 2026-12-01 00:40:03Z)` and read
-85/1204; a source file touched after the build makes both gates stop on `stale build`. The README
-says so beside the gates' usage.
+`cargo metadata`'s `target_directory` now, prints the path and its build time, and refuses two
+kinds of wrong build before the first replay. One older than the newest file under `src/` or
+`Cargo.toml`/`Cargo.lock` stops the gate on `stale build`. One compiled from another tree stops it
+on `foreign build`: `--build-id` prints the executable's own `CARGO_MANIFEST_DIR`, fixed at compile
+time, and the gate compares it with its root, because a checkout sharing cargo's target directory
+can write a newer executable of its own - the bisects above did exactly that to `target\release`.
+
+Proven on this tree: with `CARGO_TARGET_DIR` set in the shell both gates stopped on `stale build`
+for the other directory's executable; a source file touched after the build stopped both the same
+way; a worktree built into the shared target directory left an executable that both gates refused
+as `built from 'G:\GameDev\bk-bisect'`; rebuilt here, the route gate printed
+`G:\GameDev\bevi-knight\target\release\bevi-knight.exe` with its build time and read 85/1204, and
+the audio gate its 1 drift, 0 failures. The identity is the tree's path, not a content hash: two
+builds of one path are told apart by the time check alone. The other scripts under
+`tools/parity/` still name `target\release\bevi-knight.exe`. The README says so beside the gates'
+usage.
