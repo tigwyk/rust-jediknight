@@ -356,6 +356,11 @@ pwsh -NoProfile -File tools/parity/route-gate.ps1 -Perturb   # ... and prove a p
 pwsh -NoProfile -File tools/parity/route-gate.ps1 -Manifest tools/parity/routes/level2-manifest.tsv
 ```
 
+The route gate and the audio gate find the executable through `cargo metadata`
+(`target_directory\release\bevi-knight.exe`), so a `CARGO_TARGET_DIR` in the environment cannot leave
+them replaying another tree's build, and they refuse an executable older than the newest file under
+`src/` or `Cargo.toml`/`Cargo.lock`: a stale build fails before the first replay, not in a verdict.
+
 Files:
 
 | Path | What it is |

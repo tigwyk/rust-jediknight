@@ -10605,7 +10605,7 @@ red first.
 After the change `cargo test --release` passes 601 tests with a clean environment, the eight
 headless checks pass on a fresh build, and the route gate reads 85/1204.
 
-## The gates ran a stale binary; the audio oracle no longer matches the port (#156)
+## The gates ran a stale binary; the audio oracles are regenerated (#156)
 
 A fresh build of the tree read differently from the binary the gates had been running. The
 session's environment carried `CARGO_TARGET_DIR` pointing at another checkout's target
@@ -10623,13 +10623,27 @@ awareness queue and its 1000 ms task) is the first commit the port oracle fails 
 trooper shot moves from tick 504 to 216, where the retail capture's row carries `trprsht1.wav`
 and `pistol-1.wav`. `fa090e7` (#169, a sound's awareness at its maximum radius × 0.6) is the
 first with three or more differences: the schedule grows from 10 to 17 one-shots. On the working
-tree it is 14 one-shots, 7 differences from `level1-audio-port.tsv`, and the retail comparison
-reports three ambient-volume rows (ticks 108, 144 and 180 at 0.400, 0.400 and 0.500 where retail
-reads 0.300; the stale binary reported tick 180 alone). The schedule and the trace at `1c2b154`
-and on the working tree are byte-identical, so `a79650a550`, `7ed7dea63b` and the template
-puppets above move nothing on the audio route.
+tree it is 14 one-shots, 7 differences from `level1-audio-port.tsv`. The retail comparison at the
+comparator's default epsilon (0.02) reports three ambient-volume rows (ticks 108, 144 and 180 at
+0.400, 0.400 and 0.500 where retail reads 0.300) where the stale binary reported tick 180 alone;
+at the gate's 0.12 the two new rows sit inside the tolerance it grants a one-sample phase shift,
+and the gate reads 1 drift as before. They come with #159 too: `1cdfc56` reads the same three
+rows, and `d231ec9`, which carries #161 but not #159, reads one. The schedule and the trace at
+`1c2b154` and on the working tree are byte-identical, so `a79650a550`, `7ed7dea63b` and the
+template puppets above move nothing on the audio route.
 
 The port's audio oracles (`level1-audio-port.tsv`, `level1-audio-schedule.tsv`) are the replay's
-own output. They have not been regenerated since the awareness work, so the audio gate fails at
-its oracle stage on every fresh build until they are. Regenerating them is the user's decision;
-this section records the readings and changes no fixture.
+own output, and the user chose to regenerate them: both files are the current tree's replay (the
+door oracle did not change), and the audio gate reads 14 one-shots with every oracle stage
+passing, 1 drift (tick 180), 0 failures.
+
+## The route and audio gates resolve their executable through cargo and refuse a stale build
+
+`route-gate.ps1` and `audio-gate.ps1` took `target\release\bevi-knight.exe` whatever `cargo build
+--release` had written, which is how the readings above went stale. Each takes the executable from
+`cargo metadata`'s `target_directory` now, refuses one older than the newest file under `src/` or
+`Cargo.toml`/`Cargo.lock` before the first replay, and prints the path and its build time. With
+`CARGO_TARGET_DIR` set in the shell, the route gate printed
+`G:\GameDev\bevi-knight\target\release\bevi-knight.exe (built 2026-12-01 00:40:03Z)` and read
+85/1204; a source file touched after the build makes both gates stop on `stale build`. The README
+says so beside the gates' usage.
