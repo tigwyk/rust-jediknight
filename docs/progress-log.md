@@ -10824,3 +10824,40 @@ the other thing playing, the length passing, the `0x400` refusal from another th
 After the change `cargo test --release` passes 605 tests, the eight headless checks pass, the
 route gate reads 85/1204 and the audio gate 1 drift (tick 180), 0 failures, all on a fresh build
 through the gates' guard.
+
+## The POV weapon, the reticle and the toggle read the engine's camera (#156, row 208)
+
+The external camera of the pit arm and the death camera left the port's first-person weapon, the
+saber blade and the reticle on screen: each was shown by its own condition (the viewmodel by the
+rig's `Chase` mode, the reticle always). The engine draws the weapon from one camera only:
+`jkPlayer_DrawPov` (`004051e0:28-29`) asks for camera 0, the POV, and the reticle of `jkHud_Draw`
+(`00407c10:222`) asks for the same camera and a player without `0x200`, the dead flag.
+
+`Runtime::pov_camera` is that test: camera 0 current and no focus thing. The viewmodel, the blade
+and the reticle (a new `Hud::crosshair` flag) follow it, so the external camera and the death camera
+draw none of the three, and the restore brings them back with camera 0.
+
+`sithCamera_CycleCamera` (`0x4c54d0`) is now `Runtime::sith_camera_cycle_camera`, which the verb
+and the V/C toggle both call. The toggle used to move the rig's `Chase` mode alone, so the runtime's
+cycle index and current camera stayed at 0 while the rig drew third person. The camera system also
+replays the call when the rig is in third person and the runtime's cycle index is 0, which is the
+state `BK_CHASE` boots in and the state a level change leaves (the engine's index outlives the
+level; the port's new `Runtime` starts at 0).
+
+`actors_follow_runtime` no longer skips the walkplayer. Its comment said the parts would fight
+`place_camera`; they cannot, because `place_camera` reads the body from the `Player` resource and
+not from the parts. Before, the local player's parts stayed where the level placed them.
+
+What this found and did not fix: the local player's parts still do not reach the frame in third
+person. The parts are at the player thing (`GlobalTransform`), `ViewVisibility` is true, the
+composed rest mesh of `ky.3do` is 313 triangles in a box 0.18 tall (`--model ky.3do`'s own
+numbers), and neither a sphere swapped into the mesh nor a flat red material shows at the body's
+place, 3 units ahead of the camera at zero angle. The cause is not in `draw_player_body`,
+`actors_follow_runtime`, the mesh builder or the material. Retail draws no local body from the POV,
+so the parity captures do not depend on it. The next step is the render-world extraction of the
+parts of `sim.entities[0]` against a patron's part (`ExtractMeshesForCamera`).
+
+`a_killed_player_leaves_the_death_camera_current_until_the_restore` asserts `pov_camera` at the
+start, under the external camera, under the death camera and after the restore. `cargo test
+--release` passes 605 tests, the eight headless checks pass, the route gate reads 85/1204 and the
+audio gate 1 drift (tick 180), 0 failures.

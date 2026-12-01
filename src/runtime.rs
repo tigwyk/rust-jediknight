@@ -14759,6 +14759,23 @@ impl Runtime {
         self.current_camera == 1 && self.camera_focus_thing().is_none()
     }
 
+    /// Whether the view is the POV camera on the local player (`sithCamera_Startup`'s camera 0,
+    /// type 1): what `jkPlayer_DrawPov` (`004051e0:28-29`) and the reticle of `jkHud_Draw`
+    /// (`00407c10:222`) ask for.
+    pub fn pov_camera(&self) -> bool {
+        self.current_camera == 0 && self.camera_focus_thing().is_none()
+    }
+
+    /// `sithCamera_CycleCamera` (`0x4c54d0`): the cycle index (`DAT_008ee5a8`) walks the engine's
+    /// two-entry table `{0, 1}` and that camera — the POV or the external one — becomes current.
+    pub(crate) fn sith_camera_cycle_camera(&mut self) {
+        self.camera_cycle = (self.camera_cycle + 1) % 2;
+        self.current_camera = self.camera_cycle;
+        if std::env::var_os("BK_CAMERA_TRACE").is_some() {
+            eprintln!("camera: CycleCamera -> slot {}", self.current_camera);
+        }
+    }
+
     /// The death camera's body: `sithCamera_Update`'s `0x40` case reads the focus thing's position
     /// (`thing+0xb8`). `Some` while camera 4 is current.
     pub fn death_camera_body(&self) -> Option<[f32; 3]> {
@@ -16374,11 +16391,7 @@ impl Runtime {
             // `jkGetSaberCam() == 1`, so it is how a cutscene hands the view back to the third-person
             // camera the player was already using.
             "cyclecamera" => {
-                self.camera_cycle = (self.camera_cycle + 1) % 2;
-                self.current_camera = self.camera_cycle;
-                if std::env::var_os("BK_CAMERA_TRACE").is_some() {
-                    eprintln!("camera: CycleCamera -> slot {}", self.current_camera);
-                }
+                self.sith_camera_cycle_camera();
                 Value::Nil
             }
             "getcurrentcamera" => Value::Num(self.current_camera as f64),
@@ -19027,18 +19040,22 @@ mod tests {
     fn a_killed_player_leaves_the_death_camera_current_until_the_restore() {
         let mut rt = blast_runtime(0.0);
         let saved = rt.snapshot();
+        assert!(rt.pov_camera(), "the start is the POV camera");
         rt.sith_camera_external_camera(0);
         assert!(rt.external_camera(), "the pit arm's camera 1 is the external camera");
+        assert!(!rt.pov_camera(), "the external camera is not the POV");
         rt.sith_camera_killed_player(1);
         assert_eq!(rt.current_camera, 1, "a trooper's death moves no camera");
         let (_, health) = rt.damage_player(1000.0, DAMAGE_ENERGY);
         assert_eq!(health, 0.0);
         assert_eq!(rt.death_camera_body(), Some([50.0, 0.0, 0.0]), "the death camera follows the player's body");
         assert!(!rt.external_camera());
+        assert!(!rt.pov_camera(), "the death camera is not the POV");
         rt.restore(&saved);
         assert_eq!(rt.death_camera_body(), None, "the restore left the death camera current");
         assert!(!rt.external_camera(), "the restore left the external camera current");
         assert_eq!(rt.current_camera, 0);
+        assert!(rt.pov_camera(), "the restore did not bring the POV camera back");
     }
 
     /// A blast fixture: thing 0 is the default player far away, thing 1 a trooper 0.3 units from

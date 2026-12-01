@@ -38,6 +38,9 @@ pub struct Hud {
     pub field_light: bool,
     /// Super shields / force surge swap in the alternate fonts and the force frame.
     pub super_shields: bool,
+    /// The reticle draws only from the POV camera on a living player (`jkHud_Draw` `00407c10:222`:
+    /// camera type 1, the player's thing without `0x200`).
+    pub crosshair: bool,
     pub force_surge: bool,
     /// The item in hand, by its `misc\items.dat` name (`bryar_pistol`), and how many of
     /// it the player carries. `None` hides the item panel, as an empty inventory does.
@@ -58,6 +61,7 @@ impl Default for Hud {
             ammo: 50,
             field_light: false,
             super_shields: false,
+            crosshair: true,
             force_surge: false,
             // Weapons have no icon in `ui\bm\` (their readout is the ammo counter); the
             // bottom panel is for inventory items like keys and bacta tanks.
@@ -321,7 +325,9 @@ pub fn draw_selected(
         );
     }
 
-    draw_crosshair(canvas, palette);
+    if hud.crosshair {
+        draw_crosshair(canvas, palette);
+    }
     let defs = gobs
         .read("misc\\items.dat")
         .map(|d| items(&String::from_utf8_lossy(&d)))

@@ -14918,6 +14918,11 @@ fn ui_input(
         && (keys.just_pressed(KeyCode::KeyV) || keys.just_pressed(KeyCode::KeyC))
     {
         chase.toggle();
+        // The toggle is `sithCamera_CycleCamera` (`0x4c54d0`): camera 0 or 1 is current by it, which
+        // is what lays the POV weapon and the reticle down in third person.
+        if let Some(sim) = sim.as_ref() {
+            sim.world.borrow_mut().sith_camera_cycle_camera();
+        }
         println!(
             "camera: {} person",
             if chase.third_person() { "third" } else { "first" }
@@ -22702,15 +22707,11 @@ fn actors_follow_runtime(
     let _span = Span::new("actors_follow_runtime");
     let (Some(sim), Some(mut actors)) = (sim, actors) else { return };
     let runtime = sim.world.borrow();
-    // The walkplayer is an actor too, but its drawn body is not what the runtime's position
-    // means: the camera is placed by `place_camera`, so moving its parts by this delta would
-    // fight that every frame.
-    let local_player = runtime
-        .templates
-        .iter()
-        .position(|t| t.eq_ignore_ascii_case("walkplayer"));
+    // The walkplayer is an actor too, and its parts follow the runtime's player thing like any
+    // other's: `place_camera` reads the body from the `Player` resource, not from the parts, so the
+    // third-person body, and the death camera's, is where the camera's body is.
     for actor in actors.0.iter_mut() {
-        if Some(actor.thing) == local_player || runtime.created_thing_serial(actor.thing).is_some() {
+        if runtime.created_thing_serial(actor.thing).is_some() {
             continue;
         }
         let Some(thing) = runtime.things.get(actor.thing) else { continue };
@@ -25472,6 +25473,15 @@ fn health_follows_damage(
         overlay.hud.ammo = ammo;
         overlay.dirty = true;
     }
+    // `jkHud_Draw` (`00407c10:222`) draws the reticle from the POV camera alone, and not for a dead
+    // player (`0x200`).
+    if let Some(overlay) = overlay.as_mut() {
+        let crosshair = rt.pov_camera() && rt.things[index].flags & 0x200 == 0;
+        if overlay.hud.crosshair != crosshair {
+            overlay.hud.crosshair = crosshair;
+            overlay.dirty = true;
+        }
+    }
     // The status bar's inventory strip: every bin the player holds, named by `misc\items.dat`. The
     // HUD was never fed this, so the panel stayed blank however much was picked up.
     if let Some(overlay) = overlay.as_mut() {
@@ -25988,12 +25998,19 @@ fn draw_viewmodel(
     mut materials: ResMut<Assets<StandardMaterial>>,
     player: Option<Res<Player>>,
     mut drawn: Query<&mut Transform, With<ViewmodelMesh>>,
+    mut visibility: Query<&mut Visibility, With<ViewmodelMesh>>,
     // The weapon rides the viewmodel camera, so its transform is the local one the camera sees.
     cam: Query<(Entity, &GlobalTransform, &Projection, &Camera), With<WorldCamera>>,
     mut tick: Local<u32>,
     mut last_clock: Local<f32>,
 ) {
     let (Some(gobs), Some(sim), Some(view)) = (archives, sim, view.as_mut()) else { return };
+    // `jkPlayer_DrawPov` (`004051e0:28-29`) draws the weapon only from the POV camera, and only
+    // when it is on the local player: the external and the death cameras draw none.
+    let pov = sim.world.borrow().pov_camera();
+    for mut visibility in &mut visibility {
+        *visibility = if pov { Visibility::Visible } else { Visibility::Hidden };
+    }
     // `BK_VIEW=x,y,z`: an explicit placement for framing a capture. Without it the weapon is
     // placed from the model's own geometry (see the spawn below), which is what makes a pistol and
     // a rifle frame themselves without a table of magic numbers.
@@ -26283,6 +26300,7 @@ fn draw_viewmodel(
                 MeshMaterial3d(material),
                 local,
                 ViewmodelMesh,
+                if pov { Visibility::Visible } else { Visibility::Hidden },
                 bevy::camera::visibility::NoFrustumCulling,
                 ChildOf(camera),
             ))
@@ -26696,9 +26714,15 @@ fn saber_blade(
     mut materials: ResMut<Assets<StandardMaterial>>,
     camera: Query<&GlobalTransform, (With<Camera3d>, Without<OverlayQuad>)>,
     mut drawn: Query<&mut Transform, With<SaberBladeMesh>>,
+    mut visibility: Query<&mut Visibility, With<SaberBladeMesh>>,
 ) {
     let (Some(sim), Some(blade)) = (sim, blade.as_mut()) else { return };
     let Some(view) = camera.iter().next() else { return };
+    // The blade is the POV weapon too (`jkPlayer_DrawPov`'s gate): none from the other cameras.
+    let pov = sim.world.borrow().pov_camera();
+    for mut visibility in &mut visibility {
+        *visibility = if pov { Visibility::Visible } else { Visibility::Hidden };
+    }
     let armed = {
         let rt = sim.world.borrow();
         let player = rt.player_thing();
@@ -26723,7 +26747,7 @@ fn saber_blade(
                     cull_mode: None,
                     ..default()
                 });
-                commands.spawn((Mesh3d(mesh), MeshMaterial3d(material), Transform::default(), SaberBladeMesh)).id()
+                commands.spawn((Mesh3d(mesh), MeshMaterial3d(material), Transform::default(), SaberBladeMesh, if pov { Visibility::Visible } else { Visibility::Hidden })).id()
             });
             // Out of the eye and down the view, a little to the right of centre: the hilt is in the
             // player's hand even though this build draws no hand.
@@ -31138,6 +31162,12 @@ fn place_camera(
         let mut rt = sim.world.borrow_mut();
         if rt.saber_cam != flag {
             rt.saber_cam = flag;
+        }
+        // `BK_CHASE`, or a level change under it, left the rig in third person with the runtime's
+        // cycle index at 0: the index is the player's setting, and `sithPlayer_NewPlayer` makes its
+        // camera current, so the toggle is replayed for the runtime.
+        if chase.third_person() && rt.current_camera == 0 && rt.camera_cycle == 0 {
+            rt.sith_camera_cycle_camera();
         }
     }
     // A script can point the camera at a thing of its own (`SetCameraFocus(slot, camera)` +
