@@ -10670,9 +10670,10 @@ own first word, which the `thingflags=` argument writes whole (`sithThing_ParseT
 `004cecb0:142`). `0x400000` plays `0x25` `jumpmetal`, `0x800000` `0x27` `jumpearth`, any other
 thing `0x24` `jump` (`:55-63`). The landing row reads the same word (`004ce050:86-96`,
 `landmetal`/`landearth`/`landhard`), and the port's `floor_landing` already had it; only the jump
-lacked it. The shipped walkable structures carry the bit: `crate6_1`, `crate6_2` and `xtank1a`
-declare `thingflags=0x400448`, and 120 `thingflags=` words over the fifteen levels and
-`static.jkl` set one of the two bits.
+lacked it. The shipped data uses both bits: `_walkstruct` and the things based on it (`crate6_1`,
+`crate6_2`, `xtank1a`) carry `thingflags=0x400048` or `0x400448` and are metal, and 03katarn's
+`bed` and `chair2` carry `0x800048` and are earth; 120 `thingflags=` words over the fifteen
+levels and `static.jkl` set one of the two bits.
 
 `sith_player_actions_jump_with_vel` reads the stood-on thing's `flags` when the seat has no
 surface. `jump_with_vel_runs_the_engines_type_typeflag_and_physics_gates` gained a thing-face

@@ -6449,7 +6449,7 @@ impl Runtime {
     /// (`thing+0x34`, `:24-27`): it hops, plays the jump row its floor's flags pick (`:33-63`;
     /// `thing+0x58` is the attached surface, `sithThing_AttachThingToSurface` `004cde80:39`, and
     /// `[4]` its flag word, the port's `surface_flags`, or, for a thing or a thing face, the stood-on
-    /// thing, whose first word is its `flags`; the sound-mode table `004e63e0:15-21`
+    /// thing, whose first word is its `thingflags=` word; the sound-mode table `004e63e0:15-21`
     /// numbers from 1: `0x24` `jump`, `0x25` `jumpmetal`, `0x26`
     /// `jumpwater`, `0x27` `jumpearth`) and detaches (`:68`). An underwater one hops and the flag
     /// clears (`:70-77`). `sithAI_Jump` (`0x4eacf0:19-21`) is the AI's call.
@@ -6472,7 +6472,7 @@ impl Runtime {
             // `thing+0x58` its `sithSurface`, `[4]` the port's `surface_flags`) plays `0x10000`
             // `jumpmetal`, `0x20000` or `0x40000` `jumpwater`, `0x80000` `jumpearth`, any other
             // `jump`. A thing or a thing face reads the stood-on thing's own flag word
-            // (`**(thing+0x58)`, the `flags=` arg `004cecb0:142`): `0x400000` `jumpmetal`,
+            // (`**(thing+0x58)`, the `thingflags=` arg `004cecb0:142`): `0x400000` `jumpmetal`,
             // `0x800000` `jumpearth`, any other thing `jump`.
             let mode = match seat.surface {
                 Some(surface) => {
