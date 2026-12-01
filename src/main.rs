@@ -22503,7 +22503,9 @@ fn cull_sectors(
         // That is coarser than the engine's per-thing clip (no per-triangle test), so it can fire a
         // frame early for something in the same room behind a pillar. `sithRender_RenderThings`
         // (`0x4c7be0`) skips flags `0x80012` and `0x8`, and the first-person camera's own thing.
-        let first_person = chase.as_deref().is_none_or(|chase| !chase.third_person());
+        // Camera 1, the external one, draws the player's thing as the toggle does: `sithPlayer_Update`'s
+        // pit arm leaves it current (`Runtime::external_camera`).
+        let first_person = chase.as_deref().is_none_or(|chase| !chase.third_person()) && !rt.external_camera();
         let player = rt.local_player();
         let seen: Vec<usize> = rt
             .things
@@ -26301,14 +26303,14 @@ fn draw_player_body(
     // has parked the camera closer than the body is big, where `cull_mode: None` shows its inside.
     let Some(sim) = sim else { return };
     let player = sim.world.borrow().player_thing();
-    let (pos, placed) = {
+    let (pos, placed, external) = {
         let rt = sim.world.borrow();
         let Some(thing) = rt.things.get(player) else { return };
-        (thing.pos, !thing.destroyed && rt.created_thing_serial(player).is_none())
+        (thing.pos, !thing.destroyed && rt.created_thing_serial(player).is_none(), rt.external_camera())
     };
     // Under 0.6 the boom has pulled the camera inside him, where `cull_mode: None` shows his insides;
     // retail never meets this because it draws no local body at all.
-    let shown = placed && chase.third_person()
+    let shown = placed && (chase.third_person() || external)
         && cam
             .iter()
             .next()
@@ -29848,6 +29850,20 @@ fn camera_placement(
     }
 }
 
+/// `sithCamera_Update`'s `0x40` case, the death camera `sithActor_KillActor` makes current for the
+/// local player: the eye sits `_DAT_00522df0` (0.2) along the normalized `DAT_005490a0` = (0, 1, 1)
+/// from the body's position, the view looks back down that line (the matrix's second row is the
+/// negated vector: yaw 180, pitched 45 degrees down), and `sithCamera_SearchSectorInRadius` pulls the
+/// eye back toward the body when a surface is in the way.
+fn death_camera_pose(body: Vec3) -> CameraPose {
+    let along = (Vec3::Y + Vec3::Z).normalize();
+    CameraPose {
+        eye: body + along * 0.2,
+        look: -along,
+        pull_focus: Some(body),
+    }
+}
+
 /// The engine's projection: a fixed **horizontal** field of view, with the vertical angle left to the
 /// window's aspect.
 ///
@@ -31122,8 +31138,13 @@ fn place_camera(
             rt.camera_focus_thing()
                 .and_then(|focus| rt.things.get(focus).map(|t| (t.pos, t.yaw, t.pitch))),
             rt.camera_shake(),
+            // `sithActor_KillActor` (`004ecfe0:44-45`) leaves camera 4, the death camera, current
+            // for the local player.
+            rt.current_camera == 4,
+            // `sithPlayer_Update`'s pit arm leaves camera 1, the external one, current on the player.
+            rt.external_camera(),
         )
-    }).unwrap_or((None, ([0.0; 3], [0.0; 3])));
+    }).unwrap_or((None, ([0.0; 3], [0.0; 3]), false, false));
     let focus_camera = camera_read.0;
     let focus = focus_camera.map(|(pos, yaw, pitch)| CameraFocus {
         pos: Vec3::from(pos),
@@ -31139,17 +31160,23 @@ fn place_camera(
         yaw: yaw.to_radians(),
         pitch: pitch.to_radians(),
     });
-    let mut pose = camera_placement(
-        player.body.pos,
-        player.body.eye,
-        player.body.yaw,
-        player.body.pitch,
-        chase.mode,
-        chase.length,
-        focus,
-        shake,
-        shot,
-    );
+    // A capture's shot wins over everything, the death camera included.
+    let death = camera_read.2 && shot.is_none();
+    let mut pose = if death {
+        death_camera_pose(player.body.pos)
+    } else {
+        camera_placement(
+            player.body.pos,
+            player.body.eye,
+            player.body.yaw,
+            player.body.pitch,
+            if camera_read.3 { CameraMode::ThirdPerson } else { chase.mode },
+            chase.length,
+            focus,
+            shake,
+            shot,
+        )
+    };
     // `SetPOVShake` and the scripted focus are already applied. The boom is the last player-owned
     // placement, and `sithCamera_SearchSectorInRadius` — the engine's own pull-in — shortens it to
     // the first thing between the eye and the camera.
@@ -31190,7 +31217,8 @@ fn place_camera(
         *tf = tf.looking_to(dir, Vec3::Z);
         // A capture's shot is an authored pose; movement lean would rotate the frame between two
         // supposedly identical captures.
-        if SHOT_AT.get().is_none() {
+        // The death camera has no lean either: the engine adds it in camera mode 1 alone.
+        if SHOT_AT.get().is_none() && !death {
             // The engine's own strafe lean (see camera_lean): the up axis tilts toward the right column.
             let lean = camera_lean(player.body.vel, player.body.yaw);
             if lean != 0.0 {
@@ -31470,7 +31498,7 @@ mod transition_tests {
 
 #[cfg(test)]
 mod camera_tests {
-    use super::{CameraFocus, CameraMode, CameraShake, Chase, camera_placement};
+    use super::{CameraFocus, CameraMode, CameraShake, Chase, camera_aim, camera_placement, death_camera_pose};
     use bevy::prelude::Vec3;
 
     #[test]
@@ -31533,6 +31561,20 @@ mod camera_tests {
         assert!((pose.eye - (focus.pos + Vec3::X * 3.0)).length() < 1e-6);
         assert!((pose.look - Vec3::new(-1.0, 0.0, 0.0)).length() < 1e-6);
         assert_eq!(pose.pull_focus, Some(focus.pos));
+    }
+
+    /// `sithCamera_Update`'s `0x40` case: 0.2 along the normalized (0, 1, 1) from the body, looking
+    /// back down that line, with the pull starting at the body (`sithCamera_SearchSectorInRadius`).
+    #[test]
+    fn the_death_camera_sits_a_fifth_along_the_body_and_looks_back_down() {
+        let body = Vec3::new(1.0, 2.0, 3.0);
+        let pose = death_camera_pose(body);
+        let along = (Vec3::Y + Vec3::Z).normalize();
+        assert!((pose.eye - (body + along * 0.2)).length() < 1e-6);
+        // Yaw 180, pitched 45 degrees down, is what the engine's matrix rows come to (`camera_aim`).
+        let aim = camera_aim(std::f32::consts::PI, -std::f32::consts::FRAC_PI_4);
+        assert!((pose.look - aim).length() < 1e-5, "the death camera's look is {:?}, not {aim:?}", pose.look);
+        assert_eq!(pose.pull_focus, Some(body));
     }
 
     #[test]
@@ -32253,6 +32295,7 @@ mod registration_tests {
             rt.damage_typed_from(0, 500.0, runtime::DAMAGE_IMPACT, 0);
             assert!(rt.things[0].flags & 0x200 != 0, "the killed action did not mark the player dead");
             assert_eq!(rt.death_prompt_at, Some(rt.time + 3.0));
+            assert_eq!(rt.death_camera_body(), Some(rt.things[0].pos), "the killed player's view is not the death camera");
         }
         let restore = app.world_mut().register_system(sith_player_restore);
         // Inside the 3 000 ms the dead arm returns before it reads a key.
@@ -32267,6 +32310,7 @@ mod registration_tests {
             assert!(!rt.player_dead, "the restore left the player dead");
             assert_eq!(rt.things[0].flags & 0x200, 0);
             assert!(rt.things[0].health > 0.0);
+            assert_eq!(rt.death_camera_body(), None, "the restore left the death camera current");
             assert_eq!(rt.hud_line(), Some("PRESS_ACTIVATE_TO_RESTART"));
         }
         std::fs::remove_dir_all(dir).unwrap();

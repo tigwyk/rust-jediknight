@@ -10052,7 +10052,7 @@ impl Runtime {
         // `0x400000`, falling faster than 3 u/s (`_DAT_00522e50` -3.0) in a `0x40` sector, takes
         // typeflag `0x400000` and thing flag `0x200`; the palette effect's fade then falls by
         // `dt * 0.7` (`_DAT_00522e54`) and `sithPlayer_KillPlayer` runs once it reaches zero.
-        // shortcut: the external death camera (`sithCamera_SetCameraFocus`) is not switched to.
+        // The external camera takes the view ([`Runtime::sith_camera_external_camera`]).
         {
             let mut rt = world.borrow_mut();
             let player = rt.local_player();
@@ -10069,6 +10069,7 @@ impl Runtime {
                 rt.things[p].flags |= 0x200;
                 body.fall_killed = true;
                 println!("fall death: the player fell out of the level; the palette starts to fade");
+                rt.sith_camera_external_camera(p);
             }
             if body.fall_killed {
                 body.fall_fade -= dt * 0.7;
@@ -13590,6 +13591,7 @@ impl Runtime {
                 // `sithActor_KillActor` runs its body only for a thing not yet dead (`0x200`).
                 if !was_dead {
                     self.sith_player_player_killed_action(player, None);
+                    self.sith_camera_killed_player(player);
                 }
             }
         }
@@ -13866,6 +13868,7 @@ impl Runtime {
                 // `sithActor_KillActor`'s player arm; the `0x200` guard is its first test.
                 if self.types.get(index).copied() == Some(10) && !was_dead {
                     self.sith_player_player_killed_action(index, usize::try_from(source).ok().filter(|_| source > 0));
+                    self.sith_camera_killed_player(index);
                 }
             }
             // `sithActor_KillActor` (`004ecfe0:20`) then stops all the thing's class sounds
@@ -14450,6 +14453,13 @@ impl Runtime {
             sector.light_end = *light;
             sector.light_rate = 0.0;
         }
+        // `sithPlayer_NewPlayer` (`004c8ec0:22-25`), which `sithPlayer_KillPlayer` and a load both run:
+        // cameras 0 and 1 point at the player again and the cycle camera is current, whatever the
+        // death camera or a script left.
+        let player = self.local_player();
+        self.camera_focus[0] = player;
+        self.camera_focus[1] = player;
+        self.current_camera = self.camera_cycle;
     }
 
     /// `UseBin(bin)`: switch an inventory item on, which is `sithInventory_ActivateBin`'s message —
@@ -14659,6 +14669,34 @@ impl Runtime {
     pub fn camera_focus_thing(&self) -> Option<usize> {
         let focus = self.camera_focus.get(self.current_camera).copied().flatten()?;
         (focus != self.player_thing()).then_some(focus)
+    }
+
+    /// `sithPlayer_Update`'s pit arm (`004c89d0:84-86`): `sithCamera_SetCameraFocus(&DAT_008ec860,
+    /// player, 0)` and `sithCamera_SetCurrentCamera(&DAT_008ec860)` — camera 1, the external one, takes
+    /// the view on the player until `sithPlayer_NewPlayer` hands it back to the cycle camera.
+    pub(crate) fn sith_camera_external_camera(&mut self, player: usize) {
+        self.camera_focus[1] = Some(player);
+        self.current_camera = 1;
+    }
+
+    /// `sithActor_KillActor` (`004ecfe0:44-45`): the local player's death leaves camera 4, the death
+    /// camera (`0x40`), current until the restore's `sithPlayer_NewPlayer`.
+    pub(crate) fn sith_camera_killed_player(&mut self, victim: usize) {
+        if Some(victim) == self.local_player() {
+            self.current_camera = 4;
+        }
+    }
+
+    /// Whether the view is the external camera: `sithCamera_Startup`'s camera 1 (type 4) is current on
+    /// the player, not on a script's thing.
+    pub fn external_camera(&self) -> bool {
+        self.current_camera == 1 && self.camera_focus_thing().is_none()
+    }
+
+    /// The death camera's body: `sithCamera_Update`'s `0x40` case reads the focus thing's position
+    /// (`thing+0xb8`). `Some` while camera 4 is current.
+    pub fn death_camera_body(&self) -> Option<[f32; 3]> {
+        (self.current_camera == 4).then(|| self.things.get(self.player_thing()).map(|t| t.pos)).flatten()
     }
 
     /// The yaw the **current script camera** looks along, for movement that is relative to the view.
@@ -18902,6 +18940,27 @@ mod tests {
         assert!(rt.player_dead && rt.restore_requested);
         assert_eq!(rt.things[0].health, health);
         assert_eq!(rt.things[0].head_pitch, 0.0);
+    }
+
+    /// The cameras the player's death moves: `sithPlayer_Update`'s pit arm makes the external one
+    /// (camera 1) current, `sithActor_KillActor` leaves the death one (camera 4) current for the local
+    /// player alone, and `sithPlayer_NewPlayer` on the restore hands the view back to the cycle camera.
+    #[test]
+    fn a_killed_player_leaves_the_death_camera_current_until_the_restore() {
+        let mut rt = blast_runtime(0.0);
+        let saved = rt.snapshot();
+        rt.sith_camera_external_camera(0);
+        assert!(rt.external_camera(), "the pit arm's camera 1 is the external camera");
+        rt.sith_camera_killed_player(1);
+        assert_eq!(rt.current_camera, 1, "a trooper's death moves no camera");
+        let (_, health) = rt.damage_player(1000.0, DAMAGE_ENERGY);
+        assert_eq!(health, 0.0);
+        assert_eq!(rt.death_camera_body(), Some([50.0, 0.0, 0.0]), "the death camera follows the player's body");
+        assert!(!rt.external_camera());
+        rt.restore(&saved);
+        assert_eq!(rt.death_camera_body(), None, "the restore left the death camera current");
+        assert!(!rt.external_camera(), "the restore left the external camera current");
+        assert_eq!(rt.current_camera, 0);
     }
 
     /// A blast fixture: thing 0 is the default player far away, thing 1 a trooper 0.3 units from

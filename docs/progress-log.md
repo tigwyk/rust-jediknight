@@ -10717,3 +10717,55 @@ without the track and is crouched with both arms forward with it. The hook is no
 After the change `cargo test --release` passes 601 tests, the eight headless checks pass, the
 route gate reads 85/1204 and the audio gate 1 drift (tick 180), 0 failures, all on a fresh
 build through the gates' guard.
+
+## The external and the death cameras are the engine's table (#156, row 208)
+
+Row 208's shortcut said the pit arm's external camera was not switched to. The engine's camera
+state is one pointer, `DAT_0082f104`, into a fixed table `sithCamera_Startup` builds
+(`0x4c4de0`): camera 0 is the POV (type 1), camera 1 the external one (type 4, the toggle's
+third person), 2 type 8, 3 the Cog camera (`0x20`, the console's after 30 s), 4 the death camera
+(`0x40`) and 5 type `0x80`; the Cog verbs `SetCameraFocus(slot, thing)` and
+`SetCurrentCamera(slot)` index that table (`0x506f60`, `0x507070`), and
+`sithCamera_ResetAllCameras` (`0x4c5150`, from the game start at `0x403c9b`) points every camera
+at the local player. Three sites move the pointer around the player's death: the pit arm
+(`004c89d0:84-86`) focuses camera 1 on the player and makes it current; `sithActor_KillActor`
+(`004ecfe0:44-45`) makes camera 4 current when the thing it killed is the local player's, after
+`sithPlayer_PlayerKilledAction`; and `sithPlayer_NewPlayer` (`004c8ec0:22-25`), which
+`sithPlayer_KillPlayer` and a load both run, focuses cameras 0 and 1 on the player again and
+calls `sithCamera_SetCurrentToCycleCamera`, the table's `{0, 1}` walk whose index
+`DAT_008ee5a8` the death never touches.
+
+The runtime's `current_camera` and `camera_focus` are that table already. The pit arm now calls
+`Runtime::sith_camera_external_camera` (focus 1 on the player, current 1), both kill sites call
+`Runtime::sith_camera_killed_player` (current 4 for the local player alone), and
+`Runtime::restore` ends with `NewPlayer`'s three lines. `Runtime::external_camera` is true while
+camera 1 is current on the player and not on a script's thing, and `Runtime::death_camera_body`
+gives the body the death camera reads.
+
+The death camera is `sithCamera_Update`'s `0x40` case. It normalizes `DAT_005490a0` = (0, 1, 1)
+in place, builds the frame from the negated vector (second row) and `DAT_00522b30` = 1.0 (the
+first and third rows, which `rdMatrix_Normalize34` make `(-1, 0, 0)` and `(0, -s, s)`),
+translates by the positive vector times `_DAT_00522df0` = 0.2 plus the thing's position, and
+runs `sithCamera_SearchSectorInRadius` from the thing's position to that eye. In the port's
+terms (`yaw_axes`: yaw `a` faces `(-sin a, cos a)`): the eye 0.2 along the normalized (0, 1, 1)
+from the body, looking back down the line (yaw 180, pitched 45 degrees down), with the natural
+up and no roll. `death_camera_pose` is that; the camera system takes it in place of
+`camera_placement` while camera 4 is current, a capture's `--shot-at` still wins, and the lean
+is not added (the engine adds it in mode 1 alone). While camera 1 is current on the player the
+rig is third person whatever the toggle says, and `animate_actors`'s seen test and
+`draw_player_body` treat the view as third person; the body stays hidden under the death camera
+by `draw_player_body`'s 0.6 rule (the eye is 0.2 from it).
+
+`a_killed_player_leaves_the_death_camera_current_until_the_restore` covers the pit arm's camera,
+a trooper's death moving none, the death camera on the player's body and the cycle camera after
+the restore; `a_dead_player_restores_the_level_autosave_on_the_activate_key` reads the death
+camera before the restore and none after;
+`the_death_camera_sits_a_fifth_along_the_body_and_looks_back_down` holds the pose to
+`camera_aim(π, -π/4)`.
+
+Not watched: both views are a dead player's, which needs a windowed run; the user's leave was
+for the jump alone.
+
+After the change `cargo test --release` passes 603 tests, the eight headless checks pass, the
+route gate reads 85/1204 and the audio gate 1 drift (tick 180), 0 failures, all on a fresh build
+through the gates' guard.
