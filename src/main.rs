@@ -1110,6 +1110,12 @@ fn main() {
                     std::path::PathBuf::from(actual),
                 ));
             }
+            // `--build-id`: the tree the executable was compiled from (`CARGO_MANIFEST_DIR` is
+            // fixed at compile time), for the parity gates' stale-build guard.
+            "--build-id" => {
+                println!("{}", env!("CARGO_MANIFEST_DIR"));
+                std::process::exit(0);
+            }
             // `--audio-schedule-verify <schedule>`: re-derive every row's gain from the shipped
             // `.snd` classes and check the row's class/event attribution against them.
             "--audio-schedule-verify" => {

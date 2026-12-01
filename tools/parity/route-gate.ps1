@@ -153,6 +153,12 @@ $Built = (Get-Item -LiteralPath $Exe).LastWriteTimeUtc
 if ($Built -lt $Newest.LastWriteTimeUtc) {
   throw ("stale build: {0} was written {1:u}; {2} is newer ({3:u}); run cargo build --release" -f $Exe, $Built, $Newest.FullName, $Newest.LastWriteTimeUtc)
 }
+# And the build must be this tree's: another checkout sharing cargo's target directory writes a
+# newer executable of its own, which the time check above would pass.
+$BuiltFrom = (& $Exe --build-id 2>$null | Select-Object -Last 1)
+if ($LASTEXITCODE -ne 0 -or -not $BuiltFrom -or [System.IO.Path]::GetFullPath($BuiltFrom).TrimEnd('\', '/') -ine [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/')) {
+  throw "foreign build: $Exe was built from '$BuiltFrom', not from '$Root'; run cargo build --release here"
+}
 Write-Host ("port: {0} (built {1:u})" -f $Exe, $Built)
 if (-not (Test-Path -LiteralPath $PortPath)) {
   throw "missing the committed port fixture $PortPath"
