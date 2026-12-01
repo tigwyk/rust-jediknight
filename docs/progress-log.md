@@ -10751,8 +10751,7 @@ terms (`yaw_axes`: yaw `a` faces `(-sin a, cos a)`): the eye 0.2 along the norma
 from the body, looking back down the line (yaw 180, pitched 45 degrees down), with the natural
 up and no roll. `death_camera_pose` is that; the camera system takes it in place of
 `camera_placement` while camera 4 is current, a capture's `--shot-at` still wins, and the lean
-is not added (the engine adds it in mode 1 alone). While camera 1 is current on the player the
-rig is third person whatever the toggle says, and `animate_actors`'s seen test and
+rig is third person whatever the toggle says, and `cull_sectors`'s seen test and
 `draw_player_body` treat the view as third person; the body stays hidden under the death camera
 by `draw_player_body`'s 0.6 rule (the eye is 0.2 from it).
 
@@ -10767,5 +10766,27 @@ Not watched: both views are a dead player's, which needs a windowed run; the use
 for the jump alone.
 
 After the change `cargo test --release` passes 603 tests, the eight headless checks pass, the
+route gate reads 85/1204 and the audio gate 1 drift (tick 180), 0 failures, all on a fresh build
+through the gates' guard.
+
+## A model thing is clipped by its model's radius (#156, row 208)
+
+Row 208's sentence on the drawn test said a 1-unit sphere stands in for
+`sithRender_RenderThings`' model-radius clip. The engine's loop (`0x4c7be0`) skips flags `0x80012`
+and `0x8` and the first-person camera's own thing (`*DAT_0082f104 & 0xfc == 0` and the focus),
+transforms the thing's position, and calls `rdClip_SphereInFrustrum(sector + 0x94, thing + 0x10c,
+radius)` with a radius per render type: a model's is `model3 + 0x5c`, the `.3do` header's
+`RADIUS` (`rdModel3_LoadEntry`, `00443e80:111`). `sithRender_RenderThing` runs only when the
+sphere is not wholly outside, the answer 2. `rdClip_SphereInFrustrum` (`0x4756e0`) is a box test in
+camera space whose x and y limits widen with depth; the port's six planes say the same of a
+sphere.
+
+`cull_sectors`'s seen test now reads the radius through `thing_clip_radius`: a model thing's
+(type 1) from its template's model in `World::models`, which the loader keeps as the engine uses
+it, a world quantity; a sprite's (`renderData + 0x24`), a particle's (`+ 0x3c`) or any other
+type's is still the port's 1 unit, since the port's sprite and particle records carry no radius.
+`a_model_thing_is_clipped_by_its_models_radius` holds the four readings.
+
+After the change `cargo test --release` passes 604 tests, the eight headless checks pass, the
 route gate reads 85/1204 and the audio gate 1 drift (tick 180), 0 failures, all on a fresh build
 through the gates' guard.

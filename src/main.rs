@@ -22296,6 +22296,18 @@ fn sphere_in_frustum(planes: &[[f32; 4]; 6], centre: Vec3, radius: f32) -> bool 
     planes.iter().all(|p| p[0] * centre.x + p[1] * centre.y + p[2] * centre.z + p[3] >= -radius)
 }
 
+/// `sithRender_RenderThings`' clip radius for a thing (`004c7be0`): a model thing's (type 1) is its
+/// model's `RADIUS` (`model3 + 0x5c`, `rdModel3_LoadEntry` `00443e80:111`); a sprite's, a particle's
+/// or any other type's is the port's 1 unit.
+fn thing_clip_radius(rt: &runtime::Runtime, world: Option<&World>, index: usize) -> f32 {
+    let Some(world) = world.filter(|_| rt.types.get(index) == Some(&1)) else { return 1.0 };
+    rt.templates
+        .get(index)
+        .and_then(|t| world.template_model.get(&t.to_ascii_lowercase()))
+        .and_then(|model| world.models.get(model))
+        .map_or(1.0, |model| model.radius)
+}
+
 /// Is a portal's polygon in front of the eye and on screen? `sithRender_SectorPortals` admits the
 /// room behind a doorway only while the doorway itself is on screen. The audio cull reuses the same
 /// rule: retail mixes a 3D sound only while its source room is drawn, which is why the bar's
@@ -22499,10 +22511,12 @@ fn cull_sectors(
         }
         // `created` is sent at level load (`sithOpenPostProcess`, `0x4c4880`), not here: the
         // engine's class scripts arm their wake-up timers before the first frame is drawn.
-        // A thing counts as drawn when its own sector is visible and its body is inside the frustum.
-        // That is coarser than the engine's per-thing clip (no per-triangle test), so it can fire a
-        // frame early for something in the same room behind a pillar. `sithRender_RenderThings`
-        // (`0x4c7be0`) skips flags `0x80012` and `0x8`, and the first-person camera's own thing.
+        // A thing counts as drawn when its own sector is visible and its bounding sphere — the
+        // model's radius for a model thing (`thing_clip_radius`) — is inside the frustum, which is
+        // `sithRender_RenderThings`' own clip (`rdClip_SphereInFrustrum`, `004c7be0`); the sector
+        // test is the port's (`cull_sectors`), so it can fire a frame early for something in the
+        // same room behind a pillar. `sithRender_RenderThings` (`0x4c7be0`) skips flags `0x80012`
+        // and `0x8`, and the first-person camera's own thing.
         // Camera 1, the external one, draws the player's thing as the toggle does: `sithPlayer_Update`'s
         // pit arm leaves it current (`Runtime::external_camera`).
         let first_person = chase.as_deref().is_none_or(|chase| !chase.third_person()) && !rt.external_camera();
@@ -22513,7 +22527,7 @@ fn cull_sectors(
             .enumerate()
             .filter(|(index, t)| t.flags & 0x80012 == 0 && t.flags & 8 == 0 && !(first_person && Some(*index) == player))
             .filter(|(_, t)| wanted.get(t.sector.max(0) as usize).copied().unwrap_or(true))
-            .filter(|(_, t)| sphere_in_frustum(&planes, Vec3::from(t.pos), 1.0))
+            .filter(|(index, t)| sphere_in_frustum(&planes, Vec3::from(t.pos), thing_clip_radius(&rt, level.as_deref(), *index)))
             .map(|(index, _)| index)
             .collect();
         for index in seen {
@@ -32099,6 +32113,22 @@ mod registration_tests {
         assert_eq!(*app.world().get::<Visibility>(placed).unwrap(), Visibility::Visible);
         assert!(app.world().get_entity(replacement).is_err());
         assert!(!app.world().resource::<Created>().drawn.contains_key(&0));
+    }
+
+    /// `sithRender_RenderThings` clips a model thing by its model's `RADIUS`; anything else keeps
+    /// the port's 1 unit.
+    #[test]
+    fn a_model_thing_is_clipped_by_its_models_radius() {
+        let mut world = bare_world(HashMap::new());
+        world.template_model.insert("crate".into(), "crate.3do".into());
+        world.models.insert("crate.3do".into(), std::sync::Arc::new(tdo::Model { radius: 2.5, ..Default::default() }));
+        let mut rt = runtime::Runtime::new(&jkl::Level::default());
+        rt.types = vec![1, 4, 1];
+        rt.templates = vec!["crate".into(), "+laserhit".into(), "unmodelled".into()];
+        assert_eq!(thing_clip_radius(&rt, Some(&world), 0), 2.5);
+        assert_eq!(thing_clip_radius(&rt, Some(&world), 1), 1.0, "a sprite's radius is the port's");
+        assert_eq!(thing_clip_radius(&rt, Some(&world), 2), 1.0, "a model the world did not load");
+        assert_eq!(thing_clip_radius(&rt, None, 0), 1.0, "no level loaded");
     }
 
     /// Just enough `World` for a message pump: the real systems read the scripts, and nothing else.
