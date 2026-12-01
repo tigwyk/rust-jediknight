@@ -6448,7 +6448,8 @@ impl Runtime {
     /// (`physflags & 0x10000`, `:21-23`). A dry thing (`physflags & 0x100000` clear) must be attached
     /// (`thing+0x34`, `:24-27`): it hops, plays the jump row its floor's flags pick (`:33-63`;
     /// `thing+0x58` is the attached surface, `sithThing_AttachThingToSurface` `004cde80:39`, and
-    /// `[4]` its flag word, the port's `surface_flags`; the sound-mode table `004e63e0:15-21`
+    /// `[4]` its flag word, the port's `surface_flags`, or, for a thing or a thing face, the stood-on
+    /// thing, whose first word is its `flags`; the sound-mode table `004e63e0:15-21`
     /// numbers from 1: `0x24` `jump`, `0x25` `jumpmetal`, `0x26`
     /// `jumpwater`, `0x27` `jumpearth`) and detaches (`:68`). An underwater one hops and the flag
     /// clears (`:70-77`). `sithAI_Jump` (`0x4eacf0:19-21`) is the AI's call.
@@ -6467,21 +6468,37 @@ impl Runtime {
         if t.phys_flags & 0x100000 == 0 {
             let Some(seat) = seat else { return };
             self.things[index].vel[2] += vel;
-            // The row by the floor's flag word (`:35-54`): `0x10000` plays `jumpmetal`,
-            // `0x20000` or `0x40000` `jumpwater`, `0x80000` `jumpearth`, any other floor `jump`.
-            // shortcut: a thing face carries no flag word in the port, so it plays `jump` where the
-            // engine reads the face's own (`:55-63`); upgrade when a thing face carries one.
-            let flags = seat.surface.and_then(|s| self.surface_flags.get(s).copied()).unwrap_or(0);
-            let mode = if flags & 0x1f0000 == 0 {
-                "jump"
-            } else if flags & 0x10000 != 0 {
-                "jumpmetal"
-            } else if flags & 0x20000 | flags & 0x40000 != 0 {
-                "jumpwater"
-            } else if flags & 0x80000 != 0 {
-                "jumpearth"
-            } else {
-                "jump"
+            // The row by the floor's flag word (`:33-63`). A world surface (`attach & 6` clear,
+            // `thing+0x58` its `sithSurface`, `[4]` the port's `surface_flags`) plays `0x10000`
+            // `jumpmetal`, `0x20000` or `0x40000` `jumpwater`, `0x80000` `jumpearth`, any other
+            // `jump`. A thing or a thing face reads the stood-on thing's own flag word
+            // (`**(thing+0x58)`, the `flags=` arg `004cecb0:142`): `0x400000` `jumpmetal`,
+            // `0x800000` `jumpearth`, any other thing `jump`.
+            let mode = match seat.surface {
+                Some(surface) => {
+                    let flags = self.surface_flags.get(surface).copied().unwrap_or(0);
+                    if flags & 0x1f0000 == 0 {
+                        "jump"
+                    } else if flags & 0x10000 != 0 {
+                        "jumpmetal"
+                    } else if flags & 0x20000 | flags & 0x40000 != 0 {
+                        "jumpwater"
+                    } else if flags & 0x80000 != 0 {
+                        "jumpearth"
+                    } else {
+                        "jump"
+                    }
+                }
+                None => {
+                    let flags = seat.thing.and_then(|hit| self.things.get(hit.thing)).map_or(0, |stood| stood.flags);
+                    if flags & 0x400000 != 0 {
+                        "jumpmetal"
+                    } else if flags & 0x800000 != 0 {
+                        "jumpearth"
+                    } else {
+                        "jump"
+                    }
+                }
             };
             if let Some(row) = self.chatter_wav(index, mode) {
                 let at = self.things[index].pos;
@@ -22303,6 +22320,30 @@ mod tests {
         let mut rt = actor_rt(2, 0, 0, true, 0x20000);
         hop(&mut rt);
         assert_eq!(last_wav(&rt).as_deref(), Some("jumpwater-1.wav"), "a 0x20000 floor");
+        // A thing face (`attach & 6`) reads the stood-on thing's own flag word (`:55-63`):
+        // `0x400000` plays `jumpmetal`, `0x800000` `jumpearth`, any other thing `jump`. The
+        // surface ladder does not run: a thing with no such flag plays `jump` even where a floor
+        // flagged `0x10000` would play `jumpmetal`.
+        fn face_rt(flags: u32) -> Runtime {
+            let mut rt = actor_rt(2, 0, 0, true, 0x10000);
+            let mut stood = rt.things[0].clone();
+            stood.flags = flags;
+            rt.things.push(stood);
+            rt.things[1].floor_attach = Some(crate::collide::Attach {
+                normal: [0.0, 0.0, 1.0],
+                point: [0.0, 0.0, 0.0],
+                surface: None,
+                thing: Some(crate::collide::ThingHit { thing: 2, mesh_face: Some((0, 0)), item: false }),
+                friction: 1.0,
+            });
+            rt
+        }
+        for (flags, wav) in [(0x400000u32, "jumpmetal-1.wav"), (0x800000, "jumpearth-1.wav"), (0, "jump-1.wav")] {
+            let mut rt = face_rt(flags);
+            hop(&mut rt);
+            assert_eq!(last_wav(&rt).as_deref(), Some(wav), "a thing face on a {flags:#x} thing");
+            assert!(rt.things[1].floor_attach.is_none(), "the actor stayed on the thing face");
+        }
         // Crouched (`0x10000`): 0.7 times.
         let mut rt = actor_rt(2, 0, 0x10000, true, 0);
         hop(&mut rt);

@@ -10657,3 +10657,28 @@ the audio gate its 1 drift, 0 failures. The identity is the tree's path, not a c
 builds of one path are told apart by the time check alone. The other scripts under
 `tools/parity/` still name `target\release\bevi-knight.exe`. The README says so beside the gates'
 usage.
+
+## A jump from a thing face reads the stood-on thing's flag word (#156, row 207)
+
+Row 207's named shortcut: a thing face carries no surface flags in the port, so a jump from one
+played `jump` where the engine reads the face's own. The engine reads no surface flags there
+either. `sithPlayerActions_JumpWithVel` (`0x4fc270`) branches on the attach word (`thing+0x34`):
+with `attach & 6` clear the thing stands on a world surface and `(*(thing+0x58))[4]` is that
+surface's flag word; with a bit set it stands on a thing or a thing face, `thing+0x58` is that
+thing (`sithThing_AttachThingToThingFace`, `004ce050:41`), and `**(thing+0x58)` is the thing's
+own first word, which the `thingflags=` argument writes whole (`sithThing_ParseThingArg`,
+`004cecb0:142`). `0x400000` plays `0x25` `jumpmetal`, `0x800000` `0x27` `jumpearth`, any other
+thing `0x24` `jump` (`:55-63`). The landing row reads the same word (`004ce050:86-96`,
+`landmetal`/`landearth`/`landhard`), and the port's `floor_landing` already had it; only the jump
+lacked it. The shipped walkable structures carry the bit: `crate6_1`, `crate6_2` and `xtank1a`
+declare `thingflags=0x400448`, and 120 `thingflags=` words over the fifteen levels and
+`static.jkl` set one of the two bits.
+
+`sith_player_actions_jump_with_vel` reads the stood-on thing's `flags` when the seat has no
+surface. `jump_with_vel_runs_the_engines_type_typeflag_and_physics_gates` gained a thing-face
+seat over a `0x400000`, a `0x800000` and an unflagged thing; the first two were red first
+(`jump`).
+
+After the change `cargo test --release` passes 601 tests, the eight headless checks pass, the
+route gate reads 85/1204 and the audio gate 1 drift (tick 180), 0 failures, all on a fresh build
+through the gates' guard.
