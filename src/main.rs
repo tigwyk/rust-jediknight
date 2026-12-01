@@ -22118,8 +22118,20 @@ fn model_mesh_posed_with(
             if points.len() != face.verts.len() {
                 continue;
             }
-            let Some(normal) = newell(&points) else { continue };
-
+            let Some(wound) = newell(&points) else { continue };
+            // `rdModel3_DrawMesh` (`0x446110`) draws a face by its authored normal, never by its
+            // vertex order: it skips a face whose `normal · (camera - v0)` is not positive unless
+            // flag bit 0 is set. The GPU culls by winding, so a face wound against its authored
+            // normal (`ky.3do`'s are) has its triangles reversed to agree with it.
+            let flip = face.normal.is_some_and(|authored| {
+                let local: Vec<[f32; 3]> = face
+                    .verts
+                    .iter()
+                    .filter_map(|&(v, _)| mesh.vertices.get(v as usize).copied())
+                    .collect();
+                newell(&local).is_some_and(|wound| wound[0] * authored[0] + wound[1] * authored[1] + wound[2] * authored[2] < 0.0)
+            });
+            let normal = if flip { [-wound[0], -wound[1], -wound[2]] } else { wound };
             let base = batch.positions.len() as u32;
             for &(v, t) in &face.verts {
                 let p = place(mesh.vertices[v as usize]);
@@ -22147,13 +22159,18 @@ fn model_mesh_posed_with(
                 batch.colors.push([1.0, 1.0, 1.0, 1.0]);
             }
             for k in 1..points.len() - 1 {
-                batch.indices.extend_from_slice(&[base, base + k as u32, base + k as u32 + 1]);
+                let (a, b) = if flip {
+                    (base + k as u32 + 1, base + k as u32)
+                } else {
+                    (base + k as u32, base + k as u32 + 1)
+                };
+                batch.indices.extend_from_slice(&[base, a, b]);
                 // Bit 0 of the face's flag word is two-sided (`rdModel3_DrawMesh` draws a face whose
                 // normal points away when it is set, with the normal negated for lighting). The model
                 // material is unlit, so the second winding is the whole of it — one extra triangle,
                 // no second material and no geometry split.
                 if face.flags & 1 != 0 {
-                    batch.indices.extend_from_slice(&[base, base + k as u32 + 1, base + k as u32]);
+                    batch.indices.extend_from_slice(&[base, b, a]);
                 }
             }
         }
@@ -35208,5 +35225,47 @@ mod film_fill_tests {
         assert!((film_fill_scale(2560.0, 720.0) - 1.6).abs() < 1e-6);
         // A minimised or headless window is not a scale of zero.
         assert_eq!(film_fill_scale(0.0, 0.0), 1.0);
+    }
+}
+
+#[cfg(test)]
+mod model_winding_tests {
+    use super::{model_mesh, tdo, Mesh};
+
+    fn triangle_normal(mesh: &Mesh) -> [f32; 3] {
+        let Some(bevy::mesh::VertexAttributeValues::Float32x3(positions)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
+            panic!("no positions");
+        };
+        let Some(bevy::mesh::Indices::U32(indices)) = mesh.indices() else {
+            panic!("no indices");
+        };
+        assert_eq!(indices.len(), 3, "one triangle");
+        let p: Vec<[f32; 3]> = indices.iter().map(|&i| positions[i as usize]).collect();
+        let (a, b) = ([p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]], [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]]);
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    }
+
+    fn one_face(authored: [f32; 3]) -> Mesh {
+        let face = tdo::Face { material: 0, flags: 0, verts: vec![(0, -1), (1, -1), (2, -1)], normal: Some(authored) };
+        let mesh = tdo::Mesh { vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], faces: vec![face], ..Default::default() };
+        model_mesh(&tdo::Model { meshes: vec![mesh], ..Default::default() }, 0, (1.0, 1.0))
+    }
+
+    /// `rdModel3_DrawMesh` (`0x446110`) culls a face by its authored normal, never by its vertex
+    /// order: it skips a face whose `normal · (camera - v0)` is not positive unless flag bit 0 is
+    /// set. The GPU culls by winding, and `ky.3do`'s faces wind against their normals, so the
+    /// local player's body was never drawn. The mesh is wound the way the authored normal points.
+    #[test]
+    fn a_face_wound_against_its_authored_normal_is_drawn_by_the_normal() {
+        // Vertices (0, 1, 2) wind toward +z; the authored normal says -z.
+        let normal = triangle_normal(&one_face([0.0, 0.0, -1.0]));
+        assert!(normal[2] < 0.0, "the triangle must face its authored normal, got {normal:?}");
+        // A face wound with its normal is left alone, and a face with no normal row keeps its order.
+        let normal = triangle_normal(&one_face([0.0, 0.0, 1.0]));
+        assert!(normal[2] > 0.0, "got {normal:?}");
+        let face = tdo::Face { material: 0, flags: 0, verts: vec![(2, -1), (1, -1), (0, -1)], normal: None };
+        let mesh = tdo::Mesh { vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], faces: vec![face], ..Default::default() };
+        let normal = triangle_normal(&model_mesh(&tdo::Model { meshes: vec![mesh], ..Default::default() }, 0, (1.0, 1.0)));
+        assert!(normal[2] < 0.0, "a face without a normal keeps its winding, got {normal:?}");
     }
 }

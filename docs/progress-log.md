@@ -10861,3 +10861,31 @@ parts of `sim.entities[0]` against a patron's part (`ExtractMeshesForCamera`).
 start, under the external camera, under the death camera and after the restore. `cargo test
 --release` passes 605 tests, the eight headless checks pass, the route gate reads 85/1204 and the
 audio gate 1 drift (tick 180), 0 failures.
+
+## A model face is drawn by its authored normal, not its winding (#156, row 208)
+
+The local player's body was never drawn in third person, and the previous section could not say
+why. The cause is the cull. `rdModel3_DrawMesh` (`0x446110`) walks a mesh's faces and keeps one by
+its **authored normal** (`face + 0x34`, read in the mesh's own frame against the camera): the face
+is drawn when `normal · (camera - v0)` is positive, and skipped otherwise unless flag bit 0 is set,
+in which case `rdModel3_DrawFace` (`0x446580`) draws it with the normal negated for lighting. The
+vertex order plays no part. The port built each triangle in the authored vertex order and let the
+GPU cull by winding, so a model whose faces wind against their normals lost exactly the faces the
+engine draws. `ky.3do` is such a model, and it is the one model only the local player uses.
+
+The isolation: a fresh sphere at the body's position drew, a fresh entity with Kyle's first
+part's mesh and a flat material did not, the same mesh with a two-sided material did, and a
+patron's mesh drew either way. `model_mesh_posed_with` now compares each face's wound normal with
+its authored one in mesh space and reverses the triangle order when they disagree (and negates the
+vertex normal with it); a face without a normal row keeps its order. The two-sided bit still adds
+the second winding.
+
+The same flip shows other models from the side their normals face: at the level 1 spawn a patron
+and the figure on the bench were culled from the first-person view before and draw now, and the
+cantina's building block is solid from outside.
+
+`a_face_wound_against_its_authored_normal_is_drawn_by_the_normal` holds the reversed face, the
+face wound with its normal and a face with no normal row. `cargo test --release` passes 606 tests,
+the eight headless checks pass, the route gate reads 85/1204 and the audio gate 1 drift (tick
+180), 0 failures. The spawn capture and the goal-sight third-person capture show the body and the
+patrons; no retail pair was captured for this change.
