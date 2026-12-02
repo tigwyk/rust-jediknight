@@ -11141,3 +11141,43 @@ fields; retail prefix 342 fields, 2 beyond tolerance) and the audio gate with 1 
 180). The death was not watched in a window. `a_killed_player_deactivates_its_weapon_cog` holds
 the send, its two gates (a selected mode, a weapon with a Cog; a bin without a Cog and a bin
 without the weapon flag hear nothing) and both deaths' words.
+
+## The saber's block, read for rows 208 and 181 (#156)
+
+The last handoff named `jkSaber_UpdateCollision` (`0x40b860`) and `sithActor_thing_anim_blocked`
+(`0x4ed3f0`) as the next step. Both are read in full now. Neither is ported: each waits on a part
+the port does not have.
+
+An actor's blocking is three template arguments. `chance`, `fov` and `error` are the thing
+parser's ids `0x46`, `0x45` and `0x44` (the name table at `PTR_DAT_00549234`, ids from 1), and
+`sithActor_ParseArg` (`0x4ed7e0:132-143`) stores them in the thing's `+0x1b0`, `+0x1b4` and
+`+0x1b8`: the block chance, the least dot of the blocker's look with the line to the attacker, and
+the ricochet chance. `_darkjedi` carries typeflag `0x2000`, the bit both block sites test. The
+shipped values, in that order, are `walkplayer` 1.00/0.71/0.50, `yun` 1.00/0.50/0.60, `gorc`
+1.00/0.50/0.40, `pic` 0.80/0.40/0.50, `maw` 1.00/0.40/0.35, `sariss` 1.00/0.40, `yun2`
+`yun`'s/0.40/0.30, `boc` 1.00/0.40/0.25 and `jerec` 1.00/-0.40/0.10. The port parses none of the
+three.
+
+`jkSaber_Enable` (`0x40bfc0`) takes `(player, damage, radius, a third number)`: the saber block at
+`player + 0x2a4` stores the damage at `+0x1a8`, the search radius at `+0x1ac` and the third
+number at `+0x1b0`, arms (`+0x1a4 = 1`) and clears the six hit-thing slots, the six hit-surface
+slots and the spark clock. `weap_saber.cog` calls `jkEnableSaber(player, 50, 0.15, 0.25)` on
+each swing. Row 181 still calls this order unrecovered; it is read here.
+
+`jkSaber_UpdateCollision` needs the blade mesh's matrix in the player's POV model
+(`rdModel3_GetMeshMatrix` on `playerInfo + 0x104c` and `+0x1050`, from `jkSaber_UpdateLength`
+`0x40b6d0`, each frame), which follows the POV keyframes the port does not play. Its search is
+`sithCollision_SearchForCollisions` along the blade. A blow on a `0x2000` actor outside the
+blocker's cone draws nothing and damages; inside the cone it draws `rand()` once and damages when
+the draw is at or above `chance`; a block draws once more, plays `block` (`0x1d`) at or under 0.5
+and `block2` (`0x1e`) above it, creates the `saber_sparks` thing and sends message 5.
+
+`sithActor_thing_anim_blocked` has one caller, `0x4d4c74`, in the weapon thing's collision handler,
+an unnamed function from `0x4d48c0` to `sithWeapon_DestroyWeapon` (`0x4d5160`) that the decomp
+index does not list. The port's projectile impact is its own scan (`Runtime::impacts`), so that
+handler is not ported and the block cannot be reached through it.
+
+Two other differences row 208 names were examined and stay as written there. `sithRender_RenderThings`'
+stale clip radius follows the sector thing lists, which `sithThing_EnterSector` (`0x4cd2c0`) pushes
+at the head and the port does not keep. The software renderer's eight sprites a frame do not reach
+the captures, which run the 16-bit path (`rdOpen(1)` sets `DAT_00889ef8`).
