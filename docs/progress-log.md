@@ -10917,3 +10917,23 @@ pass. The route gate reads 89/1204, four more than before: rows 720, 828, 864 an
 port oracle predates (the retail audio trace ends at tick 684 and has no sample there). The fixtures
 are frozen; refreshing the port oracle is the user's call. The audio gate reads 1 drift (tick 180),
 0 failures.
+
+## The route oracles are refreshed (#156)
+
+Both route oracles are the replay of the current port, each taken from a double run whose two
+files were byte-identical. The fixtures were last refreshed before the walk, door and sound work of
+the later sections, so each gate compared the port against its own older behavior.
+
+- `level1-route-port.tsv`: 26 rows change. The path movers' sound modes add `df_door1-1/-2/-3.wav`
+  to rows 720, 828, 864 and 1116 (the `sm_door.snd` foley of the door the route opens). The other
+  changes are the player's position and velocity from tick 216 on (42 fields), the door's status and
+  move status (42 fields) and one sector reading, all from changes recorded in their own sections
+  while the oracle stayed: 89 fields in all. The gate reads 43 rows, 1204 fields within 0.000001.
+  The retail prefix reads 342 fields, 2 mismatches beyond its tolerance.
+- `level2-route-port.tsv`: unchanged since #24 created it. The six rows move in position and
+  velocity (35 fields), the player's sector on three rows, the ambient loop on two
+  (`00wind03.wav` for `CrowEngineWhine02.wav`) and one landing sound (`landbasic01.wav` at tick
+  72). The gate reads 7 rows, 147 fields within 0.000001.
+
+Refreshing an oracle re-anchors the port's regression baseline; it says nothing about retail, which
+level 2's manifest has no prefix for.
