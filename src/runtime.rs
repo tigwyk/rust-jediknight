@@ -6598,10 +6598,10 @@ impl Runtime {
     }
 
     /// `sithAI_Jump` (`0x4eacf0`): a move at speed **2.0** (`0x40000000`) toward the stored
-    /// destination, puppet play mode `0x1b`, and — when `sithPuppet_PlayMode` (`0x4e47d0`) answers
-    /// `-1`, i.e. the puppet has no `jump` row for its current move mode —
+    /// destination and puppet play mode `0x1b`; when `sithPuppet_PlayMode` (`0x4e47d0`) answers
+    /// `-1`, the puppet has no `jump` row for its current block, and the hop comes from
     /// `sithPlayerActions_JumpWithVel` (`0x4fc270`), which adds `jumpspeed` straight up. With a
-    /// row the `jump` key takes the mode slot (`mode_tracks`) and the body adds no velocity: the
+    /// row the track is the app's to play (`mode_tracks`) and the body adds no velocity: the
     /// track moves only a path mover (`sithPuppet_UpdatePuppet`, `004e3de0:95-125`). The
     /// 2000 ms lockout and the moving flag close it.
     fn ai_jump_move(&mut self, actor: usize, pos: [f32; 3]) {
@@ -11375,12 +11375,14 @@ impl Runtime {
 
     /// `sithPlayer_KillPlayer` (`0x4c91e0`), the pit fall's death: no damage. A cog-linked player
     /// (`0x400`) hears `killed` from itself and keeps living if a handler destroyed it (`2`);
-    /// otherwise its attached things detach, the head pitch and movement reset, and the
-    /// single-player game restores the last save or the level's `_JKAUTO_` save
-    /// ([`Self::restore_requested`], which the app's `sith_player_restore` answers).
+    /// otherwise its class sounds stop, its attached things detach, its head pitch resets, its
+    /// physflags become `(physflags & !0x900) | 0x11` and it loses typeflag `0x2000` (`:24-25`),
+    /// its movement resets and `sithWeapon_SyncPuppet` tells its weapon's Cog `deactivated`
+    /// (`:26-27`), and the single-player game restores the last save or the level's `_JKAUTO_`
+    /// save ([`Self::restore_requested`], which the app's `sith_player_restore` answers).
     ///
-    /// shortcut: the sound stop's channel release, the physflags and the puppet sync are not
-    /// ported; the restore replaces the whole thing, so they show only for the frame before it.
+    /// shortcut: `sithPhysics_ResetThingMovement` also zeroes the thrust and walk offsets, which
+    /// the port keeps in the walker's body; the restore replaces the whole thing.
     pub(crate) fn sith_player_kill_player(&mut self) {
         let Some(i) = self.local_player() else { return };
         if self.things[i].flags & 0x400 != 0 {
@@ -11396,24 +11398,30 @@ impl Runtime {
         }
         let t = &mut self.things[i];
         t.head_pitch = 0.0;
+        t.phys_flags = (t.phys_flags & !0x900) | 0x11;
+        t.type_flags &= !0x2000;
         t.vel = [0.0; 3];
+        t.rot_vel = [0.0; 3];
+        self.sith_weapon_sync_puppet(i);
         self.player_dead = true;
         self.restore_requested = true;
     }
 
     /// `sithPlayer_PlayerKilledAction` (`0x4c9150`), from `sithActor_KillActor` for a player: the
-    /// thing becomes dead (`0x200`) and loses `SITH_AF_` `0x2000`, its movement stops,
-    /// `sithInventory_BroadcastKilledMessage` (`0x4d3280`) sends `killed` to every registered,
-    /// activated bin's Cog (source the player, sender the killer or -1), and the local player's
-    /// restore prompt is due in 3 000 ms.
-    ///
-    /// shortcut: the physflags (`& !0x900 | 0x11`) and the puppet sync are not ported, because the
-    /// snapshot a restore reads does not carry physflags back.
+    /// thing's physflags become `(physflags & !0x900) | 0x11` (`:12`), it becomes dead (`0x200`)
+    /// and loses `SITH_AF_` `0x2000`, its movement resets (`sithPhysics_ResetThingMovement`,
+    /// `0x4f61a0`: the velocity and the angular velocity zero), `sithWeapon_SyncPuppet` tells the
+    /// current weapon's Cog `deactivated`, `sithInventory_BroadcastKilledMessage` (`0x4d3280`)
+    /// sends `killed` to every registered, activated bin's Cog (source the player, sender the
+    /// killer or -1), and the local player's restore prompt is due in 3 000 ms.
     pub(crate) fn sith_player_player_killed_action(&mut self, index: usize, killer: Option<usize>) {
         let Some(t) = self.things.get_mut(index) else { return };
+        t.phys_flags = (t.phys_flags & !0x900) | 0x11;
         t.flags |= 0x200;
         t.type_flags &= !0x2000;
         t.vel = [0.0; 3];
+        t.rot_vel = [0.0; 3];
+        self.sith_weapon_sync_puppet(index);
         let bins: Vec<i32> = self.inv_activated.iter().filter(|(_, on)| **on).map(|(bin, _)| *bin).collect();
         for bin in bins {
             if !self.item_flags.contains_key(&bin) {
@@ -12435,6 +12443,19 @@ impl Runtime {
         let Some(instance) = self.cog_instance(cog) else { return };
         let identity = SourceSender { source_type: 1, source: sender_ref, sender_type: THING_SOURCE, sender: player as i32 };
         self.pending_messages.push((instance, msg, [0.0; 2], None, Some(identity)));
+    }
+
+    /// `sithWeapon_SyncPuppet` (`0x4d6320`): the player's current weapon bin
+    /// (`sithInventory_GetCurrentWeapon`, `thing + 0x1c0 + 0x134c`) that is a weapon (type flag 4)
+    /// with a Cog, while a weapon mode is selected (`DAT_008bd064`, not -1), hears `deactivated`
+    /// (0x15) with that mode as the sender reference and the player as the source. A death calls it.
+    fn sith_weapon_sync_puppet(&mut self, player: usize) {
+        if self.weapon_mode != -1
+            && self.bin_flag(self.cur_bin, 4)
+            && let Some(cog) = self.bin_cog(self.cur_bin)
+        {
+            self.sith_weapon_send(cog, "deactivated", self.weapon_mode, player);
+        }
     }
 
     /// The instance a Cog id runs at: a level Cog's id is its index, a static Cog's (`0x8000 | row`)
@@ -19241,6 +19262,59 @@ mod tests {
         assert!(rt.player_dead && rt.restore_requested);
         assert_eq!(rt.things[0].health, health);
         assert_eq!(rt.things[0].head_pitch, 0.0);
+    }
+
+    /// `sithWeapon_SyncPuppet` (`0x4d6320`) from `sithPlayer_PlayerKilledAction` (`004c9150:12-16`)
+    /// and `sithPlayer_KillPlayer` (`004c91e0:24-27`): the current weapon bin's Cog hears
+    /// `deactivated` with the selected mode as the sender reference and the player as the source,
+    /// and only with a mode selected and a weapon that has a Cog. Both deaths write the physflags
+    /// `(physflags & !0x900) | 0x11`, clear typeflag `0x2000` and zero the velocities.
+    #[test]
+    fn a_killed_player_deactivates_its_weapon_cog() {
+        fn deactivated(rt: &Runtime) -> Vec<(i32, SourceSender)> {
+            rt.pending_messages
+                .iter()
+                .filter(|(_, label, ..)| *label == "deactivated")
+                .filter_map(|(instance, _, _, _, id)| id.map(|id| (*instance as i32, id)))
+                .collect()
+        }
+        let (mut rt, player) = selection_runtime();
+        rt.things[player].phys_flags = 0x920;
+        rt.things[player].type_flags = 0x2000;
+        rt.things[player].rot_vel = [1.0, 2.0, 3.0];
+        // No mode selected: nothing is sent; the words are written all the same.
+        rt.sith_player_player_killed_action(player, None);
+        assert!(deactivated(&rt).is_empty(), "a death without a mode sent deactivated");
+        assert_eq!(rt.things[player].phys_flags, 0x31, "(0x920 & !0x900) | 0x11");
+        assert_eq!(rt.things[player].type_flags, 0);
+        assert_eq!(rt.things[player].rot_vel, [0.0; 3]);
+        assert!(rt.things[player].flags & 0x200 != 0);
+        // Mode 1: bin 2's Cog (7) hears it from mode 1, source the player.
+        rt.weapon_mode = 1;
+        rt.sith_player_player_killed_action(player, None);
+        assert_eq!(
+            deactivated(&rt),
+            [(7, SourceSender { source_type: 1, source: 1, sender_type: THING_SOURCE, sender: player as i32 })]
+        );
+        // A weapon without a Cog (bin 1) and a bin that is no weapon (bin 5) hear nothing.
+        rt.pending_messages.clear();
+        rt.cur_bin = 1;
+        rt.sith_player_player_killed_action(player, None);
+        rt.cur_bin = 5;
+        rt.sith_player_player_killed_action(player, None);
+        assert!(deactivated(&rt).is_empty(), "a bin without a Cog or the weapon flag was told");
+        // The pit death does the same for the local player.
+        rt.cur_bin = 2;
+        rt.weapon_mode = 0;
+        rt.things[player].phys_flags = 0x920;
+        rt.things[player].type_flags = 0x2000;
+        rt.sith_player_kill_player();
+        assert_eq!(
+            deactivated(&rt),
+            [(7, SourceSender { source_type: 1, source: 0, sender_type: THING_SOURCE, sender: player as i32 })]
+        );
+        assert_eq!(rt.things[player].phys_flags, 0x31);
+        assert_eq!(rt.things[player].type_flags, 0);
     }
 
     /// The cameras the player's death moves: `sithPlayer_Update`'s pit arm makes the external one

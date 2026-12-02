@@ -11106,3 +11106,38 @@ retail drift (tick 180). The replay's new draws move one trooper shot from tick 
 A flinch was not watched in a window. `a_survivor_flinches_on_a_roll_of_the_damage` holds the
 roll and the kill's reset, and `a_standing_puppet_fidgets_after_thirty_seconds` the helper's
 stamp and clear.
+
+## The player's death: the puppet sync and the physflags (#156, row 208)
+
+`sithPlayer_PlayerKilledAction` (`0x4c9150`) and `sithPlayer_KillPlayer` (`0x4c91e0`) wrote four
+things the port skipped. Both set the physflags to `(physflags & !0x900) | 0x11`. `0x900` holds
+`0x800`, the bit `update_attached_thing_physics` reads for a straight-up correction (`collide.rs`),
+and `0x100`, which `set_floor_attach` clears when the floor changes; `0x11` sets bit 1, which the
+player's slope pull reads (`main.rs` names its absence `gravity_off`), and bit `0x10`. `KillPlayer`
+cleared typeflag `0x2000` (`SITH_AF_`), where the port cleared it from the killed action alone.
+Both called `sithPhysics_ResetThingMovement` (`0x4f61a0`), which zeroes the velocity and the
+angular velocity, and `sithWeapon_SyncPuppet` (`0x4d6320`).
+
+The sync is the part with a visible effect. It reads the player's current weapon bin
+(`sithInventory_GetCurrentWeapon`, `thing + 0x1c0 + 0x134c`). A bin with the weapon flag (4) and
+a Cog, while a mode is selected (`DAT_008bd064`, the port's `weapon_mode`, not -1), hears
+`deactivated` (0x15) from `sithCog_SendMessage(cog, 0x15, 1, mode, player, 0)` with that mode as
+the sender reference: the same message the fire key's release sends
+(`sithWeapon_ProcessWeaponControls`, `0x4d5830`). Every shipped weapon Cog's `deactivated:`
+handler calls `DeactivateWeapon(player, mode)` after `jkSetWaggle`; `weap_crossbow.cog` stops its
+`channel` loop and `weap_repeater.cog` its `fireChannel`. The port sent nothing, so a killed
+player's weapon Cog never ran that handler and its variables stayed as the fire left them.
+
+Both deaths now write the words, zero the velocity and the angular velocity, and call the new
+`sith_weapon_sync_puppet`. `sithPhysics_ResetThingMovement`'s other vectors, the thrust and the
+walk offsets, stay in the walker's body and are named as the remaining shortcut at the site. The
+sound stop's channel release, which the old shortcut line listed as unported, was already ported
+with the channel table (#156, row 210): `sith_sound_class_stop_sound(thing, true)` drops the
+thing's channels.
+
+Readings: 611 tests, the ten headless checks (`--force jump`, `--force speed`, `--force healing`,
+`--ai`, `--weapons`, `--items`, `--save`, `--use-item`, `--pickup`, `--hit`), the route gate (1204
+fields; retail prefix 342 fields, 2 beyond tolerance) and the audio gate with 1 retail drift (tick
+180). The death was not watched in a window. `a_killed_player_deactivates_its_weapon_cog` holds
+the send, its two gates (a selected mode, a weapon with a Cog; a bin without a Cog and a bin
+without the weapon flag hear nothing) and both deaths' words.
