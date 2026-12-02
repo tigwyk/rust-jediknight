@@ -10937,3 +10937,39 @@ the later sections, so each gate compared the port against its own older behavio
 
 Refreshing an oracle re-anchors the port's regression baseline; it says nothing about retail, which
 level 2's manifest has no prefix for.
+
+## A thing is clipped by its render type's radius (#156, row 208)
+
+`sithRender_RenderThings` (`0x4c7be0`) clips each thing by the radius its render type names: a
+model's `RADIUS` (`model3 + 0x5c`), a sprite's the half-diagonal of its sheet's size
+(`rdSprite_NewEntry`, `0046ca20`: `+0x54` and `+0x58` are `width * 0.5` and `height * 0.5`, and
+`+0x24` is their root sum of squares), and a particle cloud's own `rdParticle + 0x3c`, which
+`sithParticle_Initalize` (`004f1da0:96`) sets to the thing's `range=` and `sithParticle_Update`
+multiplies by the grow arm's scale. For a render type its switch does not name, the engine goes on
+reading the previous thing's radius.
+
+The port's `thing_clip_radius` read the render type from `Runtime::types`, which are the template
+`type=` numbers (1 camera, 2 actor, 10 player, 11 particle, 13 sprite). Only a camera took its
+model's radius; every actor, item and the player had the port's 1-unit sphere, so a thing counted as
+drawn while up to a unit outside the view. It now reads the radius the way the engine does, from
+what the template places: its model's `RADIUS`, else the first row of its `sprite=`, else its
+cloud's radius, else 1 unit. `a_thing_is_clipped_by_its_render_types_radius` holds the three radii
+and the fallback.
+
+A run that traced each thing's first draw under both rules shows the reach: nothing is drawn
+earlier, 31 things are first drawn later, and 33 slots drawn under the old rule never enter the
+view during the route (items and Ree-Yees that sat within a unit of the frustum's edge, and effect
+slots a later thing reuses). Level 1's goal follows: seeing 8t88 (`01_goal0.cog` 204, `RADIUS`
+0.17) counts at tick 1296 instead of 1260, and the level ends at 1476 instead of 1440. That is the
+route gate's 30 moved fields, all in the rows between; the exit evidence still reads `goal_bin100`
+= 3 and `level_end` = 1, and level 2's replay is unchanged. With the AI on, the actors' latches
+clear when they are really drawn, so a trooper's shots move and the one-shot schedule goes from 15
+events to 13.
+
+The port fixtures are refreshed from double runs again: `level1-route-port.tsv`,
+`level1-audio-port.tsv` and `level1-audio-schedule.tsv`. Retail is graded apart and reads as
+before: the route's retail prefix 342 fields, 2 beyond tolerance; the audio gate 1 drift (tick
+180). 607 tests and the nine headless checks pass.
+
+Not ported: the engine draws no more than 8 sprites a frame unless `DAT_00889ef8` is set
+(`004c7be0:52`); the app draws its sprites outside this clip.

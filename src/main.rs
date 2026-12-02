@@ -22318,16 +22318,24 @@ fn sphere_in_frustum(planes: &[[f32; 4]; 6], centre: Vec3, radius: f32) -> bool 
     planes.iter().all(|p| p[0] * centre.x + p[1] * centre.y + p[2] * centre.z + p[3] >= -radius)
 }
 
-/// `sithRender_RenderThings`' clip radius for a thing (`004c7be0`): a model thing's (type 1) is its
-/// model's `RADIUS` (`model3 + 0x5c`, `rdModel3_LoadEntry` `00443e80:111`); a sprite's, a particle's
-/// or any other type's is the port's 1 unit.
+/// `sithRender_RenderThings`' clip radius for a thing (`004c7be0`), by its render type (the
+/// `rdThing` at `thing + 0xc4`, which a thing takes from its template in `sithThing_SetThingBasedOn`
+/// `004cd8a0`): a model thing's is its model's `RADIUS` (`model3 + 0x5c`, `rdModel3_LoadEntry`
+/// `00443e80:111`); a sprite's is the half-diagonal of its sheet's size (`rdSprite_NewEntry`
+/// `0046ca20`: `+0x54 = width * 0.5`, `+0x58 = height * 0.5`, `+0x24 = sqrt(0x58² + 0x54²)`); a
+/// particle cloud's is its own radius (`rdParticle + 0x3c`: the thing's `range=` when it is made,
+/// `sithParticle_Initalize` `004f1da0:96`, times the grow arm's scale per update). Any other render
+/// type keeps the port's 1 unit, where the engine's loop goes on reading the previous thing's.
 fn thing_clip_radius(rt: &runtime::Runtime, world: Option<&World>, index: usize) -> f32 {
-    let Some(world) = world.filter(|_| rt.types.get(index) == Some(&1)) else { return 1.0 };
-    rt.templates
-        .get(index)
-        .and_then(|t| world.template_model.get(&t.to_ascii_lowercase()))
-        .and_then(|model| world.models.get(model))
-        .map_or(1.0, |model| model.radius)
+    let Some(world) = world else { return 1.0 };
+    let Some(key) = rt.templates.get(index).map(|t| t.to_ascii_lowercase()) else { return 1.0 };
+    if let Some(model) = world.template_model.get(&key).and_then(|m| world.models.get(m)) {
+        return model.radius;
+    }
+    if let Some(face) = world.template_sprite.get(&key).and_then(|faces| faces.first()) {
+        return (face.width * 0.5).hypot(face.height * 0.5);
+    }
+    rt.particles.get(&index).map_or(1.0, |cloud| cloud.radius)
 }
 
 /// Is a portal's polygon in front of the eye and on screen? `sithRender_SectorPortals` admits the
@@ -22533,8 +22541,8 @@ fn cull_sectors(
         }
         // `created` is sent at level load (`sithOpenPostProcess`, `0x4c4880`), not here: the
         // engine's class scripts arm their wake-up timers before the first frame is drawn.
-        // A thing counts as drawn when its own sector is visible and its bounding sphere — the
-        // model's radius for a model thing (`thing_clip_radius`) — is inside the frustum, which is
+        // A thing counts as drawn when its own sector is visible and its bounding sphere — its
+        // render type's radius (`thing_clip_radius`) — is inside the frustum, which is
         // `sithRender_RenderThings`' own clip (`rdClip_SphereInFrustrum`, `004c7be0`); the sector
         // test is the port's (`cull_sectors`), so it can fire a frame early for something in the
         // same room behind a pillar. `sithRender_RenderThings` (`0x4c7be0`) skips flags `0x80012`
@@ -32162,21 +32170,30 @@ mod registration_tests {
         assert!(!app.world().resource::<Created>().drawn.contains_key(&0));
     }
 
-    /// `sithRender_RenderThings` clips a model thing by its model's `RADIUS`; anything else keeps
-    /// the port's 1 unit.
-    #[test]
-    fn a_model_thing_is_clipped_by_its_models_radius() {
-        let mut world = bare_world(HashMap::new());
-        world.template_model.insert("crate".into(), "crate.3do".into());
-        world.models.insert("crate.3do".into(), std::sync::Arc::new(tdo::Model { radius: 2.5, ..Default::default() }));
-        let mut rt = runtime::Runtime::new(&jkl::Level::default());
-        rt.types = vec![1, 4, 1];
-        rt.templates = vec!["crate".into(), "+laserhit".into(), "unmodelled".into()];
-        assert_eq!(thing_clip_radius(&rt, Some(&world), 0), 2.5);
-        assert_eq!(thing_clip_radius(&rt, Some(&world), 1), 1.0, "a sprite's radius is the port's");
-        assert_eq!(thing_clip_radius(&rt, Some(&world), 2), 1.0, "a model the world did not load");
-        assert_eq!(thing_clip_radius(&rt, None, 0), 1.0, "no level loaded");
-    }
+/// `sithRender_RenderThings` (`004c7be0`) clips a thing by its render type's radius: a model's
+/// `RADIUS`, a sprite's half-diagonal, a particle cloud's own. The runtime's `types` are the
+/// template `type=` numbers (2 actor, 11 particle, 13 sprite), not the render type, so an actor's
+/// model radius must not hang on `types == 1` (the camera).
+#[test]
+fn a_thing_is_clipped_by_its_render_types_radius() {
+    let mut world = bare_world(HashMap::new());
+    world.template_model.insert("crate".into(), "crate.3do".into());
+    world.models.insert("crate.3do".into(), std::sync::Arc::new(tdo::Model { radius: 2.5, ..Default::default() }));
+    world.template_sprite.insert(
+        "+laserhit".into(),
+        std::sync::Arc::new(vec![spr::Face { material: "bryx.mat".into(), width: 0.05, height: 0.1, offset: [0.0; 3] }]),
+    );
+    let mut rt = runtime::Runtime::new(&jkl::Level::default());
+    rt.types = vec![2, 13, 11, 7];
+    rt.templates = vec!["crate".into(), "+laserhit".into(), "smoke".into(), "unmodelled".into()];
+    rt.particles.insert(2, runtime::ParticleCloud { elements: Vec::new(), cels: 1, size: 1.0, age: 0.0, radius: 0.35 });
+    assert_eq!(thing_clip_radius(&rt, Some(&world), 0), 2.5, "an actor's model radius");
+    let sheet = 0.003_125f32.sqrt();
+    assert!((thing_clip_radius(&rt, Some(&world), 1) - sheet).abs() < 1e-7, "sqrt((0.1/2)^2 + (0.05/2)^2) = {sheet}");
+    assert_eq!(thing_clip_radius(&rt, Some(&world), 2), 0.35, "the cloud's radius");
+    assert_eq!(thing_clip_radius(&rt, Some(&world), 3), 1.0, "a model the world did not load");
+    assert_eq!(thing_clip_radius(&rt, None, 0), 1.0, "no level loaded");
+}
 
     /// Just enough `World` for a message pump: the real systems read the scripts, and nothing else.
     pub(super) fn bare_world(cogs: HashMap<String, cog::Cog>) -> World {
