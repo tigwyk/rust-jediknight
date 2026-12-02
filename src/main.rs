@@ -28464,12 +28464,13 @@ fn setup(
             .enumerate()
             .map(|(index, name)| (name.trim().to_ascii_lowercase(), index as i32))
             .collect();
-        // A particle thing's cloud needs its material's cel count; placed clouds are generated
-        // now, before any script runs.
+        // A particle thing's cloud needs its material's cel count, and a placed thing's `create`
+        // row needs the classes: both of `sithThing_Initialize`'s late arms run now, in thing
+        // order, before any script runs.
         rt.particle_cels = world.template_particle.values()
             .map(|(cloud, cels)| (cloud.material.clone(), *cels))
             .collect();
-        rt.initialize_placed_particles();
+        rt.initialize_placed_things();
     }
     let mut placed_cogs = Vec::new();
     for inst in &level.cogs {
@@ -32648,8 +32649,10 @@ fn a_thing_is_clipped_by_its_render_types_radius() {
         let play = app.world_mut().register_system(play_requested_sounds);
         app.world_mut().run_system(play).unwrap();
         let played = &app.world().resource::<AudioLog>().played;
-        assert_eq!(played.len(), 1);
-        assert_eq!(played[0].wav, "static.wav");
+        // The placed `_animated` thing's `create` row (`static.snd`) played when the level's
+        // things were made (`sithThing_Initialize`'s sound arm), then the script's own call.
+        assert_eq!(played.len(), 2);
+        assert!(played.iter().all(|played| played.wav == "static.wav"), "{played:?}");
         // `sithSoundClass_StopMode`: the one-shot a mode started on a thing ends when the thing
         // releases that mode, and nothing else does.
         let row = std::sync::Arc::new(runtime::SoundClassRow {

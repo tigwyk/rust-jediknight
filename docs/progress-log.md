@@ -11002,3 +11002,33 @@ Readings: 607 tests, the nine headless checks, the route gate at level 1 (1204 f
 prefix 342 fields, 2 beyond tolerance) and level 2, and the audio gate with 1 retail drift (tick
 180). `level1-audio-port.tsv` and `level1-audio-schedule.tsv` are refreshed from the gate's double
 runs.
+
+## The thing's `create` row and the engine's load order (#156, row 208)
+
+The roadmap's "placed clouds draw after placed explosions" was about the `rand()` stream at level
+load, and both draws sit in `sithThing_Initialize` (`0x4cd100`): by a thing's type an item's, an
+explosion's (`sithExplosion_CreateThing`, the roll) or a cloud's (`sithParticle_Initalize`) arm,
+then the puppet, the AI block, the sound and the creation attach. The engine runs it for every
+placed thing in thing order (the load loop's call at `004ceae4`), so the draws interleave; the
+port rolled every placed explosion in the constructor and generated every placed cloud
+afterwards. No shipped level places a particle or explosion thing (all fourteen in
+`Episode/JK1.GOB`), so the order never showed; it is the engine's now anyway:
+`Runtime::initialize_placed_things` runs the three arms thing by thing once the app has handed over
+its tables, before any `created` message, and writes the rolled explosion back into the restore
+baseline. `placed_effects_draw_in_thing_order` holds it.
+
+The function's sound arm was missing altogether. `sithSoundClass_PlayModeRandom(thing, 1)`
+(`004cd100:27-29`) plays a made thing's `create` row, and that row is every impact's and
+explosion's sound: `+laserhit` carries `exp_laserhit.snd`, whose `create` is `ShotHit02.wav`; the
+flesh hits, the detonators and the rail charge's fly loop are the same kind of row. Retail's audio
+trace carries them (`kbodyhit01.wav` at tick 216, `shothit02.wav` at 288) and the port played
+none. `initialize_thing_sound` runs at the end of each of the port's three creation paths. The
+pick rule is the engine's too (`004e6b70:25-33`): a mode with one row plays without a draw, one
+with several draws once. `chatter_wav` drew for every mode, so each single-row pick moved the AI's
+stream by one. `a_made_thing_plays_its_create_row` holds both.
+
+Readings: 609 tests, the nine headless checks, the route gate at level 1 (1204 fields; retail
+prefix 342 fields, 2 beyond tolerance) and level 2, and the audio gate with 1 retail drift (tick
+180). The one-shot schedule goes from 11 events to 18, the seven new ones `exp_laserhit.snd`'s
+`create` rows; one trooper shot moves 36 ticks with the stream. `level1-audio-port.tsv` and
+`level1-audio-schedule.tsv` are refreshed from the gate's double runs.

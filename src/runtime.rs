@@ -4069,13 +4069,8 @@ impl Runtime {
                 runtime.next_thing_serial = runtime.next_thing_serial.wrapping_add(1).max(1);
             }
         }
-        for (index, thing) in level.things.iter().take(capacity).enumerate() {
+        for index in 0..level.things.len().min(capacity) {
             runtime.sith_item_initialize(index);
-            if runtime.things[index].destroyed || runtime.types[index] != 6 {
-                continue;
-            }
-            let flags = runtime.template_typeflags.get(&thing.template.to_ascii_lowercase()).copied().unwrap_or(0);
-            runtime.initialize_explosion(index, flags);
         }
         runtime.placed_things = runtime.things.iter().take(level.things.len()).enumerate()
             .map(|(index, thing)| (!excluded[index]).then(|| thing.clone()))
@@ -4322,6 +4317,9 @@ impl Runtime {
         }
     }
 
+    /// `sithThing_Initialize` (`0x4cd100`) for a made thing, in the engine's order: the item,
+    /// explosion and particle arms, then the AI block, then the `create` row. The creation attach
+    /// (`FindFloor(thing, 1)`) is the step's.
     fn initialize_created_thing(&mut self, index: usize) {
         // A created thing inherits its template's mass, exactly like `physflags` (`sithThing_CreateThing`
         // copies both), and the gravity arm is gated on it.
@@ -4335,6 +4333,16 @@ impl Runtime {
         self.register_collision_thing(index);
         let aiclass = self.template_aiclass.get(&self.templates[index].to_ascii_lowercase()).cloned();
         self.sith_ai_create(index, aiclass.as_deref());
+        self.initialize_thing_sound(index);
+    }
+
+    /// `sithThing_Initialize`'s last arm before the attach (`004cd100:27-29`): a thing with a
+    /// sound class plays its `create` row through `sithSoundClass_PlayModeRandom(thing, 1)`. An
+    /// impact's or an explosion's sound is this row: `+laserhit` carries `exp_laserhit.snd`, whose
+    /// `create` is `ShotHit02.wav`, and the rail charge's fly loop is `rail.snd`'s.
+    fn initialize_thing_sound(&mut self, index: usize) {
+        let at = self.things[index].pos;
+        self.queue_mode_sound(index, "create", at);
     }
 
     /// The text of the `.ai` class a name refers to, as the class table holds it: the table is keyed
@@ -6399,8 +6407,14 @@ impl Runtime {
         let template = self.templates.get(index)?.to_ascii_lowercase();
         let class = self.template_soundclass.get(&template)?.clone();
         let rows = self.sound_classes.get(&class)?.get(mode)?;
-        let pick = (crate::cog::pseudo_random() * rows.len() as f64) as usize;
-        let row = rows.get(pick.min(rows.len().saturating_sub(1)))?.clone();
+        // `004e6b70:25-33`: a mode with one row plays it without a draw; more draw once.
+        let row = if rows.len() > 1 {
+            let pick = (crate::cog::pseudo_random() * rows.len() as f64) as usize;
+            rows.get(pick.min(rows.len() - 1))?
+        } else {
+            rows.first()?
+        }
+        .clone();
         self.last_sound.insert((index, mode.to_string()), row.wav.clone());
         Some(row)
     }
@@ -11814,6 +11828,7 @@ impl Runtime {
         self.sith_item_initialize(index);
         self.initialize_explosion(index, self.things[index].type_flags);
         self.sith_particle_initialize(index);
+        self.initialize_thing_sound(index);
         self.stage_created(index, pos, sector, [0.0, yaw, 0.0]);
         if let Some(dispatch) = dispatch {
             let events = std::mem::take(&mut self.sync_created);
@@ -13104,15 +13119,29 @@ impl Runtime {
         self.particles.insert(index, ParticleCloud { elements: cloud.vertices, cels, size: 1.0, age: 0.0, radius });
     }
 
-    /// Generate the clouds of the level's placed particle things, in thing order, once the loader
-    /// has handed over `particle_cels`.
-    ///
-    /// shortcut: the engine interleaves these draws with placed explosions' rolls in thing order;
-    /// here they follow every placed explosion. Upgrade if a level places both.
-    pub fn initialize_placed_particles(&mut self) {
+    /// `sithThing_Initialize` (`0x4cd100`) for the placed things, in thing order, once the loader
+    /// has handed over its tables: a placed explosion's roll (`sithExplosion_CreateThing`), a
+    /// placed cloud's generation (`sithParticle_Initalize`) and every placed thing's `create` row.
+    /// Each draws on the engine's `rand()` stream, so the order is the engine's, thing by thing,
+    /// and the run comes before any `created` message. The rolled explosion is written back into
+    /// the restore baseline, which the constructor took before this pass.
+    pub fn initialize_placed_things(&mut self) {
         for index in 0..self.things.len() {
-            if !self.things[index].destroyed && !self.particles.contains_key(&index) {
+            if self.things[index].destroyed {
+                continue;
+            }
+            let explosion = self.types[index] == 6;
+            if explosion {
+                // The template's word: a placement's own `typeflags=` overrides it afterwards.
+                let flags = self.template_typeflags.get(&self.templates[index].to_ascii_lowercase()).copied().unwrap_or(0);
+                self.initialize_explosion(index, flags);
+            }
+            if !self.particles.contains_key(&index) {
                 self.sith_particle_initialize(index);
+            }
+            self.initialize_thing_sound(index);
+            if explosion && let Some(slot) = self.placed_things.get_mut(index) {
+                *slot = Some(self.things[index].clone());
             }
         }
     }
@@ -13609,6 +13638,7 @@ impl Runtime {
         self.sith_item_initialize(index);
         self.initialize_explosion(index, self.things[index].type_flags);
         self.sith_particle_initialize(index);
+        self.initialize_thing_sound(index);
         self.register_collision_thing(index);
         self.stage_created(index, at, sector, [0.0; 3]);
         if let Some(dispatch) = dispatch {
@@ -21812,6 +21842,110 @@ mod tests {
             rt.sounds[0].source == "sithWeapon_WeaponFireProjectile (0x4d45a0) -> sithSoundMixer_PlaySoundThing (0x4dba60)",
             "the audio schedule's source label changed"
         );
+    }
+
+    /// `sithThing_Initialize`'s sound arm (`004cd100:27-29`): a made thing with a sound class
+    /// plays its `create` row through `sithSoundClass_PlayModeRandom(thing, 1)` — `+laserhit`'s
+    /// `exp_laserhit.snd` row is `ShotHit02.wav`. A mode with one row plays without a draw; one
+    /// with several draws once (`004e6b70:25-33`).
+    #[test]
+    fn a_made_thing_plays_its_create_row() {
+        let mut rt = door_runtime();
+        add_spawn_slots(&mut rt, 2);
+        rt.things[0].pos = [1.0, 0.0, 0.0];
+        let row = |wav: &str| {
+            let mut row = sound_row(wav, 1.0);
+            let entry = std::sync::Arc::make_mut(&mut row);
+            entry.max = 1.5;
+            entry.event = "create".into();
+            row
+        };
+        rt.template_types.insert("+laserhit".into(), 6);
+        rt.template_typeflags.insert("+laserhit".into(), 0x1);
+        rt.template_soundclass.insert("+laserhit".into(), "exp_laserhit.snd".into());
+        rt.sound_classes.insert(
+            "exp_laserhit.snd".into(),
+            std::collections::BTreeMap::from([("create".to_string(), vec![row("ShotHit02.wav")])]),
+        );
+        crate::cog::set_random_seed(0);
+        let before = crate::cog::random_state();
+        rt.spawn_at("+laserhit".into(), [0.0; 3], 0, [0.0; 3]).unwrap();
+        let sound = rt.sounds.last().expect("the impact made no sound");
+        assert_eq!(sound.name.to_ascii_lowercase(), "shothit02.wav");
+        assert_eq!(sound.class_row.as_ref().map(|r| r.event.as_str()), Some("create"));
+        assert_eq!(crate::cog::random_state(), before, "a one-row mode drew");
+        // `exp_saber_wall.snd` carries three `create` rows: one draw picks among them.
+        rt.template_types.insert("+ssparks_wall".into(), 6);
+        rt.template_typeflags.insert("+ssparks_wall".into(), 0x112);
+        rt.template_soundclass.insert("+ssparks_wall".into(), "exp_saber_wall.snd".into());
+        rt.sound_classes.insert(
+            "exp_saber_wall.snd".into(),
+            std::collections::BTreeMap::from([(
+                "create".to_string(),
+                vec![row("LtSaberHit07.wav"), row("LtSaberHit05.wav"), row("LtSaberHit06.wav")],
+            )]),
+        );
+        rt.spawn_at("+ssparks_wall".into(), [0.0; 3], 0, [0.0; 3]).unwrap();
+        assert_eq!(rt.sounds.len(), 2, "the sparks made no sound");
+        let state = crate::cog::random_state();
+        crate::cog::set_random_seed(0);
+        crate::cog::pseudo_random();
+        assert_eq!(state, crate::cog::random_state(), "three rows draw once");
+    }
+
+    /// A level that places a cloud before an explosion.
+    fn placed_effects_level() -> Level {
+        let mut level = Level::default();
+        level.thing_capacity = 2;
+        for (name, kind, word) in [("sparks", "particle", "0x25"), ("blast", "explosion", "0x20")] {
+            level.templates.push(crate::jkl::Template {
+                name: name.into(), base: None, model3d: None, sprite: None,
+                params: vec![("type".into(), kind.into()), ("typeflags".into(), word.into())],
+            });
+            level.things.push(crate::jkl::Thing {
+                template: name.into(), pos: [0.0; 3], pitch: 0.0, yaw: 0.0, roll: 0.0,
+                sector: 0, flags: 0, type_flags: None, explosion_type_flags: 0,
+                frames: Vec::new(), vel: [0.0; 3], aiclass: None, cogs: Vec::new(),
+            });
+        }
+        level
+    }
+
+    fn placed_effects_runtime(level: &Level) -> Runtime {
+        let mut rt = Runtime::new(level);
+        rt.template_particle.insert("sparks".into(), ParticleParams {
+            material: "sparky.mat".into(), count: 2, elementsize: 0.005, maxthrust: 30.0,
+            minsize: 0.0, range: 0.04, pitchrange: 0.0, yawrange: 0.0, rate: 0.0,
+        });
+        rt.particle_cels.insert("sparky.mat".into(), 4);
+        rt
+    }
+
+    /// `sithThing_Initialize` (`0x4cd100`) runs for the placed things in thing order, so a placed
+    /// cloud's draws come before a later explosion's roll: the roll reads the draw the cloud left
+    /// off at, and the restore baseline keeps it.
+    #[test]
+    fn placed_effects_draw_in_thing_order() {
+        let level = placed_effects_level();
+        crate::cog::set_random_seed(0);
+        let mut rt = placed_effects_runtime(&level);
+        assert_eq!(rt.things[1].roll, 0.0, "the constructor rolled");
+        rt.initialize_placed_things();
+        assert_eq!(rt.particles[&0].elements.len(), 2, "the placed cloud generated");
+        let roll = rt.things[1].roll;
+        assert_eq!(rt.placed_things[1].as_ref().map(|t| t.roll), Some(roll), "the baseline lost the roll");
+        // The same seed, the cloud's eight draws and then the roll.
+        crate::cog::set_random_seed(0);
+        let mut same = placed_effects_runtime(&level);
+        same.sith_particle_initialize(0);
+        same.initialize_explosion(1, 0x20);
+        assert_eq!(same.things[1].roll, roll);
+        // The roll first and the cloud after it is another point in the stream.
+        crate::cog::set_random_seed(0);
+        let mut other = placed_effects_runtime(&level);
+        other.initialize_explosion(1, 0x20);
+        other.sith_particle_initialize(0);
+        assert_ne!(other.things[1].roll, roll);
     }
 
     /// `sithSoundMixer_PlaySoundThing` (`004dba60:56-59`) raises kind 0 at `maxRadius × 0.6`
