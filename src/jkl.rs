@@ -274,16 +274,32 @@ impl Level {
         None
     }
 
-    /// `(lowercase template name, move mode)` for every puppet row named `jump` (`0x1b`) in that
-    /// move mode, through the `basedon=` chain: `sithPuppet_PlayMode` (`0x4e47d0`) answers a track
-    /// for exactly these, and -1 for the rest.
-    pub fn template_jump_keys(&self) -> std::collections::BTreeSet<(String, u32)> {
+    /// The engine's puppet tables (`thing+0x128`): `(lowercase template name, block)` -> the
+    /// block's rows by animation index, each with its key and flags. A `.pup`'s `mode=N` is table
+    /// block `N`; the block a thing reads is its armed mode plus 3 in water (`sithPuppet_SetArmedMode`
+    /// `0x4e47a0`: `armed + move_mode * 3`), and a block takes the rows it does not define from the
+    /// mode its `basedon=` names (`sithAnimClass_LoadPupEntry` `0x4e5180` copies the base mode's 43
+    /// slots before the new mode's own rows are read). `sithPuppet_PlayMode` (`0x4e47d0:17-20`) and
+    /// `sithPuppet_UpdatePuppet`'s idle arm (`0x4e3de0:50-92`) read a block's slot.
+    pub fn puppet_tables(
+        &self,
+    ) -> std::collections::BTreeMap<(String, u32), std::collections::BTreeMap<usize, (String, u32)>> {
         self.templates
             .iter()
             .filter_map(|t| {
                 let name = self.template_param(&t.name, "puppet")?.to_ascii_lowercase();
                 let puppet = self.puppets.get(&name)?;
-                Some((0..puppet.modes).filter(move |m| puppet.has_state_in_mode("jump", *m as u32)).map(move |m| (t.name.to_ascii_lowercase(), m as u32)))
+                Some((0..puppet.modes).map(move |m| {
+                    let rows = puppet
+                        .rows_in_mode(m)
+                        .into_iter()
+                        .filter_map(|s| {
+                            crate::pup::MODE_NAMES.iter().position(|n| *n == s.name)
+                                .map(|i| (i, (s.key.to_ascii_lowercase(), s.flags)))
+                        })
+                        .collect();
+                    ((t.name.to_ascii_lowercase(), m as u32), rows)
+                }))
             })
             .flatten()
             .collect()

@@ -2267,6 +2267,18 @@ pub(crate) struct CogTimerEvent {
     pub params: [f64; 2],
 }
 
+/// `sithPuppet`'s idle state for one puppet thing (`thing+300`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PuppetIdle {
+    /// `puppet+0x10`: the stride entry last played, `(block, index)`; `(0, 0)` is none.
+    pub entry: (u32, i32),
+    /// `puppet+0x20`: the fidget clock, the engine's whole milliseconds.
+    pub stamp_ms: u32,
+    /// `puppet+0x1c`: the mode slot's track ends here, in the port's seconds; the slot is free
+    /// before it.
+    pub mode_until: f32,
+}
+
 pub struct Runtime {
     pub things: Vec<ThingState>,
     placed_things: Vec<Option<ThingState>>,
@@ -2543,6 +2555,9 @@ pub struct Runtime {
     /// index (`puppet+0x2c`) and the speed it returned, which `sithPuppet_UpdatePuppet` advances a
     /// stride key flagged `1` by.
     pub puppet_stride: std::collections::BTreeMap<usize, (i32, f32)>,
+    /// `sithPuppet`'s idle state per puppet thing: the stride entry `sithPuppet_UpdateThingMove`
+    /// compares (`changed`), the fidget clock and the mode slot (`sith_puppet_idle_roll`).
+    pub puppet_idle: BTreeMap<usize, PuppetIdle>,
     /// The renderer's single visible track, retained for save/restore.
     pub render_animation: BTreeMap<usize, (String, String, f32)>,
     pub restored_animation: BTreeMap<usize, (String, String, f32)>,
@@ -2663,10 +2678,10 @@ pub struct Runtime {
     /// `sithPuppet_SetMoveMode`: land (0) or water (1), combined with the armed row when drawing.
     pub movement_mode: BTreeMap<usize, u32>,
     template_puppet: BTreeSet<String>,
-    /// `(lowercase template name, move mode)` for every puppet row named `jump` (`0x1b`) in that
-    /// move mode, through the `basedon=` chain: `sithPuppet_PlayMode` (`0x4e47d0`) answers a track
-    /// for exactly these, and -1 for the rest.
-    template_jump_keys: BTreeSet<(String, u32)>,
+    /// The puppets' tables per `(lowercase template name, block = armed mode + 3 × move mode)`:
+    /// a block's rows by animation index, with key and flags (`Level::puppet_tables`). Read by
+    /// `puppet_row`.
+    puppet_tables: BTreeMap<(String, u32), BTreeMap<usize, (String, u32)>>,
     /// `GetThingClassCog`: the cog a thing's class names.
     pub thing_class_cog: BTreeMap<usize, i32>,
     /// Lowercase template name to its shared class COG instance.
@@ -3612,7 +3627,7 @@ impl Runtime {
             movement_mode: BTreeMap::new(),
             template_puppet: level.templates.iter().filter(|t| level.template_param(&t.name, "puppet").is_some())
                 .map(|t| t.name.to_ascii_lowercase()).collect(),
-            template_jump_keys: level.template_jump_keys(),
+            puppet_tables: level.puppet_tables(),
             thing_class_cog: BTreeMap::new(),
             template_class_cog: std::collections::HashMap::new(),
             static_cog_start: None,
@@ -3735,6 +3750,7 @@ impl Runtime {
             play_mode: Default::default(),
             mode_tracks: Vec::new(),
             puppet_stride: Default::default(),
+            puppet_idle: BTreeMap::new(),
             render_animation: BTreeMap::new(),
             restored_animation: BTreeMap::new(),
             signature: Vec::new(),
@@ -4253,6 +4269,7 @@ impl Runtime {
         self.play_mode.remove(&index);
         self.mode_tracks.retain(|(thing, _)| *thing != index);
         self.puppet_stride.remove(&index);
+        self.puppet_idle.remove(&index);
         self.render_animation.remove(&index);
         self.restored_animation.remove(&index);
         self.particles.remove(&index);
@@ -4568,6 +4585,7 @@ impl Runtime {
                 Self::thing_motion_with(&mut ContactRuntime::Tick(self), &mut pass, geometry, index);
                 self.sith_puppet_thing_key(&mut pass, index);
                 self.sith_puppet_update_thing_move(index);
+                self.sith_puppet_idle_roll(index);
                 if let Some(solids) = geometry.or(pass.stored.as_deref()) {
                     ContactRuntime::Tick(self).sync_pose(solids, index);
                 }
@@ -4649,6 +4667,7 @@ impl Runtime {
                 Self::thing_motion_with(&mut contact, &mut pass, geometry, index);
                 world.borrow_mut().sith_puppet_thing_key(&mut pass, index);
                 world.borrow_mut().sith_puppet_update_thing_move(index);
+                world.borrow_mut().sith_puppet_idle_roll(index);
                 if Some(index) == pass.player_at {
                     callback(true);
                 }
@@ -5211,6 +5230,7 @@ impl Runtime {
         }
         self.play_key.remove(&i);
         self.mode_tracks.retain(|(thing, _)| *thing != i);
+        self.puppet_idle.remove(&i);
         self.key_base.remove(&i);
         self.render_animation.remove(&i);
         self.restored_animation.remove(&i);
@@ -5863,12 +5883,12 @@ impl Runtime {
     /// mode `0x36`) and sets typeflag `0x10000` on a live thing that lacks it; any other stride
     /// stops that mode and clears the flag. The engine skips `sithPuppet_sub_4E4A20` (`0x4e4a20`)
     /// while the stride's table entry — block = armed mode + 3 × water, index — is the one it
-    /// played, and that replays only when the entry's key id differs. The port's `changed`
-    /// compares the index alone and gates only this sound arm: a block change with the index
-    /// unchanged replays no sound, the `falling` flag being set from the first `fall` entry, and
-    /// the app restarts a clip when its key changes, as the engine replays. Returns
-    /// the chosen axis's speed, which `sithPuppet_UpdatePuppet` advances a stride key flagged `1`
-    /// by: `|speed| * dt * 280` frames.
+    /// played, and that replays only when the entry's key id differs. The port's `changed` is that
+    /// entry compare (`Runtime::puppet_idle`): a change runs this sound arm and stamps the fidget
+    /// clock, so a block change with the index unchanged replays no sound, the `falling` flag
+    /// being set from the first `fall` entry, and the app restarts a clip when its key changes, as
+    /// the engine replays. Returns the chosen axis's speed, which `sithPuppet_UpdatePuppet`
+    /// advances a stride key flagged `1` by: `|speed| * dt * 280` frames.
     pub fn sith_puppet_update_thing_move(&mut self, index: usize) -> f32 {
         const STRAFE: u8 = 0;
         const FORWARD: u8 = 1;
@@ -5947,8 +5967,15 @@ impl Runtime {
             }),
         };
         let Some(mode) = mode else { return speed };
-        let changed = self.puppet_stride.get(&index).is_none_or(|(current, _)| *current != mode);
+        let entry = (self.puppet_block(index), mode);
+        let changed = self.puppet_idle.get(&index).is_none_or(|idle| idle.entry != entry);
         self.puppet_stride.insert(index, (mode, speed));
+        if changed {
+            // `sithPuppet_sub_4E4A20` (`0x4e4a20:17-18`): a new stride entry stamps the fidget clock.
+            let idle = self.puppet_idle.entry(index).or_default();
+            idle.entry = entry;
+            idle.stamp_ms = (self.time * 1000.0) as u32;
+        }
         if !changed {
             return speed;
         }
@@ -5965,6 +5992,74 @@ impl Runtime {
             self.things[index].type_flags &= !0x10000;
         }
         speed
+    }
+
+    /// `puppet+8`: the block a thing's puppet reads, its armed mode plus 3 in water
+    /// (`sithPuppet_SetArmedMode` `0x4e47a0`; `sithPuppet_UpdateThingMove` `004e4380:63-84`).
+    fn puppet_block(&self, index: usize) -> u32 {
+        self.armed_mode.get(&index).copied().unwrap_or(0)
+            + 3 * self.movement_mode.get(&index).copied().unwrap_or(0)
+    }
+
+    /// The row a mode plays for the thing, `(key, flags)`, in its puppet's current block
+    /// (`sithPuppet_PlayMode` `004e47d0:17-20`: the slot `mode + block * 0x2b + 2`): none when
+    /// the thing has no puppet or the slot is empty.
+    fn puppet_row(&self, index: usize, mode: usize) -> Option<&(String, u32)> {
+        let template = self.templates.get(index)?;
+        self.puppet_tables
+            .get(&(template.to_ascii_lowercase(), self.puppet_block(index)))?
+            .get(&mode)
+    }
+
+    /// `sithPuppet_UpdatePuppet`'s idle arm (`0x4e3de0:39-92`), after the stride of a thing physics
+    /// moves (`moveType` 1). A `stand` stride (`puppet+0xc == 1`) with an empty mode slot
+    /// (`puppet+0x1c == -1`) rolls `rand()` once the clock is past the fidget stamp by 30 000 ms
+    /// (`_DAT_00522fc0` is -30000.0): under 0.3 (`_DAT_00522fc8`) the block's `fidget` row (`0x21`)
+    /// takes the slot and the stamp becomes now; from 0.3 under 0.6 (`_DAT_00522fcc`) `fidget2`
+    /// (`0x22`) takes it and the stamp stays, so the roll repeats as soon as that track ends; from
+    /// 0.6 nothing. An empty slot is key 0 and gives no track, and only the `fidget` roll stamps.
+    /// Every change of stride entry stamps too (`sithPuppet_sub_4E4A20`, `0x4e4a20:17-18`), so a
+    /// body fidgets 30 s after it last changed stride.
+    ///
+    /// A row's track holds the slot for its key's length plus the fade its `0x20` flag gives it at
+    /// the end (`rdPuppet_AdvanceTrack` `0x43eaa0:48-53`: rate 4.0 from a level of 1.0, so
+    /// 0.25 s); the callback then empties the slot (`LAB_004e4b10`). `animate_actors` plays the
+    /// row (`mode_tracks`).
+    /// shortcut: a row without `0x20` loops and holds the slot until the stride changes; the
+    /// shipped `fidget` rows all carry it.
+    fn sith_puppet_idle_roll(&mut self, index: usize) {
+        let physics = self
+            .templates
+            .get(index)
+            .and_then(|name| self.template_move.get(name))
+            .is_some_and(|m| m == "physics");
+        let Some(idle) = self.puppet_idle.get(&index).copied().filter(|_| physics) else { return };
+        if idle.entry.1 != 1 || self.time < idle.mode_until {
+            return;
+        }
+        let now_ms = (self.time * 1000.0) as u32;
+        if now_ms <= idle.stamp_ms.wrapping_add(30_000) {
+            return;
+        }
+        let roll = crate::cog::pseudo_random();
+        let row = if roll < f64::from(0.3_f32) {
+            0x21
+        } else if roll < f64::from(0.6_f32) {
+            0x22
+        } else {
+            return;
+        };
+        let key = self.puppet_row(index, row).cloned();
+        if let Some((key, _)) = key
+            && let Some(len) = self.key_lengths.get(&key).copied()
+        {
+            let until = self.time + len + 0.25;
+            self.puppet_idle.entry(index).or_default().mode_until = until;
+            self.mode_tracks.push((index, row as i32));
+        }
+        if row == 0x21 {
+            self.puppet_idle.entry(index).or_default().stamp_ms = now_ms;
+        }
     }
 
     /// Finish the thing update and report all moved things.
@@ -6486,17 +6581,9 @@ impl Runtime {
     fn ai_jump_move(&mut self, actor: usize, pos: [f32; 3]) {
         self.ai_move_speed.insert(actor, 2.0);
         self.ai_move.insert(actor, pos);
-        // `sithPuppet_PlayMode`: no puppet class, or an empty slot for `0x1b` in the thing's
-        // move mode (`movement_mode`), answers -1.
-        let has_jump_key = self
-            .templates
-            .get(actor)
-            .is_some_and(|name| {
-                self.template_jump_keys.contains(&(
-                    name.to_ascii_lowercase(),
-                    self.movement_mode.get(&actor).copied().unwrap_or(0),
-                ))
-            });
+        // `sithPuppet_PlayMode` (`0x4e47d0:17-20`) reads the `0x1b` slot in the thing's block
+        // (`puppet+8`: armed mode + 3 × move mode) and answers -1 when it is empty.
+        let has_jump_key = self.puppet_row(actor, 0x1b).is_some();
         self.play_mode.insert(actor, 0x1b);
         // With a row, `sithPuppet_PlayMode` (`0x4e47d0:24-36`) replaces the puppet's mode slot
         // (`puppet+0x1c`) with the `jump` key and no velocity is added; the app plays the row
@@ -22604,10 +22691,10 @@ mod tests {
         );
     }
 
-    /// `sithPuppet_PlayMode` (`0x4e47d0:17-21`) finds the row at `mode + move_mode * 0x2b + 2`
-    /// and answers -1 when that slot is empty, which is the only case where `sithAI_Jump`
-    /// (`0x4eacf0:19-21`) adds `jumpspeed` through `JumpWithVel`. The puppet rows come from the
-    /// parsed `.pup` at runtime creation; the mode is the puppet's move mode (`thing+300+8`).
+    /// `sithPuppet_PlayMode` (`0x4e47d0:17-21`) finds the row at `mode + block * 0x2b + 2`, the
+    /// block being `thing+300+8` (armed mode + 3 × move mode), and answers -1 when that slot is
+    /// empty, which is the only case where `sithAI_Jump` (`0x4eacf0:19-21`) adds `jumpspeed`
+    /// through `JumpWithVel`. The puppet rows come from the parsed `.pup` at runtime creation.
     #[test]
     fn a_jump_adds_velocity_only_when_the_puppet_has_no_jump_row() {
         fn blocked_actor_rt(pup: &str) -> Runtime {
@@ -22622,7 +22709,7 @@ mod tests {
             level.puppets
                 .insert("walker.pup".into(), std::sync::Arc::new(crate::pup::parse(pup)));
             let mut rt = door_runtime();
-            rt.template_jump_keys = level.template_jump_keys();
+            rt.puppet_tables = level.puppet_tables();
             let base = rt.things[0].clone();
             let mut actor = base.clone();
             actor.pos = [0.0, 0.0, 0.0];
@@ -22671,22 +22758,167 @@ mod tests {
         assert_eq!(rt.ai_move_lock.get(&1), Some(&2.0));
         assert_eq!(rt.ai_flags.get(&1), Some(&0x1));
 
-        // The row is looked up in the puppet's *current* move mode (`mode + move_mode * 0x2b`):
-        // a `jump` row in the water mode (1) only does not serve an actor on land.
-        let wet = "mode=1\njump\tbojump.key\t0x00\t0\t0\n";
-        let mut rt = blocked_actor_rt(&format!("{stand}{wet}"));
+        // The row is read in the puppet's block (`thing+300+8`: armed mode + 3 × move mode). A
+        // `jump` row in the gun block (`mode=1`) serves neither an unarmed actor on land (block 0)
+        // nor one in water (block 3): both hop. An armed one (block 1) gets the track.
+        let gun = "mode=1\njump\tbojump.key\t0x00\t0\t0\n";
+        let mut rt = blocked_actor_rt(&format!("{stand}{gun}"));
         assert!(rt.emit_ai_event(1, 0x400, None));
         assert!((rt.things[1].vel[2] - 1.5).abs() < 1e-5, "vel {:?}", rt.things[1].vel);
-        let mut rt = blocked_actor_rt(&format!("{stand}{wet}"));
+        let mut rt = blocked_actor_rt(&format!("{stand}{gun}"));
         rt.movement_mode.insert(1, 1);
         assert!(rt.emit_ai_event(1, 0x400, None));
+        assert!((rt.things[1].vel[2] - 1.5).abs() < 1e-5, "vel {:?}", rt.things[1].vel);
+        let mut rt = blocked_actor_rt(&format!("{stand}{gun}"));
+        rt.armed_mode.insert(1, 1);
+        assert!(rt.emit_ai_event(1, 0x400, None));
         assert_eq!(rt.things[1].vel[2], 0.0, "vel {:?}", rt.things[1].vel);
+        assert_eq!(rt.mode_tracks, vec![(1, 0x1b)], "the gun block's row starts the track");
 
         // No puppet at all: `thing+0x128` is 0, PlayMode answers -1.
         let mut rt = blocked_actor_rt(stand);
-        rt.template_jump_keys.clear();
+        rt.puppet_tables.clear();
         assert!(rt.emit_ai_event(1, 0x400, None));
         assert!((rt.things[1].vel[2] - 1.5).abs() < 1e-5, "vel {:?}", rt.things[1].vel);
+    }
+
+    /// `sithPuppet_UpdatePuppet`'s idle arm (`0x4e3de0:50-92`): a physics thing on a `stand` stride
+    /// rolls `rand()` once the clock is past its fidget stamp by 30 000 ms, the stamp being its
+    /// last change of stride entry (`sithPuppet_sub_4E4A20`, `0x4e4a20:17-18`). Each seed is chosen
+    /// so the engine's LCG (`state * 214013 + 2531011`, `(state >> 16) & 0x7fff`) lands in one
+    /// range of the roll: `i / 32768` under 0.3 up to 9832, under 0.6 up to 19660.
+    #[test]
+    fn a_standing_puppet_fidgets_after_thirty_seconds() {
+        fn seed_for(range: std::ops::Range<u32>) -> u32 {
+            (0..)
+                .find(|s: &u32| {
+                    let x = s.wrapping_mul(214_013).wrapping_add(2_531_011);
+                    range.contains(&((x >> 16) & 0x7fff))
+                })
+                .unwrap()
+        }
+        let fidget = || crate::cog::set_random_seed(seed_for(0..9833));
+        let fidget2 = || crate::cog::set_random_seed(seed_for(9833..19_661));
+        let nothing = || crate::cog::set_random_seed(seed_for(19_661..32_768));
+        let stepped = |state: u32| state.wrapping_mul(214_013).wrapping_add(2_531_011);
+        fn idle_rt(pup: &str, movement: &str) -> Runtime {
+            let mut level = Level::default();
+            level.templates.push(crate::jkl::Template {
+                name: "walker".into(),
+                base: None,
+                params: vec![("puppet".into(), "walker.pup".into()), ("move".into(), movement.into())],
+                model3d: None,
+                sprite: None,
+            });
+            level.puppets
+                .insert("walker.pup".into(), std::sync::Arc::new(crate::pup::parse(pup)));
+            let mut rt = door_runtime();
+            rt.puppet_tables = level.puppet_tables();
+            rt.template_puppet.insert("walker".into());
+            rt.template_move.insert("walker".into(), movement.into());
+            let mut actor = rt.things[0].clone();
+            actor.yaw = 180.0;
+            actor.vel = [0.0; 3];
+            // Attached to its floor, so a forward speed strides rather than falls.
+            actor.attach_flags = 1;
+            rt.things = vec![rt.things[0].clone(), actor];
+            rt.templates = vec!["walkplayer".into(), "walker".into()];
+            rt.types = vec![10, 2];
+            // An AI actor standing still plays `stand` (`1`) every update.
+            rt.ai.insert(
+                1,
+                crate::ai::parse("alignment=-1.0, rank=0.5, fov=180, sightdist=5.0\n"),
+            );
+            rt
+        }
+        let pup = "stand\twalker.key\t0x00\t0\t0\nfidget\tidle1.key\t0x20\t0\t0\nfidget2\tidle2.key\t0x20\t0\t0\n";
+        let mut rt = idle_rt(pup, "physics");
+        rt.key_lengths.insert("idle1.key".into(), 2.0);
+        rt.key_lengths.insert("idle2.key".into(), 1.0);
+        rt.sith_puppet_update_thing_move(1);
+        assert_eq!(rt.puppet_idle[&1].entry, (0, 1), "the stand entry of the land block");
+        assert_eq!(rt.puppet_idle[&1].stamp_ms, 0);
+        // The stamp plus 30 000 ms is not past it: no draw.
+        rt.time = 30.0;
+        fidget();
+        let state = crate::cog::random_state();
+        rt.sith_puppet_idle_roll(1);
+        assert_eq!(crate::cog::random_state(), state, "a roll at the stamp plus 30 000 ms");
+        assert!(rt.mode_tracks.is_empty());
+        // A millisecond later the low roll plays `fidget` and stamps.
+        rt.time = 30.001;
+        fidget();
+        rt.sith_puppet_idle_roll(1);
+        assert_eq!(rt.mode_tracks, vec![(1, 0x21)], "the fidget row takes the mode slot");
+        assert_eq!(rt.puppet_idle[&1].stamp_ms, 30_001, "a fidget stamps the clock");
+        let until = 30.001_f32 + 2.0 + 0.25;
+        assert_eq!(rt.puppet_idle[&1].mode_until, until, "the key's length plus the fade");
+        // The slot is held until the track ends, and the clock for 30 s after that stamp.
+        rt.time = until - 0.001;
+        let state = crate::cog::random_state();
+        rt.sith_puppet_idle_roll(1);
+        assert_eq!(crate::cog::random_state(), state, "a roll while the slot is taken");
+        rt.time = until + 0.001;
+        rt.sith_puppet_idle_roll(1);
+        assert_eq!(crate::cog::random_state(), state, "a roll inside the 30 s");
+        // The middle roll plays `fidget2` and leaves the stamp, so the roll repeats once it ends.
+        rt.time = 60.002;
+        fidget2();
+        rt.sith_puppet_idle_roll(1);
+        assert_eq!(rt.mode_tracks, vec![(1, 0x21), (1, 0x22)], "the fidget2 row plays");
+        assert_eq!(rt.puppet_idle[&1].stamp_ms, 30_001, "a fidget2 does not stamp");
+        let until = 60.002_f32 + 1.0 + 0.25;
+        assert_eq!(rt.puppet_idle[&1].mode_until, until);
+        // The high roll draws, plays nothing and stamps nothing.
+        rt.time = until + 0.001;
+        nothing();
+        let state = crate::cog::random_state();
+        rt.sith_puppet_idle_roll(1);
+        assert_eq!(crate::cog::random_state(), stepped(state), "the high roll draws");
+        assert_eq!(rt.mode_tracks.len(), 2, "the high roll plays nothing");
+        assert_eq!(rt.puppet_idle[&1].stamp_ms, 30_001);
+        assert_eq!(rt.puppet_idle[&1].mode_until, until);
+        // A change of stride entry stamps: a forward speed of 1 is `run` (`3`).
+        rt.things[1].vel = [0.0, -1.0, 0.0];
+        rt.time = 70.0;
+        rt.sith_puppet_update_thing_move(1);
+        assert_eq!(rt.puppet_idle[&1].entry, (0, 3), "vel {:?}", rt.things[1].vel);
+        assert_eq!(rt.puppet_idle[&1].stamp_ms, 70_000);
+        let state = crate::cog::random_state();
+        rt.sith_puppet_idle_roll(1);
+        assert_eq!(crate::cog::random_state(), state, "only a `stand` stride rolls");
+        // A block of its own: armed mode 1 reads block 1, where this puppet has no rows.
+        rt.things[1].vel = [0.0; 3];
+        rt.armed_mode.insert(1, 1);
+        rt.time = 80.0;
+        rt.sith_puppet_update_thing_move(1);
+        assert_eq!(rt.puppet_idle[&1].entry, (1, 1), "the same index in another block is a change");
+        assert_eq!(rt.puppet_idle[&1].stamp_ms, 80_000);
+        rt.time = 120.0;
+        fidget();
+        rt.sith_puppet_idle_roll(1);
+        assert!(rt.mode_tracks.len() == 2, "an empty slot gives no track");
+        assert_eq!(rt.puppet_idle[&1].stamp_ms, 120_000, "the low roll stamps without a row");
+        // A thing a path moves (`moveType` 2) has no idle arm, whatever its stride.
+        let mut rt = idle_rt(pup, "path");
+        rt.sith_puppet_update_thing_move(1);
+        assert_eq!(rt.puppet_idle[&1].entry, (0, 1));
+        rt.time = 40.0;
+        let state = crate::cog::random_state();
+        rt.sith_puppet_idle_roll(1);
+        assert_eq!(crate::cog::random_state(), state, "a path mover does not roll");
+
+        // A block inherits the row through `basedon=`: armed mode 1, based on 0, still fidgets.
+        let mut rt = idle_rt(&format!("{pup}mode=1, basedon=0\nfire\tshot.key\t0x00\t0\t0\n"), "physics");
+        rt.key_lengths.insert("idle1.key".into(), 2.0);
+        rt.armed_mode.insert(1, 1);
+        rt.time = 1.0;
+        rt.sith_puppet_update_thing_move(1);
+        assert_eq!(rt.puppet_idle[&1].entry, (1, 1));
+        rt.time = 31.001;
+        fidget();
+        rt.sith_puppet_idle_roll(1);
+        assert_eq!(rt.mode_tracks, vec![(1, 0x21)], "the base block's fidget row plays in block 1");
     }
 
     /// `sithPlayerActions_JumpWithVel` (`0x4fc270`): only a thing of type 2 or 10 whose typeflag word

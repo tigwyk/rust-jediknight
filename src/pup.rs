@@ -106,24 +106,6 @@ impl Pup {
         self.states.iter().all(|s| !s.key.is_empty())
     }
 
-    /// Whether the puppet has a row named `name` for move mode `mode`: the row itself or, through
-    /// the `basedon=` chain, the row of a mode it was copied from (`sithAnimClass_LoadPupEntry`
-    /// `0x4e5180` copies the base mode's 43 slots before the new mode's own rows are read). This is
-    /// `sithPuppet_PlayMode` (`0x4e47d0:17-20`): the slot `mode + move_mode * 0x2b + 2` is read
-    /// and `-1` is answered when its key pointer is 0.
-    pub fn has_state_in_mode(&self, name: &str, mode: u32) -> bool {
-        let mut current = Some(mode as usize);
-        // The shipped chains are two deep at most; the bound also stops a malformed file looping.
-        for _ in 0..8 {
-            let Some(m) = current else { break };
-            if self.states.iter().any(|s| s.mode == m && s.name == name) {
-                return true;
-            }
-            current = self.basedon.iter().find(|(n, _)| *n == m).and_then(|(_, base)| *base);
-        }
-        false
-    }
-
     /// Every row move mode `mode` plays: the mode's own rows, then the rows of the mode its
     /// `basedon=` names that it does not define itself (`sithAnimClass_LoadPupEntry`, `0x4e5180`,
     /// copies the base mode's slots before the new mode's rows are read).
@@ -247,17 +229,6 @@ mod tests {
         assert_eq!(pup.states[3].name, "stand");
         assert_eq!(pup.states[3].mode, 1);
         assert_eq!(pup.joints, vec![(0, 5), (1, 13)]);
-    }
-
-    /// `sithAnimClass_LoadPupEntry` (`0x4e5180`) copies a `basedon=` mode's 43 rows into the
-    /// new mode before its own rows are read, so a row is found in the mode or in its base.
-    #[test]
-    fn finds_a_row_through_the_basedon_chain() {
-        let pup = parse("stand\ta.key\t0x00\t0\t0\njump\tbojump.key\t0x00\t0\t0\nmode=1, basedon=0\nstand\tb.key\t0x00\t0\t0\nmode=2\nstand\tc.key\t0x00\t0\t0\n");
-        assert!(pup.has_state_in_mode("jump", 0));
-        assert!(pup.has_state_in_mode("jump", 1));
-        assert!(!pup.has_state_in_mode("jump", 2));
-        assert!(!pup.has_state_in_mode("leap", 0));
     }
 
     /// `sithAnimClass_LoadPupEntry` (`0x4e5180`) copies a `basedon=` mode's rows before the

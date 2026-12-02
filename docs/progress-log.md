@@ -11032,3 +11032,43 @@ prefix 342 fields, 2 beyond tolerance) and level 2, and the audio gate with 1 re
 180). The one-shot schedule goes from 11 events to 18, the seven new ones `exp_laserhit.snd`'s
 `create` rows; one trooper shot moves 36 ticks with the stream. `level1-audio-port.tsv` and
 `level1-audio-schedule.tsv` are refreshed from the gate's double runs.
+
+## The idle roll of `sithPuppet_UpdatePuppet` and the puppets' blocks (#156, rows 207, 208)
+
+`sithPuppet_UpdatePuppet` (`0x4e3de0:39-92`) has an arm the port lacked. After the stride of a
+thing physics moves, a `stand` stride (`puppet+0xc == 1`) whose mode slot is empty
+(`puppet+0x1c == -1`) rolls `rand()` once the clock is past the fidget stamp (`puppet+0x20`) by
+30 000 ms (`_DAT_00522fc0` is -30000.0). Under 0.3 (`_DAT_00522fc8`) the block's `fidget` row
+(`0x21`, the table's thirty-fourth name) takes the slot and the stamp becomes now; from 0.3 under
+0.6 (`_DAT_00522fcc`) `fidget2` (`0x22`) takes it and the stamp stays, so the roll repeats as soon
+as that track ends; from 0.6 nothing. An empty slot is key 0 and gives no track, and only the
+`fidget` roll stamps. Every change of stride entry stamps too (`sithPuppet_sub_4E4A20`,
+`0x4e4a20:17-18`), as does `sithPuppet_PlayMode` for any mode but the two fidgets
+(`0x4e47d0:24-25`), so a body fidgets 30 s after it last changed stride. A fidget track ends with
+its key and the fade its `0x20` flag gives it (`rdPuppet_AdvanceTrack` `0x43eaa0:48-53`, rate 4.0
+from a level of 1.0), and the default callback `LAB_004e4b10` then empties the slot. 10 of the 49
+shipped puppets carry the rows (`ky`, `ja`, `atst`, `m2`, `mn`, `s2`, `s3`, `st`, `w2`, `wm`), all
+flagged `0x20`; every other puppet draws and stamps without a track, so the arm moves the shared
+stream for each standing physics puppet after half a minute.
+
+The port holds the entry, the stamp and the slot's end per puppet thing (`Runtime::puppet_idle`).
+`sith_puppet_update_thing_move` now compares the stride's table entry, block and index, as the
+engine does (it compared the index alone), and stamps on a change. `sith_puppet_idle_roll` runs
+after the stride from `step` and publishes a row to `mode_tracks`, which `animate_actors` already
+plays once for its key's length. A restore clears the clock. Named remainder: the port's other
+`sithPuppet_PlayMode` callers (`victory`, `place`, the saber rows, the verb) record their mode
+without stamping the clock or holding the slot.
+
+Reading the rows needs the puppets' tables in the runtime. `Level::puppet_tables` gives each
+`(template, block)` its rows by animation index through `basedon=`, replacing the jump-only set
+`template_jump_keys`. The block is `thing+300+8`, the armed mode plus 3 in water
+(`sithPuppet_SetArmedMode` `0x4e47a0`; `sithPuppet_UpdateThingMove` `004e4380:63-84`), and the jump
+lookup had read the move mode alone, so a `jump` row in the gun block served a swimming unarmed
+actor and not an armed one; the test that pinned that is corrected to the engine's blocks.
+`Pup::has_state_in_mode` and its test went with the old lookup; `rows_in_mode` carries the
+`basedon=` chain.
+
+Readings: 609 tests, the nine headless checks, the route gate (1204 fields; retail prefix 342
+fields, 2 beyond tolerance) and the audio gate with 1 retail drift (tick 180), all as before: both
+captures end before 30 s, so no roll falls in them. A fidget was not watched in a window.
+`a_standing_puppet_fidgets_after_thirty_seconds` holds the arm.
