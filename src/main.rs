@@ -33548,6 +33548,8 @@ fn a_thing_is_clipped_by_its_render_types_radius() {
             .add_systems(Startup, setup);
         app.update();
         let mut sim = app.world_mut().remove_resource::<Sim>().expect("simulation");
+        // A carried bin's `items.dat` record carries `0x1` and `0x80` (`Runtime::fill_backpack`).
+        sim.world.borrow_mut().item_flags.insert(123, runtime::registered_item_flags(0x80));
         let driver = sim.world.borrow().thing_class_cog[&0] as usize;
         sim.world.borrow_mut().messages.push(("activated".into(), Some(0), Some(driver as i32), [0.0; 2]));
         let world = app.world().resource::<World>();

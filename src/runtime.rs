@@ -3084,6 +3084,14 @@ pub fn registered_item_flags(flags: u32) -> u32 {
     flags | 1
 }
 
+/// A bin the backpack pair acts on: its `items.dat` record's flag word carries `0x1` and `0x80`
+/// (`sithInventory_CreateBackpack` `004d2740`, `sithInventory_PickupBackpack` `004d2860`). In the
+/// shipped table those are the nine weapons (`0x0a4`) and `energy`, `power` and `railcharges`
+/// (`0x80`); fists (`0x024`) are not.
+fn backpack_bin(flags: Option<u32>) -> bool {
+    flags.is_some_and(|flags| flags & 0x81 == 0x81)
+}
+
 impl Runtime {
     pub fn new(level: &Level) -> Self {
         Self::new_inner(level, None)
@@ -4373,9 +4381,17 @@ impl Runtime {
         }
     }
 
+    /// `sithInventory_CreateBackpack`'s loop (`0x4d2740`): the `items.dat` records in order, a bin
+    /// carried when its registered word has `0x1` and `0x80` ([`backpack_bin`]) and its amount is
+    /// above `_DAT_00522ea8` (0.0), at most `0x10` of them.
     pub(crate) fn fill_backpack(&mut self, thing: usize) {
-        let items = self.inv.iter().filter(|(_, amount)| **amount > 0.0)
-            .take(16).map(|(bin, amount)| (*bin, *amount)).collect();
+        let items = self
+            .inv
+            .iter()
+            .filter(|(bin, amount)| **amount > 0.0 && backpack_bin(self.item_flags.get(bin).copied()))
+            .take(16)
+            .map(|(bin, amount)| (*bin, *amount))
+            .collect();
         self.backpack.insert(thing, items);
     }
     /// Serial for the current live runtime-created occupant of this slot.
@@ -11861,9 +11877,8 @@ impl Runtime {
     /// names no sound (`:85-86`): the row takes the class seam, `sithSoundClass_PlayModeEntry`
     /// (`004e6cd0:34-35`), and its event at `row[4] × 0.6`, which a physics actor's loses at the
     /// `thing+0x10` gate and a `move=path` shooter's raises. Every other unnamed shot — the player's
-    /// own weapon fire, a scripted `FireProjectile` that names no sound, `BlindFire`'s — keeps a plain
-    /// request, which raises nothing. The trace's `source` label is the one the frozen audio schedule
-    /// carries for these rows.
+    /// own weapon fire, a scripted `FireProjectile` that names no sound, `BlindFire`'s and
+    /// `turretfire`'s — plays nothing.
     fn queue_shot_sound(&mut self, shooter: i64, at: [f32; 3], sound: Option<&str>, fire_class_row: bool) {
         const SOURCE: &str = "sithWeapon_WeaponFireProjectile (0x4d45a0) -> sithSoundMixer_PlaySoundThing (0x4dba60)";
         let shooter_index = usize::try_from(shooter).ok();
@@ -11875,23 +11890,19 @@ impl Runtime {
             {
                 return;
             }
-            self.push_shot_sound(name.to_ascii_lowercase(), None, at, SOURCE, shooter_index);
+            self.push_shot_sound(name.to_ascii_lowercase(), at, SOURCE, shooter_index);
             return;
         }
-        let Some(row) = shooter_index.and_then(|index| self.shot_fire_wav(index)) else { return };
-        // shortcut: an unnamed shot that is not `sithAI_FireWeapon`'s own plays the shooter's
-        // `fire1` row as a plain request where the engine plays nothing: `FireProjectile`'s own
-        // call names no sound (`004d5f20:103` passes the verb's, `:87` passes 0), and `BlindFire`
-        // (`00509b30`) and `turretfire` (`0050a0f0`) call `WeaponFire` with no sound and no row.
-        // The frozen audio schedule carries these rows; upgrade when the schedule is re-derived.
-        match shooter_index.filter(|index| fire_class_row && self.ai.contains_key(index)) {
-            Some(index) => self.queue_sound_class_entry(index, row, at, 1.0, SOURCE),
-            None => self.push_shot_sound(row.wav.clone(), Some(row), at, SOURCE, shooter_index),
-        }
+        // An unnamed shot is `sithAI_FireWeapon`'s own or plays nothing: `FireProjectile`'s call
+        // names the verb's sound or none (`004d5f20:103`, `:87`), and `BlindFire` (`00509b30`) and
+        // `turretfire` (`0050a0f0`) reach `WeaponFire` with no sound and no row.
+        let Some(index) = shooter_index.filter(|index| fire_class_row && self.ai.contains_key(index)) else { return };
+        let Some(row) = self.shot_fire_wav(index) else { return };
+        self.queue_sound_class_entry(index, row, at, 1.0, SOURCE);
     }
 
-    /// A shot's request on a new channel: volume 1.0, at the shot's position, on the shooter.
-    fn push_shot_sound(&mut self, wav: String, class_row: Option<std::sync::Arc<SoundClassRow>>, at: [f32; 3], source: &'static str, thing: Option<usize>) {
+    /// A named shot's request on a new channel: volume 1.0, at the shot's position, on the shooter.
+    fn push_shot_sound(&mut self, wav: String, at: [f32; 3], source: &'static str, thing: Option<usize>) {
         let channel = self.sound_volume.len();
         self.sound_volume.push(1.0);
         self.sound_pitch.push(1.0);
@@ -11900,7 +11911,7 @@ impl Runtime {
             volume: 1.0,
             pos: Some(at),
             radii: None,
-            class_row,
+            class_row: None,
             channel,
             pitch: 1.0,
             source,
@@ -16676,16 +16687,18 @@ impl Runtime {
                 let (pos, sector) = (src.pos, src.sector);
                 Value::Num(self.spawn_at(template, pos, sector, [0.0, 0.0, 0.0]).map_or(-1.0, |index| index as f64))
             }
-            // `sithInventory_CreateBackpack` (`0x4d2740`): a `+backpack` thing at the player's own pose
-            // carrying the inventory, at most `0x10` bins, each kept when its amount is above
-            // `_DAT_00522ea8`, which the executable spells **0.0** — so any amount at all.
-            // shortcut: the engine also requires the `items.dat` record's `0x1`/`0x80` flag bits, which
-            // the runtime does not keep; a bin with an amount is carried in every shipped script.
+            // `sithInventory_CreateBackpack` (`0x4d2740`): a `+backpack` thing at the player's own
+            // pose with typeflag 4 (`thing + 0x130 |= 4`), carrying the inventory through
+            // `fill_backpack`. The engine makes one in multiplayer only (`DAT_00832628` clear
+            // answers 0); the port has no multiplayer and answers a direct call as that one is.
             "createbackpack" => {
                 let player = idx(0);
                 let Some(p) = self.thing(player) else { return Value::Num(0.0) };
                 let (pos, sector) = (p.pos, p.sector);
                 let Some(thing) = self.spawn_at("+backpack".into(), pos, sector, [0.0, 0.0, 0.0]) else { return Value::Num(-1.0) };
+                if let Some(t) = self.things.get_mut(thing) {
+                    t.type_flags |= 4;
+                }
                 if self.sync_created.is_empty() {
                     self.fill_backpack(thing);
                 } else {
@@ -17220,13 +17233,18 @@ impl Runtime {
                 self.set_bin(idx(1) as i32, num(2) as f32);
                 Value::Nil
             }
-            // `sithInventory_PickupBackpack` (`0x4d2860`): add the backpack's bins back to the player.
-            // The caller destroys the thing (`item_wrenchyellow.cog` does), so the record goes with it.
+            // `sithInventory_PickupBackpack` (`0x4d2860`): add the backpack's bins back to the player
+            // through `sithInventory_ChangeInventory`, each behind the same record test the fill
+            // made. The caller destroys the thing (`item_wrenchyellow.cog` does), so the record goes
+            // with it.
             "pickupbackpack" => {
                 // The inventory is the player's own here, so the first argument only names it.
                 let thing = ti(1);
                 let carried = self.backpack.get(&thing).cloned().unwrap_or_default();
                 for (bin, amount) in carried {
+                    if !backpack_bin(self.item_flags.get(&bin).copied()) {
+                        continue;
+                    }
                     let now = self.inv.get(&bin).copied().unwrap_or(0.0) + amount;
                     let now = self.clamp_bin(bin, now);
                     self.inv.insert(bin, now);
@@ -18391,27 +18409,37 @@ mod tests {
         assert!(stored[0] > 0.0, "the kick does not oppose a -X look vector");
     }
 
-    /// `sithInventory_CreateBackpack` (`0x4d2740`) snapshots the carried bins onto a `+backpack`
-    /// thing, and `sithInventory_PickupBackpack` (`0x4d2860`) adds them back — the pair
-    /// `item_wrenchyellow.cog` and `levelsong.cog` drive.
+    /// `sithInventory_CreateBackpack` (`0x4d2740`) carries the bins whose `items.dat` record has
+    /// `0x1` and `0x80` and an amount above 0.0, at most 16, onto a `+backpack` thing with
+    /// typeflag 4, and `sithInventory_PickupBackpack` (`0x4d2860`) adds them back behind the same
+    /// record test.
     #[test]
-    fn a_backpack_carries_the_inventory_and_gives_it_back() {
+    fn a_backpack_carries_the_flagged_bins_and_gives_them_back() {
         let mut rt = door_runtime();
         add_spawn_slots(&mut rt, 1);
+        // The shipped words: a weapon's `0x0a4`, `energy`'s and `power`'s `0x80`, fists' `0x024`,
+        // `shields`' `0x30`; `registered_item_flags` is the engine's `| 1`.
+        for (bin, word) in [(2, 0xa4), (11, 0x80), (12, 0x80), (1, 0x24), (60, 0x30)] {
+            rt.item_flags.insert(bin, registered_item_flags(word));
+        }
         rt.set_bin(60, 25.0);
-        rt.set_bin(14, 300.0);
-        rt.set_bin(71, 0.0);
+        rt.set_bin(12, 0.0);
+        rt.set_bin(1, 1.0);
+        rt.set_bin(2, 1.0);
+        rt.set_bin(11, 30.0);
         assert!(Runtime::handles("CreateBackpack") && Runtime::handles("PickupBackpack"));
         let thing = rt.call("createbackpack", &[Value::Num(0.0)]).num() as usize;
+        assert_eq!(rt.things[thing].type_flags & 4, 4, "the backpack's typeflag");
         assert_eq!(
-            rt.backpack.get(&thing).map(|b| b.len()),
-            Some(2),
-            "the backpack did not carry the two filled bins"
+            rt.backpack.get(&thing).map(Vec::as_slice),
+            Some([(2, 1.0), (11, 30.0)].as_slice()),
+            "the flagged bins with an amount, in bin order: fists, shields and an empty bin stay out"
         );
         rt.inv.clear();
         rt.call("pickupbackpack", &[Value::Num(0.0), Value::Num(thing as f64)]);
-        assert_eq!(rt.inv.get(&60).copied(), Some(25.0));
-        assert_eq!(rt.inv.get(&14).copied(), Some(300.0));
+        assert_eq!(rt.inv.get(&2).copied(), Some(1.0));
+        assert_eq!(rt.inv.get(&11).copied(), Some(30.0));
+        assert!(!rt.inv.contains_key(&60), "an unflagged bin gives nothing back");
         assert!(!rt.backpack.contains_key(&thing), "the picked-up record survived");
     }
 
@@ -21621,12 +21649,14 @@ mod tests {
     }
 
     /// `sithWeapon_WeaponFireProjectile` (`0x4d45a0`) plays the sound the caller named through
-    /// `sithSoundMixer_PlaySoundThing(sound, shooter, 1.0, …)`; the AI's own shot names none, so the
-    /// shooter's class `fire1` row is what a player hears (`gr.snd`: `pistol-1.wav`).
+    /// `sithSoundMixer_PlaySoundThing(sound, shooter, 1.0, …)`. An unnamed shot is `sithAI_FireWeapon`'s
+    /// own, whose class `fire1` row (`gr.snd`: `pistol-1.wav`) is what a player hears, or it plays
+    /// nothing at all.
     #[test]
-    fn a_shot_queues_the_shooters_fire_sound() {
+    fn a_shot_queues_its_named_sound_and_the_ai_fire_its_class_row() {
         let mut rt = door_runtime();
         let base = rt.things[0].clone();
+        let home = base.pos;
         let mut gunner = base.clone();
         gunner.pos = [3.0, 4.0, 5.0];
         gunner.sector = 7;
@@ -21635,6 +21665,7 @@ mod tests {
         rt.types = vec![10, 2];
         rt.ai.insert(1, crate::ai::parse("alignment=-1.0\n"));
         rt.template_soundclass.insert("greedo".into(), "gr.snd".into());
+        rt.template_weapon.insert("greedo".into(), "+ebolt".into());
         rt.sound_classes.insert(
             "gr.snd".into(),
             std::collections::BTreeMap::from([(
@@ -21642,14 +21673,31 @@ mod tests {
                 vec![sound_row("pistol-1.wav", 1.0)],
             )]),
         );
+        std::sync::Arc::make_mut(&mut rt.sound_classes.get_mut("gr.snd").unwrap().get_mut("fire1").unwrap()[0]).max = 4.0;
         rt.template_vel.insert("+ebolt".into(), [0.0, 6.0, 0.0]);
         rt.template_damage.insert("+ebolt".into(), 12.0);
-        add_spawn_slots(&mut rt, 2);
-        assert!(rt.fire_spread(1, "+ebolt", 0.0).is_some(), "the shot spawned");
-        assert_eq!(rt.sounds.len(), 1, "the shot made no sound");
+        add_spawn_slots(&mut rt, 4);
+        // The listener a unit off, inside the row's reach. `sithAI_FireWeapon` (`004eba10`) with
+        // its readiness, range and facing gates skipped (`fl & 8`).
+        rt.things[0].pos = [3.0, 4.0, 4.0];
+        assert!(
+            matches!(
+                rt.sith_ai_fire_weapon(1, 0, [0.0, 2.0, 0.0], 0.0, 9.0, 0.0, 0.0, 0, 8, Some(1.0), &mut None),
+                FireOutcome::Shot(_)
+            ),
+            "the AI's own shot did not spawn"
+        );
+        assert_eq!(rt.sounds.len(), 1, "the AI's own shot made no sound");
         assert_eq!(rt.sounds[0].name, "pistol-1.wav");
         assert_eq!(rt.sounds[0].pos, Some([3.0, 4.0, 5.0]), "the sound left the shooter");
         assert_eq!(rt.sounds[0].volume, 1.0);
+        // Any other unnamed shot plays nothing: `FireProjectile`'s own call names the verb's sound
+        // or none (`004d5f20:103`, `:87`), and `BlindFire` and `turretfire` reach `WeaponFire` with
+        // no row.
+        rt.sounds.clear();
+        assert!(rt.fire_spread(1, "+ebolt", 0.0).is_some(), "the scripted shot spawned");
+        assert!(rt.sounds.is_empty(), "an unnamed shot outside sithAI_FireWeapon played a sound");
+        rt.things[0].pos = home;
         // The script path names its own wav (`weap_bryar.cog`'s `fireSound`). The gunner is 7.07
         // units off and the call's maximum radius is 4.0: the mixer refuses it (`004dba60:36-47`).
         rt.sounds.clear();
@@ -21745,21 +21793,23 @@ mod tests {
         assert!(matches!(fire(&mut rt, 2, 8), FireOutcome::Shot(_)), "the actor's shot did not spawn");
         assert_eq!(last_event(&rt), None, "a physics actor's class row raised an event");
         // A scripted `FireProjectile` that names no sound is `sithWeapon_WeaponFireProjectile`'s
-        // call alone: the row stays a plain request.
+        // call alone: it plays nothing.
+        let queued = rt.sounds.len();
         assert!(rt.fire_spread(1, "+ebolt", 0.0).is_some(), "the scripted shot did not spawn");
         assert_eq!(last_event(&rt), None, "a scripted shot raised a kind-0 event");
         // `BlindFire` reaches `WeaponFire` directly and plays no row.
         assert!(matches!(fire(&mut rt, 1, 0x108), FireOutcome::Shot(_)), "the blind shot did not spawn");
         assert_eq!(last_event(&rt), None, "a blind shot raised a kind-0 event");
-        // The player's own fire names no sound on this path; its class row stays a plain request.
+        // The player's own fire names no sound on this path; it plays nothing.
         rt.template_soundclass.insert("walkplayer".into(), "gr.snd".into());
         assert!(rt.player_fire(0, "+ebolt").is_some(), "the player's shot did not spawn");
         assert_eq!(last_event(&rt), None, "the player's own fire raised a kind-0 event");
-        // The physics actor is 7.5 units off and its row's radius is 4.0: the mixer refuses that
-        // one (`004dba60:36-47`), so four of the five play.
-        assert_eq!(rt.sounds.len(), 4, "a shot past its row's radius was requested");
+        assert_eq!(rt.sounds.len(), queued, "an unnamed shot outside sithAI_FireWeapon played its class row");
+        // The path mover's row alone plays: the physics actor's is 7.5 units off against its row's
+        // 4.0 radius, so the mixer refuses that one too (`004dba60:36-47`).
+        assert_eq!(rt.sounds.len(), 1, "a shot past its row's radius, or an unnamed one, was requested");
         assert!(
-            rt.sounds.iter().all(|s| s.source == "sithWeapon_WeaponFireProjectile (0x4d45a0) -> sithSoundMixer_PlaySoundThing (0x4dba60)"),
+            rt.sounds[0].source == "sithWeapon_WeaponFireProjectile (0x4d45a0) -> sithSoundMixer_PlaySoundThing (0x4dba60)",
             "the audio schedule's source label changed"
         );
     }

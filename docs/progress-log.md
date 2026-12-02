@@ -10973,3 +10973,32 @@ before: the route's retail prefix 342 fields, 2 beyond tolerance; the audio gate
 
 Not ported: the engine draws no more than 8 sprites a frame unless `DAT_00889ef8` is set
 (`004c7be0:52`); the app draws its sprites outside this clip.
+
+## The backpack's record test and the unnamed shot's silence (#156, row 210)
+
+`sithInventory_CreateBackpack` (`0x4d2740`) walks the `items.dat` records and carries a bin only
+when its registered word has `0x1` and `0x80` and its amount is above 0.0, at most 16;
+`sithInventory_PickupBackpack` (`0x4d2860`) adds a carried bin back behind the same test, and the
+`+backpack` thing gets typeflag 4. In the shipped table those rows are the nine weapons (`0x0a4`)
+and `energy`, `power` and `railcharges` (`0x80`). The port's `fill_backpack` carried any bin with
+an amount; the shortcut's stated blocker, no record flags in the runtime, ended with the
+weapon-selection work that keeps `item_flags`. `a_backpack_carries_the_flagged_bins_and_gives_them_back`
+holds the carried set, the typeflag and the pickup. Not modelled: the engine makes a backpack in
+multiplayer only (`DAT_00832628` clear answers 0), and `kyle.cog` calls the verb under `IsMulti()`
+alone.
+
+Row 210's declared difference is gone. An unnamed shot that is not `sithAI_FireWeapon`'s own played
+the shooter's `fire1` row as a plain request where the engine plays nothing: `FireProjectile`'s call
+names the verb's sound or none (`004d5f20:103`, `:87`), and `BlindFire` (`00509b30`) and
+`turretfire` (`0050a0f0`) reach `WeaponFire` with no sound and no row. `queue_shot_sound` now plays
+the class row for the AI's own shot alone, and `push_shot_sound` lost its class-row parameter. The
+one-shot schedule goes from 13 events to 11; the two it loses are `rystr.snd` shots at ticks 214
+and 244 that no `sithAI_FireWeapon` call made. `a_shot_queues_its_named_sound_and_the_ai_fire_its_class_row`
+(renamed from `a_shot_queues_the_shooters_fire_sound`) holds the named sound, the AI's own row and
+a scripted shot's silence; `an_ai_fire_row_raises_the_class_seams_event_for_a_path_mover` holds the
+same for a blind shot and the player's own fire.
+
+Readings: 607 tests, the nine headless checks, the route gate at level 1 (1204 fields; retail
+prefix 342 fields, 2 beyond tolerance) and level 2, and the audio gate with 1 retail drift (tick
+180). `level1-audio-port.tsv` and `level1-audio-schedule.tsv` are refreshed from the gate's double
+runs.
