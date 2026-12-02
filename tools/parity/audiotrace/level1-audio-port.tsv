@@ -16,6 +16,6 @@ tick	t_s	music	music_end	music_loop	music_vol	ambient	ambient_vol	sounds
 504	8.4000	12	13	1	0.000	-	-	
 540	9.0000	12	13	1	0.000	-	-	landbasic01.wav@0.750
 576	9.6000	12	13	1	0.000	-	-	
-612	10.2000	12	13	1	0.000	-	-	trprsht1.wav@0.750
+612	10.2000	12	13	1	0.000	-	-	
 648	10.8000	12	13	1	0.000	-	-	
-684	11.4000	12	13	1	0.000	-	-	trprsht1.wav@0.750 shothit02.wav@0.600
+684	11.4000	12	13	1	0.000	-	-	shothit02.wav@0.600 trprsht1.wav@0.529 shothit02.wav@0.600

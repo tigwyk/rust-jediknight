@@ -11072,3 +11072,37 @@ Readings: 609 tests, the nine headless checks, the route gate (1204 fields; reta
 fields, 2 beyond tolerance) and the audio gate with 1 retail drift (tick 180), all as before: both
 captures end before 30 s, so no roll falls in them. A fidget was not watched in a window.
 `a_standing_puppet_fidgets_after_thirty_seconds` holds the arm.
+
+## `sithPuppet_PlayMode` and the flinch roll (#156, rows 207, 208)
+
+`sithPuppet_PlayMode` (`0x4e47d0`) is one runtime helper now, `sith_puppet_play_mode`, over
+every caller the port has: the `PlayMode` verb (`0x503680`, which answers its handle or -1; the
+shipped cogs test it against -1 and hand it to `StopKey`), `sithAI_Jump`, the deferred shot
+(`sithAI_FireWeapon`, `004eba10:110`), the landing row (`sithThing_AttachThingToSurface`,
+`004cde80:91`), the victory row (`PrimaryFire`, `00509e40:44`), the saber's picked row
+(`jkSaber_UpdateCollision`, `0040b860:230`), the use key's `activate` row
+(`sithPlayerActions_Activate`, `004fc0a0:43`) and the kill's `death` row (`sithActor_KillActor`,
+`004ecfe0:46-55`, after `sithPuppet_ResetTrack` clears the stride entry and the track slots). A
+row of any mode but the two fidgets stamps the fidget clock and empties the idle track's slot
+first (`:24-33`), cutting a fidget short; the row's own track is an ordinary one. That corrects
+the roadmap's note that a jump row takes the puppet's mode slot: `puppet+0x1c` is written by
+`sithPuppet_New`, `sithPuppet_ResetTrack`, `PlayMode`'s clear, `sithPuppet_sub_4E4A20` and the
+idle arm alone, so only a fidget ever sits in it. A change of stride entry empties the slot too
+(`0x4e4a20:17-25`). The app still plays only the jump row through `mode_tracks`; the other rows
+stay recorded in `play_mode`.
+
+`sithActor_DamageActor` (`004ecc90:53-57`) rolls the flinch: a body with a puppet that survived
+the blow and is not its own attacker draws `rand()` and plays its `hit` row when `rand() / 32768`
+is under `damage × 0.05` (`_DAT_005230c0`). The port flinched on every blow and drew nothing, so
+every non-fatal hit on a puppet moved the shared stream one draw against the engine; level 1's
+audio replay has nine (seven on the player, two on the Ree-Yees). `last_hit` is now the rolls that
+passed, and `--hit` and `--fire` hold the flinch only where the roll cannot refuse, a blow of 20
+or more.
+
+Readings: 610 tests, the nine headless checks and `--hit` (thing 131 flinches on 27 damage), the
+route gate (1204 fields; retail prefix 342 fields, 2 beyond tolerance) and the audio gate with 1
+retail drift (tick 180). The replay's new draws move one trooper shot from tick 609 to 673;
+`level1-audio-port.tsv` and `level1-audio-schedule.tsv` are refreshed from the gate's double runs.
+A flinch was not watched in a window. `a_survivor_flinches_on_a_roll_of_the_damage` holds the
+roll and the kill's reset, and `a_standing_puppet_fidgets_after_thirty_seconds` the helper's
+stamp and clear.

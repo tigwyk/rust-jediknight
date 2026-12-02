@@ -9062,9 +9062,12 @@ fn main() {
                 rt.templates[target]
             ),
         }
-        // The flinch the renderer plays: `just_hit` on the actor that took the bolt.
-        println!("  flinch: just_hit(thing {target}) = {}", rt.just_hit(target));
-        assert!(rt.just_hit(target), "a hit actor was not marked as hit");
+        // The flinch the renderer plays is a roll (`sithActor_DamageActor`, `004ecc90:53-57`):
+        // `rand() / 32768 < damage * 0.05`, so a blow of 20 or more always flinches.
+        println!("  flinch: just_hit(thing {target}) = {} (damage {carried:.0})", rt.just_hit(target));
+        if carried * 0.05 >= 1.0 {
+            assert!(rt.just_hit(target), "a blow of 20 or more did not flinch");
+        }
 
         // What the projectile leaves behind: `explode=` says the engine spawns that template where
         // the bolt lands, and the blast hurts what is inside it. A weapon without `explode=`
@@ -9313,9 +9316,12 @@ fn main() {
                 (damage - carried) / decay_rate
             );
         }
-        // The flinch the renderer will play: `just_hit` for the actor that took the bolt.
-        println!("  flinch: just_hit(actor {target_idx}) = {}", rt.just_hit(target_idx));
-        assert!(rt.just_hit(target_idx), "a hit actor was not marked as hit");
+        // The flinch the renderer plays is a roll (`sithActor_DamageActor`, `004ecc90:53-57`):
+        // `rand() / 32768 < damage * 0.05`, so a blow of 20 or more always flinches.
+        println!("  flinch: just_hit(actor {target_idx}) = {} (damage {carried:.0})", rt.just_hit(target_idx));
+        if carried * 0.05 >= 1.0 {
+            assert!(rt.just_hit(target_idx), "a blow of 20 or more did not flinch");
+        }
         assert!(hit, "the projectile never reached the actor");
         assert!(
             (health_before - after - carried).abs() < 0.01,

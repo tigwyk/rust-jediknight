@@ -2275,7 +2275,7 @@ pub struct PuppetIdle {
     /// `puppet+0x20`: the fidget clock, the engine's whole milliseconds.
     pub stamp_ms: u32,
     /// `puppet+0x1c`: the mode slot's track ends here, in the port's seconds; the slot is free
-    /// before it.
+    /// before it. Only the idle arm's fidgets take the slot; any other row empties it.
     pub mode_until: f32,
 }
 
@@ -2670,7 +2670,8 @@ pub struct Runtime {
     /// The level time each actor last fired, so the renderer can play its `fire` track. The engine
     /// picks the action track from `sithPuppet_UpdateThingMove`, which this build has no analogue of.
     pub last_shot: BTreeMap<usize, f32>,
-    /// The level time each thing last took damage, for the puppet's `hit` track.
+    /// The level time each thing last flinched: `sithActor_DamageActor` rolls a body's `hit` row
+    /// (`sith_puppet_play_mode`) and the renderer plays the track for the rolls that passed.
     pub last_hit: BTreeMap<usize, f32>,
     /// `SetArmedMode`/`SetMajorMode`: the puppet's armed state and its major mode.
     pub armed_mode: BTreeMap<usize, u32>,
@@ -5971,10 +5972,12 @@ impl Runtime {
         let changed = self.puppet_idle.get(&index).is_none_or(|idle| idle.entry != entry);
         self.puppet_stride.insert(index, (mode, speed));
         if changed {
-            // `sithPuppet_sub_4E4A20` (`0x4e4a20:17-18`): a new stride entry stamps the fidget clock.
+            // `sithPuppet_sub_4E4A20` (`0x4e4a20:17-25`): a new stride entry stamps the fidget clock
+            // and empties the mode slot, cutting a fidget short.
             let idle = self.puppet_idle.entry(index).or_default();
             idle.entry = entry;
             idle.stamp_ms = (self.time * 1000.0) as u32;
+            idle.mode_until = 0.0;
         }
         if !changed {
             return speed;
@@ -6009,6 +6012,29 @@ impl Runtime {
         self.puppet_tables
             .get(&(template.to_ascii_lowercase(), self.puppet_block(index)))?
             .get(&mode)
+    }
+
+    /// `sithPuppet_PlayMode` (`0x4e47d0`): a thing with a puppet reads the row at
+    /// `mode + block * 0x2b + 2` and answers -1 when the slot is empty. A row of any mode but the
+    /// two fidgets stamps the fidget clock and empties the mode slot first (`:24-33`), cutting a
+    /// fidget short; the row's own track is an ordinary one, which `animate_actors` plays
+    /// (`last_hit`, `mode_tracks`), never the mode slot's. Answers a handle for `StopKey`, which
+    /// the cogs only test against -1 (`force_jump.cog`, `item_wrenchyellow.cog`); `play_mode`
+    /// records the ask whether or not a row answered.
+    fn sith_puppet_play_mode(&mut self, index: usize, mode: usize) -> i64 {
+        if mode > 0x2a {
+            return -1;
+        }
+        self.play_mode.insert(index, mode as i32);
+        if self.puppet_row(index, mode).is_none() {
+            return -1;
+        }
+        if mode != 0x21 && mode != 0x22 {
+            let idle = self.puppet_idle.entry(index).or_default();
+            idle.stamp_ms = (self.time * 1000.0) as u32;
+            idle.mode_until = 0.0;
+        }
+        0
     }
 
     /// `sithPuppet_UpdatePuppet`'s idle arm (`0x4e3de0:39-92`), after the stride of a thing physics
@@ -6581,14 +6607,11 @@ impl Runtime {
     fn ai_jump_move(&mut self, actor: usize, pos: [f32; 3]) {
         self.ai_move_speed.insert(actor, 2.0);
         self.ai_move.insert(actor, pos);
-        // `sithPuppet_PlayMode` (`0x4e47d0:17-20`) reads the `0x1b` slot in the thing's block
-        // (`puppet+8`: armed mode + 3 × move mode) and answers -1 when it is empty.
-        let has_jump_key = self.puppet_row(actor, 0x1b).is_some();
-        self.play_mode.insert(actor, 0x1b);
-        // With a row, `sithPuppet_PlayMode` (`0x4e47d0:24-36`) replaces the puppet's mode slot
-        // (`puppet+0x1c`) with the `jump` key and no velocity is added; the app plays the row
-        // (`animate_actors` takes `mode_tracks`). Without one it answers -1 and the hop comes
-        // from `sithPlayerActions_JumpWithVel`.
+        // `sithAI_Jump` (`004eacf0:18-21`): `sithPuppet_PlayMode` reads the `0x1b` slot in the
+        // thing's block (`puppet+8`: armed mode + 3 × move mode). With a row the track plays and
+        // no velocity is added, and the app plays it (`animate_actors` takes `mode_tracks`);
+        // without one it answers -1 and the hop comes from `sithPlayerActions_JumpWithVel`.
+        let has_jump_key = self.sith_puppet_play_mode(actor, 0x1b) >= 0;
         if has_jump_key {
             self.mode_tracks.push((actor, 0x1b));
         } else {
@@ -9453,7 +9476,7 @@ impl Runtime {
                         ) {
                             self.damage_typed(player as i64, damage, DAMAGE_SABER);
                             *self.ai_flags.entry(index).or_insert(0) |= 0x400;
-                            self.play_mode.insert(index, mode);
+                            self.sith_puppet_play_mode(index, mode as usize);
                             self.ai_saber_cool
                                 .insert(index, self.time + (cooldown / 1000.0).max(0.0));
                             if std::env::var_os("BK_AI_TRACE").is_some() {
@@ -9571,7 +9594,7 @@ impl Runtime {
                 if target_gone && flags & accept != 0 && flags & reject == 0 {
                     if flags & 0x400 != 0 {
                         self.queue_mode_sound(index, "victory", from);
-                        self.play_mode.insert(index, 0x25);
+                        self.sith_puppet_play_mode(index, 0x25);
                     }
                     self.ai_flags.insert(index, (flags & 0xffff_f9dd) | 0x4);
                     // The burst counter returns to the line's own count (`fltArg[8]`).
@@ -11325,7 +11348,7 @@ impl Runtime {
         if attach.surface.is_some() && state.move_type == 1 && state.phys_flags & 0x10000 == 0
             && self.templates.get(index).is_some_and(|n| self.template_puppet.contains(n))
         {
-            self.play_mode.insert(index, 0x14);
+            self.sith_puppet_play_mode(index, 0x14);
         }
     }
 
@@ -11590,8 +11613,7 @@ impl Runtime {
             if flags & 0x20000 != 0 {
                 self.ai_deferred_fire
                     .insert(index, (fl | 8, err, mode, target));
-                self.play_mode
-                    .insert(index, if mode == 0 { 8 } else { 0x12 } as i32);
+                self.sith_puppet_play_mode(index, if mode == 0 { 8 } else { 0x12 });
                 return FireOutcome::Deferred;
             }
         }
@@ -12939,6 +12961,11 @@ impl Runtime {
             return None;
         }
         self.last_activate = self.time;
+        // `sithPuppet_PlayMode(body, 0x17)` (`0x4fc0a0:43`): the `activate` row, once the eye's
+        // sector is found.
+        if sector >= 0 {
+            self.sith_puppet_play_mode(body, 0x17);
+        }
         let trace = std::env::var_os("BK_USE_TRACE").is_some();
         // `sithCog_LinkCog` (`0x4df610`) sets `surface + 0x10 |= 2` and `thing |= 0x400` as it records
         // a link, so the link tables are that flag: a scribed target is a candidate, nothing else is.
@@ -14040,9 +14067,6 @@ impl Runtime {
             }
         }
         let mut died = false;
-        // A hit flinches: `sithPuppet_SetMode` plays the puppet's `hit` track off a damage message,
-        // and 127 of level 1's 128 actors ship one.
-        self.last_hit.insert(index, self.time);
         let was_dead = self.things.get(index).is_some_and(|t| t.flags & 0x200 != 0);
         let left = if let Some(t) = self.things.get_mut(index) {
             t.health -= amount;
@@ -14073,6 +14097,17 @@ impl Runtime {
             // gate (`004dd080:51-52`): its death sound plays right after a hurt sound stamped it.
             if !was_dead {
                 self.sith_sound_class_stop_sound(index, true);
+                // `sithActor_KillActor` (`004ecfe0:46-55`): a thing with a puppet has its tracks
+                // reset (`sithPuppet_ResetTrack` `0x4e3da0` clears the stride entry and the three
+                // track slots, so the mode slot empties and the next stride is a change) and plays
+                // its `death` row (`7`; `death2` needs health under -10, and the kill zeroes it).
+                if self.templates.get(index).is_some_and(|n| self.template_puppet.contains(n)) {
+                    if let Some(idle) = self.puppet_idle.get_mut(&index) {
+                        idle.entry = (0, 0);
+                        idle.mode_until = 0.0;
+                    }
+                    self.sith_puppet_play_mode(index, 7);
+                }
             }
         }
         // `SITH_MESSAGE_DAMAGED` (10) and `SITH_MESSAGE_KILLED` (12) go to the cogs linked to the
@@ -14092,6 +14127,18 @@ impl Runtime {
         // What a handler's answer has to amend: the engine applies the amount the `damaged` handler
         // returns, not the one it was handed.
         self.damage_applied.insert(index, amount);
+        // `sithActor_DamageActor` (`004ecc90:53-57`): a body with a puppet that survived the blow
+        // and is not its own attacker draws `rand()` and flinches when `rand() / 32768` is under
+        // `damage * 0.05` (`_DAT_005230c0`): `sithPuppet_PlayMode(thing, 0xc)` plays its `hit`
+        // row, the flinch the renderer draws (`just_hit`).
+        if !died
+            && index as i64 != source
+            && self.templates.get(index).is_some_and(|n| self.template_puppet.contains(n))
+            && crate::cog::pseudo_random() < f64::from(amount * 0.05_f32)
+            && self.sith_puppet_play_mode(index, 0xc) >= 0
+        {
+            self.last_hit.insert(index, self.time);
+        }
         // `sithActor_PlayDamageSoundFx` (`0x4ece90`), the same function's tail: a body that survived the
         // blow plays its own class's row for the damage kind. A lethal blow returns from
         // `sithActor_DamageActor` through `sithActor_KillActor` before this, so no hurt sound.
@@ -16279,11 +16326,14 @@ impl Runtime {
             }
             // Visual only: the wound a disarmed actor shows. Recorded as a no-op.
             "amputatejoint" => Value::Nil,
-            // `PlayMode(thing, mode)`: the victim's choke animation (`25`) or the player's power
-            // animation (`24`). The pose comes from the model, which no script can force yet.
+            // `PlayMode(thing, mode)` (`0x503680`): the victim's choke animation (`25`) or the
+            // player's power animation (`24`). Answers `sithPuppet_PlayMode`'s handle, or -1 for a
+            // mode past `0x2a`, a thing without a puppet or an empty slot. The pose is the app's.
             "playmode" => {
-                self.play_mode.insert(ti(0), idx(1) as i32);
-                Value::Nil
+                let mode = idx(1);
+                Value::Num(
+                    if !(0..=0x2a).contains(&mode) { -1.0 } else { self.sith_puppet_play_mode(ti(0), mode as usize) as f64 },
+                )
             }
             // `GetHealth`/`GetLevelTime`: the level clock is `time`, seconds the world has stepped.
             "gethealth" => self.call("getthinghealth", args),
@@ -22831,7 +22881,7 @@ mod tests {
             );
             rt
         }
-        let pup = "stand\twalker.key\t0x00\t0\t0\nfidget\tidle1.key\t0x20\t0\t0\nfidget2\tidle2.key\t0x20\t0\t0\n";
+        let pup = "stand\twalker.key\t0x00\t0\t0\nfidget\tidle1.key\t0x20\t0\t0\nfidget2\tidle2.key\t0x20\t0\t0\nhit\twalkerhit.key\t0x28\t0\t0\n";
         let mut rt = idle_rt(pup, "physics");
         rt.key_lengths.insert("idle1.key".into(), 2.0);
         rt.key_lengths.insert("idle2.key".into(), 1.0);
@@ -22919,6 +22969,119 @@ mod tests {
         fidget();
         rt.sith_puppet_idle_roll(1);
         assert_eq!(rt.mode_tracks, vec![(1, 0x21)], "the base block's fidget row plays in block 1");
+
+        // `sithPuppet_PlayMode` (`0x4e47d0:24-33`): a row frees the mode slot, cutting a fidget,
+        // and stamps the clock; an empty slot or a mode past `0x2a` does neither, and the two
+        // fidgets stamp nothing.
+        let mut rt = idle_rt(pup, "physics");
+        rt.key_lengths.insert("idle1.key".into(), 2.0);
+        rt.sith_puppet_update_thing_move(1);
+        rt.time = 40.0;
+        fidget();
+        rt.sith_puppet_idle_roll(1);
+        assert_eq!(rt.puppet_idle[&1].mode_until, 40.0_f32 + 2.25);
+        assert_eq!(rt.sith_puppet_play_mode(1, 0x1b), -1, "this puppet has no jump row");
+        assert_eq!(rt.puppet_idle[&1].mode_until, 40.0_f32 + 2.25, "an empty slot leaves the slot");
+        assert_eq!(rt.puppet_idle[&1].stamp_ms, 40_000);
+        assert_eq!(rt.sith_puppet_play_mode(1, 0xc), 0, "the hit row answers a handle");
+        assert_eq!(rt.puppet_idle[&1].mode_until, 0.0, "a row empties the mode slot");
+        assert_eq!(rt.puppet_idle[&1].stamp_ms, 40_000, "at the time of the roll");
+        assert_eq!(rt.sith_puppet_play_mode(1, 0x2b), -1, "a mode past 0x2a");
+        rt.time = 41.0;
+        let state = crate::cog::random_state();
+        rt.sith_puppet_idle_roll(1);
+        assert_eq!(crate::cog::random_state(), state, "the stamp holds the roll for 30 s");
+        rt.sith_puppet_play_mode(1, 0x22);
+        assert_eq!(rt.puppet_idle[&1].stamp_ms, 40_000, "a fidget mode stamps nothing");
+    }
+
+    /// `sithActor_DamageActor` (`004ecc90:53-57`): a body with a puppet that survived the blow and
+    /// is not its own attacker draws `rand()` and flinches when `rand() / 32768` is under
+    /// `damage * 0.05` (`_DAT_005230c0`), through `sithPuppet_PlayMode(thing, 0xc)`. A fatal blow
+    /// returns through `sithActor_KillActor` before the roll; that resets the puppet's tracks and
+    /// plays its `death` row (`004ecfe0:46-55`). The seeds are chosen for draws of 0.25 and 0.75.
+    #[test]
+    fn a_survivor_flinches_on_a_roll_of_the_damage() {
+        fn seed_for_value(value: u32) -> u32 {
+            (0..)
+                .find(|s: &u32| {
+                    (((s.wrapping_mul(214_013).wrapping_add(2_531_011)) >> 16) & 0x7fff) == value
+                })
+                .unwrap()
+        }
+        let quarter = || crate::cog::set_random_seed(seed_for_value(8_192));
+        let three_quarters = || crate::cog::set_random_seed(seed_for_value(24_576));
+        let stepped = |state: u32| state.wrapping_mul(214_013).wrapping_add(2_531_011);
+        fn hurt_rt(puppet: bool) -> Runtime {
+            let mut level = Level::default();
+            level.templates.push(crate::jkl::Template {
+                name: "walker".into(),
+                base: None,
+                params: vec![("puppet".into(), "walker.pup".into())],
+                model3d: None,
+                sprite: None,
+            });
+            level.puppets.insert(
+                "walker.pup".into(),
+                std::sync::Arc::new(crate::pup::parse(
+                    "stand\twalker.key\t0x00\t0\t0\nhit\twalkerhit.key\t0x28\t0\t0\ndeath\twalkerdeath.key\t0x14\t0\t0\n",
+                )),
+            );
+            let mut rt = door_runtime();
+            rt.puppet_tables = level.puppet_tables();
+            if puppet {
+                rt.template_puppet.insert("walker".into());
+            }
+            let actor = rt.things[0].clone();
+            rt.things = vec![rt.things[0].clone(), actor];
+            rt.templates = vec!["walkplayer".into(), "walker".into()];
+            rt.types = vec![10, 2];
+            rt.things[1].health = 100.0;
+            rt.time = 5.0;
+            rt
+        }
+        // 10 damage passes under half the roll and fails above it; each is one draw.
+        let mut rt = hurt_rt(true);
+        quarter();
+        let state = crate::cog::random_state();
+        rt.damage_typed_from(1, 10.0, DAMAGE_IMPACT, 0);
+        assert_eq!(crate::cog::random_state(), stepped(state), "the flinch roll draws");
+        assert!(rt.just_hit(1), "a roll of 0.25 under 10 * 0.05 did not flinch");
+        assert_eq!(rt.play_mode.get(&1), Some(&0xc), "the hit row played");
+        let mut rt = hurt_rt(true);
+        three_quarters();
+        let state = crate::cog::random_state();
+        rt.damage_typed_from(1, 10.0, DAMAGE_IMPACT, 0);
+        assert_eq!(crate::cog::random_state(), stepped(state), "the roll draws either way");
+        assert!(!rt.just_hit(1), "a roll of 0.75 over 10 * 0.05 flinched");
+        assert_eq!(rt.play_mode.get(&1), None, "no row played");
+        // 20 damage is past any roll.
+        let mut rt = hurt_rt(true);
+        three_quarters();
+        rt.damage_typed_from(1, 20.0, DAMAGE_IMPACT, 0);
+        assert!(rt.just_hit(1), "20 * 0.05 = 1 is past every roll");
+        // Its own damage and a body without a puppet draw nothing.
+        let mut rt = hurt_rt(true);
+        let state = crate::cog::random_state();
+        rt.damage_typed_from(1, 20.0, DAMAGE_IMPACT, 1);
+        assert_eq!(crate::cog::random_state(), state, "a thing's own damage draws nothing");
+        assert!(!rt.just_hit(1));
+        let mut rt = hurt_rt(false);
+        let state = crate::cog::random_state();
+        rt.damage_typed_from(1, 20.0, DAMAGE_IMPACT, 0);
+        assert_eq!(crate::cog::random_state(), state, "no puppet, no roll");
+        assert!(!rt.just_hit(1));
+        // A fatal blow rolls nothing: the kill resets the tracks and plays the `death` row.
+        let mut rt = hurt_rt(true);
+        rt.puppet_idle.insert(1, PuppetIdle { entry: (0, 1), stamp_ms: 0, mode_until: 99.0 });
+        let state = crate::cog::random_state();
+        rt.damage_typed_from(1, 200.0, DAMAGE_IMPACT, 0);
+        assert_eq!(crate::cog::random_state(), state, "a fatal blow rolls nothing");
+        assert!(!rt.just_hit(1));
+        assert_eq!(rt.play_mode.get(&1), Some(&7), "the death row played");
+        assert_eq!(rt.puppet_idle[&1].mode_until, 0.0, "the reset emptied the mode slot");
+        assert_eq!(rt.puppet_idle[&1].stamp_ms, 5_000, "the death row stamped the clock");
+        assert_eq!(rt.puppet_idle[&1].entry, (0, 0), "the reset cleared the stride entry");
     }
 
     /// `sithPlayerActions_JumpWithVel` (`0x4fc270`): only a thing of type 2 or 10 whose typeflag word
