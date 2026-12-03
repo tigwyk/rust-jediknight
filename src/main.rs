@@ -26831,12 +26831,23 @@ impl SolidShapes {
                 Some(shape)
             })
             .collect();
-        solid_things_at(
+        let mut solids = solid_things_at(
             &resolved,
             things
                 .iter()
                 .map(|thing| (thing.pos, thing.sector.max(0) as usize, [thing.pitch, thing.yaw, thing.roll])),
-        )
+        );
+        // `0x4e8430:84-88` reads a type-3 hit's owner chain under typeflag `0x1` alone, as
+        // `Runtime::register_collision_thing` writes it for a made thing's first frame.
+        for solid in &mut solids {
+            if let Some(thing) = things.get(solid.index)
+                && solid.kind == 3
+                && thing.type_flags & 1 != 0
+            {
+                solid.owner = thing.owner;
+            }
+        }
+        solids
     }
 }
 /// (`rdCamera_SetAmbientLight` takes `sector->ambient + sector->extraLight`, clamped to 0..1).
@@ -34776,6 +34787,43 @@ mod walker_tests {
         assert_eq!(solids[1].radius, 0.3, "the spawned thing did not take its own template's sphere");
         assert_eq!(solids[2].radius, 0.3, "a reused slot kept the destroyed placement's shape");
         assert_eq!(solids[0].radius, 0.2, "the placement lost its own shape");
+    }
+
+    /// `0x4e8430:84-88` — the registry lists a type-3 thing's owner as its chain only under
+    /// typeflag `0x1`: a bolt keeps the thing that fired it, a debris shard does not.
+    #[test]
+    fn a_placed_weapons_owner_chain_follows_its_typeflag() {
+        let mut world = super::registration_tests::bare_world(HashMap::new());
+        let template = |name: &str, kind: &str, typeflags: &str| jkl::Template {
+            name: name.into(),
+            base: None,
+            params: vec![
+                ("type".into(), kind.into()),
+                ("collide".into(), "1".into()),
+                ("size".into(), "0.03".into()),
+                ("typeflags".into(), typeflags.into()),
+            ],
+            model3d: None,
+            sprite: None,
+        };
+        world.level.templates.push(template("bolt", "weapon", "0x20000d"));
+        world.level.templates.push(template("shard", "weapon", "0xc"));
+        world.level.templates.push(template("lamp", "cog", "0x1"));
+        let shapes = SolidShapes::build(&world);
+        let made = |type_flags: u32| crate::runtime::ThingState {
+            owner: Some(0),
+            type_flags,
+            ..Default::default()
+        };
+        let things = vec![made(0x20000d), made(0xc), made(0x1)];
+        let templates = vec!["bolt".to_string(), "shard".to_string(), "lamp".to_string()];
+        let solids = shapes.place(&things, &templates, |i| i != 0);
+        let chain = |name: &str| {
+            solids.iter().find(|solid| templates[solid.index] == name).and_then(|solid| solid.owner)
+        };
+        assert_eq!(chain("bolt"), Some(0), "the bolt's owner is not its chain");
+        assert_eq!(chain("shard"), None, "a shard without typeflag 0x1 has no chain");
+        assert_eq!(chain("lamp"), None, "the chain is a type-3 thing's alone");
     }
     #[test]
     fn an_off_centre_model_keeps_the_placed_things_sphere_origin() {

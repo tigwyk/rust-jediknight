@@ -73,8 +73,9 @@ pub struct ThingSolid {
     /// The engine's thing type (`+0xc`; `_decor` is `type=cog` = 7, so furniture is 7), for the
     /// `0x2000` type gate and the pair matrix.
     pub kind: u32,
-    /// The owner thing (`+0x80`) a spawned weapon remembers; placed things have none. The
-    /// owner-chain exclusion (`0x4e8430:79-88`) compares these.
+    /// The owner chain of a type-3 hit (`0x4e8430:84-88`): its owner (`+0x80`) when its typeflags
+    /// carry `0x1`, else `None`; placed things have none. A weapon thing skips a mover that shares
+    /// its owner or is its owner.
     pub owner: Option<usize>,
     /// Type 5 (`item`): the (5,10) pair handler `0x4fbe10` always returns 0 — a walker meets an
     /// item's volume, records the contact and passes through; items never stop a move.
@@ -1053,22 +1054,29 @@ fn pair_handler_present(mover: u32, hit: u32) -> bool {
 /// The mover-half gates of `0x4e8430:76-95` (a `mover != 0` search only):
 /// - `:77-78` the pair-handler cell (`mover*12 + hit`) must be non-zero, and neither thing may
 ///   carry thingflag `0x200`;
-/// - `:79-88` the weapon/owner chain: a type-3 mover carrying the `+0x130` weapon bit skips a hit
-///   whose owner (`+0x80`) is its owner, or that *is* its owner, unless the master words (`+0x84`
-///   and the hit's `+0x74`) differ. shortcut: the bit test and the master words are dropped — the
-///   port keeps no `+0x84`, so the chain is owner equality or the owner being the hit itself, and
-///   a deflected weapon keeps the skip the engine drops with the bit;
+/// - `:79-83` the mover's weapon/owner chain and `:84-88` the hit's: a type-3 side whose typeflags
+///   carry `0x1` and that has an owner (`+0x80`) skips a counterpart that shares its owner or that
+///   is its owner. `mover_index` is the mover's own thing, its search's first exclusion. The hit's
+///   flag is read where the registry lists it (`ThingSolid::owner`). shortcut: the serial words
+///   (`+0x84` against the other side's `+0x74`), which tell a reused slot from the owner itself, are
+///   not kept, nor is the mover's own flag, so a weapon mover without `0x1` (debris) skips its
+///   owner where the engine's admits it;
 /// - `:89-94` the attach exclusion: a mover attached (`+0x34 & 6`) to this very thing is skipped
 ///   when its attach flags carry `8` or the search carries `0x40`.
-fn mover_thing_admitted(mover: &MoveState, hit: &ThingSolid, flags: u32) -> bool {
+fn mover_thing_admitted(mover: &MoveState, hit: &ThingSolid, flags: u32, mover_index: Option<usize>) -> bool {
     if !pair_handler_present(mover.kind, hit.kind) {
         return false;
     }
     if mover.flags & 0x200 != 0 || hit.thing_flags & 0x200 != 0 {
         return false;
     }
-    if (mover.kind == 3 || hit.kind == 3)
+    if mover.kind == 3
         && mover.owner.is_some_and(|owner| Some(owner) == hit.owner || owner == hit.index)
+    {
+        return false;
+    }
+    if hit.kind == 3
+        && hit.owner.is_some_and(|owner| Some(owner) == mover.owner || Some(owner) == mover_index)
     {
         return false;
     }
@@ -1867,7 +1875,7 @@ impl LevelGeometry {
                 continue;
             }
             if let Some(mover) = mover
-                && !mover_thing_admitted(mover, thing, flags)
+                && !mover_thing_admitted(mover, thing, flags, excluded[0])
             {
                 continue;
             }
@@ -2351,7 +2359,7 @@ impl LevelGeometry {
         if thing.collide == 0 || thing.thing_flags & 0x80002 != 0 || flags & 0x2000 != 0 {
             return;
         }
-        if !mover_thing_admitted(mover, thing, flags) {
+        if !mover_thing_admitted(mover, thing, flags, None) {
             return;
         }
         if let Some(hit) = Self::check_sphere_thing_intersection(thing, &[], at, dir, left, radius, sector, flags) {
@@ -3663,6 +3671,38 @@ mod tests {
         assert!(mover_contacts(&solids, &mover, 0).is_empty(), "same owner, no contact");
         mover.owner = Some(8);
         assert_eq!(mover_contacts(&solids, &mover, 0).len(), 1, "a stranger's thing still meets the bolt");
+    }
+
+    /// `0x4e8430:84-88` — the hit's chain: a weapon thing under typeflag `0x1` skips a mover that
+    /// shares its owner or is its owner, so the walker passes the weapon it fired instead of
+    /// stopping on it. Without the flag there is no chain and the weapon stops any mover.
+    #[test]
+    fn a_weapon_owned_by_the_mover_does_not_stop_it() {
+        let solids = boxed();
+        let mut hit = gate_thing(3, 0);
+        hit.owner = Some(9);
+        solids.set_things(vec![hit]);
+        // Whether one walker-shaped mover records the weapon: `own` is its thing, excluded as the
+        // live search excludes the player's, and `owner` a thing that made it.
+        let contacts = |own: Option<usize>, owner: Option<usize>| {
+            let mut search = CollisionSearch::new();
+            if let Some(own) = own {
+                search.exclude_thing(own);
+            }
+            let mut mover = walker();
+            mover.owner = owner;
+            solids.search_for_collisions(
+                0, Some(&mover), [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1.0, 0.065,
+                Gates::default(), 0, &mut search,
+            );
+            search.pop().is_some()
+        };
+        assert!(!contacts(Some(9), None), "the walker's own weapon still stopped it");
+        assert!(contacts(Some(8), None), "a stranger's body meets the weapon");
+        assert!(contacts(None, None), "an anonymous body meets the weapon");
+        assert!(!contacts(Some(8), Some(9)), "a mover the same owner made meets its own side's weapon");
+        solids.set_things(vec![gate_thing(3, 0)]);
+        assert!(contacts(Some(9), None), "a weapon without the flag stops its owner too");
     }
 
     /// `0x4e8430:89-94` — a mover attached to the very thing is skipped while its attach flags

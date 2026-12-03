@@ -4337,7 +4337,8 @@ impl Runtime {
             let mut solid = prefab.clone();
             solid.index = index;
             solid.thing_flags = thing.flags;
-            solid.owner = thing.owner;
+            // `0x4e8430:84-88` reads a type-3 hit's owner under typeflag `0x1` alone.
+            solid.owner = (solid.kind == 3 && thing.type_flags & 1 != 0).then_some(thing.owner).flatten();
             crate::collide::Solids::insert_thing_in(things, solid);
             crate::collide::Solids::sync_thing_pose_in(
                 things, index, thing.pos, sector, [thing.pitch, thing.yaw, thing.roll],
