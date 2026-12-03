@@ -3674,10 +3674,10 @@ mod tests {
     }
 
     /// `0x4e8430:84-88` — the hit's chain: a weapon thing under typeflag `0x1` skips a mover that
-    /// shares its owner or is its owner, so the walker passes the weapon it fired instead of
-    /// stopping on it. Without the flag there is no chain and the weapon stops any mover.
+    /// shares its owner or is its owner, so the search records no contact between the walker and
+    /// the weapon it fired. Without the flag there is no chain and the search records it.
     #[test]
-    fn a_weapon_owned_by_the_mover_does_not_stop_it() {
+    fn the_hits_chain_skips_the_mover_that_owns_the_weapon() {
         let solids = boxed();
         let mut hit = gate_thing(3, 0);
         hit.owner = Some(9);
@@ -3697,7 +3697,7 @@ mod tests {
             );
             search.pop().is_some()
         };
-        assert!(!contacts(Some(9), None), "the walker's own weapon still stopped it");
+        assert!(!contacts(Some(9), None), "the walker's own weapon was recorded");
         assert!(contacts(Some(8), None), "a stranger's body meets the weapon");
         assert!(contacts(None, None), "an anonymous body meets the weapon");
         assert!(!contacts(Some(8), Some(9)), "a mover the same owner made meets its own side's weapon");

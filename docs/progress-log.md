@@ -11501,7 +11501,7 @@ Readings: 618 tests; `--damage-return`, `--die`, `--hit`, `--muzzle`, `--weapons
 2 of 342 fields, as before); the audio gate reads 1 drift (tick 180), 0 failures. No window was
 used.
 
-## The walker passes the weapon it fired (#156, row 208)
+## The search's owner chain reads the hit's side (#156, row 208)
 
 `sithCollision_SearchForThingCollisions` (`0x4e8430`) gates each thing a mover may touch over
 the owner chain twice. Lines `:79-83` read the mover's chain and `:84-88` the hit's: a type-3 side
@@ -11509,29 +11509,32 @@ whose typeflags carry `0x1` and that has an owner (`+0x80`) skips a counterpart 
 owner or that is its owner. The serial words confirm that the index still names the same instance
 (`+0x84` against the other side's `+0x74`; `sithThing_CreateThingAtPos` `0x4cd9e0:110-114` writes
 the owner and its serial, and `sithActor_thing_anim_blocked` `0x4ed3f0:105-108` rewrites both on a
-deflect). So a bolt never strikes the thing that fired it, and the player's own search passes the
-bolt, because the hit's chain skips the mover that is its owner.
+deflect). So a bolt never strikes the thing that fired it, and the player's own search records
+no contact with it, because the hit's chain skips the mover that is its owner.
 
-The port applied one half to both sides and from the mover's owner alone: any mover that had an
-owner skipped a hit that shared it or was it. A weapon's sweep passed its shooter, but the walker,
-which has no owner, was stopped by every weapon thing in the registry, its own included. The hit's
-half is ported now. `mover_thing_admitted` takes the mover's own index, which is its search's
-first exclusion and which the live walker sets; a type-3 hit skips a mover that shares its owner
-or is its owner; and the registry lists a weapon's owner as its chain only under typeflag `0x1`
+The port applied the mover's half to both sides and from the mover's owner alone: a mover that
+had an owner skipped a hit that shared it or was it, whatever the hit was. The walker, which has
+no owner, skipped nothing in the search; its contacts with weapons were settled one step later,
+by `solid_contact`, which passes the walker through every weapon contact. The hit's half is in
+the search now. `mover_thing_admitted` takes the mover's own index, which is its search's first
+exclusion and which the live walker sets; a type-3 hit skips a mover that shares its owner or is
+its owner; and the registry lists a weapon's owner as its chain only under typeflag `0x1`
 (`SolidShapes::place`, each frame, and `Runtime::register_collision_thing` for a made thing's
 first frame). Of the 85 weapon template variants the shipped levels declare, 27 carry no such
 flag and keep no chain: the debris (`_debris`, `shrapnel_*`, `probedebris_*`, `tieb_debris_*`,
-`vapdebris_*`, typeflags `0xc`), the sequencer charges (`+seqchrg`, `+seqchrg2`), `sequencermine`
-and `+force_ltpeice`.
+`vapdebris_*`, typeflags `0xc`), the sequencer charges (`+seqchrg`, `+seqchrg2`),
+`sequencermine` and `+force_ltpeice`. The walker's own weapon is now dropped in the search, as
+the engine's is; the outcome for the walker did not change, and neither did the gates.
 
-Two limits stay, named in the gate's doc comment. The serial words are not kept, and the mover's
-own flag is not read, so a weapon mover without `0x1` (debris) skips its owner where the engine's
-admits it. The walker's records still go to no pair handler, so another's weapon stops the body
-for the frame its own sweep needs to reach it.
+Two limits stay, named at the gate and at `solid_contact`. The serial words are not kept, and the
+mover's own flag is not read, so a weapon mover without `0x1` (debris) skips its owner where the
+engine's admits it. And `solid_contact` passes the walker through every weapon contact, where the
+engine's handler goes on from a positive relative speed (`sithCollision_ThingCollisionHandler`
+`0x4e8c50:56-60`, then the damage at `0x4d48c0:82-87`).
 
-`a_weapon_owned_by_the_mover_does_not_stop_it` holds the gate: a type-3 hit owned by thing 9
-records no contact for a mover that is thing 9 or that thing 9 made, and one for a stranger, for
-an anonymous body and for the same weapon without the flag.
+`the_hits_chain_skips_the_mover_that_owns_the_weapon` holds the gate: a type-3 hit owned by
+thing 9 records no contact for a mover that is thing 9 or that thing 9 made, and one for a
+stranger, for an anonymous body and for the same weapon without the flag.
 `a_placed_weapons_owner_chain_follows_its_typeflag` holds the listing: the registry carries a
 `0x20000d` bolt's owner, not a `0xc` shard's and not a type-7 thing's.
 
