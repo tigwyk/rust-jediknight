@@ -11299,3 +11299,32 @@ jump`, `--force speed` and `--force healing` pass; `--things` fails at `acb0ff6`
 `a resumed path move did not continue toward its frame`, as it did before, and is not touched here.
 The route gate reads 0 failures (1 204 fields within 0.000001; retail drift 2 of 342 fields, as
 before); the audio gate reads 1 drift (tick 180), 0 failures. No window was used.
+
+## Every hit on the player takes the `damaged` broadcast, and `DamageThing` is the engine's verb (#156, row 208)
+
+The shortcut the previous section named is closed. `damage_typed_from` routes the local player (type
+10) through `damage_player`, so a fall, a drowning and a script's `DamageThing` take the item Cogs'
+`damaged` broadcast; `damage_player` queues a hit that arrives inside a thing update without a host
+(`Runtime::pending_player_damage`), and the tick flushes it with the host once that thing's update,
+its motion or the player's step is done — a third flush point after the player's callback, where the
+walker's own landing deals its fall. What both paths share past the guards and the broadcast is
+`damage_tail`, the former body of `damage_typed_from`. `hurt_player_fall`'s log line says when the
+hit is still waiting.
+
+`DamageThing` was a subtraction on the thing's health and nothing else: no kill, no `killed`
+message, and no guard on a dead thing. The engine's verb (`0x502430`, read from the disassembly, since
+`decomp/` has no copy of it) pops its arguments from the end, which makes
+`DamageThing(thing, damage, class, sender)` the call `sithThing_DamageThing(thing, sender, damage,
+class)` on a damage above zero (`00502468-00502478`), with a missing or `-1` sender being the thing
+itself (`0050247e-00502482`); the 56 shipped calls all pass the four. `Runtime::damage_verb` is
+that: the player's hit through `damage_player` with the host a running Cog has (the VM's `call_verb`
+hands it over, as it does for `FireProjectile`), any other thing through `sith_thing_damage_thing`,
+so a script's kill of an actor runs the kill's work. `damage_thing_is_the_engines_damage_path`
+holds an actor's hit, a damage of zero and a kill; the broadcast test in `main.rs` runs a script's
+`DamageThing` on the player through the VM and a fall in the player's callback through the tick's
+flush.
+
+Readings: 614 tests; `--die`, `--hit`, `--muzzle`, `--weapons`, `--items`, `--save`, `--use-item`,
+`--pickup`, `--force jump`, `--force speed` and `--force healing` pass; `--things` fails where it
+did; the route gate reads 0 failures (1 204 fields within 0.000001; retail drift 2 of 342 fields, as
+before); the audio gate reads 1 drift (tick 180), 0 failures. No window was used.

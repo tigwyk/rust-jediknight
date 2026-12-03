@@ -32204,8 +32204,9 @@ fn a_thing_is_clipped_by_its_render_types_radius() {
 
 /// `sithInventory_BroadcastMessage` (`0x4d24a0`) as the player's hit uses it: the item Cogs that are
 /// registered, available and flagged `0x10` hear `damaged` in bin order, each one's answer is the
-/// next one's damage, and the last answer is what lands. A hit the thing update queued lands the same
-/// way once the tick's host is at hand.
+/// next one's damage, and the last answer is what lands. A hit the thing update queued, a script's
+/// `DamageThing` and a fall in the player's own step land the same way, through the tick's or the
+/// VM's Cog host.
 #[test]
 fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
     const SHIELDS: &str = "symbols\nthing player\nmessage damaged\nend\ncode\ndamaged:\n\
@@ -32217,15 +32218,17 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
          Print(\"absorb\", GetSenderRef(), GetSourceRef(), GetParam(0), GetParam(1));\n\
          ReturnEx(GetParam(0) - 4);\nReturn;\nend\n";
     const PROTECT: &str = "symbols\nmessage damaged\nend\ncode\ndamaged:\nPrint(\"protect\");\nReturnEx(0);\nReturn;\nend\n";
+    const TRAP: &str = "symbols\nmessage user0\nend\ncode\nuser0:\nDamageThing(0, 20, 2, 0);\nReturn;\nend\n";
     let mut world = bare_world(HashMap::from([
         ("shields.cog".to_string(), cog::parse(SHIELDS).unwrap()),
         ("absorb.cog".to_string(), cog::parse(ABSORB).unwrap()),
         ("protect.cog".to_string(), cog::parse(PROTECT).unwrap()),
+        ("trap.cog".to_string(), cog::parse(TRAP).unwrap()),
     ]));
     world.level = jkl::parse("World templates 1\nwalkplayer none type=player health=100\nend\nWorld things 1\n0: walkplayer kyle 0 0 0 0 0 0 0\nend\n");
     let handle = runtime::Runtime::handle(&world.level);
     let mut instances = Vec::new();
-    for (row, name) in ["shields.cog", "absorb.cog", "protect.cog"].into_iter().enumerate() {
+    for (row, name) in ["shields.cog", "absorb.cog", "protect.cog", "trap.cog"].into_iter().enumerate() {
         let mut vm = cog::Vm::with_world(handle.clone());
         world.cogs[name].bind(&mut vm, &[]);
         vm.cog_index = row as i32;
@@ -32258,7 +32261,7 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
         // and spends its half on the bar: 8 from the bar and 8 from health. Bin 29 is not available,
         // so it is never asked.
         assert_eq!(damage(&mut rt, 20.0), (92.0, 92.0));
-        // The verbs, falls and drowning reach the player without a host: health takes it all.
+        // Outside an update a hit with no host lands unsplit: health takes it all.
         assert_eq!(rt.damage_player(20.0, runtime::DAMAGE_ENERGY, 7, None), (92.0, 72.0));
         // A hit the thing update queued waits for the tick's flush.
         rt.pending_player_damage.push(runtime::PendingPlayerDamage {
@@ -32274,6 +32277,22 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
     let rt = handle.borrow();
     assert_eq!((rt.player_shields(), rt.things[0].health), (84.0, 64.0), "the queued hit did not land through the script");
     drop(rt);
+    // A script's `DamageThing` on the player runs through the host the VM has.
+    run_cog(&world.cogs, &mut sim.borrow_mut(), 3, "user0").unwrap();
+    // A fall in the player's own step is queued, and lands as soon as that step is done.
+    let mut stepped = false;
+    runtime::Runtime::sith_thing_update_with_dispatch(&handle, None, 0.016, |player_slot| {
+        if player_slot {
+            stepped = true;
+            let mut rt = handle.borrow_mut();
+            rt.damage_typed_from(0, 20.0, runtime::DAMAGE_FALL, 0);
+            assert_eq!(rt.pending_player_damage.len(), 1, "a fall inside the update waits for the host");
+        }
+    }, None, Some(&mut flush));
+    assert!(stepped, "the player's step never ran");
+    let rt = handle.borrow();
+    assert_eq!((rt.player_shields(), rt.things[0].health), (68.0, 48.0), "the verb's and the fall's hits did not land through the script");
+    drop(rt);
     let prints: Vec<String> = sim
         .borrow()
         .instances
@@ -32285,8 +32304,12 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
         [
             "shields 0 7 16 2",
             "shields 0 7 16 2",
+            "shields 0 0 16 2",
+            "shields 0 0 16 64",
             "absorb 0 7 20 2",
             "absorb 0 7 20 2",
+            "absorb 0 0 20 2",
+            "absorb 0 0 20 64",
         ],
         "the player is the sender, the attacker the source, and each answer is the next damage"
     );

@@ -1648,6 +1648,16 @@ impl Vm {
             };
             return Ok(runtime.weapon_verb(&lower, &args, &mut send));
         }
+        // A script's `DamageThing` on the player is `sithThing_DamageThing`'s type-10 route, whose
+        // `sithActor_DamageActor` broadcasts `damaged` to the item Cogs through the host.
+        if lower == "damagething" && let Some(runtime) = rt.as_deref_mut() {
+            *self.trace.calls.entry(name.to_string()).or_default() += 1;
+            let value = match host.as_deref_mut() {
+                Some(host) => runtime.damage_verb(&args, Some(&mut *host)),
+                None => runtime.damage_verb(&args, None),
+            };
+            return Ok(value);
+        }
         let mut events = Vec::new();
         let value = self.call_verb_inner(name, args, rt, &mut events);
         if !events.is_empty() {
