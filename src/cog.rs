@@ -1648,8 +1648,8 @@ impl Vm {
             };
             return Ok(runtime.weapon_verb(&lower, &args, &mut send));
         }
-        // A script's `DamageThing` on the player is `sithThing_DamageThing`'s type-10 route, whose
-        // `sithActor_DamageActor` broadcasts `damaged` to the item Cogs through the host.
+        // A script's `DamageThing` is `sithThing_DamageThing`: the thing's own `damaged` round,
+        // and for the player its item Cogs' broadcast, run through the host.
         if lower == "damagething" && let Some(runtime) = rt.as_deref_mut() {
             *self.trace.calls.entry(name.to_string()).or_default() += 1;
             let value = match host.as_deref_mut() {

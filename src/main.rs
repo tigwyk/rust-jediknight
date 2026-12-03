@@ -3684,16 +3684,12 @@ fn main() {
                 if script.label(label).is_none() {
                     continue;
                 }
-                // `GetParam(0)`/`GetParam(1)` inside the handler, then the `damaged` answer, exactly
-                // as `deliver_thing_messages` does it in the running game.
+                // `GetParam(0)`/`GetParam(1)` inside the handler, exactly as
+                // `deliver_thing_messages` does it in the running game.
                 sim_world.borrow_mut().last_params = params.to_vec();
                 let outcome = vm.run_label(script, label);
                 if outcome.is_ok() {
                     delivered += 1;
-                }
-                if label == "damaged" && let Some(cog::Value::Num(allowed)) = vm.ret.take() {
-                    let thing = vm.source.max(0) as usize;
-                    sim_world.borrow_mut().amend_damage(thing, allowed as f32);
                 }
             }
             // The bus, exactly as `deliver_cog_messages` runs it.
@@ -10123,75 +10119,102 @@ fn main() {
     }
 
     if damage_return_check {
-        // `sithCog.c`'s message dispatch: a handler's `ReturnEx` value **replaces** the message's
-        // argument for `damaged` (other messages accumulate). 115 shipped scripts have a `damaged`
-        // label and 54 of them return the amount — `force_absorb.cog` turns part of a hit into mana
-        // and returns the rest, so this is what makes defensive force powers mean anything.
+        // `sithThing_DamageThing` (`0x4cc7d0:17-20`): a thing that is cog-linked (`0x400`, without
+        // `0x100`) hears `damaged` on each of its Cogs before anything lands, and a handler's
+        // `ReturnEx` **replaces** the amount (`sithCog_ThingSendMessageEx`, `0x4dfaf0:39-46`). 115
+        // shipped scripts have a `damaged` label and 54 of them return the amount —
+        // `force_absorb.cog` turns part of a hit into mana and returns the rest, so this is what
+        // makes defensive force powers mean anything.
         //
         // Nothing here holds a runtime guard while the VM runs: a script verb locks the same world.
         let state = runtime::Runtime::handle(&world.level);
-        let thing = world
-            .level
-            .things
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t.template.to_ascii_lowercase().contains("walkplayer"))
-            .map(|(i, _)| i)
-            .next()
-            .expect("a level has a walkplayer");
+        // A placed actor the engine's gate lets hear its own Cogs, with 100 health that class 4
+        // can take whole. A level without one gets the player, flagged as the engine flags a
+        // cog-linked thing.
+        let (thing, cog_linked, before) = {
+            let mut rt = state.borrow_mut();
+            let player = rt.player_thing();
+            let placed = (0..rt.things.len()).find(|&index| {
+                index != player
+                    && matches!(rt.types.get(index), Some(2 | 10))
+                    && rt.things[index].flags & 0x80202 == 0
+                    && rt.things[index].flags & 0x400 != 0
+                    && rt.things[index].flags & 0x100 == 0
+                    && rt.things[index].type_flags & 8 == 0
+            });
+            let cog_linked = placed.is_some();
+            let thing = placed.unwrap_or(player);
+            if !cog_linked {
+                println!("damage-return: no placed actor is cog-linked; the player takes the round with `0x400` set");
+                rt.things[thing].flags |= 0x400;
+                rt.things[thing].flags &= !0x100;
+            }
+            rt.things[thing].health = 100.0;
+            (thing, cog_linked, 100.0)
+        };
         // The shipped shape, as an inline script: read the amount from the message params, convert
-        // half of it, answer with the rest.
+        // half of it, answer with the rest. A second script deals the hit through its `DamageThing`.
         let script = cog::parse(
             "symbols\nmessage damaged\nflex damage local\nend\ncode\ndamaged:\n\
-             damage = GetParam(0);\nReturnEx(damage / 2);\nReturn;\nend\n",
+             damage = GetParam(0);\nPrint(\"damaged\", GetSenderRef(), GetSourceRef(), GetParam(0), GetParam(1));\n\
+             ReturnEx(damage / 2);\nReturn;\nend\n",
         )
         .expect("the inline handler parses");
         assert!(script.label("damaged").is_some(), "the handler has no damaged label");
-        let (applied, health_after_damage) = {
-            let mut rt = state.borrow_mut();
-            let before = rt.things[thing].health;
-            rt.damage_typed(thing as i64, 100.0, 0x2);
-            (before - rt.things[thing].health, rt.things[thing].health)
-        };
-        assert!((applied - 100.0).abs() < 1e-3, "the damage was not applied: {applied}");
-        // `GetParam(0)` inside the handler is the amount the engine passed.
-        state.borrow_mut().last_params = vec![100.0, 2.0];
-        let mut vm = cog::Vm::with_world(state.clone());
-        vm.source = thing as i64;
-        let answer = vm.run_label(&script, "damaged").expect("the handler runs");
-        assert_eq!(
-            answer,
-            cog::Value::Num(50.0),
-            "the handler's ReturnEx did not become the label's value"
-        );
-        let amended = state.borrow_mut().amend_damage(thing, 50.0);
-        assert_eq!(amended, Some((100.0, 50.0)), "the answer was not applied");
+        let dealer = cog::parse(&format!(
+            "symbols\nmessage user0\nmessage user1\nend\ncode\nuser0:\nDamageThing({thing}, 100.0, 4, 0);\nReturn;\n\
+             user1:\nDamageThing({thing}, 40.0, 4, 0);\nReturn;\nend\n"
+        ))
+        .expect("the dealer parses");
+        let mut cogs: HashMap<String, cog::Cog> =
+            [("half.cog".to_string(), script), ("dealer.cog".to_string(), dealer)].into_iter().collect();
+        let mut instances = Vec::new();
+        for (row, name) in ["half.cog", "dealer.cog"].into_iter().enumerate() {
+            let mut vm = cog::Vm::with_world(state.clone());
+            cogs[name].bind(&mut vm, &[]);
+            vm.cog_index = row as i32;
+            vm.script_name = name.into();
+            instances.push((name.into(), vm));
+        }
+        // The link a script's `CaptureThing` makes: the handler's instance on the thing.
+        state.borrow_mut().thing_links.push((0, 0, thing));
+        let sim = std::cell::RefCell::new(Sim {
+            world: state.clone(), instances, entities: HashMap::new(), elapsed: 0.0, reported: 0.0,
+            escaped: Default::default(),
+        });
+        // Sent by the player (type 10): no actor-versus-actor tenth, and the player is the attacker
+        // the handler reads back.
+        run_cog(&cogs, &mut sim.borrow_mut(), 1, "user0").expect("the dealer runs");
         let after = state.borrow().things[thing].health;
         assert!(
-            (after - health_after_damage - 50.0).abs() < 1e-3,
-            "half of the applied 100 was not given back: {health_after_damage} -> {after}"
+            (before - after - 50.0).abs() < 1e-3,
+            "the handler's answer did not replace the amount: {before} -> {after}"
+        );
+        let prints: Vec<String> = sim
+            .borrow()
+            .instances
+            .iter()
+            .flat_map(|(_, vm)| vm.trace.prints.iter().cloned())
+            .collect();
+        assert_eq!(
+            prints,
+            [format!("damaged {thing} 0 100 4")],
+            "the thing is the sender, its attacker the source, and the params are the engine's two words"
         );
         println!(
-            "damage-return: thing {thing} was hit for {applied:.0}; `GetParam(0)` answered 100 inside the handler, `ReturnEx(damage / 2)` made the label answer 50, and the runtime gave 50 health back ({health_after_damage:.0} -> {after:.0})"
+            "damage-return: thing {thing} was hit for 100{}; `GetParam(0)` answered 100 inside the handler, `ReturnEx(damage / 2)` made 50 the amount, and 50 landed ({before:.0} -> {after:.0})",
+            if cog_linked { "" } else { " (the player, flagged cog-linked)" }
         );
-        // A handler that answers the amount unchanged amends nothing, and one that answers nothing
-        // (no `ReturnEx`) leaves the damage standing.
-        assert_eq!(state.borrow_mut().amend_damage(thing, 50.0), None, "a settled hit was amended twice");
-        {
-            let mut rt = state.borrow_mut();
-            rt.damage_typed(thing as i64, 10.0, 0x2);
-        }
-        state.borrow_mut().last_params = vec![10.0, 2.0];
-        let plain = cog::parse(
-            "symbols\nmessage damaged\nend\ncode\ndamaged:\nReturn;\nend\n",
-        )
-        .expect("the plain handler parses");
-        let mut vm = cog::Vm::with_world(state.clone());
-        vm.source = thing as i64;
-        let answer = vm.run_label(&plain, "damaged").expect("the plain handler runs");
-        assert_eq!(answer, cog::Value::Nil, "a bare `Return` must answer nothing");
-        println!("damage-return: a handler with no `ReturnEx` answers nothing and the damage stands");
-
+        // A handler that answers nothing (no `ReturnEx`) leaves the damage standing: the dealer's
+        // second hit, 40, lands whole on what is left.
+        cogs.insert(
+            "half.cog".to_string(),
+            cog::parse("symbols\nmessage damaged\nend\ncode\ndamaged:\nReturn;\nend\n").expect("the plain handler parses"),
+        );
+        run_cog(&cogs, &mut sim.borrow_mut(), 1, "user1").expect("the dealer runs again");
+        let plain = state.borrow().things[thing].health;
+        assert_eq!(plain, 10.0, "a handler with no `ReturnEx` must leave the 40 standing: {after} -> {plain}");
+        println!("damage-return: a handler with no `ReturnEx` answers nothing and the damage stands ({after:.0} -> {plain:.0})");
         // Shipped evidence: which placed scripts have a `damaged` handler that returns an amount.
         let mut returning = Vec::new();
         for inst in &world.level.cogs {
@@ -23571,10 +23594,9 @@ fn run_cog(
 /// The runtime holds no VM, so `Runtime::damage` records `(cog instance, label, params)` and this runs
 /// it. Level 1 waits on `damaged` x4 and `killed` x5, so this is what lets a level react to combat.
 ///
-/// A `damaged` handler can answer with `ReturnEx`, and the engine then applies *that* amount instead
-/// of the one it passed in (`sithCog.c`'s message dispatch: `damaged`'s return **replaces** the
-/// value). That is how `force_absorb.cog` turns part of a hit into mana, so the answer is fed back to
-/// the runtime once the handlers have run.
+/// A `damaged` message comes this way only for a hit that landed with no Cog host to run the thing's
+/// handlers inside it; with one, the hit's own round ran them first and an answer replaced the
+/// amount before anything landed.
 fn deliver_thing_messages(
     world: Option<Res<World>>,
     mut sim: Option<ResMut<Sim>>,
@@ -23593,9 +23615,6 @@ fn pump_thing_messages(cogs: &HashMap<String, cog::Cog>, sim: &mut Sim) -> usize
     let handle = sim.world.clone();
     let pending = std::mem::take(&mut handle.borrow_mut().pending_messages);
     let mut fired = 0usize;
-    // Which thing each `damaged` instance was for, and the amount the handler allows, so the answer
-    // is applied after the last handler on that thing has had its say.
-    let mut answers: Vec<(usize, Option<f32>)> = Vec::new();
     for (instance, label, params, source, identity) in pending {
         let Some((name, _)) = sim.instances.get(instance) else { continue };
         let Some(script) = cogs.get(name) else { continue };
@@ -23605,10 +23624,10 @@ fn pump_thing_messages(cogs: &HashMap<String, cog::Cog>, sim: &mut Sim) -> usize
         let Some(resolved) = script.label_for_name(label) else { continue };
         // `GetParam(0)`/`GetParam(1)` inside the handler: the engine's own two words.
         handle.borrow_mut().last_params = params.to_vec();
-        // The message's source is the thing that caused it: for `damaged`/`killed` that is the
-        // attacker (`sithActor_DamageActor` sends it), and the actor scripts read it back through
+        // The message's source is the thing that caused it: for `killed` that is the attacker
+        // (`sithActor_DamageActor` sends it), and the actor scripts read it back through
         // `GetSourceRef()` to tell the player's kills from the world's. The VM's own source — the
-        // thing the instance is placed on — is put back afterwards, because the answer below reads it.
+        // thing the instance is placed on — is put back afterwards.
         let own_source = sim.instances[instance].1.source;
         if let Some(source) = source {
             sim.instances[instance].1.source = source;
@@ -23632,23 +23651,6 @@ fn pump_thing_messages(cogs: &HashMap<String, cog::Cog>, sim: &mut Sim) -> usize
             continue;
         }
         fired += 1;
-        if label == "damaged" {
-            let thing = identity.map_or(own_source.max(0) as usize, |identity| identity.source.max(0) as usize);
-            let allowed = match ran {
-                Ok(cog::Value::Num(n)) => Some(n as f32),
-                _ => None,
-            };
-            answers.push((thing, allowed));
-        }
-    }
-    for (thing, allowed) in answers {
-        let Some(allowed) = allowed else { continue };
-        let amend = handle.borrow_mut().amend_damage(thing, allowed);
-        if let Some((applied, allowed)) = amend {
-            println!(
-                "damage: a `damaged` handler on thing {thing} answered {allowed:.1} of the {applied:.1} applied"
-            );
-        }
     }
     if fired > 0 && std::env::var_os("BK_TRIGGER_TRACE").is_some() {
         println!("trigger: {fired} thing message(s) delivered");
@@ -30409,13 +30411,13 @@ fn sith_update(
             .expect("expired weapon creation has a Cog host");
         true
     };
-    // The engine's `sithActor_DamageActor` broadcasts a hit on the player to the item Cogs from
-    // inside the handler; the port's handler has no host, so the hit waits for this flush.
-    let mut player_damage = |rt: &mut runtime::Runtime| {
-        let world = world.as_deref().expect("a hit on the player needs a Cog host");
+    // The engine runs a hit's Cog handlers from inside the hit; the port's thing update has no
+    // host, so each hit waits for this flush.
+    let mut flush = |rt: &mut runtime::Runtime| {
+        let world = world.as_deref().expect("a hit needs a Cog host");
         let mut sim = sim_cell.borrow_mut();
         let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
-        rt.flush_player_damage(Some(&mut host));
+        rt.flush_damage(Some(&mut host));
     };
     let motion = runtime::Runtime::sith_thing_update_with_dispatch(&handle, geometry, dt, |player_slot| {
         if !player_slot {
@@ -30436,7 +30438,7 @@ fn sith_update(
                 fired += pump_movement_messages(&world.cogs, &mut sim_cell.borrow_mut());
             },
         );
-    }, if world.is_some() { Some(&mut spawn_dispatch) } else { None }, if world.is_some() { Some(&mut player_damage) } else { None });
+    }, if world.is_some() { Some(&mut spawn_dispatch) } else { None }, if world.is_some() { Some(&mut flush) } else { None });
     drop(sim_cell);
     if let Some(player) = player.as_deref_mut() {
         runtime::Runtime::sync_player_body(&handle, &mut player.body);
@@ -32263,15 +32265,14 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
         assert_eq!(damage(&mut rt, 20.0), (92.0, 92.0));
         // Outside an update a hit with no host lands unsplit: health takes it all.
         assert_eq!(rt.damage_player(20.0, runtime::DAMAGE_ENERGY, 7, None), (92.0, 72.0));
-        // A hit the thing update queued waits for the tick's flush.
-        rt.pending_player_damage.push(runtime::PendingPlayerDamage {
-            amount: 20.0, kind: runtime::DAMAGE_ENERGY, source: 7, weapon: None,
+        rt.pending_damage.push(runtime::PendingDamage {
+            target: 0, sender: None, amount: 20.0, kind: runtime::DAMAGE_ENERGY, source: 7, weapon: None,
         });
     }
     let mut flush = |rt: &mut runtime::Runtime| {
         let mut sim = sim.borrow_mut();
         let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
-        rt.flush_player_damage(Some(&mut host));
+        rt.flush_damage(Some(&mut host));
     };
     runtime::Runtime::sith_thing_update_with_dispatch(&handle, None, 0.016, |_| {}, None, Some(&mut flush));
     let rt = handle.borrow();
@@ -32286,7 +32287,7 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
             stepped = true;
             let mut rt = handle.borrow_mut();
             rt.damage_typed_from(0, 20.0, runtime::DAMAGE_FALL, 0);
-            assert_eq!(rt.pending_player_damage.len(), 1, "a fall inside the update waits for the host");
+            assert_eq!(rt.pending_damage.len(), 1, "a fall inside the update waits for the host");
         }
     }, None, Some(&mut flush));
     assert!(stepped, "the player's step never ran");
@@ -33332,10 +33333,13 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
         {
             let mut rt = sim.world.borrow_mut();
             rt.things[2].health = 100.0;
+            // No host is at hand, so the item's Cog hears `damaged` through the bus, after the hit.
             rt.damage_typed_from(2, 10.0, 0, 0);
         }
         assert_eq!(pump_thing_messages(&world.cogs, &mut sim), 1);
-        assert_eq!(sim.world.borrow().things[2].health, 95.0);
+        // An item takes nothing past the round: `sithThing_DamageThing` routes only types 2, 3
+        // and 10 (`0x4cc7d0:21-35`).
+        assert_eq!(sim.world.borrow().things[2].health, 100.0);
     }
 
 /// `sithThing_CreateThingAtPos` (`004cd9e0:128-130`) calls `sithAI_Create` (`0x4e9cb0`) for a

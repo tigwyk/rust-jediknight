@@ -11371,3 +11371,62 @@ Readings: 615 tests; `--die`, `--hit`, `--muzzle`, `--weapons`, `--items`, `--sa
 `--pickup`, `--force jump`, `--force speed` and `--force healing` pass; `--things` fails where it
 did; the route gate reads 0 failures (1 204 fields within 0.000001; retail drift 2 of 342 fields, as
 before); the audio gate reads 1 drift (tick 180), 0 failures. No window was used.
+
+## `sithThing_DamageThing` asks the thing's own Cogs first, and their answer is the amount (#156, row 208)
+
+`sithThing_DamageThing` (`0x4cc7d0`) asks before it damages. On an amount above zero and a thing
+that is neither destroyed (`2`), dead (`0x200`) nor disabled (`0x80000`) (`:14-16`), a thing that
+is cog-linked (`0x400`) and does not carry `0x100` first gets `sithCog_ThingSendMessageEx(thing,
+sender, 10, amount, class, 0, 0)` (`:17-20`), and what that answers is the amount from there on.
+In `sithCog_ThingSendMessageEx` (`0x4dfaf0`) message 10 starts as the amount (`:24-26`); a null
+sender reads as source -1 (`:27-31`) and any other as its own index (`:32-36`); each of the thing's
+script slots and mask subscribers hears the message with the thing as the sender reference, and an
+answer that is not `COG_NO_ANSWER` (`_DAT_00522fa4`) becomes the amount (`:39-46`). Only then does
+the type's route run (`:21-35`): types 2 and 10 take `sithActor_DamageActor`, type 3
+`sithWeapon_DamageWeapon`, and no other type is touched. No caller reads the function's return,
+which is the amount that did not land.
+
+The port had the order backwards for everything but the player. A hit on an actor or any other
+thing went straight to the actor path, which queued `damaged` and `killed` on the bus for
+afterwards, and the app's message pump refunded the difference between what had landed and the
+handler's answer (`amend_damage`): the scripts had seen the whole hit, health was given back after
+them, and nothing let an answer of zero stop the blow. `Runtime::damage_thing` is now the one path,
+for `DamageThing`, the weapon and explosion handlers and the port's own hits: the guards, the round
+(`thing_damaged_round` over `CogDispatch::broadcast`, the thing as `GetSenderRef()`, the sender as
+`GetSourceRef()` and -1 for none, the amount and the class as `GetParam(0)`/`GetParam(1)`), the
+guards again in case a handler destroyed the thing, and the type's route (`damage_route`).
+`amend_damage` and `damage_applied` are gone, `damage_tail` sends `killed` alone, and the verb's own
+player branch went with them: a cog-linked player's own Cogs answer first and its item Cogs'
+broadcast next, as the engine runs them.
+
+The round needs the app's Cog host. A hit with none inside a thing update whose caller gave a
+flush, which is the live tick's, waits for that flush (`Runtime::pending_damage`, the player's
+`PendingPlayerDamage` widened to `PendingDamage` with the target and the sender; `flush_damage`,
+`land_queued_damage` and the tick's `flush` closure), and the flush lands it between that thing's
+step and the next, before the step's spawn events, so a blast's `created` still reads the hurt
+actor. Where no host is coming, outside an update or in one whose caller gave no flush, the hit
+lands whole at once as the port's always did and the Cogs hear `damaged` through the bus, their
+answer unheard; `flush_at_hand` is what tells the two apart. That is the shortcut that remains: the
+AI tick deals its saber damage before the thing update with no host, so a defensive force power
+does not hear it.
+
+Reading the route found a second deviation. The port had damaged every thing type through
+`damage_typed_from`, where the engine's route takes only 2, 3 and 10, so an item now keeps its
+health while its Cog still hears `damaged`;
+`spawned_thing_created_reenters_shared_class_cog_before_create_returns` held 95 and holds 100.
+The round's sender is `damage_typed_from`'s `source` as the index it is, 0 included, as the
+`killed` message's source already went: the player is thing 0 in level 1 (`--endlevel` prints it).
+`--damage-return` now deals a real hit through a Cog host: on the first placed cog-linked actor a
+handler answers half of 100 and 50 lands, with the thing as the sender and the player as the
+source, and a handler without `ReturnEx` leaves the next 40 standing. The first draft of that check
+sent the hit with no sender, so the actor was its own attacker and the actor-versus-actor tenth
+took 50 to 5; a second draft let the 100 kill the actor. `a_cog_linked_thing_waits_for_the_host_only_inside_a_flushed_update`
+holds the three cases in the runtime with a host that answers half.
+
+Readings: 616 tests; `--damage-return`, `--die`, `--hit`, `--muzzle`, `--weapons`, `--items`,
+`--save`, `--use-item`, `--pickup`, `--align`, `--ai`, `--force jump`, `--force speed` and
+`--force healing` pass; `--attach` (`the attached thing did not follow its parent: [1.0, 0.0, 0.5]`)
+and `--endlevel` (`AISetMoveFrame did not land on the level's own frame 1`) fail, each with the
+same message on `f990e3e`'s own build; the route gate reads 0 failures (1 204 fields within
+0.000001; retail drift 2 of 342 fields, as before); the audio gate reads 1 drift (tick 180), 0
+failures. No window was used.
