@@ -143,3 +143,13 @@ each conversion: `fldcw [0x860802]` (round down), `[0x860804]` (truncate), `[0x8
 Write the exact question in the handoff comment and stop that line of work. Do not launch retail, and
 do not select between variants by the gate result. Before you ask, read the callers and callees: the
 round 435 question was answered from the decomp in round 436.
+
+## 8. A new system changes the replay by where it is registered
+
+Systems that touch the same resource are ordered by their place in `add_systems`. A system that
+reads `Sim` and writes `Overlay`, registered in the UI tuple before `refresh_overlay`, reordered
+the systems around it: the level-1 route replay settled 0.002 units off the oracle from tick 1296
+(12 mismatches), while every headless check passed (the force target's marker, #156). The same
+system in the HUD chain, after `health_follows_damage` and ordered with
+`.before(refresh_overlay)`, reads 0 failures. Register a HUD feeder there, and run the route gate
+after any change to the system list, not only after a change to the simulation.

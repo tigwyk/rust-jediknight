@@ -12872,7 +12872,7 @@ fn main() {
                     play_exit,
                 )
                     .run_if(no_screen_open),
-                (demo_aim, health_follows_damage, infrared_follows_force, sprite_demo, draw_created, grow_particles, cycle_particle_cels, sith_player_restore)
+                (demo_aim, health_follows_damage, force_target_follows_camera.before(refresh_overlay), infrared_follows_force, sprite_demo, draw_created, grow_particles, cycle_particle_cels, sith_player_restore)
                     .chain()
                     .run_if(no_screen_open),
                 (
@@ -14885,6 +14885,7 @@ fn refresh_overlay(
         return;
     }
     overlay.dirty = false;
+    let _span = Span::new("refresh_overlay");
     let hud = overlay.hud.clone();
     // Read before the canvas is borrowed mutably below.
     let (inv_selected, inventory_open) = (overlay.inv_selected, overlay.inventory);
@@ -25630,6 +25631,30 @@ struct PulseCount(usize);
 
 
 
+/// `jkHud_Draw` (`00407c10:246`) draws the force target's marker while a Cog holds one. It pulses
+/// with the clock, so the canvas is redrawn every frame it is on; a menu owns the canvas instead. It
+/// runs before `refresh_overlay`, so the same frame's canvas carries it.
+fn force_target_follows_camera(
+    sim: Option<Res<Sim>>,
+    // The camera's own `Transform`: it is a root entity, `place_camera` writes it this frame, and the
+    // `GlobalTransform` is only propagated after `Update`.
+    camera: Query<&Transform, With<WorldCamera>>,
+    mut overlay: Option<ResMut<Overlay>>,
+) {
+    let (Some(sim), Some(overlay)) = (sim, overlay.as_mut()) else { return };
+    let rt = sim.world.borrow();
+    let marker = rt
+        .force_target_flag
+        .then_some(rt.force_target)
+        .flatten()
+        .filter(|_| overlay.menu.is_none())
+        .and_then(|target| force_target_marker(&camera, rt.time, rt.things[target].pos, rt.force_target_colors));
+    if overlay.hud.target != marker {
+        overlay.hud.target = marker;
+        overlay.dirty = true;
+    }
+}
+
 /// The player's health, from the runtime's own thing, into the HUD.
 ///
 /// Nothing carried this before: actors could not hit the player at all (§16.5), so the status bar
@@ -25681,7 +25706,6 @@ fn health_follows_damage(
         }
     }
     // The status bar's inventory strip: every bin the player holds, named by `misc\items.dat`. The
-    // HUD was never fed this, so the panel stayed blank however much was picked up.
     if let Some(overlay) = overlay.as_mut() {
         let carried = hud::carried(&rt.inv, &world.item_defs);
         // The bin behind each carried entry, in the same order: using one needs its number.
@@ -25701,6 +25725,48 @@ fn health_follows_damage(
             overlay.dirty = true;
         }
     }
+}
+
+/// `jkHud_Draw`'s force target marker (`00407c10:246-273`): the target's position projected, which
+/// `rdPrimit3_GetScreenCoord` (`0x446f60`) gives only for a point `rdClip_Point3` (`0x46da50`)
+/// keeps inside the frustum, and the radii of its three circles: `sin(t * 200deg) * 20`,
+/// `sin((t - 0.1) * 200deg) * 20` and `sin((t - 0.2) * 200deg) * 20` (`0x5220a4`, `0x5220a8`,
+/// `0x5220ac`, `0x5220b0`), truncated as the engine's `ftol` does.
+///
+/// The place on the canvas is where the ray to the thing crosses the HUD quad's plane, in the world
+/// camera's own frame: the quad is that camera's child at `OVERLAY_DISTANCE` and spans the view's
+/// height, so a 4:3 canvas is the middle of a wider window and the crossing point is on the thing
+/// whatever the window's shape.
+fn force_target_marker(
+    camera: &Query<&Transform, With<WorldCamera>>,
+    time: f32,
+    pos: [f32; 3],
+    colors: [u8; 3],
+) -> Option<hud::TargetMarker> {
+    let pose = GlobalTransform::from(*camera.single().ok()?);
+    target_marker_at(time, pose.affine().inverse().transform_point3(Vec3::from(pos)), colors)
+}
+
+/// The marker for a target at `local`, in the world camera's frame, on the HUD quad it carries.
+fn target_marker_at(time: f32, local: Vec3, colors: [u8; 3]) -> Option<hud::TargetMarker> {
+    let (half_width, half_height) = (
+        overlay_quad_height() * (ui::CANVAS[0] as f32 / ui::CANVAS[1] as f32) * 0.5,
+        overlay_quad_height() * 0.5,
+    );
+    // `rdClip_Point3`'s near gate, then its left, right, top and bottom ones on the quad.
+    if local.z >= -1e-4 {
+        return None;
+    }
+    let (x, y) = (local.x * OVERLAY_DISTANCE / -local.z, local.y * OVERLAY_DISTANCE / -local.z);
+    if x.abs() > half_width || y.abs() > half_height {
+        return None;
+    }
+    Some(hud::TargetMarker {
+        x: ((x / half_width + 1.0) * 0.5 * ui::CANVAS[0] as f32) as i32,
+        y: ((1.0 - y / half_height) * 0.5 * ui::CANVAS[1] as f32) as i32,
+        radii: [0.0, 0.1, 0.2].map(|lag| (((time - lag) * 200.0).to_radians().sin() * 20.0) as i32),
+        colors,
+    })
 }
 
 /// Death and respawn: at 0 health the player is put back at the level's `walkplayer` with full
@@ -35487,6 +35553,86 @@ mod film_fill_tests {
         assert!((film_fill_scale(2560.0, 720.0) - 1.6).abs() < 1e-6);
         // A minimised or headless window is not a scale of zero.
         assert_eq!(film_fill_scale(0.0, 0.0), 1.0);
+    }
+}
+
+#[cfg(test)]
+mod target_marker_tests {
+    use super::*;
+
+    /// `jkHud_Draw`'s marker (`00407c10:246-273`): a thing straight ahead sits at the canvas's
+    /// centre and one to the right and below sits its share of the way there, while one behind the
+    /// eye or off the quad draws nothing (`rdClip_Point3`). The radii are `sin(t * 200deg) * 20`
+    /// for the clock and for the clock a tenth and a fifth behind.
+    #[test]
+    fn the_marker_sits_where_the_thing_is_and_pulses_three_ways() {
+        let ahead = |x: f32, y: f32| target_marker_at(0.45, Vec3::new(x, y, -7.0), [6, 7, 8]);
+        let centre = ahead(0.0, 0.0).expect("a thing ahead has a marker");
+        assert_eq!((centre.x, centre.y), (320, 240));
+        // sin(90deg) * 20, sin(70deg) * 20 = 18.79 and sin(50deg) * 20 = 15.32.
+        assert_eq!(centre.radii, [20, 18, 15]);
+        assert_eq!(centre.colors, [6, 7, 8]);
+        let (half_width, half_height) = (overlay_quad_height() * (4.0 / 3.0) * 0.5, overlay_quad_height() * 0.5);
+        let share = |part: f32, half: f32| part * half / OVERLAY_DISTANCE * 7.0;
+        let right = ahead(share(0.75, half_width), share(-0.5, half_height)).expect("still on the quad");
+        assert_eq!((right.x, right.y), (560, 360));
+        assert!(ahead(share(1.5, half_width), 0.0).is_none(), "off the quad");
+        assert!(target_marker_at(0.45, Vec3::new(0.0, 0.0, 7.0), [6, 7, 8]).is_none(), "behind the eye");
+    }
+
+    /// The live path: the world camera at the origin looking up the level's +Y with a held target
+    /// seven units ahead hands `jkHud_Startup`'s colors to the canvas at its centre, and
+    /// `jkEndTarget` takes the marker off again.
+    #[test]
+    fn a_held_force_target_reaches_the_hud_canvas() {
+        let mut level = jkl::Level { thing_capacity: 1, ..Default::default() };
+        level.things.push(jkl::Thing {
+            template: "actor".into(),
+            pos: [0.0, 7.0, 0.0],
+            pitch: 0.0,
+            yaw: 0.0,
+            roll: 0.0,
+            sector: 0,
+            flags: 0,
+            type_flags: None,
+            explosion_type_flags: 0,
+            frames: Vec::new(),
+            vel: [0.0; 3],
+            aiclass: None,
+            cogs: Vec::new(),
+        });
+        let handle = runtime::Runtime::handle(&level);
+        {
+            let mut rt = handle.borrow_mut();
+            rt.force_target = Some(0);
+            rt.force_target_flag = true;
+            rt.time = 0.45;
+        }
+        let sim = Sim {
+            world: handle.clone(),
+            instances: Vec::new(),
+            entities: HashMap::new(),
+            elapsed: 0.0,
+            reported: 0.0,
+            escaped: std::collections::HashSet::new(),
+        };
+        let mut app = App::new();
+        app.insert_resource(sim).insert_resource(Overlay::new(None));
+        app.world_mut().spawn((
+            Camera3d::default(),
+            WorldCamera,
+            Transform::from_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+        ));
+        app.add_systems(Update, force_target_follows_camera);
+        app.update();
+        let marker = app.world().resource::<Overlay>().hud.target.clone().expect("the held target has a marker");
+        // The canvas's centre, less the float noise a thing turned by a quaternion carries: 239 or 240.
+        assert_eq!((marker.x, marker.radii, marker.colors), (320, [20, 18, 15], [1, 2, 3]));
+        assert!((239..=240).contains(&marker.y), "the centre row, got {}", marker.y);
+        assert!(app.world().resource::<Overlay>().dirty, "the marker reached the canvas, which is now stale");
+        handle.borrow_mut().force_target_flag = false;
+        app.update();
+        assert_eq!(app.world().resource::<Overlay>().hud.target, None, "`jkEndTarget`'s marker");
     }
 }
 

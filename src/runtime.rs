@@ -3092,14 +3092,14 @@ pub struct Runtime {
     pub thing_model: BTreeMap<usize, String>,
     /// The HUD's force target: `jkHud_SetTarget` (`0x409150`) names the thing (`DAT_00553e80`) and
     /// raises the marker's flag (`_DAT_00553e7c`) for a nonzero one, and `jkHud_EndTarget`
-    /// (`0x409170`) lowers the flag and clears the name. `jkHud_Draw` (`0x407c10:246`) reads both to
-    /// draw the reticle's marker at the thing; the marker is not drawn here.
+    /// (`0x409170`) lowers the flag and clears the name. `jkHud_Draw` (`0x407c10`) reads both to
+    /// draw the marker on the thing (`hud::TargetMarker`).
     pub force_target: Option<usize>,
     /// See [`Runtime::force_target`].
     pub force_target_flag: bool,
     /// `jkSetTargetColors`' three palette indices (`jkHud_SetTargetColors`, `0x4090d0`), in the
-    /// order the script passed them. Recorded, not drawn.
-    pub force_target_tint: Vec<f32>,
+    /// order the script passed them; `jkHud_Startup` (`0x407500`) begins with 1, 2, 3.
+    pub force_target_colors: [u8; 3],
     /// The player's current weapon template, when a pickup has changed it.
     pub weapon: Option<String>,
     /// `jkSetSaberInfo`: the blade this player carries. The engine keeps it in
@@ -4134,7 +4134,7 @@ impl Runtime {
             thing_model: BTreeMap::new(),
             force_target: None,
             force_target_flag: false,
-            force_target_tint: Vec::new(),
+            force_target_colors: [1, 2, 3],
             weapon: None,
             saber: BTreeMap::new(),
             saber_wait: 0.0,
@@ -16412,7 +16412,7 @@ impl Runtime {
             // a nonzero one raises the marker's flag. It asks nothing about where the player looks and
             // drags nothing; the pull's motion is `ApplyForce`. `jkEndTarget` is `jkHud_EndTarget`
             // (`0x409170`): the flag down and no target. `jkSetTargetColors` is `jkHud_SetTargetColors`
-            // (`0x4090d0`). The marker and its colors are recorded, not drawn.
+            // (`0x4090d0`): the marker's three palette indices, each the low byte of its argument.
             "jksettarget" => {
                 let target = usize::try_from(idx(0)).ok().filter(|&thing| self.things.get(thing).is_some());
                 self.force_target = target;
@@ -16425,7 +16425,7 @@ impl Runtime {
                 Value::Nil
             }
             "jksettargetcolors" => {
-                self.force_target_tint = args.iter().take(3).map(|a| a.num() as f32).collect();
+                self.force_target_colors = [idx(0) as u8, idx(1) as u8, idx(2) as u8];
                 Value::Nil
             }
 

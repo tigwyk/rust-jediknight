@@ -42,6 +42,8 @@ pub struct Hud {
     /// camera type 1, the player's thing without `0x200`).
     pub crosshair: bool,
     pub force_surge: bool,
+    /// The force target's marker (`jkHud_Draw` `00407c10:246`): `None` while no Cog holds a target.
+    pub target: Option<TargetMarker>,
     /// The item in hand, by its `misc\items.dat` name (`bryar_pistol`), and how many of
     /// it the player carries. `None` hides the item panel, as an empty inventory does.
     pub item: Option<String>,
@@ -63,6 +65,7 @@ impl Default for Hud {
             super_shields: false,
             crosshair: true,
             force_surge: false,
+            target: None,
             // Weapons have no icon in `ui\bm\` (their readout is the ammo counter); the
             // bottom panel is for inventory items like keys and bacta tanks.
             item: None,
@@ -70,6 +73,17 @@ impl Default for Hud {
             carried: Vec::new(),
         }
     }
+}
+
+/// The force target's marker, as `jkHud_Draw` (`00407c10:246-273`) draws it: where the target's
+/// position lands on the canvas, the radius of each of its three circles, and the palette index of
+/// each, in the order `jkSetTargetColors` gave them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetMarker {
+    pub x: i32,
+    pub y: i32,
+    pub radii: [i32; 3],
+    pub colors: [u8; 3],
 }
 
 /// One record of `misc\items.dat`: the inventory's own list of bins.
@@ -328,6 +342,9 @@ pub fn draw_selected(
     if hud.crosshair {
         draw_crosshair(canvas, palette);
     }
+    if let Some(marker) = &hud.target {
+        draw_target(canvas, palette, marker);
+    }
     let defs = gobs
         .read("misc\\items.dat")
         .map(|d| items(&String::from_utf8_lossy(&d)))
@@ -357,6 +374,21 @@ fn draw_crosshair(canvas: &mut Canvas, palette: &[[u8; 3]; 256]) {
                 let at = ((py as u32 * canvas.width + px as u32) * 4) as usize;
                 canvas.rgba[at..at + 4].copy_from_slice(&[colour[0], colour[1], colour[2], 255]);
             }
+        }
+    }
+}
+
+/// The force target's marker: three circles on the target's place. Each is one
+/// `rdPrimit2_DrawClippedCircle` (`0x446d10`), which joins a point every 20 degrees from 0 to 360:
+/// 18 chords, each end `ftol(cos(a) * r)` and `ftol(sin(a) * r)` from the centre.
+fn draw_target(canvas: &mut Canvas, palette: &[[u8; 3]; 256], marker: &TargetMarker) {
+    for (radius, colour) in marker.radii.iter().zip(marker.colors) {
+        let point = |step: i32| {
+            let angle = (step as f32 * 20.0).to_radians();
+            [marker.x + (angle.cos() * *radius as f32) as i32, marker.y + (angle.sin() * *radius as f32) as i32]
+        };
+        for step in 0..18 {
+            canvas.line(point(step), point(step + 1), palette, colour);
         }
     }
 }
@@ -564,6 +596,31 @@ mod tests {
         assert_eq!(key.icon(8), "ui\\bm\\ickeyre8.bm");
         let jump = ItemDef { name: "f_jump".into(), id: 20, min: 0, max: 4, flags: String::new(), cog: None };
         assert_eq!(jump.icon(16), "ui\\bm\\icf_jum16.bm");
+    }
+
+    /// The force target's marker (`jkHud_Draw` `00407c10:246-273`), each circle one
+    /// `rdPrimit2_DrawClippedCircle` (`0x446d10`): in its own palette entry, its chords' ends at
+    /// `ftol(cos(a) * r)` and `ftol(sin(a) * r)`, and a radius of 0 a point at the centre.
+    #[test]
+    fn the_target_marker_draws_each_circle_in_its_own_entry() {
+        let mut palette = [[0u8; 3]; 256];
+        palette[1] = [255, 0, 0];
+        palette[2] = [0, 255, 0];
+        let mut canvas = Canvas { width: 100, height: 100, rgba: vec![0; 100 * 100 * 4] };
+        draw_target(
+            &mut canvas,
+            &palette,
+            &TargetMarker { x: 50, y: 50, radii: [10, 0, 4], colors: [1, 2, 9] },
+        );
+        let at = |x: usize, y: usize| -> [u8; 4] {
+            canvas.rgba[(y * 100 + x) * 4..(y * 100 + x) * 4 + 4].try_into().unwrap()
+        };
+        // The first chord leaves (50 + 10, 50); the one from 80 degrees runs through (51, 59).
+        assert_eq!(at(60, 50), [255, 0, 0, 255]);
+        assert_eq!(at(51, 59), [255, 0, 0, 255]);
+        assert_eq!(at(50, 50), [0, 255, 0, 255], "a radius of 0 is the centre alone");
+        assert_eq!(at(54, 50), [0, 0, 0, 255], "entry 9 is black, but drawn");
+        assert_eq!(at(50, 20), [0, 0, 0, 0], "nothing else is touched");
     }
 
     #[test]

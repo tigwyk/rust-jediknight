@@ -11598,11 +11598,54 @@ The port gave the verb a second arm: with no argument it chose the nearest thing
 engine's own and calibrated because `jkPlayer.c` was not in the tree. No shipped script reaches
 that arm. It is gone with `aimed_thing`, `PULL_RANGE`, `PULL_SPEED` and `PULL_REACH`, which had no
 reader left since the drag was replaced by `ApplyForce`. The three verbs now write the engine's
-state, `Runtime::force_target`, `force_target_flag` and `force_target_tint`. The marker itself is
-not drawn.
+state, `Runtime::force_target`, `force_target_flag` and `force_target_colors`. The marker itself is
+drawn (the next section).
 
 Readings: 620 tests; `--pull`, `--mana`, `--force jump`, `--force speed`, `--force healing`,
 `--weapons`, `--items`, `--save`, `--use-item`, `--pickup`, `--bins`, `--die`, `--hit`, `--muzzle`,
 `--align`, `--ai` and `--damage-return` pass; the route gate reads 0 failures (1 204 fields within
 0.000001; retail drift 2 of 342 fields, as before); the audio gate reads 1 drift (tick 180), 0
 failures. No window was used.
+
+## The force target's marker is drawn (#156)
+
+`jkHud_Draw` (`00407c10:246-273`) draws the force target's marker while the flag and the name are
+set. `rdPrimit3_GetScreenCoord` (`0x446f60`) projects the thing's position, which it gives only for
+a point `rdClip_Point3` (`0x46da50`) keeps inside the frustum (the near gate, then the left, right,
+top and bottom planes; its far gate is not modelled). On that place go three circles, one per
+`jkSetTargetColors` color, each one `rdPrimit2_DrawClippedCircle` (`0x446d10`): 18 chords, a point
+every 20 degrees, each end `ftol(cos(a) * r)` and `ftol(sin(a) * r)` from the centre. The radii are
+`sin(t * 200deg) * 20`, `sin((t - 0.1) * 200deg) * 20` and `sin((t - 0.2) * 200deg) * 20`, the floats
+at `0x5220a4` (200.0), `0x5220a8` (20.0), `0x5220ac` (0.1) and `0x5220b0` (0.2), over the game
+clock `DAT_00836c18` (`sithTime_Advance`, `0x4dd640`): a circle's radius swings from 0 through 20
+back to 0 every 0.9 s, the three a tenth of a second apart.
+
+The HUD canvas carries it. `force_target_follows_camera` reads the flag, the thing, the colors and
+the clock off the runtime each frame and hands `hud::TargetMarker` to the canvas, which is redrawn
+every frame the marker is on; a menu owns the canvas instead. The thing's place on the canvas is
+where its ray crosses the HUD quad's plane in the world camera's own frame: the quad is that
+camera's child at `OVERLAY_DISTANCE` and spans the view's height, so the place is the thing's
+whatever the window's shape, and there is no marker when the crossing point is off the quad or the
+thing is behind the eye. The system reads the camera's `Transform`, which `place_camera` has
+written this frame, and runs before `refresh_overlay`, so the canvas of the same frame carries the
+marker. `refresh_overlay` has a frame-trace span.
+
+`the_target_marker_draws_each_circle_in_its_own_entry` holds the circles to their palette entries,
+their chord ends and a radius of 0; `the_marker_sits_where_the_thing_is_and_pulses_three_ways`
+holds the place and the radii at t = 0.45 (`[20, 18, 15]`) and the two refusals;
+`a_held_force_target_reaches_the_hud_canvas` runs the system headless, with a camera at the origin
+looking up +Y and a target seven units ahead, to the canvas centre, `jkHud_Startup`'s colors and
+the flag down.
+
+The marker was first registered in the UI tuple before `refresh_overlay`. The route gate then read
+12 mismatches from tick 1296, the body 0.002 units off the oracle, while every headless check
+passed: systems that touch the same resource are ordered by their place in `add_systems`, and the
+new system's conflicts reordered the UI systems against the HUD chain. In the HUD chain, after
+`health_follows_damage`, the gate reads 0 failures (`docs/agents/pitfalls.md`, section 8).
+
+Readings: 623 tests; `--pull`, `--mana`, `--force jump`, `--force speed`, `--force healing`,
+`--weapons`, `--items`, `--save`, `--use-item`, `--pickup`, `--bins`, `--die`, `--hit`, `--muzzle`,
+`--align`, `--ai`, `--damage-return`, `--sleep` and `--fade` pass; the route gate reads 0 failures
+(1 204 fields within 0.000001; retail drift 2 of 342 fields, as before); the audio gate reads 1
+drift (tick 180), 0 failures. The marker was not seen in a window, and one HUD redraw's cost was
+not measured. No window was used.
