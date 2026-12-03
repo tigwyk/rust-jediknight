@@ -2883,8 +2883,8 @@ pub struct Runtime {
     /// and the player's item Cogs broadcast from inside theirs ([`Self::flush_damage`]); what is
     /// left when the update ends lands without a host.
     pub(crate) pending_damage: Vec<PendingDamage>,
-    /// Whether a thing update is running, which is when the player's hits wait for its host, and
-    /// whether its caller's flush will bring one, which is when a cog-linked thing's do.
+    /// Whether a thing update is running, and whether the update's or an AI tick's caller will
+    /// flush queued hits with a Cog host: that is when a hit with none waits for it.
     in_thing_update: bool,
     flush_at_hand: bool,
     pub bin_wait: BTreeMap<i32, f32>,
@@ -7485,13 +7485,14 @@ impl Runtime {
                     ("dodge", 2) => false,
                     ("jump", 0x400) => self.jump_from_obstacle(actor, instinct.weight),
                     ("specialattack", 4) => source.is_some_and(|target| {
-                        // `sithAICmd_SpecialAttack` event 4: damage the collided player with
-                        // `DAMAGE_SABER` at `fltArg[8]` (Maw 10000, Pic 2000), then rearm.
+                        // `sithAICmd_SpecialAttack` event 4 (`0040fd00`): damage the collided
+                        // player with `DAMAGE_SABER` at `fltArg[8]` (Maw 10000, Pic 2000), the
+                        // actor as the sender (`0040fd41-0040fd56`), then rearm.
                         let damage = instinct.args.get(7).copied().unwrap_or(0.0);
                         if damage <= 0.0 || target == actor {
                             return false;
                         }
-                        self.damage_typed(target as i64, damage, DAMAGE_SABER);
+                        self.damage_typed_from(target as i64, damage, DAMAGE_SABER, actor as i64);
                         self.ai_special.insert(actor, self.time + 1.0);
                         true
                     }),
@@ -9319,11 +9320,16 @@ impl Runtime {
     /// fields whose meaning is not in doubt — `sightdist=`, `fov=`, and `PrimaryFire`'s own shot
     /// delay — and no scheduler. Returns how many shots were fired.
     pub fn ai_tick(&mut self, player: usize, dt: f32) -> usize {
-        self.ai_tick_with_dispatch(player, dt, None)
+        self.ai_tick_with_dispatch(player, dt, None, None)
     }
 
-    pub(crate) fn ai_tick_with_dispatch(&mut self, player: usize, dt: f32, mut dispatch: Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>) -> usize {
+    pub(crate) fn ai_tick_with_dispatch(
+        &mut self, player: usize, dt: f32,
+        mut dispatch: Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
+        mut flush: Option<&mut dyn FnMut(&mut Runtime)>,
+    ) -> usize {
         let Some(target) = self.things.get(player).map(|t| t.pos) else { return 0 };
+        self.flush_at_hand = flush.is_some();
         // `BK_AI_ROSTER=1`: what stands near the body and which of them the port has given an AI
         // class. An actor outside `self.ai` is never ticked at all, so this is the first thing to
         // look at when a room fires nothing. Debug only.
@@ -9369,6 +9375,8 @@ impl Runtime {
         // block only when its `aiclass=` loaded, and the AI verbs gate on that block.
         let actors: Vec<usize> = self.ai.keys().copied().collect();
         for index in actors {
+            // What the last actor's pass dealt lands before this one's, whatever made it stop.
+            Self::flush_queued(&mut flush, self);
             let ai = self.ai.get(&index).cloned();
             let ai_template = self.templates.get(index).cloned().unwrap_or_default();
             // `sithAI_Process` (`0x4e9e20`) gates one AI slot before its instinct pass: the thing is
@@ -9566,8 +9574,9 @@ impl Runtime {
             // (`jkSetSaberInfo`) swings when the target is inside the class line's first range.
             // The handler rearms every 500 ms, rolls `fltArg[0]` for a swing, and picks one of the
             // four `(range, damage, cooldown)` entries; the shipped classes fill the first two. The
-            // blade's damage is `sithThing_DamageThing` with `DAMAGE_SABER` (0x10), so it rides the
-            // same path a player swing does. What is not modelled: the target-typeflag saber-lock
+            // blade's damage is `sithThing_DamageThing(player, actor, damage, DAMAGE_SABER)`
+            // (`0040fd41-0040fd56`), so it rides the same path a player swing does, the actor as
+            // the sender. What is not modelled: the target-typeflag saber-lock
             // branch, `jkSaber_Enable`'s unrecovered arguments, and the puppet track/sound ids (see
             // the ledger).
             if let Some(saber) = ai.as_ref().and_then(|class| class.instinct("SaberFighting")).cloned() {
@@ -9593,7 +9602,7 @@ impl Runtime {
                             crate::cog::pseudo_random(),
                             crate::cog::pseudo_random(),
                         ) {
-                            self.damage_typed(player as i64, damage, DAMAGE_SABER);
+                            self.damage_typed_from(player as i64, damage, DAMAGE_SABER, index as i64);
                             *self.ai_flags.entry(index).or_insert(0) |= 0x400;
                             self.sith_puppet_play_mode(index, mode as usize);
                             self.ai_saber_cool
@@ -9886,7 +9895,7 @@ impl Runtime {
                     if kill_s > 0.0 {
                         let armed = *self.ai_turret_down.entry(index).or_insert(self.time + kill_s);
                         if self.time >= armed {
-                            self.damage_typed_from(index as i64, health.max(1.0) + 1.0, 0, 0);
+                            self.damage_typed_from(index as i64, health.max(1.0) + 1.0, 0, index as i64);
                             continue;
                         }
                         turret_sweep = Some((arg(2).max(0.0), arg(3).max(0.0)));
@@ -10053,6 +10062,8 @@ impl Runtime {
                 }
             }
         }
+        Self::flush_queued(&mut flush, self);
+        self.flush_at_hand = false;
         fired
     }
 
@@ -12770,7 +12781,7 @@ impl Runtime {
         }
         self.saber_wait = self.time + Self::SABER_SWING_WAIT;
         for &index in &hit {
-            self.damage_typed(index as i64, Self::SABER_DAMAGE, DAMAGE_SABER);
+            self.damage_typed_from(index as i64, Self::SABER_DAMAGE, DAMAGE_SABER, player as i64);
         }
         hit
     }
@@ -14087,9 +14098,9 @@ impl Runtime {
     /// `damage_typed_from` convention; the engine answers the amount that did not land (`:31-33`),
     /// which none of its callers reads.
     ///
-    /// The round needs the app's Cog host. Inside a thing update whose flush will bring one, a hit
-    /// with no host waits for it ([`Self::flush_damage`]); anywhere else it lands whole at once
-    /// ([`Self::damage_unsplit`]).
+    /// The round needs the app's Cog host. Where the caller's flush will bring one — a thing
+    /// update's, an AI tick's — a hit with no host waits for it ([`Self::flush_damage`]); anywhere
+    /// else it lands whole at once ([`Self::damage_unsplit`]).
     fn damage_thing(
         &mut self, target: usize, sender: Option<usize>, source: i64, mut amount: f32, class: u32,
         host: Option<&mut dyn crate::cog::CogDispatch>,
@@ -14103,8 +14114,9 @@ impl Runtime {
         if flags & 0x400 != 0 && flags & 0x100 == 0 {
             match host {
                 None => {
-                    // The update's flush brings a host between this thing's step and the next.
-                    if self.in_thing_update && self.flush_at_hand {
+                    // The caller's flush brings a host after this thing's step or this actor's
+                    // pass.
+                    if self.flush_at_hand {
                         let weapon = if target == self.player_thing()
                             && sender.is_some_and(|s| self.types.get(s).copied() == Some(3))
                         {
@@ -14172,14 +14184,14 @@ impl Runtime {
         self.things.get(target).map_or(0.0, |t| t.health)
     }
 
-    /// A hit with no host to run the thing's Cogs inside it — outside a thing update, or in one
-    /// whose caller gave no flush: it lands whole, and the Cogs hear `damaged` through the bus
-    /// afterwards. Their answer is not honoured: without the host the round cannot run, and the hit
-    /// has already landed.
+    /// A hit with no host to run the thing's Cogs inside it, no flush being at hand: outside a
+    /// thing update or an AI tick, or in one whose caller gave no flush. It lands whole, and the
+    /// Cogs hear `damaged` through the bus afterwards. Their answer is not honoured: without the
+    /// host the round cannot run, and the hit has already landed.
     fn damage_unsplit(&mut self, target: usize, source: i64, amount: f32, kind: u32) -> f32 {
         if self.things.get(target).is_some_and(|t| t.flags & 0x400 != 0 && t.flags & 0x100 == 0) {
             let params = [amount as f64, kind as f64];
-            let identity = SourceSender::new(THING_SOURCE, target as i32, usize::try_from(source).ok().filter(|_| source > 0));
+            let identity = SourceSender::new(THING_SOURCE, target as i32, usize::try_from(source).ok());
             for instance in self.thing_instances(target) {
                 self.pending_messages.push((instance, "damaged", params, Some(source), Some(identity)));
             }
@@ -14511,10 +14523,11 @@ impl Runtime {
     /// answer of zero ends the hit there. What lands is the engine's order: the subtraction, the
     /// palette tint at `damage × 0.04`, and death under `_DAT_005230b8`, which is 1.0.
     ///
-    /// The broadcast needs the app's Cog host. Inside a thing update a hit with no host that the
-    /// Cog round has not already queued ([`Self::damage_thing`]) waits for the tick's flush
-    /// ([`Self::flush_damage`]), which lands it with the host; outside one it lands unsplit, as it
-    /// does for a player with no item Cog. A verb's hit runs through the host the VM has.
+    /// The broadcast needs the app's Cog host. A hit with no host that the Cog round has not
+    /// already queued ([`Self::damage_thing`]) waits for the caller's flush inside a thing update
+    /// or an AI tick that brings one, or to the update's end inside one that does not
+    /// ([`Self::flush_damage`]); anywhere else it lands unsplit, as it does for a player with no
+    /// item Cog. A verb's hit runs through the host the VM has.
     pub fn damage_player(
         &mut self, amount: f32, kind: u32, source: i64, host: Option<&mut dyn crate::cog::CogDispatch>,
     ) -> (f32, f32) {
@@ -14539,9 +14552,9 @@ impl Runtime {
         if before_health <= 0.0 {
             return (before_shields, before_health);
         }
-        // Inside a thing update the hit has no host yet (a fall, a drowning): it waits for the
-        // tick's flush.
-        if host.is_none() && self.in_thing_update {
+        // Inside a thing update or an AI tick the hit has no host yet (a fall, a drowning, a
+        // saber): it waits for the caller's flush.
+        if host.is_none() && (self.in_thing_update || self.flush_at_hand) {
             self.pending_damage.push(PendingDamage { target: player, sender: None, amount, kind, source, weapon: None });
             return (before_shields, before_health);
         }
@@ -14642,9 +14655,14 @@ impl Runtime {
         if flush.is_none() || world.borrow().pending_damage.is_empty() {
             return;
         }
-        let mut rt = world.borrow_mut();
+        Self::flush_queued(flush, &mut world.borrow_mut());
+    }
+
+    /// [`Self::land_queued_damage`] for a caller that holds the runtime, not its handle: what is
+    /// queued lands now.
+    fn flush_queued(flush: &mut Option<&mut dyn FnMut(&mut Runtime)>, rt: &mut Runtime) {
         if let Some(flush) = flush.as_deref_mut() {
-            flush(&mut rt);
+            flush(rt);
         }
     }
 
@@ -14714,22 +14732,25 @@ impl Runtime {
         Value::Nil
     }
 
-    /// Damage of a known **kind**: the engine's word is a bitmask (`SithDamageType`, `types_enums.h`)
-    /// — impact 0x1, energy 0x2, fire 0x4, force 0x8, saber 0x10, drown 0x20, fall 0x40.
+    /// Damage of a known **kind** with no attacker: the engine's word is a bitmask (`SithDamageType`,
+    /// `types_enums.h`) — impact 0x1, energy 0x2, fire 0x4, force 0x8, saber 0x10, drown 0x20, fall
+    /// 0x40.
     ///
     /// `sithActor_DamageActor` (`JK.EXE:004ecc90`) checks `actor->flags & SITH_AF_INVULNERABLE` before
     /// anything else and returns without damage **unless** the type is a fall, so scripted
     /// invulnerability does not save anyone from a long drop. `01_endlevel.cog` sets that flag while it
     /// freezes Kyle for the level-end fade.
     pub fn damage_typed(&mut self, target: i64, amount: f32, kind: u32) -> f32 {
-        self.damage_typed_from(target, amount, kind, 0)
+        self.damage_typed_from(target, amount, kind, -1)
     }
 
-    /// Damage with the thing that caused it. `sithActor_DamageActor`'s message carries the attacker
-    /// as the message's sender, which is how a `killed:` handler's `GetSourceRef()` tells the player's
-    /// kills from the world's: the actor scripts credit alignment bin 72 only when
-    /// `player == GetSourceRef()`, so a message without a sender can never credit a kill. `source` is
-    /// a thing index, or 0 for "the world did it" (falls, scripts).
+    /// Damage with the thing that caused it, the engine's sender: `sithActor_DamageActor`'s message
+    /// carries the attacker as the message's sender, which is how a `killed:` handler's
+    /// `GetSourceRef()` tells the player's kills from the world's: the actor scripts credit alignment
+    /// bin 72 only when `player == GetSourceRef()`. `source` is the attacker's thing index, 0
+    /// included, since the player is thing 0 in a level: a weapon's hit names its owner, a saber its
+    /// wielder, a fall or a drowning the victim itself, which raises nothing. `-1` is the engine's
+    /// null sender: no AI event, no tenth and no killer.
     ///
     /// Every hit is `sithThing_DamageThing` ([`Self::damage_thing`]): a cog-linked thing's own Cogs
     /// answer first, and the local player's item Cogs' `damaged` broadcast next, each through the
@@ -14759,7 +14780,6 @@ impl Runtime {
         if kind != 0x20
             && kind != DAMAGE_FALL
             && self.types.get(index).copied() == Some(2)
-            && source > 0
             && usize::try_from(source).is_ok_and(|attacker| {
                 self.types.get(attacker).copied() == Some(2)
                     && self.things.get(attacker).is_none_or(|t| t.type_flags & AF_ACTOR_FULL_DAMAGE == 0)
@@ -14770,10 +14790,9 @@ impl Runtime {
         // `sithActor_DamageActor` (`0x4ecc90`) raises AI **event 1** with the attacker *before* it
         // subtracts the health (`if (param_2 != param_1 && thing->type == 2)
         // sithAI_EmitEvent(thing->ai, 1, param_2)`); `dodge` steps away and `sensedanger` plays its
-        // surprise and turns on whoever hit it.
-        if source > 0
+        // surprise and turns on whoever hit it. A thing is never its own attacker, and -1 is none.
+        if let Ok(attacker) = usize::try_from(source)
             && self.types.get(index).copied() == Some(2)
-            && let Ok(attacker) = usize::try_from(source)
             && attacker != index
         {
             self.emit_ai_event(index, 1, Some(attacker));
@@ -14811,7 +14830,7 @@ impl Runtime {
                 self.sith_ai_awareness_create_transmitting_event(sector, at, 0, AI_AWARE_KILL, killer);
                 // `sithActor_KillActor`'s player arm; the `0x200` guard is its first test.
                 if self.types.get(index).copied() == Some(10) && !was_dead {
-                    self.sith_player_player_killed_action(index, usize::try_from(source).ok().filter(|_| source > 0));
+                    self.sith_player_player_killed_action(index, usize::try_from(source).ok());
                     self.sith_camera_killed_player(index);
                 }
             }
@@ -14838,7 +14857,7 @@ impl Runtime {
         // [`Self::thing_damaged_round`], before anything landed.) The params are the engine's: the
         // amount and the damage-type word, which is what a handler's `GetParam(0)`/`GetParam(1)` read.
         let params = [amount as f64, kind as f64];
-        let identity = SourceSender::new(THING_SOURCE, index as i32, usize::try_from(source).ok().filter(|_| source > 0));
+        let identity = SourceSender::new(THING_SOURCE, index as i32, usize::try_from(source).ok());
         if died {
             for instance in self.thing_instances(index) {
                 self.pending_messages
@@ -25084,6 +25103,66 @@ mod tests {
             before,
             rt.things[0].health
         );
+        // The actor is the sender (`0040fd41-0040fd56`): a killing blow's `killed` names it.
+        rt.thing_links.push((0, 0, 0));
+        rt.things[0].health = 20.0;
+        assert!(rt.emit_ai_event(1, 4, Some(0)), "the contact event did not act again");
+        assert!(
+            rt.pending_messages
+                .iter()
+                .any(|(instance, label, _, source, _)| *instance == 0 && *label == "killed" && *source == Some(1)),
+            "the kill did not name the actor: {:?}",
+            rt.pending_messages
+        );
+    }
+
+    /// The saber's hit inside an AI tick whose caller gave a flush: it waits for the flush and lands
+    /// through the player's item Cogs, which hear `damaged` with the actor as `GetSourceRef()`.
+    #[test]
+    fn an_ai_sabers_hit_waits_for_the_ticks_flush_and_lands_through_the_item_cogs() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        rt.things = vec![base.clone(), base];
+        rt.templates = vec!["walkplayer".into(), "yun".into()];
+        rt.types = vec![10, 2];
+        rt.template_hit.insert("walkplayer".into(), (0.065, 0.18));
+        rt.template_hit.insert("yun".into(), (0.06, 0.17));
+        rt.things[0].pos = [0.2, 0.0, 0.0];
+        rt.saber.insert(1, SaberInfo::default());
+        rt.ai.insert(
+            1,
+            crate::ai::Ai {
+                sightdist: 10.0,
+                fov: 180.0,
+                instincts: vec![crate::ai::Instinct {
+                    name: "SaberFighting".into(),
+                    weight: 0.0,
+                    args: vec![1.0, 0.25, 20.0, 1600.0, 0.25, 30.0, 925.0],
+                }],
+                ..Default::default()
+            },
+        );
+        rt.ai_detected.insert(1);
+        rt.ai_flags.insert(1, 0x4);
+        // The shields bin's Cog is the one that hears `damaged`.
+        rt.bin_cog_index.insert(60, 0);
+        rt.item_flags.insert(60, registered_item_flags(0x10));
+        rt.inv_available.insert(60, true);
+        let mut host = HalvingHost(Vec::new());
+        let mut flush = |rt: &mut Runtime| rt.flush_damage(Some(&mut host));
+        assert_eq!(rt.ai_tick_with_dispatch(0, 1.0 / 30.0, None, Some(&mut flush)), 0);
+        let hit = rt.things[0].health;
+        assert!(
+            (84.0..96.0).contains(&hit),
+            "half of the entry's 20 or 30 did not land: {hit}; waiting {:?}; heard {:?}",
+            rt.pending_damage,
+            host.0
+        );
+        let [(cog, label, sender, source, params)] = host.0.as_slice() else {
+            panic!("the item Cogs heard nothing: {:?}", host.0);
+        };
+        assert_eq!((*cog, label.as_str(), *sender, *source), (0, "damaged", 0, 1));
+        assert_eq!(*params, [((100.0 - hit) * 2.0) as f64, DAMAGE_SABER as f64]);
     }
 
     /// `sensedanger`'s damage path (`0x50b9b0`, event 1): an aware, not-yet-alerted actor that is hit

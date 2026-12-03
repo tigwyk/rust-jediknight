@@ -11430,3 +11430,48 @@ and `--endlevel` (`AISetMoveFrame did not land on the level's own frame 1`) fail
 same message on `f990e3e`'s own build; the route gate reads 0 failures (1 204 fields within
 0.000001; retail drift 2 of 342 fields, as before); the audio gate reads 1 drift (tick 180), 0
 failures. No window was used.
+
+## An AI's hit takes the Cog round, and thing 0 can be the attacker (#156, rows 207, 208)
+
+The handler behind `saberfighting` and `specialattack` (`0x40fa40`) keeps the contact event and the
+saber's swing in one place. Event 4 (`0040fd00`) compares `[edi + 8]` with 0.0 and skips on equality
+(`0040fd15-0040fd23`); from `0040fd29` both demand that the target be the local player
+(`DAT_008319a4`), then call `sithThing_DamageThing(player, actor, damage, DAMAGE_SABER)`
+(`0040fd41-0040fd56`: the target from the stack, the sender `[esi]`, the handler's own thing, the
+amount `[ebp + 0x28]`, the class `0x10`). The actor is the sender.
+
+The port's saber and special attack passed no sender, so both read as the world's, and the AI tick
+dealt them before the thing update with no host: they landed whole and the player's item Cogs never
+heard them, so `f_absorb`, `f_protection` and `shields` did nothing against a dark Jedi's blade.
+`ai_tick_with_dispatch` now takes a flush closure, sets `flush_at_hand` for the tick, and flushes
+what an actor's pass dealt at the start of the next actor's pass and once after the loop
+(`flush_queued`, which `land_queued_damage` shares). The first draft flushed at the end of the pass's
+body, which its seven `continue`s skip: the new test found the hit still waiting after the tick. The
+live tick passes one closure over the AI's `CogHost`, in a `RefCell` that the spawn dispatch shares.
+The hit waits as a `PendingDamage` and lands through `damage_thing` with the host: the round, then
+the item Cogs' broadcast.
+
+`sithActor_DamageActor` gates its event 1 on the sender not being the victim and its tenth on the
+sender's parent being an actor (`004ecc90:27-35`), and no caller of `sithThing_DamageThing` passes a
+null sender: a fall, a drowning and a crush name the victim itself (`004e9550:16`, `004ecbe0:24`,
+`004e9090:60`), the saber names its wielder (`0040b860:219`, `:253`). The port read `source` 0 as
+the world's, and the player is thing 0 in level 1, so a bolt of the player's raised no event 1 on
+the actor it struck and the player's saber named no attacker. `damage_tail` now takes the index as
+it is; `damage_typed` passes -1, the engine's null sender; `saber_swing` passes the player; the
+turret's self-kill (`sithActor_KillActor(thing, thing, 2)`) names itself; and the `killed` identity
+and the player's killed action take the killer as it is. That exposed a test pinned to the old
+reading: `projectile_and_explosion_created_precede_caller_continuation` fires a type-2 thing as a
+type-2 actor, which the engine's tenth takes to a tenth. Its shooter now carries
+`AF_ACTOR_FULL_DAMAGE`, since the check reads the order of the impact and the `created`, not the
+amount.
+
+`an_ai_sabers_hit_waits_for_the_ticks_flush_and_lands_through_the_item_cogs` puts the shields bin's
+Cog under a host that answers half: it hears `damaged` with the player as sender and the actor as
+source, and 15 of the 30 land. `specialattack_event_four_damages_the_collided_player` also holds a
+killing blow's `killed` naming the actor.
+
+Readings: 617 tests; `--damage-return`, `--die`, `--hit`, `--muzzle`, `--weapons`, `--items`,
+`--save`, `--use-item`, `--pickup`, `--align`, `--ai`, `--force jump`, `--force speed` and
+`--force healing` pass; the route gate reads 0 failures (1 204 fields within 0.000001; retail drift
+2 of 342 fields, as before); the audio gate reads 1 drift (tick 180), 0 failures. No window was
+used.

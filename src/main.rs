@@ -30373,13 +30373,18 @@ fn sith_update(
             encounter.arm(&mut rt, index);
             encounter.sample(&rt, index);
             let fired = if let Some(world) = world.as_deref() {
-                let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
+                let host = std::cell::RefCell::new(CogHost {
+                    cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone(),
+                });
                 let mut dispatch = |rt: &mut runtime::Runtime, events| {
-                    cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut host), events)
+                    cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut *host.borrow_mut()), events)
                         .expect("AI creation has a Cog host");
                     true
                 };
-                rt.ai_tick_with_dispatch(index, dt, Some(&mut dispatch))
+                // The engine runs a hit's Cog handlers from inside the hit; the AI's saber and
+                // special attack deal theirs here, so each lands when this flush does.
+                let mut flush = |rt: &mut runtime::Runtime| rt.flush_damage(Some(&mut *host.borrow_mut()));
+                rt.ai_tick_with_dispatch(index, dt, Some(&mut dispatch), Some(&mut flush))
             } else {
                 rt.ai_tick(index, dt)
             };
@@ -33504,7 +33509,7 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
             cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut host), events).expect("Cog host");
             true
         };
-        assert_eq!(rt.ai_tick_with_dispatch(1, 1.0 / 30.0, Some(&mut dispatch)), 1);
+        assert_eq!(rt.ai_tick_with_dispatch(1, 1.0 / 30.0, Some(&mut dispatch), None), 1);
         assert_eq!(rt.things[2].pos[1], 6.0, "AI must continue the muzzle move after created");
 
         rt.template_explode.insert("bolt".into(), "blast".into());
@@ -33542,6 +33547,9 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
         let impact_shot = {
             let mut rt = handle.borrow_mut();
             rt.types[1] = 2;
+            // The shooter is an actor here, and an actor's blow on an actor is a tenth
+            // (`004ecc90:31-35`); the full-damage flag keeps the hit at 1.0, the order this reads.
+            rt.things[0].type_flags |= runtime::AF_ACTOR_FULL_DAMAGE;
             rt.things[1].health = 100.0;
             rt.things[1].pos = [0.0, 0.0, -0.9];
             let shot = rt.player_fire_with_dispatch(0, "bolt", Some(&mut dispatch)).expect("player shot");
