@@ -11589,9 +11589,9 @@ for a nonzero thing, raises the marker's flag (`_DAT_00553e7c`). `jkEndTarget` i
 (`0x4090d0`): three palette indices, converted to the 16-bit palette. While the flag and the name
 are set, `jkHud_Draw` (`00407c10:246-273`) projects the thing's position to the screen and draws
 three circles on it whose radius pulses with the clock (`rdPrimit2_DrawClippedCircle`, `0x446d10`),
-looks, and none moves a thing: a pull's motion is the script's `ApplyForce`, and every shipped
-caller (the absorb, destruction, protection and speed Cogs) passes the `victim` it took from
-`FirstThingInView`.
+one per color. None of the three asks where the player looks, and none moves a thing: a pull's
+motion is the script's `ApplyForce`, and every shipped caller (the absorb, destruction, protection
+and speed Cogs) passes the `victim` it took from `FirstThingInView`.
 
 The port gave the verb a second arm: with no argument it chose the nearest thing within 30 units
 (`PULL_RANGE`) inside a cone of cosine 0.94 around the player's facing, a query it called the
