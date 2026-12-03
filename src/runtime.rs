@@ -794,16 +794,6 @@ impl ThingState {
     }
 }
 
-/// How fast a grabbed thing is dragged in, how far a pull reaches, and where it stops.
-///
-/// All three are **calibrated**, not recovered: `jkSetTarget`'s drag lives in `jkPlayer.c`, which this
-/// source tree does not carry. The reach is about three body lengths and the stop is arm's length, so a
-/// pull brings a crate to the player instead of into them.
-pub const PULL_SPEED: f32 = 12.0;
-/// See [PULL_SPEED].
-pub const PULL_RANGE: f32 = 30.0;
-/// See [PULL_SPEED].
-pub const PULL_REACH: f32 = 2.0;
 /// `SITHBIN_GOAL00` (`types_enums.h`): the first of the goal counters `SetGoalFlags` writes.
 pub const GOAL_BIN: i32 = 100;
 /// The `.jks` section kind this build puts [`Snapshot::to_bytes`]'s payload in. The engine's own
@@ -3100,11 +3090,15 @@ pub struct Runtime {
     /// `SetThingModel`: the `.3do` a thing should be drawn with instead of its template's, when a
     /// script swaps one (`ctf_main`'s team models are the only callers).
     pub thing_model: BTreeMap<usize, String>,
-    /// The thing a pull or grip is holding, from `jkSetTarget`. `step` drags it toward the player and
-    /// `jkEndTarget` releases it — the engine keeps this in `jkPlayer.c`, which this tree does not
-    /// carry, so the drag itself is calibrated (§16.5).
+    /// The HUD's force target: `jkHud_SetTarget` (`0x409150`) names the thing (`DAT_00553e80`) and
+    /// raises the marker's flag (`_DAT_00553e7c`) for a nonzero one, and `jkHud_EndTarget`
+    /// (`0x409170`) lowers the flag and clears the name. `jkHud_Draw` (`0x407c10:246`) reads both to
+    /// draw the reticle's marker at the thing; the marker is not drawn here.
     pub force_target: Option<usize>,
-    /// `jkSetTargetColors`' tint, in the order the script passed it. Recorded, not drawn.
+    /// See [`Runtime::force_target`].
+    pub force_target_flag: bool,
+    /// `jkSetTargetColors`' three palette indices (`jkHud_SetTargetColors`, `0x4090d0`), in the
+    /// order the script passed them. Recorded, not drawn.
     pub force_target_tint: Vec<f32>,
     /// The player's current weapon template, when a pickup has changed it.
     pub weapon: Option<String>,
@@ -4139,6 +4133,7 @@ impl Runtime {
             next_color_effect: 1,
             thing_model: BTreeMap::new(),
             force_target: None,
+            force_target_flag: false,
             force_target_tint: Vec::new(),
             weapon: None,
             saber: BTreeMap::new(),
@@ -13212,39 +13207,6 @@ impl Runtime {
         }
     }
 
-    /// The thing the player is looking at: nearest thing inside a narrow cone around the eye's facing
-    /// and within pull range. The engine's own query is in `jkPlayer.c` (`jkPlayer_Update` fills
-    /// `playerThing->lastObjectHit`), so the cone and range here are calibrated (§16.5).
-    pub fn aimed_thing(&self) -> Option<usize> {
-        let player = self
-            .templates
-            .iter()
-            .position(|t| t.eq_ignore_ascii_case("walkplayer"))?;
-        let at = self.things.get(player)?.pos;
-        let yaw = self.things[player].yaw.to_radians();
-        let forward = [yaw.cos(), yaw.sin()];
-        let mut best: Option<(usize, f32)> = None;
-        for (index, thing) in self.things.iter().enumerate() {
-            if index == player || thing.destroyed {
-                continue;
-            }
-            let (dx, dy) = (thing.pos[0] - at[0], thing.pos[1] - at[1]);
-            let flat = (dx * dx + dy * dy).sqrt();
-            if flat < 0.1 || flat > PULL_RANGE {
-                continue;
-            }
-            // `dot / |d|` is the cosine of the angle off the facing; 0.94 is about 20 degrees.
-            let aim = (dx * forward[0] + dy * forward[1]) / flat;
-            if aim < 0.94 {
-                continue;
-            }
-            if best.is_none_or(|(_, nearest)| flat < nearest) {
-                best = Some((index, flat));
-            }
-        }
-        best.map(|(index, _)| index)
-    }
-
     /// Spend one round from an ammo bin: `false` when the bin is empty, which is when the weapon
     /// cannot fire.
     ///
@@ -16446,17 +16408,19 @@ impl Runtime {
                 self.inv_activated.insert(idx(1) as i32, idx(2) != 0);
                 Value::Nil
             }
-            // `jkSetTarget`/`jkEndTarget`: the engine's target *holding* — what a pull or a grip
-            // grabs. The script hands over a thing (or nothing, meaning "the sender"), and the drag
-            // itself is applied in `step`. `jkSetTargetColors` tints the reticle; recorded, not drawn.
+            // `jkSetTarget(thing)` is `jkHud_SetTarget` (`0x409150`): the thing is the HUD's target and
+            // a nonzero one raises the marker's flag. It asks nothing about where the player looks and
+            // drags nothing; the pull's motion is `ApplyForce`. `jkEndTarget` is `jkHud_EndTarget`
+            // (`0x409170`): the flag down and no target. `jkSetTargetColors` is `jkHud_SetTargetColors`
+            // (`0x4090d0`). The marker and its colors are recorded, not drawn.
             "jksettarget" => {
-                // The script passes the thing it grabbed; with no argument it means "what the
-                // player is looking at", which is the engine's own aim query (`aimed_thing`).
-                let target = if args.is_empty() { self.aimed_thing() } else { usize::try_from(idx(0)).ok() };
-                self.force_target = target.filter(|t| self.things.get(*t).is_some_and(|thing| !thing.destroyed));
+                let target = usize::try_from(idx(0)).ok().filter(|&thing| self.things.get(thing).is_some());
+                self.force_target = target;
+                self.force_target_flag |= target.is_some();
                 Value::Nil
             }
             "jkendtarget" => {
+                self.force_target_flag = false;
                 self.force_target = None;
                 Value::Nil
             }

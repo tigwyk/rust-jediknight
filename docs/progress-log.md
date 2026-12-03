@@ -11580,3 +11580,29 @@ Readings: 620 tests; `--mana`, `--force jump`, `--force speed`, `--force healing
 `--items`, `--save`, `--use-item`, `--pickup`, `--bins`, `--sleep` and `--fade` pass; the route
 gate reads 0 failures (1 204 fields within 0.000001; retail drift 2 of 342 fields, as before);
 the audio gate reads 1 drift (tick 180), 0 failures. No window was used.
+
+## `jkSetTarget` is the HUD's marker, not an aim query (#156)
+
+`jkSetTarget(thing)` is `jkHud_SetTarget` (`0x409150`): it stores the thing in `DAT_00553e80` and,
+for a nonzero thing, raises the marker's flag (`_DAT_00553e7c`). `jkEndTarget` is `jkHud_EndTarget`
+(`0x409170`): the flag down and the name cleared. `jkSetTargetColors` is `jkHud_SetTargetColors`
+(`0x4090d0`): three palette indices, converted to the 16-bit palette. While the flag and the name
+are set, `jkHud_Draw` (`00407c10:246-273`) projects the thing's position to the screen and draws
+three circles on it whose radius pulses with the clock (`rdPrimit2_DrawClippedCircle`, `0x446d10`),
+looks, and none moves a thing: a pull's motion is the script's `ApplyForce`, and every shipped
+caller (the absorb, destruction, protection and speed Cogs) passes the `victim` it took from
+`FirstThingInView`.
+
+The port gave the verb a second arm: with no argument it chose the nearest thing within 30 units
+(`PULL_RANGE`) inside a cone of cosine 0.94 around the player's facing, a query it called the
+engine's own and calibrated because `jkPlayer.c` was not in the tree. No shipped script reaches
+that arm. It is gone with `aimed_thing`, `PULL_RANGE`, `PULL_SPEED` and `PULL_REACH`, which had no
+reader left since the drag was replaced by `ApplyForce`. The three verbs now write the engine's
+state, `Runtime::force_target`, `force_target_flag` and `force_target_tint`. The marker itself is
+not drawn.
+
+Readings: 620 tests; `--pull`, `--mana`, `--force jump`, `--force speed`, `--force healing`,
+`--weapons`, `--items`, `--save`, `--use-item`, `--pickup`, `--bins`, `--die`, `--hit`, `--muzzle`,
+`--align`, `--ai` and `--damage-return` pass; the route gate reads 0 failures (1 204 fields within
+0.000001; retail drift 2 of 342 fields, as before); the audio gate reads 1 drift (tick 180), 0
+failures. No window was used.
