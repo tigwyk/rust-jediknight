@@ -11475,3 +11475,28 @@ Readings: 617 tests; `--damage-return`, `--die`, `--hit`, `--muzzle`, `--weapons
 `--force healing` pass; the route gate reads 0 failures (1 204 fields within 0.000001; retail drift
 2 of 342 fields, as before); the audio gate reads 1 drift (tick 180), 0 failures. No window was
 used.
+
+## The damage event names the bolt, not the shooter (#156, rows 207, 208)
+
+`sithActor_DamageActor` raises event 1 with the sender before it takes the parent (`004ecc90:29`;
+the `sithThing_GetThingParent` is `:31`), and the two handlers that read a source take different
+things from it. `dodge`'s event-1 arm steps away from the source's own position (`0x50b360:26-45`:
+`param_5 + 0xb8` is the source's, the vector from the actor to it is normalized, scaled by
+`-fltArg[1]` and added to the actor) and looks no parent up; `sensedanger`'s plays `surprise` and
+takes `sithThing_GetThingParent(source)` as its target (`0x50b9b0:39-46`). For a bolt's hit the
+sender is the bolt, so an actor dodges from where the bolt lies and turns on whoever fired it.
+
+The port raised the event with the shooter for both, since `damage_tail` only had the parent.
+`damage_thing` has the sender: `damage_route`, `damage_unsplit` and `damage_tail` carry it now, and
+the event is raised with the sender when there is one and the attacker otherwise; the player's path
+passes none, since a type-10 thing raises no event. `sensedanger_from_damage` already followed
+`owner` to the parent, so it needed nothing.
+`a_bolts_hit_dodges_from_the_bolt_and_turns_on_its_shooter` holds both readings: a bolt at
+`[1.1, 0.1, 0]` owned by a shooter at `[3, 0, 0]` makes an actor at `[1, 0, 0]` step 0.3 along
+`(-1, -1, 0) / √2` and remember the shooter's place, with the tenth still read from the shooter.
+
+Readings: 618 tests; `--damage-return`, `--die`, `--hit`, `--muzzle`, `--weapons`, `--items`,
+`--save`, `--use-item`, `--pickup`, `--align`, `--ai`, `--force jump`, `--force speed` and
+`--force healing` pass; the route gate reads 0 failures (1 204 fields within 0.000001; retail drift
+2 of 342 fields, as before); the audio gate reads 1 drift (tick 180), 0 failures. No window was
+used.

@@ -7065,8 +7065,9 @@ impl Runtime {
         }
     }
     /// `dodge`'s damage path (`0x50b360`, event 1): an actor whose class carries the instinct and is
-    /// not already walking (AI flag bit `0x1` clear) steps a little **away** from whoever hit it.
-    /// The handler computes `point = self - arg0 * normalize(attacker - self)` and hands it to
+    /// not already walking (AI flag bit `0x1` clear) steps a little **away** from the event's source,
+    /// the sender of the hit: a bolt for a projectile. The handler computes
+    /// `point = self - arg0 * normalize(source - self)` and hands it to
     /// `sithAI_SetMoveThing(ai, point, 2.5)` — the same `ai + 0x93` destination the port's `ai_move`
     /// is — then sets its own 1000 ms cooldown. `arg0` is the first number after the class line's
     /// weight (`dodge 0.1, 0.1` for a grunt, `0.3, 0.1` for a boss). Returns whether it reacted, which
@@ -14127,7 +14128,7 @@ impl Runtime {
                         self.pending_damage.push(PendingDamage { target, sender, source, amount, kind: class, weapon });
                         return health;
                     }
-                    return self.damage_unsplit(target, source, amount, class);
+                    return self.damage_unsplit(target, sender, source, amount, class);
                 }
                 Some(host) => {
                     amount = self.thing_damaged_round(&mut *host, target, sender, amount, class);
@@ -14135,11 +14136,11 @@ impl Runtime {
                     if amount <= 0.0 || self.things.get(target).is_none_or(|t| t.flags & 0x80202 != 0) {
                         return self.things.get(target).map_or(0.0, |t| t.health);
                     }
-                    return self.damage_route(target, source, amount, class, Some(host));
+                    return self.damage_route(target, sender, source, amount, class, Some(host));
                 }
             }
         }
-        self.damage_route(target, source, amount, class, host)
+        self.damage_route(target, sender, source, amount, class, host)
     }
 
     /// `sithCog_ThingSendMessageEx(target, sender, 10, amount, class, 0, 0)` (`0x4dfaf0`) as
@@ -14166,7 +14167,7 @@ impl Runtime {
     /// host for its item Cogs' broadcast and any other through [`Self::damage_tail`] once its
     /// invulnerability allows; type 3 is `sithWeapon_DamageWeapon`, and no other type takes damage.
     fn damage_route(
-        &mut self, target: usize, source: i64, amount: f32, class: u32,
+        &mut self, target: usize, sender: Option<usize>, source: i64, amount: f32, class: u32,
         host: Option<&mut dyn crate::cog::CogDispatch>,
     ) -> f32 {
         match self.types.get(target).copied() {
@@ -14175,7 +14176,7 @@ impl Runtime {
             }
             Some(2 | 10) => {
                 if !self.invulnerable(target, class) {
-                    self.damage_tail(target, amount, class, source);
+                    self.damage_tail(target, sender, amount, class, source);
                 }
             }
             Some(3) => self.sith_weapon_damage_weapon(target, amount),
@@ -14188,7 +14189,7 @@ impl Runtime {
     /// thing update or an AI tick, or in one whose caller gave no flush. It lands whole, and the
     /// Cogs hear `damaged` through the bus afterwards. Their answer is not honoured: without the
     /// host the round cannot run, and the hit has already landed.
-    fn damage_unsplit(&mut self, target: usize, source: i64, amount: f32, kind: u32) -> f32 {
+    fn damage_unsplit(&mut self, target: usize, sender: Option<usize>, source: i64, amount: f32, kind: u32) -> f32 {
         if self.things.get(target).is_some_and(|t| t.flags & 0x400 != 0 && t.flags & 0x100 == 0) {
             let params = [amount as f64, kind as f64];
             let identity = SourceSender::new(THING_SOURCE, target as i32, usize::try_from(source).ok());
@@ -14196,7 +14197,7 @@ impl Runtime {
                 self.pending_messages.push((instance, "damaged", params, Some(source), Some(identity)));
             }
         }
-        self.damage_route(target, source, amount, kind, None)
+        self.damage_route(target, sender, source, amount, kind, None)
     }
 
     /// Whether a thing's move type is physics (`thing + 0x10 == 1`).
@@ -14566,7 +14567,7 @@ impl Runtime {
         // the subtraction, the tint, `sithActor_KillActor`'s player arm, the puppet's flinch and the
         // hurt sound.
         if amount != 0.0 {
-            self.damage_tail(player, amount, kind, source);
+            self.damage_tail(player, None, amount, kind, source);
         }
         if self.encounter_events_enabled {
             let health = self.things.get(player).map(|t| t.health).unwrap_or(0.0);
@@ -14625,7 +14626,7 @@ impl Runtime {
                     self.damage_thing(target, sender, source, amount, kind, Some(&mut **host));
                 }
                 None => {
-                    self.damage_unsplit(target, source, amount, kind);
+                    self.damage_unsplit(target, sender, source, amount, kind);
                 }
             }
             let landed = self.player_shields() + self.things[player].health < before - 1e-4;
@@ -14771,7 +14772,7 @@ impl Runtime {
     /// tenth, the AI event, the subtraction with the tint and the kill, the thing's `killed` message,
     /// the flinch and the hurt sound. (`damaged` is the hit's own round,
     /// [`Self::thing_damaged_round`], before any of this.)
-    fn damage_tail(&mut self, index: usize, amount: f32, kind: u32, source: i64) -> f32 {
+    fn damage_tail(&mut self, index: usize, sender: Option<usize>, amount: f32, kind: u32, source: i64) -> f32 {
         // Actor-versus-actor damage is a tenth: `sithActor_DamageActor` scales it when
         // `GetThingParent(sender)` is an actor without `AF_ACTOR_FULL_DAMAGE` and the victim is an
         // actor too, with drowning and falls exempt. Applied before the AI event, the messages and the
@@ -14787,15 +14788,16 @@ impl Runtime {
         {
             amount *= 0.1;
         }
-        // `sithActor_DamageActor` (`0x4ecc90`) raises AI **event 1** with the attacker *before* it
+        // `sithActor_DamageActor` (`0x4ecc90`) raises AI **event 1** with the sender *before* it
         // subtracts the health (`if (param_2 != param_1 && thing->type == 2)
-        // sithAI_EmitEvent(thing->ai, 1, param_2)`); `dodge` steps away and `sensedanger` plays its
-        // surprise and turns on whoever hit it. A thing is never its own attacker, and -1 is none.
+        // sithAI_EmitEvent(thing->ai, 1, param_2)`): the bolt for a projectile, which `dodge`
+        // steps away from where it lies (`0x50b360:26-45`) and `sensedanger` follows to its parent
+        // (`0x50b9b0:39-46`). A thing is never its own sender, and -1 is none.
         if let Ok(attacker) = usize::try_from(source)
             && self.types.get(index).copied() == Some(2)
             && attacker != index
         {
-            self.emit_ai_event(index, 1, Some(attacker));
+            self.emit_ai_event(index, 1, sender.or(Some(attacker)));
         }
         // The player's palette flashes red on every hit that lands, whichever path applied it.
         if index == self.player_thing() {
@@ -24532,6 +24534,50 @@ mod tests {
             rt.ai_move.get(&1).copied(),
             Some([1.2, 0.0, 0.0]),
             "an arrived actor inside the lockout window did not dodge"
+        );
+    }
+
+    /// The event's source is the hit's sender, not the attacker behind it (`004ecc90:29`): a bolt's
+    /// hit makes `dodge` step away from where the bolt lies (`0x50b360:26-45`) and `sensedanger`
+    /// take the bolt's parent as its target (`0x50b9b0:39-46`).
+    #[test]
+    fn a_bolts_hit_dodges_from_the_bolt_and_turns_on_its_shooter() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut actor = base.clone();
+        actor.pos = [1.0, 0.0, 0.0];
+        let mut shooter = base.clone();
+        shooter.pos = [3.0, 0.0, 0.0];
+        let mut bolt = base.clone();
+        bolt.pos = [1.1, 0.1, 0.0];
+        bolt.owner = Some(2);
+        rt.things = vec![base, actor, shooter, bolt];
+        rt.templates = vec!["walkplayer".into(), "grunt".into(), "grunt".into(), "bolt".into()];
+        rt.types = vec![10, 2, 2, 3];
+        rt.things[1].health = 100.0;
+        rt.things[2].health = 100.0;
+        rt.ai.insert(
+            1,
+            crate::ai::parse(
+                "alignment=-1.0, rank=0.5, fov=90, sightdist=2.0, heardist=2.0\n\n\
+                 Dodge 0.3, 0.3\nSenseDanger 0.10, 1.00\n",
+            ),
+        );
+        rt.ai_flags.insert(1, 0x4);
+        // The tenth reads the shooter (`GetThingParent`), so the 5 is a 0.5.
+        rt.damage_thing(1, Some(3), 2, 5.0, DAMAGE_IMPACT, None);
+        assert_eq!(rt.things[1].health, 99.5, "the damage did not apply");
+        let away = 0.3 / 2f32.sqrt();
+        let step = rt.ai_move.get(&1).copied();
+        assert!(
+            step.is_some_and(|p| (p[0] - (1.0 - away)).abs() < 1e-5 && (p[1] + away).abs() < 1e-5 && p[2] == 0.0),
+            "the dodge did not step away from the bolt: {step:?}"
+        );
+        assert_ne!(rt.ai_flags.get(&1).copied().unwrap_or(0) & 0x800, 0, "the alert bit was not set");
+        assert_eq!(
+            rt.ai_last_seen.get(&1).copied(),
+            Some([3.0, 0.0, 0.0]),
+            "the surprise did not make the shooter the target"
         );
     }
 
