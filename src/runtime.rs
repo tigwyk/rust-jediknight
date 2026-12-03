@@ -634,8 +634,8 @@ pub struct ThingState {
     /// the body stands on (the engine's attach kind `thing+0x34` plus its surface pointer).
     /// `None` is a body in the air.
     pub floor_attach: Option<crate::collide::Attach>,
-    /// The thing that fired this projectile, so `impacts` can skip it: the engine carries the
-    /// owner on the shot, and a muzzle inside the shooter's own body radius needs it.
+    /// The thing that fired this projectile, so its sweep skips the shooter: the engine carries
+    /// the owner on the shot, and a muzzle inside the shooter's own body radius needs it.
     pub owner: Option<usize>,
     pub attach_offset: [f32; 3],
     /// `SetThingAttachFlags`: the stored attachment word; bit 0x2 is a thing face, and 0x8 holds movement.
@@ -1844,6 +1844,52 @@ pub fn rotate_by_angles(v: [f32; 3], pitch: f32, yaw: f32, roll: f32) -> [f32; 3
         r[2] * v[0] + l[2] * v[1] + u[2] * v[2],
     ]
 }
+
+/// `rdVector_Normalize3Acc` (`0x449b97`): scale by `1 / length` unless the length is 0.
+fn normalize3(v: &mut [f32; 3]) {
+    let length = Vec3::from(*v).length();
+    if length != 0.0 {
+        *v = (Vec3::from(*v) / length).to_array();
+    }
+}
+
+/// The `pitch yaw roll` whose `rotate_by_angles` rows are `look`, `up` and `right`.
+fn angles_of_basis(look: [f32; 3], up: [f32; 3], right: [f32; 3]) -> [f32; 3] {
+    [
+        look[2].clamp(-1.0, 1.0).asin().to_degrees(),
+        (-look[0]).atan2(look[1]).to_degrees(),
+        (-right[2]).atan2(up[2]).to_degrees(),
+    ]
+}
+
+/// The weapon handlers' aim (`0x4d48c0:58-66`, `0x4d4e40:44-55`, `0x4ed3f0:73-85`): the look row
+/// takes `look`, the right row `look × world up` normalised (`rdVector_Normalize3Acc`), the up row
+/// `right × look`.
+fn aim_weapon(thing: &mut ThingState, look: [f32; 3]) {
+    let mut right = Vec3::from(look).cross(Vec3::Z).to_array();
+    normalize3(&mut right);
+    let up = Vec3::from(right).cross(Vec3::from(look)).to_array();
+    [thing.pitch, thing.yaw, thing.roll] = angles_of_basis(look, up, right);
+}
+
+/// `sithPhysics_SetThingLook(thing, dir, 0)` (`0x4f5a80`): physflag `0x100` either way; when the
+/// up row is not already `dir` (within `_DAT_0052319c`, 1e-5), the up row takes `dir`, the right
+/// row is rebuilt as `look × up` and the look row as `up × right`, each normalised.
+fn set_thing_up(thing: &mut ThingState, dir: [f32; 3]) {
+    thing.phys_flags |= 0x100;
+    let angles = [thing.pitch, thing.yaw, thing.roll];
+    let up = rotate_by_angles([0.0, 0.0, 1.0], angles[0], angles[1], angles[2]);
+    let difference = 1.0 - Vec3::from(up).dot(Vec3::from(dir));
+    if difference.abs() <= 1e-5 {
+        return;
+    }
+    let look = rotate_by_angles([0.0, 1.0, 0.0], angles[0], angles[1], angles[2]);
+    let mut right = Vec3::from(look).cross(Vec3::from(dir)).to_array();
+    normalize3(&mut right);
+    let mut look = Vec3::from(dir).cross(Vec3::from(right)).to_array();
+    normalize3(&mut look);
+    [thing.pitch, thing.yaw, thing.roll] = angles_of_basis(look, dir, right);
+}
 /// The flat forward vector of a yaw in degrees: the engine's `lvec`, whose z the turn blend keeps
 /// flattened (`sithAI_SetLookFrame` zeroes the look vector's z before blending).
 fn forward_of_yaw(yaw: f32) -> [f32; 2] {
@@ -2323,6 +2369,13 @@ pub struct Runtime {
     /// can report the shot that produced it (retail's fixture only records shots that landed on the
     /// player, so a miss has no counterpart there and the trace writes it as its own row).
     pub encounter_shot_time: BTreeMap<usize, (f32, Option<usize>)>,
+    /// A weapon's deflect and bounce count (`thing + 0x148`): the collision handlers count one
+    /// each and stop at six (`0x4d48c0:33-35`, `0x4d4e40:38-40`).
+    weapon_hits: BTreeMap<usize, u32>,
+    /// The weapon handlers' `sithThing_DamageThing` calls this frame - `(weapon, target, damage)`
+    /// in the engine's order. The checks read the engine's own hits from it; each frame's start
+    /// clears it.
+    pub hits: Vec<(usize, usize, f32)>,
     /// Whether new events are queued. The capture harness turns it on by setting `BK_ENCOUNTER_OUT`
     /// at launch; tests flip it directly.
     pub encounter_events_enabled: bool,
@@ -2336,6 +2389,12 @@ pub struct Runtime {
     pub template_damage: BTreeMap<String, f32>,
     /// A projectile's `explode=` template: the thing the engine spawns where it lands.
     pub template_explode: BTreeMap<String, String>,
+    /// A projectile's `fleshhit=` template: what the collision handler creates on a target whose
+    /// typeflags lack `0x100` (`0x4d48c0:96-99`); `explode=` serves one that carries it.
+    pub template_fleshhit: BTreeMap<String, String>,
+    /// An actor's blocking arguments as `sithActor_ParseArg` (`0x4ed7e0:132-143`) stores them:
+    /// `error` (`+0x1b0`), `fov` (`+0x1b4`) and `chance` (`+0x1b8`).
+    pub template_block: BTreeMap<String, [f32; 3]>,
     /// A template's `fireoffset=(x/y/z)`: where its shots leave the shooter, in model units
     /// (x lateral, y forward, z up) and the shooter's own frame. The port used a flat unit ahead of
     /// the eye as a stand-in; the shipped templates carry the real numbers.
@@ -3148,6 +3207,32 @@ impl Runtime {
                     .map(|e| (t.name.to_ascii_lowercase(), e.to_ascii_lowercase()))
             })
             .collect();
+        // `fleshhit=<template>`: what the collision handler creates on a target without typeflag `0x100`.
+        let template_fleshhit: BTreeMap<String, String> = level
+            .templates
+            .iter()
+            .filter_map(|t| {
+                level
+                    .template_param(&t.name, "fleshhit")
+                    .map(|e| (t.name.to_ascii_lowercase(), e.to_ascii_lowercase()))
+            })
+            .collect();
+        // `error`, `fov` and `chance`: a thing's three blocking arguments, zero where the
+        // template chain names none (the engine's zeroed thing).
+        let template_block: BTreeMap<String, [f32; 3]> = level
+            .templates
+            .iter()
+            .map(|t| {
+                (
+                    t.name.to_ascii_lowercase(),
+                    [
+                        level.template_f32(&t.name, "error").unwrap_or(0.0),
+                        level.template_f32(&t.name, "fov").unwrap_or(0.0),
+                        level.template_f32(&t.name, "chance").unwrap_or(0.0),
+                    ],
+                )
+            })
+            .collect();
         // A surface's sector: the level groups surfaces per room (`SECTOR` rows carry
         // `(first, count)` over the surface list). The app hands the one geometry record over;
         // the fallback keeps a bare `Runtime::new` usable for tests and probes.
@@ -3600,6 +3685,8 @@ impl Runtime {
             next_thing_serial: 1,
             encounter_events: Vec::new(),
             encounter_shot_time: BTreeMap::new(),
+            weapon_hits: BTreeMap::new(),
+            hits: Vec::new(),
             encounter_events_enabled: encounter_capture(),
             prints: Vec::new(),
             hud_message: None,
@@ -3700,6 +3787,8 @@ impl Runtime {
                 level.template_f32(&t.name, "height").map(|height| (t.name.to_ascii_lowercase(), height))
             }).collect(),
             template_explode,
+            template_fleshhit,
+            template_block,
             template_fire_offset,
             template_timer,
             template_minheadpitch,
@@ -4262,6 +4351,7 @@ impl Runtime {
         self.mass.remove(&index);
         self.user_data.remove(&index);
         self.actor_weapon.remove(&index);
+        self.weapon_hits.remove(&index);
         self.thing_timer.remove(&index);
         self.thing_geomode.remove(&index);
         self.damage_applied.remove(&index);
@@ -4666,6 +4756,14 @@ impl Runtime {
                 let mut dispatch = || callback(false);
                 let mut contact = ContactRuntime::Mover { world, index, dispatch: &mut dispatch };
                 Self::thing_motion_with(&mut contact, &mut pass, geometry, index);
+                // A collision handler's creation (`+laserhit` at an impact) queues its spawn
+                // events; the engine sends `created` inside the handler, so they go out before
+                // the next thing updates.
+                let events = std::mem::take(&mut world.borrow_mut().sync_created);
+                if !events.is_empty() && let Some(spawn_dispatch) = spawn_dispatch.as_deref_mut() {
+                    let mut runtime = world.borrow_mut();
+                    spawn_dispatch(&mut runtime, events);
+                }
                 world.borrow_mut().sith_puppet_thing_key(&mut pass, index);
                 world.borrow_mut().sith_puppet_update_thing_move(index);
                 world.borrow_mut().sith_puppet_idle_roll(index);
@@ -4686,6 +4784,7 @@ impl Runtime {
 
     /// The per-frame tables `sithThing_Update`'s loop reads, and the one-time load attach.
     fn thing_update_begin(&mut self, geometry: Option<&crate::collide::Solids>, dt: f32) -> ThingPass {
+        self.hits.clear();
         let moved = std::mem::take(&mut self.respawned);
         // `sithPhysics.c`: a body in a `SITH_SECTOR_USETHRUST` sector gets `thrust * dt` added to its
         // velocity each step, exactly like gravity. Level 21's core tube lifts what stands in it.
@@ -5144,29 +5243,22 @@ impl Runtime {
     }
 
     /// `sithWeapon_DestroyWeapon` (`0x4d5160`): a weapon with typeflag `0x100` creates its
-    /// `explode=` thing where it is; when the weapon's parent is the local player the explosion
-    /// raises an awareness event (kind 0, strength 2.0, `0x40000000`) with the player as source,
-    /// and a weapon carrying thing flag `0x100` passes it on. Then `DestroyThing`.
+    /// `explode=` thing where it is ([`Self::sith_weapon_create_effect`]). Then `DestroyThing`.
     fn sith_weapon_destroy_weapon(&mut self, i: usize, dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>) {
         let typeflags = self.things.get(i).map_or(0, |t| t.type_flags);
-        let blast = if typeflags & 0x100 != 0 {
+        let explode = (typeflags & 0x100 != 0)
+            .then(|| {
+                self.templates.get(i).and_then(|t| self.template_explode.get(&t.to_ascii_lowercase())).cloned()
+            })
+            .flatten();
+        if let Some(explode) = explode {
             match dispatch {
-                Some(dispatch) => self.explode_with_dispatch(i, Some(&mut **dispatch)),
-                None => self.explode(i),
-            }
-        } else {
-            None
-        };
-        if let Some(blast) = blast {
-            let parent = self.thing_parent(i);
-            // `sithThing_CreateThingAtPos(..., parent)` records the creator `MakeBlast` spares.
-            self.things[blast].owner = Some(parent).filter(|p| *p != i);
-            if Some(parent) == self.local_player() {
-                let (sector, at) = (self.things[blast].sector, self.things[blast].pos);
-                self.sith_ai_awareness_create_transmitting_event(sector, at, 0, AI_AWARE_WEAPON, Some(parent));
-            }
-            if self.things[i].flags & 0x100 != 0 {
-                self.things[blast].flags |= 0x100;
+                Some(dispatch) => {
+                    self.sith_weapon_create_effect(i, &explode, Some(&mut **dispatch));
+                }
+                None => {
+                    self.sith_weapon_create_effect(i, &explode, None);
+                }
             }
         }
         self.sith_thing_destroy_thing(i);
@@ -5616,6 +5708,8 @@ impl Runtime {
         let moved = &mut pass.moved;
         let turned = &mut pass.turned;
         let t = &mut self.things[i];
+
+
         if Some(i) == pass.player_at {
             // Path moves still run — a script can walk the player along frames — but the body's
             // velocity is the walker's to integrate, and `t.vel` is left for it to consume.
@@ -5689,7 +5783,8 @@ impl Runtime {
             // ponytail: position/segment tests against the sector's own planes and faces, not
             // `collide::sweep`, so a thing crosses a shut adjoin (a closed force field) that
             // stops the player. The engine's `SearchForSurfaceCollisions` treats it as solid for
-            // every body; putting projectiles and actors on the swept path is the upgrade.
+            // every body. Gravity bodies and physics weapons take the swept path
+            // (`prepare_gravity_body`); this is what remains for a thing without that seat.
             // The sector **tracks the move**: a bolt crosses several rooms per frame and the
             // engine enters each one (`sithThing_EnterSector`) as the move lands, while a stale
             // sector had the resolver pushing against a room the thing was not in (level 1's
@@ -5721,13 +5816,14 @@ impl Runtime {
             // two frames, so "the new position is in no sector" counts too. That is the swept
             // test a position-only resolver cannot make.
             let escaped = solids.sector_at(t.pos, 0.1).is_none();
-            // A **projectile** that reaches a surface dies there: the engine's
-            // `sithThing_Update` explodes the weapon and removes it, while a stopped-but-alive
-            // bolt froze mid-air (its `vel` zeroed, its damage live) and could never hit again.
+            // A **projectile** left on this path - no sector holds it, so it has no swept seat -
+            // dies on the surface it reaches: a stopped-but-alive bolt froze mid-air (its `vel`
+            // zeroed, its damage live) and could never hit again. Inside the level the engine's
+            // weapon handlers own a shot's contacts (`sith_weapon_surface_handler`).
             // A `_debris` body is `type=weapon` but rubble, not a shot: it has to land on the
             // vertical stop below instead of dying on the first surface it brushes (round 246's
             // gate). Keying on the gravity bit was wrong: shipped projectiles fall too
-            // (`+grenade2 physflags=0x225`, `08tiebomb`), so the template family is the test.
+            // (`+grenade2 physflags=0x225`), so the template family is the test.
             let projectile = self.types.get(i).copied() == Some(3)
                 && !self.templates.get(i).is_some_and(|template| {
                     self.template_debris
@@ -10360,8 +10456,12 @@ impl Runtime {
         let t = &self.things[index];
         let kind = self.types.get(index).copied()? as u32;
         let name = self.templates.get(index)?;
-        if !matches!(kind, 2..=4) || t.phys_flags & 1 == 0 || t.destroyed || t.attach.is_some()
-            || self.mass.get(&index).copied().unwrap_or(0.0) == 0.0
+        // A weapon flies by `sithPhysics_UpdateThingPhysics` like any `move=physics` thing, and
+        // `_weapon` ships physflags `0x200` without the gravity bit; every other body on this path
+        // is a gravity body with mass.
+        let weapon = kind == 3;
+        if !matches!(kind, 2..=4) || t.destroyed || t.attach.is_some()
+            || (!weapon && (t.phys_flags & 1 == 0 || self.mass.get(&index).copied().unwrap_or(0.0) == 0.0))
             || self.template_move.get(name).is_some_and(|m| m != "physics")
         {
             return None;
@@ -10370,7 +10470,13 @@ impl Runtime {
             .or_else(|| solids.sector_at(t.pos, 0.1))?;
         let start = t.pos;
         let height = self.thing_height(Some(index), radius);
-        let gravity = if t.phys_flags & 0x40000 != 0 { self.gravity * 0.5 } else { self.gravity };
+        let gravity = if t.phys_flags & 1 == 0 {
+            0.0
+        } else if t.phys_flags & 0x40000 != 0 {
+            self.gravity * 0.5
+        } else {
+            self.gravity
+        };
         let (surf_drag, static_drag) = self.template_drag.get(name).copied().unwrap_or((0.0, 0.0));
         let mut state = crate::collide::MoveState {
             pos: start, sector, vel: t.vel, remainder: [0.0; 3], phys_flags: t.phys_flags,
@@ -10627,6 +10733,10 @@ impl Runtime {
                     solids.search_for_collisions(
                         state.sector, Some(state), state.pos, dir, distance, radius, runtime.gates(), flags, search,
                     );
+
+                    // After the search, which clears the record stack on entry.
+
+                    runtime.sith_weapon_search_player(solids, state, dir, distance, radius, flags, search);
                 });
             },
             |state, surface, far| Self::thing_crossing(&mut rt.borrow_mut(), Some(index), state, surface, far),
@@ -10642,9 +10752,20 @@ impl Runtime {
                 }
             },
             |state, hit, crease| {
-                // Specialized weapon surface/thing callbacks retain their earlier scope.
-                if state.kind == 3 { return solids.probe_contact(state, hit, crease); }
-                Self::solid_contact(solids, &mut rt.borrow_mut(), Some(index), state, hit, crease)
+                let mut contact = rt.borrow_mut();
+                // A weapon mover takes its own handlers: the pair table's type-3 cells (`DAT_00847f38`)
+                // and the surface table's (`DAT_008485f8`).
+                if state.kind == 3 {
+
+                    return match hit.thing {
+
+                        Some(target) => Self::sith_weapon_thing_handler(
+                            &mut contact, solids, index, state, hit, target.thing, crease,
+                        ),
+                        None => Self::sith_weapon_surface_handler(&mut contact, solids, index, state, hit, crease),
+                    };
+                }
+                Self::solid_contact(solids, &mut contact, Some(index), state, hit, crease)
             },
         );
         rt.borrow_mut().sync_state(solids, index, state);
@@ -10671,19 +10792,431 @@ impl Runtime {
         }
     }
 
+    /// A weapon's sweep meets the local player as the engine's sector list has it
+    /// (`sithCollision_SearchForThingCollisions`, `0x4e8430`): the port keeps no registry entry for
+    /// the body the walker owns, so a type-3 mover's search adds the player's `size=` sphere at the
+    /// body's position here. The owner chain skips the player's own shots, as any shooter's.
+    fn sith_weapon_search_player(
+        &self, solids: &crate::collide::Solids, state: &crate::collide::MoveState, dir: [f32; 3],
+        distance: f32, radius: f32, flags: u32, search: &mut crate::collide::CollisionSearch,
+    ) {
+        if state.kind != 3 {
+            return;
+        }
+        let Some(player) = self.local_player() else { return };
+        let Some(thing) = self.things.get(player) else { return };
+        let origin = [thing.pos[0], thing.pos[1], thing.pos[2] - self.player_eye];
+        let solid = crate::collide::ThingSolid {
+            index: player, centre: origin, origin, radius: self.player_radius, z_min: origin[2], z_max: origin[2],
+            sector: usize::try_from(thing.sector).unwrap_or(state.sector), half: None, yaw: thing.yaw,
+            angles: [thing.pitch, thing.yaw, thing.roll], mesh: None, thing_flags: thing.flags, collide: 1,
+            owner: thing.owner, kind: 10, item: false,
+        };
+        solids.search_unlisted_thing(state, &solid, state.pos, dir, distance, radius, state.sector, flags, search);
+    }
+
+    /// The weapon's pose at its contact, before its handler runs: `sithCollision_MoveThing` has
+    /// advanced `thing + 0xb8` to the record's distance (`0x4e7950:119-124`), and the handlers
+    /// create, damage and sound at that pose.
+    fn sith_weapon_at_contact(contact: &mut ContactRuntime<'_>, weapon: usize, state: &crate::collide::MoveState) {
+        contact.with(|rt| {
+            let thing = &mut rt.things[weapon];
+            thing.pos = state.pos;
+            thing.sector = state.sector as i32;
+            thing.vel = state.vel;
+            thing.phys_flags = state.phys_flags;
+        });
+    }
+
+    /// The weapon thing's collision handler (`0x4d48c0`), as `sithCollision_MoveThing` calls it for
+    /// the engine's word: 1 ends the record loop and carries the remainder on, 0 takes the next
+    /// record (`0x4e7950:156-206`).
+    ///
+    /// - `:26-31` typeflag `0x1000`: the weapon turns into a fuse instead of colliding — typeflags
+    ///   `(tf & !0x1000) | 0x100`, life 550 ms (`0x226`), mode `activate` — and passes through.
+    ///   shortcut: the arm's zero to the thing's hit radius (`+0x30`) is not kept; the port's radii
+    ///   are per template, and no shipped template carries the flag.
+    /// - `:33-71` a deflect — typeflag `0x400` on a thing with thingflag `4`, or a `type=cog` thing
+    ///   under `0x80000` (twice) — counts a hit at `+0x148`, six at most: through
+    ///   `sithCollision_ThingCollisionHandler`, then the velocity saved before it mirrored in the
+    ///   record's normal (`_DAT_00522ee4` is -2.0) at unit speed, the thing aimed along it, mode
+    ///   `deflected` and typeflag `1` cleared.
+    /// - `:73-121` an actor or the player: typeflag `0x400` can be blocked
+    ///   ([`Self::sith_actor_thing_anim_blocked`]) while the target carries typeflag `0x2000`;
+    ///   a weapon without damage and without `0x808` passes; then `ThingCollisionHandler` decides,
+    ///   the damage lands, and under `0x8` the target's `fleshhit=` (`0x100` clear) or `explode=`
+    ///   thing is left and the weapon destroyed, while `0x800` without `0x8` sticks it to the target.
+    /// - `:122-170` anything else: the same damage; `0x4` leaves `explode=` and destroys; `0x80`
+    ///   sticks it; otherwise `ThingCollisionHandler`'s own answer.
+    ///
+    /// The pair table's swapped cell (a walker meeting a weapon) passes `moving` 1, which negates
+    /// the mirror; it is not routed here — see [`Self::solid_contact`].
+    fn sith_weapon_thing_handler(
+        contact: &mut ContactRuntime<'_>, solids: &crate::collide::Solids, weapon: usize,
+        state: &mut crate::collide::MoveState, hit: crate::collide::Sweep, target: usize,
+        crease: &mut Option<[f32; 3]>,
+    ) -> bool {
+        Self::sith_weapon_at_contact(contact, weapon, state);
+        let (typeflags, damage, kind, template, hits) = contact.with(|rt| {
+            let thing = &rt.things[weapon];
+            (
+                thing.type_flags,
+                thing.damage,
+                rt.shot_damage_kind(weapon),
+                rt.templates.get(weapon).map_or(String::new(), |t| t.to_ascii_lowercase()),
+                rt.weapon_hits.get(&weapon).copied().unwrap_or(0),
+            )
+        });
+        if typeflags & 0x1000 != 0 {
+            contact.with(|rt| {
+                rt.things[weapon].type_flags = (typeflags & !0x1000) | 0x100;
+                rt.life_left.insert(weapon, 0.55);
+                let at = rt.things[weapon].pos;
+                rt.queue_mode_sound(weapon, "activate", at);
+            });
+            return false;
+        }
+        let (target_flags, target_kind, target_typeflags) = contact.with(|rt| {
+            (rt.things[target].flags, rt.types.get(target).copied(), rt.things[target].type_flags)
+        });
+        let deflect = (typeflags & 0x400 != 0 && target_flags & 4 != 0)
+            || (target_kind == Some(7) && typeflags & 0x80000 != 0 && hits < 2);
+        if deflect {
+            contact.with(|rt| {
+                rt.weapon_hits.insert(weapon, hits + 1);
+            });
+            if hits < 6 {
+                let saved = state.vel;
+                if !Self::thing_collision_handler(contact, solids, Some(weapon), state, hit, target, crease) {
+                    return false;
+                }
+                let n = hit.normal;
+                let dot = (n[2] * saved[2] + n[1] * saved[1] + n[0] * saved[0]) * -2.0;
+                state.vel = [n[0] * dot + saved[0], n[1] * dot + saved[1], n[2] * dot + saved[2]];
+                contact.with(|rt| {
+                    let thing = &mut rt.things[weapon];
+                    thing.vel = state.vel;
+                    let mut look = thing.vel;
+                    normalize3(&mut look);
+                    thing.vel = look;
+                    aim_weapon(thing, look);
+                    thing.type_flags &= !1;
+                    let at = thing.pos;
+                    rt.queue_mode_sound(weapon, "deflected", at);
+                });
+                state.vel = contact.with(|rt| rt.things[weapon].vel);
+                return true;
+            }
+        }
+        if matches!(target_kind, Some(2 | 10)) {
+            let blockable = contact.with(|rt| {
+                target_typeflags & 0x2000 != 0
+                    && typeflags & 0x400 != 0
+                    && target_flags & 0x202 == 0
+                    && (rt.local_player() != Some(target) || rt.next_fire <= rt.time)
+            });
+            if blockable
+                && Self::sith_actor_thing_anim_blocked(contact, solids, weapon, state, hit, target, crease)
+            {
+                return true;
+            }
+            if damage == 0.0 && typeflags & 0x808 == 0 {
+                return false;
+            }
+            if !Self::thing_collision_handler(contact, solids, Some(weapon), state, hit, target, crease) {
+                return false;
+            }
+            if damage != 0.0 {
+                Self::sith_weapon_damage_thing(contact, weapon, target, damage, kind);
+            }
+            if typeflags & 8 == 0 {
+                if typeflags & 0x800 == 0 {
+                    return true;
+                }
+                Self::sith_weapon_stick_to_thing(contact, weapon, state, target, hit.normal);
+                return true;
+            }
+            let effect = contact.with(|rt| {
+                if target_typeflags & 0x100 == 0 {
+                    rt.template_fleshhit.get(&template).cloned()
+                } else {
+                    rt.template_explode.get(&template).cloned()
+                }
+            });
+            Self::sith_weapon_leave_effect(contact, weapon, state, effect.as_deref());
+            return true;
+        }
+        if damage != 0.0 {
+            Self::sith_weapon_damage_thing(contact, weapon, target, damage, kind);
+        }
+        if typeflags & 4 == 0 {
+            if typeflags & 0x80 == 0 {
+                return Self::thing_collision_handler(contact, solids, Some(weapon), state, hit, target, crease);
+            }
+            Self::handle_thing_hit_surface(contact, Some(weapon), state, hit, crease);
+            Self::sith_weapon_stick_to_thing(contact, weapon, state, target, hit.normal);
+            return true;
+        }
+        let effect = contact.with(|rt| rt.template_explode.get(&template).cloned());
+        Self::sith_weapon_leave_effect(contact, weapon, state, effect.as_deref());
+        true
+    }
+
+    /// The weapon thing's surface handler (`0x4d4e40`), the surface table's type-3 cell
+    /// (`DAT_008485f8`, `0x4e7950:156-163`). Answers the engine's word: 1 ends the record loop and
+    /// carries the remainder on, 0 takes the next record.
+    ///
+    /// - `:31-32` a physics mover only.
+    /// - `:34-36` a face with flags `0x600` destroys the weapon outright.
+    /// - `:38-63` a bounce — typeflag `0x400` on a face with flag `0x4000`, or `0x80000` on any
+    ///   face (twice) — counts a hit at `+0x148`, six at most: physflag `0x20` is lent for
+    ///   `sithCollision_HandleThingHitSurface`, whose `CollideHurt` then answers with 1.9, and
+    ///   taken back; the thing is aimed along the velocity, mode `deflected` plays, typeflag `1` clears.
+    /// - `:65-66` the damage reaches a cog-linked face (`sithSurface_HandleThingImpact`).
+    /// - `:68-83` typeflag `0x4` leaves `explode=` and destroys.
+    /// - `:85-93` typeflag `0x80` sticks the weapon to the face, under physflag `0x400000`.
+    /// - Anything else is `HandleThingHitSurface`'s own answer.
+    ///
+    /// shortcut: the sticking arm's zero to the thing's own sweep radius (`+0x2c`) is not kept, as
+    /// in the thing handler; `SetThingLook` reads the record's normal, which equals the face's
+    /// (`surface + 0x48`) on a face contact.
+    fn sith_weapon_surface_handler(
+        contact: &mut ContactRuntime<'_>, solids: &crate::collide::Solids, weapon: usize,
+        state: &mut crate::collide::MoveState, hit: crate::collide::Sweep, crease: &mut Option<[f32; 3]>,
+    ) -> bool {
+        if state.move_type != 1 {
+            return false;
+        }
+        Self::sith_weapon_at_contact(contact, weapon, state);
+        let (typeflags, damage, kind, template, hits) = contact.with(|rt| {
+            let thing = &rt.things[weapon];
+            (
+                thing.type_flags,
+                thing.damage,
+                rt.shot_damage_kind(weapon),
+                rt.templates.get(weapon).map_or(String::new(), |t| t.to_ascii_lowercase()),
+                rt.weapon_hits.get(&weapon).copied().unwrap_or(0),
+            )
+        });
+        let flags = contact.with(|rt| rt.surface_flags.get(hit.surface).copied().unwrap_or(0));
+        if flags & 0x600 != 0 {
+            contact.with(|rt| {
+                rt.note_shot_lost(weapon);
+                rt.sith_thing_destroy_thing(weapon);
+            });
+            state.flags |= 2;
+            return true;
+        }
+        let bounce = (typeflags & 0x400 != 0 && flags & 0x4000 != 0)
+            || (typeflags & 0x80000 != 0 && hits < 2);
+        if bounce {
+            contact.with(|rt| {
+                rt.weapon_hits.insert(weapon, hits + 1);
+            });
+            if hits < 6 {
+                let saved = state.phys_flags;
+                state.phys_flags |= 0x20;
+                Self::handle_thing_hit_surface(contact, Some(weapon), state, hit, crease);
+                if saved & 0x20 == 0 {
+                    state.phys_flags &= !0x20;
+                }
+                contact.with(|rt| {
+                    let thing = &mut rt.things[weapon];
+                    thing.vel = state.vel;
+                    thing.phys_flags = state.phys_flags;
+                    let mut look = thing.vel;
+                    normalize3(&mut look);
+                    aim_weapon(thing, look);
+                    thing.type_flags &= !1;
+                    let at = thing.pos;
+                    rt.queue_mode_sound(weapon, "deflected", at);
+                });
+                return true;
+            }
+        }
+        if damage != 0.0 {
+            contact.with(|rt| rt.sith_surface_handle_thing_impact(hit.surface, weapon, damage, kind));
+        }
+        if typeflags & 4 != 0 {
+            let effect = contact.with(|rt| rt.template_explode.get(&template).cloned());
+            Self::sith_weapon_leave_effect(contact, weapon, state, effect.as_deref());
+            return true;
+        }
+        if typeflags & 0x80 != 0 {
+            Self::handle_thing_hit_surface(contact, Some(weapon), state, hit, crease);
+            contact.with(|rt| {
+                let thing = &mut rt.things[weapon];
+                thing.vel = [0.0; 3];
+                set_thing_up(thing, hit.normal);
+                rt.sith_sound_class_stop_mode(weapon, "create");
+            });
+            state.vel = [0.0; 3];
+            state.remainder = [0.0; 3];
+            // `sithThing_AttachThingToSurface(thing, surface, 0)` (`0x4cde80`): the seat, its
+            // `entered` message and, on a fresh attach, the landing sounds.
+            let previous = state.attach;
+            if let Some(attach) = solids.surface_attach(hit) {
+                crate::collide::Solids::set_floor_attach(state, attach, 1);
+            }
+            contact.with(|rt| rt.floor_transition(state, previous, Some(weapon), false));
+            state.phys_flags |= 0x400000;
+            return true;
+        }
+        Self::handle_thing_hit_surface(contact, Some(weapon), state, hit, crease)
+    }
+
+    /// `sithActor_thing_anim_blocked` (`0x4ed3f0`): a weapon with typeflag `0x400` meeting an actor
+    /// or the player that carries typeflag `0x2000`. The target's template arguments are read as
+    /// the engine stores them (`sithActor_ParseArg` `0x4ed7e0:132-143`): `error` (`+0x1b0`) gates
+    /// the block — `rand()` strictly above it passes on — and `chance` (`+0x1b8`) the scatter;
+    /// `fov` (`+0x1b4`) is the least cosine of the target's look row, the thing's PYR included,
+    /// against the direction to the weapon. Then `ThingCollisionHandler` decides, the velocity
+    /// saved before it is reversed, twice scattered by `(rand - 0.5) * 90` under `chance`, and the
+    /// weapon aimed along it; mode `deflected` plays; the target's puppet plays `block2` (`0x1e`)
+    /// when its up row points away from the weapon, else `block` (`0x1d`); typeflag `1` clears, the
+    /// blocker becomes the owner and hears `blocked` (message 5). Answers whether the block held.
+    fn sith_actor_thing_anim_blocked(
+        contact: &mut ContactRuntime<'_>, solids: &crate::collide::Solids, weapon: usize,
+        state: &mut crate::collide::MoveState, hit: crate::collide::Sweep, target: usize,
+        crease: &mut Option<[f32; 3]>,
+    ) -> bool {
+        let Some([error, fov, chance]) = contact.with(|rt| {
+            rt.templates
+                .get(target)
+                .and_then(|t| rt.template_block.get(&t.to_ascii_lowercase()))
+                .copied()
+        }) else {
+            return false;
+        };
+        let random = || (crate::cog::pseudo_random() * 32768.0) as f32 * f32::from_bits(0x3800_0100);
+        if error < random() {
+            return false;
+        }
+        let (to_weapon, look, up) = contact.with(|rt| {
+            let (thing, target) = (&rt.things[weapon], &rt.things[target]);
+            let angles = [target.pitch, target.yaw, target.roll];
+            let mut dir = [thing.pos[0] - target.pos[0], thing.pos[1] - target.pos[1], thing.pos[2] - target.pos[2]];
+            normalize3(&mut dir);
+            (dir, rotate_by_angles([0.0, 1.0, 0.0], angles[0], angles[1], angles[2]),
+                rotate_by_angles([0.0, 0.0, 1.0], angles[0], angles[1], angles[2]))
+        });
+        if Vec3::from(look).dot(Vec3::from(to_weapon)) < fov {
+            return false;
+        }
+        let saved = state.vel;
+        if !Self::thing_collision_handler(contact, solids, Some(weapon), state, hit, target, crease) {
+            return false;
+        }
+        let mut velocity = saved.map(|v| -v);
+        if random() < chance {
+            let angles = [(random() - 0.5) * 90.0, (random() - 0.5) * 90.0, 0.0];
+            velocity = rotate_by_angles(velocity, angles[0], angles[1], angles[2]);
+        }
+        let mut look = velocity;
+        normalize3(&mut look);
+        let mode = if Vec3::from(up).dot(Vec3::from(to_weapon)) <= 0.0 { 0x1e } else { 0x1d };
+        contact.with(|rt| {
+            let thing = &mut rt.things[weapon];
+            thing.vel = velocity;
+            aim_weapon(thing, look);
+            thing.type_flags &= !1;
+            let at = thing.pos;
+            rt.queue_mode_sound(weapon, "deflected", at);
+            rt.sith_puppet_play_mode(target, mode);
+            rt.things[weapon].owner = Some(target);
+            rt.sith_cog_thing_send_message(target, None, "blocked");
+        });
+        state.vel = velocity;
+        true
+    }
+
     fn solid_contact(
         solids: &crate::collide::Solids, rt: &mut ContactRuntime<'_>, mover: Option<usize>,
         state: &mut crate::collide::MoveState, hit: crate::collide::Sweep, crease: &mut Option<[f32; 3]>,
     ) -> bool {
         if let Some(target) = hit.thing {
-            // Weapon pairs have dedicated handlers; preserve the generic gravity sweep's stop.
-            if state.kind == 3 || rt.with(|rt| rt.types.get(target.thing) == Some(&3)) {
-                return solids.probe_contact(state, hit, crease);
+            // A walker meeting a weapon: the pair table's swapped cell hands the weapon the mover's
+            // part (`0x4e7950:192-194`). The record's normal faces the walker, so for a weapon at
+            // rest or closing, `sithCollision_ThingCollisionHandler`'s relative speed reads zero or
+            // less (`0x4e8c50:59-60`) and the weapon handler answers 0: the walker passes through.
+            if rt.with(|rt| rt.types.get(target.thing).copied()) == Some(3) {
+                return false;
             }
             Self::thing_collision_handler(rt, solids, mover, state, hit, target.thing, crease)
         } else {
             Self::handle_thing_hit_surface(rt, mover, state, hit, crease)
         }
+    }
+
+    /// The thing handler's sticking tail (`0x4d48c0:93-98`, `:130-140`, `:168-169`):
+    /// `sithPhysics_ResetThingMovement`, `sithSoundClass_StopMode(thing, 1)` (mode `create`),
+    /// `sithSoundClass_PlayModeFirst(thing, 0x2e)` (`hithard`), `sithThing_AttachThingToThing` and
+    /// `sithPhysics_SetThingLook(thing, normal, 0)`; then attach flag `8` and physflag `1`.
+    fn sith_weapon_stick_to_thing(
+        contact: &mut ContactRuntime<'_>, weapon: usize, state: &mut crate::collide::MoveState,
+        target: usize, normal: [f32; 3],
+    ) {
+        state.vel = [0.0; 3];
+        state.remainder = [0.0; 3];
+        state.attach_flags = contact.with(|rt| {
+            let thing = &mut rt.things[weapon];
+            thing.vel = [0.0; 3];
+            set_thing_up(thing, normal);
+            let at = thing.pos;
+            rt.sith_sound_class_stop_mode(weapon, "create");
+            rt.queue_first_mode_sound(weapon, "hithard", at, 1.0);
+            rt.attach_thing(weapon as i64, target as i64);
+            let thing = &mut rt.things[weapon];
+            thing.attach_flags |= 8;
+            thing.phys_flags |= 1;
+            thing.attach_flags
+        });
+        state.phys_flags |= 1;
+    }
+
+    /// The handlers' closing lines (`0x4d48c0:143-170`, `0x4d4e40:68-83`): the template the weapon
+    /// names, created where it is ([`Self::sith_weapon_create_effect`]; none when it names none),
+    /// then `sithThing_DestroyThing`, whose flag 2 ends the move (`0x4e7950:235`).
+    fn sith_weapon_leave_effect(
+        contact: &mut ContactRuntime<'_>, weapon: usize, state: &mut crate::collide::MoveState,
+        template: Option<&str>,
+    ) {
+        contact.with(|rt| {
+            if let Some(template) = template {
+                rt.sith_weapon_create_effect(weapon, template, None);
+            }
+            rt.note_shot_lost(weapon);
+            rt.sith_thing_destroy_thing(weapon);
+        });
+        state.flags |= 2;
+    }
+
+    /// The handlers' `sithThing_DamageThing(target, weapon, damage, damageClass)` (`0x4d48c0:84-85`,
+    /// `:110-111`) with the port's encounter chronology and hit lines: a shot that lands on the
+    /// player is a hit, anything else a miss — retail's fixture only sees impacts on the player.
+    fn sith_weapon_damage_thing(
+        contact: &mut ContactRuntime<'_>, weapon: usize, target: usize, damage: f32, kind: u32,
+    ) {
+        contact.with(|rt| {
+            let player = rt.local_player() == Some(target);
+            let before = if player { Some(rt.player_shields() + rt.things[target].health) } else { None };
+            rt.hits.push((weapon, target, damage));
+            rt.sith_thing_damage_thing(target, weapon, damage, kind);
+            let landed = before.is_some_and(|before| rt.player_shields() + rt.things[target].health < before - 1e-4);
+            if landed {
+                rt.note_shot_landed(weapon);
+            } else {
+                rt.note_shot_lost(weapon);
+            }
+            if std::env::var_os("BK_HIT_TRACE").is_some() {
+                eprintln!(
+                    "hit: thing {target} ({}) took {damage:.0} from {weapon} (owner {:?}); {:.0} health left",
+                    rt.templates.get(target).map(String::as_str).unwrap_or(""),
+                    rt.things[weapon].owner,
+                    rt.things[target].health
+                );
+            }
+        });
     }
 
     /// `sithCollision_HandleThingHitSurface` (`0x4e8b40`): respond first, then `touched`, then
@@ -11327,7 +11860,15 @@ impl Runtime {
             let damage = crate::fall_damage(impact);
             if damage > 0.0 {
                 self.queue_mode_sound(index, "hitdamaged", state.pos);
-                let _ = self.damage_typed_from(index as i64, damage, DAMAGE_FALL, index as i64);
+                // `sithThing_DamageThing` routes by type: an actor or the player takes the actor
+                // path, a weapon only lights its fuse, and any other thing nothing.
+                match self.types.get(index).copied() {
+                    Some(2 | 10) => {
+                        let _ = self.damage_typed_from(index as i64, damage, DAMAGE_FALL, index as i64);
+                    }
+                    Some(3) => self.sith_weapon_damage_weapon(index, damage),
+                    _ => {}
+                }
             }
             self.queue_mode_sound(index, "landhurt", state.pos);
         }
@@ -11679,8 +12220,8 @@ impl Runtime {
         }
         let aim = AiAim { dir, speed_scale, origin: eye, fire_class_row: fl & 0x300 == 0 };
         let shot = match dispatch {
-            Some(dispatch) => self.fire_toward(index as i64, &weapon, 0.0, None, Some(target), Some(aim), Some(&mut **dispatch)),
-            None => self.fire_toward(index as i64, &weapon, 0.0, None, Some(target), Some(aim), None),
+            Some(dispatch) => self.fire_toward(index as i64, &weapon, 0.0, None, Some(target), Some(aim), None, Some(&mut **dispatch)),
+            None => self.fire_toward(index as i64, &weapon, 0.0, None, Some(target), Some(aim), None, None),
         };
         match shot {
             Some(shot) => FireOutcome::Shot(shot),
@@ -11712,13 +12253,15 @@ impl Runtime {
         });
         let Some(weapon) = weapon else { return Value::Num(-1.0) };
         let error = args.get(5).map(vec3).map(|v| v[2]).unwrap_or(0.0);
-        // `FireProjectile(sender, template, sound, mode, offset, …)`: the sound is played
-        // only when the script names one (`weap_bryar.cog` passes `pistol-1.wav`).
+        // `FireProjectile(sender, template, sound, mode, offset, …)`: the sound is played only when
+        // the script names one (`weap_bryar.cog` passes `pistol-1.wav`); the offset is the muzzle the
+        // engine moves the shot to (`sithWeapon_FireProjectile`, `0x4d5f20`, `004d5f20:40-52`).
         let sound = match args.get(2) {
             Some(Value::Str(name)) if !name.is_empty() => Some(name.as_str()),
             _ => None,
         };
-        let shot = self.fire_with_spread(index as i64, &weapon, error, sound, dispatch);
+        let offset = args.get(4).map(vec3).unwrap_or([0.0; 3]);
+        let shot = self.fire_toward(index as i64, &weapon, error, sound, None, None, Some(offset), dispatch);
         Value::Num(shot.map(|i| i as f64).unwrap_or(-1.0))
     }
 
@@ -11730,7 +12273,7 @@ impl Runtime {
         sound: Option<&str>,
         dispatch: Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
     ) -> Option<usize> {
-        self.fire_toward(shooter, template, error, sound, None, None, dispatch)
+        self.fire_toward(shooter, template, error, sound, None, None, None, dispatch)
     }
 
     /// [`Self::fire_with_spread`] with the thing the shooter has as a target (the AI's own target,
@@ -11745,6 +12288,7 @@ impl Runtime {
         sound: Option<&str>,
         target: Option<usize>,
         aim: Option<AiAim>,
+        scripted: Option<[f32; 3]>,
         dispatch: Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
     ) -> Option<usize> {
         // Every shot the runtime spawns, counted where it is actually spawned. A check that samples
@@ -11804,9 +12348,9 @@ impl Runtime {
             );
         }
         let key = template.clone();
-        // The engine's muzzle is the template's `fireoffset=`, in level units and the shooter's frame
-        // (x lateral, y forward, z up). A template that names no offset falls back to a unit ahead of
-        // the eye.
+        // The engine's muzzle is an offset in the shooter's frame (x lateral, y forward, z up): the
+        // script's (`FireProjectile`'s fourth argument) or the shooter template's `fireoffset=`. A
+        // template that names no offset falls back to a unit ahead of the eye.
         let muzzle = if let Some(a) = aim {
             // The engine's `ai + 0x82`, built by `sithAI_sub_4EAD60` (`0x4ead60`) as
             // `pos + orient * thing[0x17c]` — the same point the sight direction came from.
@@ -11814,6 +12358,19 @@ impl Runtime {
         } else {
             let len = (forward[0] * forward[0] + forward[1] * forward[1]).sqrt().max(1e-4);
             let ahead = [forward[0] / len, forward[1] / len];
+            // `rdMatrix_TransformVector34(offset, orient)` — the offset rides the shooter's whole
+            // oriented basis, pitch included: `lvec` forward, `rvec` right, `uvec` up.
+            let oriented = |[x, y, z]: [f32; 3]| {
+                let (sp, cp) = pitch.to_radians().sin_cos();
+                let lvec = [-sin * cp, cos * cp, sp];
+                let rvec = [cos, sin, 0.0];
+                let uvec = [sin * sp, -cos * sp, cp];
+                [
+                    pos[0] + lvec[0] * y + rvec[0] * x + uvec[0] * z,
+                    pos[1] + lvec[1] * y + rvec[1] * x + uvec[1] * z,
+                    pos[2] + lvec[2] * y + rvec[2] * x + uvec[2] * z,
+                ]
+            };
             // The offset belongs to the **shooter's** template (`reeyeesgun`, `greedo`):
             // `fireoffset=` is where that gun leaves that body, not where the bolt is born. The
             // bolt templates carry none, so reading theirs silently used the fallback.
@@ -11825,34 +12382,29 @@ impl Runtime {
                 .as_ref()
                 .and_then(|t| self.template_fire_offset.get(t))
                 .copied();
-            match offset {
-                // The real offset, even when it sits inside the shooter's body: `impacts` skips
-                // the owner, so nothing needs the old "push it out" distance.
-                //
-                // `rdMatrix_TransformVector34(offset, orient)` — the offset rides the shooter's
-                // whole oriented basis, pitch included: `lvec` forward, `rvec` right, `uvec` up.
-                Some([x, y, z]) => {
-                    let (sp, cp) = pitch.to_radians().sin_cos();
-                    let lvec = [-sin * cp, cos * cp, sp];
-                    let rvec = [cos, sin, 0.0];
-                    let uvec = [sin * sp, -cos * sp, cp];
-                    [
-                        pos[0] + lvec[0] * y + rvec[0] * x + uvec[0] * z,
-                        pos[1] + lvec[1] * y + rvec[1] * x + uvec[1] * z,
-                        pos[2] + lvec[2] * y + rvec[2] * x + uvec[2] * z,
-                    ]
-                }
-                // `sithWeapon_FireProjectile` (`0x4d5f20`) spawns at the **weapon thing's** position,
-                // adding the offset only when it is not the sentinel — and a shipper's weapon thing sits
-                // in the actor's hand. This build has no separate weapon thing, so the fallback is a
-                // stand-in: one unit ahead of the body at `z + 0.1`. It is what `--hit` is calibrated on
-                // and it is wrong on a stair (level 3's tuskens fire into the next riser); the ledger's
-                // *AI projectile spawn* row carries the engine rule and this measurement.
-                _ => [
-                    pos[0] + ahead[0] * 1.0,
-                    pos[1] + ahead[1] * 1.0,
-                    pos[2] + 0.1,
-                ],
+            match scripted {
+                // The verb's fourth argument. The zero vector leaves the shot where
+                // `sithWeapon_WeaponFireProjectile` created it, at the shooter's position
+                // (`004d45a0:26-29`, no move at `:49-53`); any other vector is the oriented offset
+                // added to that position.
+                Some([0.0, 0.0, 0.0]) => pos,
+                Some(offset) => oriented(offset),
+                None => match offset {
+                    // The real offset, even when it sits inside the shooter's body: the search skips
+                    // the owner, so nothing needs the old "push it out" distance.
+                    Some(offset) => oriented(offset),
+                    // `sithWeapon_FireProjectile` (`0x4d5f20`) spawns at the **weapon thing's** position,
+                    // adding the offset only when it is not the sentinel — and a shipper's weapon thing sits
+                    // in the actor's hand. This build has no separate weapon thing, so the fallback is a
+                    // stand-in: one unit ahead of the body at `z + 0.1`. It is wrong on a stair (level 3's
+                    // tuskens fire into the next riser); the ledger's *AI projectile spawn* row carries
+                    // the engine rule.
+                    None => [
+                        pos[0] + ahead[0] * 1.0,
+                        pos[1] + ahead[1] * 1.0,
+                        pos[2] + 0.1,
+                    ],
+                },
             }
         };
         // `sithWeapon_FireProjectile` (`0x4d5f20`, `004d5f20:99-102`) raises kind 1 at strength
@@ -11975,6 +12527,14 @@ impl Runtime {
             }
         }
         self.things[index].pos = spawn;
+        // `sithCollision_MoveThing` enters each sector the way to the muzzle crosses
+        // (`0x4e7950:156-185`): a muzzle across a doorway is born in the far sector, where the
+        // shot's own sweep then starts instead of freezing outside its shooter's.
+        if let Some(solids) = self.solids.as_ref()
+            && let Some(sector) = solids.sector_at(spawn, 0.0)
+        {
+            self.things[index].sector = sector as i32;
+        }
         self.register_collision_thing(index);
         // `sithWeapon_WeaponFireProjectile`'s **player-only pre-sweep**: when the shooter is the local
         // player and the projectile's `typeflags` (the `SITH_WF_*` word, `thing + 0x130`, which
@@ -12608,48 +13168,6 @@ impl Runtime {
             self.next_fire = self.fire_wait + self.time;
             self.sith_weapon_send(cog, "fire", self.weapon_mode, player);
         }
-    }
-
-
-    /// Every (shot, target, carried damage) impact this frame, from `first_created` onward.
-    ///
-    /// The scan lives here rather than in the Bevy system so the combat path can be checked
-    /// without running the app: `--hit` drives it directly. Placed things are targets too — the
-    /// old version skipped everything below `first_created`, which made every actor the level
-    /// placed immune and left only run-time `CreateThing` actors killable.
-    pub fn impacts(&self, _first_created: usize, dt: f32) -> Vec<(usize, usize, f32)> {
-        let mut impacts = Vec::new();
-        let player_thing = self
-            .templates
-            .iter()
-            .position(|t| t.eq_ignore_ascii_case("walkplayer"));
-        for index in 0..self.things.len() {
-            if self.created_thing_serial(index).is_none() { continue; }
-            let shot = &self.things[index];
-            // Typeflag-`0x2000`/`0x10000` weapons never travel: `sithWeapon_Update` resolves them.
-            if shot.destroyed || shot.damage <= 0.0 || shot.type_flags & 0x12000 != 0 {
-                continue;
-            }
-            for (other, thing) in self.things.iter().enumerate() {
-                let armed = self.types.get(other).copied() == Some(2) || Some(other) == player_thing;
-                // A shot never hits the body that fired it: the engine's projectile carries its
-                // owner and skips it. Distance alone cannot do this — the shipped `fireoffset=` puts
-                // the muzzle *inside* the shooter's body radius (`greedo` 0.55 ahead, body 0.6 plus
-                // the bolt's 0.15), so "spawn it a unit ahead" only ever papered over this check.
-                if shot.owner == Some(other) {
-                    continue;
-                }
-                if !armed || other == index || thing.destroyed {
-                    continue;
-                }
-
-                if self.shot_hit_fraction(index, other, dt).is_some() {
-                    impacts.push((index, other, shot.damage));
-                    break;
-                }
-            }
-        }
-        impacts
     }
 
     /// The thing the player is looking at: nearest thing inside a narrow cone around the eye's facing
@@ -13484,14 +14002,37 @@ impl Runtime {
         }
     }
 
-    /// `sithThing_DamageThing(target, sender, amount, class)`: the player takes it through the
-    /// shield script, anything else through the actor path with the sender's parent as attacker.
+    /// `sithWeapon_DamageWeapon` (`0x4d4880`): a weapon with typeflag `0x200` hit for more than
+    /// `_DAT_00522ed0` (1.0) burns down to a 250 ms fuse, unless a shorter one is already lit.
+    fn sith_weapon_damage_weapon(&mut self, weapon: usize, amount: f32) {
+        if self.things[weapon].type_flags & 0x200 != 0 && amount > 1.0 {
+            let left = self.life_left.get(&weapon).copied().unwrap_or(0.0);
+            if left == 0.0 || left > 0.25 {
+                self.life_left.insert(weapon, 0.25);
+            }
+        }
+    }
+
+    /// `sithThing_DamageThing(target, sender, amount, class)` (`0x4cc7d0`): a positive amount on a
+    /// thing that is neither destroyed (`2`), dead (`0x200`) nor disabled (`0x80000`) reaches the
+    /// type's own path — the player the shield script, an actor the actor path with the sender's
+    /// parent as attacker, a weapon [`Self::sith_weapon_damage_weapon`], and any other type nothing.
+    /// shortcut: a cog-linked (`0x400`) thing's scripts are asked to replace the amount only on the
+    /// actor path, which runs that round trip itself.
     fn sith_thing_damage_thing(&mut self, target: usize, sender: usize, amount: f32, class: u32) {
-        if target == self.player_thing() {
-            self.damage_player(amount, class);
-        } else {
-            let source = self.thing_parent(sender) as i64;
-            self.damage_typed_from(target as i64, amount, class, source);
+        if amount <= 0.0 || self.things.get(target).is_none_or(|t| t.flags & 0x80202 != 0) {
+            return;
+        }
+        match self.types.get(target).copied() {
+            Some(2 | 10) if target == self.player_thing() => {
+                self.damage_player(amount, class);
+            }
+            Some(2 | 10) => {
+                let source = self.thing_parent(sender) as i64;
+                self.damage_typed_from(target as i64, amount, class, source);
+            }
+            Some(3) => self.sith_weapon_damage_weapon(target, amount),
+            _ => {}
         }
     }
 
@@ -13710,10 +14251,25 @@ impl Runtime {
     }
 
     pub(crate) fn explode_with_dispatch(&mut self, projectile: usize, dispatch: Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>) -> Option<usize> {
-        let template = self.templates.get(projectile)?.clone().to_ascii_lowercase();
+        let template = self.templates.get(projectile)?.to_ascii_lowercase();
         let explode = self.template_explode.get(&template)?.clone();
-        let at = self.things.get(projectile)?.pos;
-        let sector = self.things.get(projectile)?.sector;
+        self.sith_weapon_create_effect(projectile, &explode, dispatch)
+    }
+
+    /// `sithThing_CreateThingAtPos(tpl, thing + 0x2e, DAT_00522b88, thing + 0x5c, parent)` — the
+    /// template at the weapon's pose and sector under the identity matrix, the owner chain's root
+    /// for parent — and the lines that follow it in `sithWeapon_DestroyWeapon` (`0x4d5160`) and the
+    /// collision handlers (`0x4d48c0:143-170`, `0x4d4e40:68-83`): when the parent is the local
+    /// player the new thing raises an awareness event (kind 0, strength 2.0, `0x40000000`) with the
+    /// player as source, and a weapon with thing flag `0x100` passes it on. Returns the new thing.
+    ///
+    /// `sithExplosion` creates the template at the impact point and that thing's own `damage=`
+    /// plus `size=` decide who is hurt, which is why an explosion is a thing and not a special
+    /// case.
+    fn sith_weapon_create_effect(&mut self, weapon: usize, template: &str, dispatch: Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>) -> Option<usize> {
+        let explode = template.to_ascii_lowercase();
+        let at = self.things.get(weapon)?.pos;
+        let sector = self.things.get(weapon)?.sector;
         let health = self.template_health.get(&explode).copied().unwrap_or(1.0);
         let damage = self.template_damage.get(&explode).copied().unwrap_or(0.0);
         let kind = self.template_types.get(&explode).copied().unwrap_or(3);
@@ -13781,6 +14337,16 @@ impl Runtime {
             if !events.is_empty() && !dispatch(self, events) {
                 return None;
             }
+        }
+        let parent = self.thing_parent(weapon);
+        // `sithThing_CreateThingAtPos(..., parent)` records the creator `MakeBlast` spares.
+        self.things[index].owner = Some(parent).filter(|p| *p != weapon);
+        if Some(parent) == self.local_player() {
+            let (sector, at) = (self.things[index].sector, self.things[index].pos);
+            self.sith_ai_awareness_create_transmitting_event(sector, at, 0, AI_AWARE_WEAPON, Some(parent));
+        }
+        if self.things[weapon].flags & 0x100 != 0 {
+            self.things[index].flags |= 0x100;
         }
         Some(index)
     }
@@ -13922,102 +14488,6 @@ impl Runtime {
         {
             self.sith_cog_sector_send_message(sector, Some(player), "entered");
         }
-    }
-
-    /// The radius a projectile carries into its hit test: its template's own `movesize=` — the
-    /// engine's `sithCollision_MoveThing` sweeps the **moving** thing by its own size, and
-    /// `sithIntersect_CheckSphereIntersection` tests `targetRadius + movingRadius`. `+bryarbolt`
-    /// (and every bolt that inherits it, including `+elaser`) ships `movesize=0.001`, so the
-    /// combined reach is the target's body plus a thousandth of a unit.
-    fn shot_radius(&self, shot: usize) -> f32 {
-        self.templates
-            .get(shot)
-            .map(|name| name.to_ascii_lowercase())
-            .and_then(|name| self.template_hit.get(&name).map(|(radius, _)| *radius))
-            .unwrap_or(0.001)
-    }
-
-    /// Whether a shot at `shot` is inside a target's body.
-    ///
-    /// A thing's position is its **feet**, so testing the distance to it misses a bolt fired at
-    /// eye height: the player's eye is about 1.4 units up and a placed actor's origin is on the
-    /// floor, so a 0.5-unit point test never landed on anything that was placed in the level.
-    /// The body comes from the template's `size=x/y/z` (half-extents) or `radius=`, so the test is
-    /// "inside the cylinder the level's own template describes".
-    /// `sithCollision_SearchForCollisions` on a projectile: the shot's own **move** is what is
-    /// tested, so a fast bolt cannot step over a body between frames. `dt` is the frame it moved in;
-    /// zero keeps the sample-at-the-end behaviour the callers of [`Self::shot_hits`] rely on.
-    pub fn shot_hits_swept(&self, shot: usize, target: usize, dt: f32) -> bool {
-        self.shot_hit_fraction(shot, target, dt).is_some()
-    }
-
-    /// Where along this frame's move the shot first touches `target`, as a 0..1 fraction of `dt`;
-    /// `None` when it does not. [`Self::shot_hits_swept`] is this test's yes/no form. An
-    /// impact-time damage correction keyed on the fraction was measured against the fixture and
-    /// overshoots it (`encounter-gate.ps1`), so the damage stays the projectile's own value.
-    pub fn shot_hit_fraction(&self, shot: usize, target: usize, dt: f32) -> Option<f32> {
-        if dt <= 0.0 {
-            return self.shot_hits(shot, target).then_some(1.0);
-        }
-        let (Some(a), Some(b)) = (self.things.get(shot), self.things.get(target)) else {
-            return None;
-        };
-        let name = self.templates.get(target).cloned().unwrap_or_default().to_ascii_lowercase();
-        let (radius, height) = self.template_hit.get(&name).copied().unwrap_or((0.065, 0.18));
-        let bolt = self.shot_radius(shot);
-        let from = [
-            a.pos[0] - a.vel[0] * dt,
-            a.pos[1] - a.vel[1] * dt,
-            a.pos[2] - a.vel[2] * dt,
-        ];
-        // The engine sweeps the projectile's whole step (`sithCollision_MoveThing`), so the hit
-        // test is the **3D distance between the bolt's step segment and the body's axis
-        // segment** — not a plan sweep with an instantaneous z test. A descending (lob) bolt
-        // has no plan motion at all, and the plan-sweep form took its `len2 == 0` default (the
-        // segment's far endpoint), skipping the body's z-band entirely (#93's encounter
-        // regression: bolts passing 0.024 units away with no hit).
-        let (t_bolt, t_axis) = closest_segment_parameters(
-            from,
-            a.pos,
-            [b.pos[0], b.pos[1], b.pos[2]],
-            [b.pos[0], b.pos[1], b.pos[2] + height],
-        );
-        let (px, py, pz) = (
-            from[0] + (a.pos[0] - from[0]) * t_bolt,
-            from[1] + (a.pos[1] - from[1]) * t_bolt,
-            from[2] + (a.pos[2] - from[2]) * t_bolt,
-        );
-        let qz = b.pos[2] + height * t_axis;
-        let dist = ((px - b.pos[0]).powi(2) + (py - b.pos[1]).powi(2) + (pz - qz).powi(2)).sqrt();
-        if std::env::var_os("BK_SHOT_TRACE").is_some() {
-            eprintln!(
-                "shot trace: shot {shot} -> target {target} ({name}) from {from:?} to {:?} closest 3d {dist:.3} (limit {:.3}) at bolt t {t_bolt:.2}",
-                a.pos,
-                radius + bolt,
-            );
-        }
-        (dist <= radius + bolt).then_some(t_bolt)
-    }
-
-    pub fn shot_hits(&self, shot: usize, target: usize) -> bool {
-        let (Some(a), Some(b)) = (self.things.get(shot), self.things.get(target)) else {
-            return false;
-        };
-        // The target's body, in the engine's own terms: its `movesize` radius and the model height
-        // that implies. A missing template keeps the old cylinder so a script-spawned thing is still
-        // hittable.
-        let name = self.templates.get(target).cloned().unwrap_or_default().to_ascii_lowercase();
-        let (radius, height) = self.template_hit.get(&name).copied().unwrap_or((0.065, 0.18));
-        // The two spheres touch when the distance is at most the sum of their radii.
-        let bolt = self.shot_radius(shot);
-        let (dx, dy) = (a.pos[0] - b.pos[0], a.pos[1] - b.pos[1]);
-        let flat = (dx * dx + dy * dy).sqrt();
-        if flat > radius + bolt {
-            return false;
-        }
-        let low = b.pos[2];
-        let high = b.pos[2] + height;
-        a.pos[2] >= low - bolt && a.pos[2] <= high + bolt
     }
 
     /// `DamageThing` as a call, for code that holds no `Value`.
@@ -19034,65 +19504,36 @@ mod tests {
         assert!((-2.0..2e-3).contains(&rt.things[0].vel[2]), "the landed good kept a downward velocity {}", rt.things[0].vel[2]);
     }
 
-    /// Shipped projectiles carry the gravity bit too: `+grenade2` and `08tiebomb` both ship
-    /// `physflags=0x225`, and `08_tiebomber.cog` creates the tie bomb with `CreateThingAtPos`, so
-    /// neither is fired through `fire()` in the owner sense. They are still shots and must die on the
-    /// surface they hit; only the `_debris` family lands.
+    /// A weapon without typeflag `0x4` does not die on the first surface it meets. `+grenade2`
+    /// ships `timer=3`, `physflags=0x225`, `explode=+grenade_exp` and `typeflags=0x40309`: the
+    /// surface handler (`0x4d4e40:85-93`) only runs `HandleThingHitSurface`, and the grenade stays
+    /// until its timer calls `sithWeapon_DestroyWeapon`, whose typeflag `0x100` leaves the
+    /// explosion. The port once destroyed every non-debris projectile on its first surface.
     #[test]
-    fn gravity_bit_projectiles_still_die_on_a_surface() {
-        for template in ["+grenade2", "08tiebomb"] {
-            let mut rt = door_runtime();
-            let base = rt.things[0].clone();
-            let plane = |normal: [f32; 3], point: [f32; 3], surface: usize| {
-                crate::collide::Plane { normal, point, surface }
-            };
-            let planes = vec![
-                plane([-1.0, 0.0, 0.0], [1.2, 0.0, 0.0], 41),
-                plane([1.0, 0.0, 0.0], [-5.0, 0.0, 0.0], 41),
-                plane([0.0, -1.0, 0.0], [0.0, -2.0, 0.0], 41),
-                plane([0.0, 1.0, 0.0], [0.0, 2.0, 0.0], 41),
-                plane([0.0, 0.0, -1.0], [0.0, 0.0, -2.0], 41),
-                plane([0.0, 0.0, 1.0], [0.0, 0.0, 2.0], 41),
-            ];
-            rt.solids = Some(std::sync::Arc::new(crate::collide::Solids {
-                sectors: vec![planes.clone()],
-                hull: vec![planes],
-                boxes: vec![None],
-                portals: vec![Vec::new()],
-                spheres: vec![([0.0, 0.0, 0.0], 100.0)],
-                things: Default::default(),
-                floors: Vec::new(),
-                walls: Vec::new(),
-                wall_of: Default::default(),
-                floor_of: Default::default(),
-                faces: Vec::new(),
-                face_of: Default::default(),
-                portal_faces: Vec::new(),
-                surface_owner: vec![0, 0, 0, 0],
-                adjoin_flags: Vec::new(),
-                ..Default::default()
-            }));
-            let mut bomb = base.clone();
-            bomb.pos = [0.0, 0.0, 0.0];
-            bomb.sector = 0;
-            bomb.vel = [6.0, 0.0, 0.0];
-            bomb.damage = 12.0;
-            bomb.phys_flags = 0x225;
-            rt.things = vec![base, bomb];
-            rt.templates = vec!["walkplayer".into(), template.into()];
-            rt.types = vec![10, 3];
-            for _ in 0..60 {
-                rt.step(None, 1.0 / 30.0);
-                if rt.things[1].destroyed {
-                    break;
-                }
-            }
-            assert!(
-                rt.things[1].destroyed,
-                "`{template}` (gravity bit, not debris) froze on the wall: {:?}",
-                rt.things[1].pos
-            );
+    fn a_grenade_waits_for_its_timer_instead_of_dying_on_a_surface() {
+        let mut rt = door_runtime();
+        let room = room();
+        rt.things[0].pos = [-1.5, -1.5, -0.9];
+        let grenade = flying_bolt(&mut rt, [0.0, 0.0, 0.5], [0.0, 0.0, 6.0]);
+        rt.templates[grenade] = "+grenade2".into();
+        rt.template_hit.insert("+grenade2".into(), (0.014895, 0.03));
+        let thing = &mut rt.things[grenade];
+        thing.type_flags = 0x40309;
+        thing.phys_flags = 0x225;
+        rt.template_explode.insert("+grenade2".into(), "+grenade_exp".into());
+        rt.template_types.insert("+grenade_exp".into(), 6);
+        rt.life_left.insert(grenade, 3.0);
+        for _ in 0..30 {
+            rt.step(Some(&room), 1.0 / 30.0);
         }
+        let rested = rt.things[grenade].pos;
+        assert!(!rt.things[grenade].destroyed, "the grenade died on a surface: {rested:?}");
+        assert!(rested[2] < 1.0, "the grenade was left past the ceiling: {rested:?}");
+        for _ in 0..70 {
+            rt.step(Some(&room), 1.0 / 30.0);
+        }
+        assert!(rt.things[grenade].destroyed, "the timer never destroyed the grenade");
+        assert_eq!(rt.templates[rt.things.len() - 1], "+grenade_exp", "typeflag 0x100 leaves the explosion");
     }
 
     /// `damageclass=` is the word `sithActor_DamageActor` branches on, and it follows the template
@@ -19566,21 +20007,143 @@ mod tests {
         assert!((cloud.radius - 0.04 * 31.0).abs() < 1e-6);
     }
 
-    /// A projectile's own move is what the engine tests (`sithCollision_SearchForCollisions`), not
-    /// one sample per frame: a 30 u/s bolt travels 0.5 units at 60 fps, twice the 0.215 contact
-    /// radius, so the end sample can be outside the body while the move passed through it.
+    /// A solid body's registry entry as the live game's `place` writes it: the template's `size=`
+    /// sphere at the thing's own position.
+    fn body(index: usize, at: [f32; 3], radius: f32) -> crate::collide::ThingSolid {
+        crate::collide::ThingSolid {
+            index, centre: at, origin: at, radius, z_min: at[2], z_max: at[2] + 0.18, sector: 0, half: None,
+            yaw: 0.0, angles: [0.0; 3], mesh: None, thing_flags: 0, collide: 1, owner: None, kind: 2, item: false,
+        }
+    }
+
+    /// A flying `+bryarbolt` as the next thing: `_weapon`'s `collide=1 move=physics mass=5
+    /// physflags=0x200` and the bolt's own `movesize=0.001`, `damage=30`, `typeflags=0x20440d`,
+    /// `explode=+laserhit`, `fleshhit=+laserfleshhit` (01narshadda's templates).
+    fn flying_bolt(rt: &mut Runtime, pos: [f32; 3], vel: [f32; 3]) -> usize {
+        let bolt = rt.things.len();
+        let mut thing = rt.things[0].clone();
+        (thing.pos, thing.sector, thing.vel, thing.flags, thing.type_flags, thing.damage) =
+            (pos, 0, vel, 0x20000001, 0x20440d, 30.0);
+        rt.things.push(thing);
+        rt.types.push(3);
+        rt.templates.push("+bryarbolt".into());
+        rt.created_serials.push(Some(bolt as u32 + 1));
+        rt.mass.insert(bolt, 5.0);
+        rt.template_hit.insert("+bryarbolt".into(), (0.001, 0.002));
+        rt.template_fleshhit.insert("+bryarbolt".into(), "+laserfleshhit".into());
+        rt.template_explode.insert("+bryarbolt".into(), "+laserhit".into());
+        for effect in ["+laserhit", "+laserfleshhit"] {
+            rt.template_types.insert(effect.into(), 6);
+        }
+        // One free slot for the effect a contact leaves.
+        add_spawn_slots(rt, 1);
+        bolt
+    }
+
+    fn room() -> std::sync::Arc<crate::collide::Solids> {
+        std::sync::Arc::new(crate::collide::test_room())
+    }
+
+    /// The weapon's own move is what the engine sweeps (`sithCollision_MoveThing`), not one sample
+    /// per frame: a 30 u/s bolt travels 0.5 units at 60 fps, and a move that ends 0.4 units past the
+    /// player's body still meets it inside the step. The thing handler (`0x4d48c0:73-121`) then
+    /// damages the player, leaves the bolt's `fleshhit=` thing and destroys the bolt.
     #[test]
     fn a_fast_bolt_is_swept_between_frames() {
         let mut rt = door_runtime();
-        rt.templates = vec!["walkplayer".into(), "+bryarbolt".into()];
-        rt.types = vec![2, 0];
-        let mut shot = rt.things[0].clone();
-        // Post-move position: half a unit past the body, having started exactly on it.
-        shot.pos = [0.5, 0.0, 0.0];
-        shot.vel = [30.0, 0.0, 0.0];
-        rt.things.push(shot);
-        assert!(!rt.shot_hits(1, 0), "the end sample alone is outside the body");
-        assert!(rt.shot_hits_swept(1, 0, 1.0 / 60.0), "the frame's move crosses it");
+        let room = room();
+        let bolt = flying_bolt(&mut rt, [-0.1, 0.0, -0.037], [30.0, 0.0, 0.0]);
+        rt.step(Some(&room), 1.0 / 60.0);
+        assert_eq!(rt.hits, vec![(bolt, 0, 30.0)], "the bolt crossed the body inside its move");
+        assert!((rt.things[0].health - 70.0).abs() < 1e-4, "health {} after the hit", rt.things[0].health);
+        assert!(rt.things[bolt].destroyed, "typeflag 8 destroys the bolt at the body");
+        assert_eq!(rt.templates[rt.things.len() - 1], "+laserfleshhit", "a target without typeflag 0x100 takes the fleshhit thing");
+    }
+
+    /// #93's encounter regression: the hit test once swept in plan only, so a descending (lob) bolt
+    /// with no plan motion skipped the body. The engine's sweep is the whole 3D step.
+    #[test]
+    fn a_falling_bolt_crossing_the_body_band_mid_step_hits() {
+        let mut rt = door_runtime();
+        let room = room();
+        // Through x = 0.05, inside the radius sum 0.066: this tick steps from z +0.3 to z - 0.3.
+        let bolt = flying_bolt(&mut rt, [0.05, 0.0, 0.3], [0.0, 0.0, -6.0]);
+        rt.step(Some(&room), 0.1);
+        assert_eq!(rt.hits, vec![(bolt, 0, 30.0)], "the falling bolt tunneled through the body");
+    }
+
+    /// `0x4d48c0:110-121` for an actor: `sithThing_DamageThing(target, weapon, damage, class)`
+    /// takes the actor path, and a target without typeflag `0x100` is left the weapon's `fleshhit=`
+    /// thing.
+    #[test]
+    fn a_bolt_that_reaches_an_actor_damages_it_and_leaves_its_fleshhit_thing() {
+        let mut rt = door_runtime();
+        let room = room();
+        rt.things[0].pos = [1.5, 1.5, -0.9];
+        rt.things[0].sector = 0;
+        let mut actor = rt.things[0].clone();
+        actor.pos = [0.0, 0.5, -0.9];
+        actor.sector = 0;
+        actor.health = 100.0;
+
+        rt.things.push(actor);
+        rt.types.push(2);
+        rt.templates.push("greedo".into());
+        rt.mass.insert(1, 70.0);
+        room.set_things(vec![body(1, [0.0, 0.5, -0.9], 0.0615)]);
+        let bolt = flying_bolt(&mut rt, [0.0, 0.0, -0.9], [0.0, 4.0, 0.0]);
+
+        rt.step(Some(&room), 0.2);
+
+        assert_eq!(rt.hits, vec![(bolt, 1, 30.0)]);
+        assert!((rt.things[1].health - 70.0).abs() < 1e-4, "health {} after the hit", rt.things[1].health);
+        assert!(rt.things[bolt].destroyed, "typeflag 8 destroys the bolt at the body");
+        let effect = rt.things.len() - 1;
+        assert_eq!(rt.templates[effect], "+laserfleshhit");
+        assert!((rt.things[effect].pos[1] - (0.5 - 0.0615 - 0.001)).abs() < 1e-4, "the effect is left where the bolt met the body: {:?}", rt.things[effect].pos);
+    }
+
+    /// `0x4d4e40:65-83`: `+bryarbolt`'s typeflags carry `0x4`, so a surface contact leaves its
+    /// `explode=` thing at the contact and destroys the bolt. The test room's ceiling (surface 3,
+    /// z = 1) is the surface.
+    #[test]
+    fn a_bolt_that_reaches_a_wall_leaves_its_explode_thing() {
+        let mut rt = door_runtime();
+        let room = room();
+        rt.things[0].pos = [-1.5, -1.5, -0.9];
+        let bolt = flying_bolt(&mut rt, [0.0, 0.0, 0.5], [0.0, 0.0, 4.0]);
+        rt.step(Some(&room), 0.3);
+        assert!(rt.hits.is_empty(), "a surface is not a thing");
+        assert!(rt.things[bolt].destroyed, "typeflag 4 destroys the bolt at the surface");
+        let effect = rt.things.len() - 1;
+        assert_eq!(rt.templates[effect], "+laserhit");
+        assert!((rt.things[effect].pos[2] - 0.999).abs() < 1e-3 && rt.things[effect].pos[0] == 0.0, "the effect is left at the contact: {:?}", rt.things[effect].pos);
+    }
+
+    /// `0x4d4e40:38-63`: typeflag `0x400` on a face with flag `0x4000` bounces the bolt.
+    /// `sithCollision_CollideHurt` (`0x4e9090`) under the lent physflag `0x20` adds
+    /// `normal * 1.9 * approach` to the velocity - along z, `4 + (-1) * 1.9 * 4 = -3.6` - then the
+    /// handler aims the bolt along it, clears typeflag 1 and counts the hit; the bolt stays alive.
+    #[test]
+    fn a_bolt_bounces_off_a_face_flagged_0x4000() {
+        let mut rt = door_runtime();
+        let room = room();
+        rt.things[0].pos = [-1.5, -1.5, -0.9];
+        rt.surface_flags = vec![0, 0, 0, 0x4000];
+        let bolt = flying_bolt(&mut rt, [0.0, 0.0, 0.5], [0.0, 0.0, 4.0]);
+        rt.step(Some(&room), 0.3);
+        assert!(!rt.things[bolt].destroyed, "a bounce destroys nothing");
+        let vel = rt.things[bolt].vel;
+        assert!((vel[2] + 3.6).abs() < 1e-5 && vel[0] == 0.0 && vel[1] == 0.0, "velocity {vel:?} after the bounce");
+        assert_eq!(rt.things[bolt].type_flags, 0x20440c, "typeflag 1 clears on a bounce");
+        assert_eq!(rt.weapon_hits.get(&bolt), Some(&1));
+        // The handler's 1 keeps the remainder moving (`0x4e7950:206-236`): the 0.701 left of the
+        // move is turned back as `0.701 * (1.9 - 1)`, so the bolt ends that far below the contact.
+        let back = 0.999 - (1.2 - 0.499) * (1.9 - 1.0);
+
+        assert!((rt.things[bolt].pos[2] - back).abs() < 1e-3, "position {:?} after the bounce, expected z {back}", rt.things[bolt].pos);
+
+
     }
 
     #[test]
@@ -19981,7 +20544,7 @@ mod tests {
         rt.encounter_events_enabled = true;
 
         rt.time = 4.0;
-        let landed = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None, None).expect("projectile");
+        let landed = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None, None, None).expect("projectile");
         rt.note_shot_landed(landed);
         match rt.encounter_events.last() {
             Some(EncounterEvent::ShotLanded { t, target, .. }) => {
@@ -19992,7 +20555,7 @@ mod tests {
         }
 
         rt.time = 5.0;
-        let missed = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None, None).expect("projectile");
+        let missed = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None, None, None).expect("projectile");
         rt.note_shot_lost(missed);
         match rt.encounter_events.last() {
             Some(EncounterEvent::Miss { t, target, .. }) => {
@@ -20016,7 +20579,7 @@ mod tests {
         rt.template_damage.insert(bolt.clone(), 12.0);
         rt.encounter_events_enabled = true;
         rt.time = 4.0;
-        let shot = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None, None).expect("projectile");
+        let shot = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None, None, None).expect("projectile");
         rt.life_left.insert(shot, 0.01);
         rt.step(None, 1.0 / 60.0);
         let miss = rt.encounter_events.iter().any(|event| {
@@ -20170,6 +20733,49 @@ mod tests {
         assert_eq!(rt.damage(0, 30.0), 70.0);
         assert_eq!(rt.damage(0, 80.0), 0.0);
         assert!(rt.things[0].destroyed);
+    }
+
+    /// `sithWeapon_FireProjectile` (`0x4d5f20`, `004d5f20:40-52`): the verb's fourth argument is
+    /// the muzzle, added to the shooter's position through its orient (x right, y forward, z up);
+    /// the zero vector leaves the shot where `sithWeapon_WeaponFireProjectile` created it
+    /// (`004d45a0:49-53`). `cog_weap_bryar.cog:85` passes `'0.02 0.15 0.0'` and its second mode
+    /// `'0.0 0.0 0.0'`.
+    #[test]
+    fn a_scripted_shot_leaves_from_its_offset_and_a_zero_offset_stays() {
+        let mut rt = door_runtime();
+        add_spawn_slots(&mut rt, 2);
+        rt.template_vel.insert("+bryarbolt".into(), [0.0, 4.0, 0.0]);
+        rt.template_damage.insert("+bryarbolt".into(), 30.0);
+        let fire = |rt: &mut Runtime, offset: [f64; 3]| -> usize {
+            rt.call(
+                "FireProjectile",
+                &[
+                    Value::Num(0.0),
+                    Value::Str("+bryarbolt".into()),
+                    Value::Num(-1.0),
+                    Value::Num(-1.0),
+                    Value::Vec(offset),
+                    Value::Vec([0.0; 3]),
+                    Value::Num(1.0),
+                    Value::Num(0.0),
+                    Value::Num(0.0),
+                    Value::Num(0.0),
+                ],
+            )
+            .num() as usize
+        };
+        let shooter = rt.things[0].pos;
+        assert_eq!(rt.things[0].yaw, 0.0);
+        let shot = fire(&mut rt, [0.02, 0.15, 0.0]);
+        let want = [shooter[0] + 0.02, shooter[1] + 0.15, shooter[2]];
+        assert!(
+            (0..3).all(|axis| (rt.things[shot].pos[axis] - want[axis]).abs() < 1e-5),
+            "the scripted muzzle {:?} is not the shooter's position plus the offset {:?}",
+            rt.things[shot].pos,
+            want
+        );
+        let shot = fire(&mut rt, [0.0; 3]);
+        assert_eq!(rt.things[shot].pos, shooter, "a zero offset must leave the shot at the shooter's position");
     }
 
     /// `sithActor_DamageActor` flashes the player's palette red at `damage * 0.04`, `sithPlayer_Update`
@@ -22694,62 +23300,6 @@ mod tests {
             Some(0x4),
             "a gone player did not stop the fight with (flags & 0xfffff9dd) | 4"
         );
-    }
-
-    /// A **projectile** that reaches a level surface dies there, the way `sithThing_Update` explodes
-    /// a weapon on contact: a bolt stopped with its `vel` zeroed but its damage still live froze
-    /// mid-air for the rest of its `timer=` life and could never hit anything again (level 1's door
-    /// fight: every AI bolt ended up parked in a doorway).
-    #[test]
-    fn a_projectile_dies_on_the_surface_it_hits() {
-        let mut rt = door_runtime();
-        let base = rt.things[0].clone();
-        // One room, one wall at x = 1.2 (a plane the swept resolver pushes out of).
-        let plane = |normal: [f32; 3], point: [f32; 3], surface: usize| {
-            crate::collide::Plane { normal, point, surface }
-        };
-        let planes = vec![
-            plane([-1.0, 0.0, 0.0], [1.2, 0.0, 0.0], 41),
-            plane([1.0, 0.0, 0.0], [-5.0, 0.0, 0.0], 41),
-            plane([0.0, -1.0, 0.0], [0.0, -2.0, 0.0], 41),
-            plane([0.0, 1.0, 0.0], [0.0, 2.0, 0.0], 41),
-            plane([0.0, 0.0, -1.0], [0.0, 0.0, -2.0], 41),
-            plane([0.0, 0.0, 1.0], [0.0, 0.0, 2.0], 41),
-        ];
-        rt.solids = Some(std::sync::Arc::new(crate::collide::Solids {
-            sectors: vec![planes.clone()],
-            hull: vec![planes],
-            boxes: vec![None],
-            portals: vec![Vec::new()],
-            spheres: vec![([0.0, 0.0, 0.0], 100.0)],
-            things: Default::default(),
-            floors: Vec::new(),
-            walls: Vec::new(),
-            wall_of: Default::default(),
-            floor_of: Default::default(),
-            faces: Vec::new(),
-            face_of: Default::default(),
-            portal_faces: Vec::new(),
-            surface_owner: vec![0, 0, 0, 0],
-            adjoin_flags: Vec::new(),
-                ..Default::default()
-        }));
-        let mut bolt = base.clone();
-        bolt.pos = [0.0, 0.0, 0.0];
-        bolt.sector = 0;
-        bolt.vel = [6.0, 0.0, 0.0];
-        bolt.damage = 12.0;
-        rt.things = vec![base, bolt];
-        rt.templates = vec!["walkplayer".into(), "+elaser".into()];
-        rt.types = vec![10, 3];
-        for _ in 0..60 {
-            rt.step(None, 1.0 / 30.0);
-            if rt.things[1].destroyed {
-                break;
-            }
-        }
-        assert!(rt.things[1].destroyed, "the bolt froze on the wall: {:?}", rt.things[1].pos);
-        assert!(rt.things[1].pos[0] < 1.2, "the bolt was left past the wall: {:?}", rt.things[1].pos);
     }
 
     /// class line's own 2000 ms clock; a standing actor is refused by the AI moving bit `0x1`.
@@ -28628,30 +29178,6 @@ mod tests {
         assert!((vel[1] - 2.0).abs() < 1e-4, "the first weapon fired, not weapon2: {vel:?}");
     }
 
-    /// #93's encounter regression, root-caused: the hit test swept in **plan only**, so a
-    /// descending (lob) bolt with no plan motion took the `len2 == 0` default — the segment's
-    /// far endpoint — and skipped the body's z-band entirely. The engine sweeps the whole step
-    /// (`sithCollision_MoveThing`): a bolt crossing the band mid-step hits.
-    #[test]
-    fn a_falling_bolt_crossing_the_body_band_mid_step_hits() {
-        let mut rt = door_runtime();
-        let base = rt.things[0].clone();
-        // A standing body 0.18 tall at the origin, and a bolt descending through x = 0.05
-        // (inside the radius sum 0.115): this tick it steps from z +0.3 to z -0.3 — straight
-        // through the band.
-        let mut bolt = base.clone();
-        bolt.pos = [0.05, 0.0, -0.3];
-        bolt.vel = [0.0, 0.0, -6.0];
-        bolt.damage = 10.0;
-        rt.things = vec![base, bolt];
-        rt.templates = vec!["walkplayer".into(), "+bolt".into()];
-        rt.types = vec![10, 3];
-        // Only a runtime-created thing (`CreateThing`) is a shot.
-        rt.created_serials = vec![None, Some(1)];
-        rt.template_hit.insert("+bolt".into(), (0.05, 0.1));
-        let hits = rt.impacts(1, 0.1);
-        assert!(!hits.is_empty(), "the falling bolt tunneled through the body's z-band");
-    }
     fn rt_things_set_pos(rt: &mut Runtime, index: usize, pos: [f32; 3]) {
         rt.things[index].pos = pos;
     }

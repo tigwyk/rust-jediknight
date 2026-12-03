@@ -1346,8 +1346,8 @@ fn main() {
                 ui_out = Some(("loading".to_string(), args.get(i).cloned().unwrap_or_default()));
                 load_check = true;
             }
-            // `--hit`: the impact scan the game actually uses (`Runtime::impacts`), which no check
-            // covered before — `--fire` simulated its own hit test and missed this path entirely.
+            // `--hit`: the weapon handlers the game actually runs (the bolt's own sweep), which no
+            // check covered before — `--fire` simulated its own hit test and missed this path entirely.
             "--hit" => hit_check = true,
             "--camera-pull" => camera_pull_flag = true,
         "--ends" => ends_check_flag = true,
@@ -8953,13 +8953,16 @@ fn main() {
     }
 
     if hit_check {
-        // The path the game runs: fire, step, and let `Runtime::impacts` decide what was hit.
+        // The path the game runs: fire, step, and let the bolt's own sweep and its handlers decide
+        // what was hit.
         let sim_world = runtime::Runtime::handle(&world.level);
         // The target actor is a gravity body: without the level's collider it has no floor and falls
         // 0.3 units in the 0.1 s the bolt takes to cross three units, so the shot passed over it.
-        let solids = collide::build(&world.level);
+        let solids = std::sync::Arc::new(collide::build(&world.level));
         let mut rt = sim_world.borrow_mut();
-        rt.solids = Some(std::sync::Arc::new(solids));
+        // The bodies a bolt may meet, as the game's frame lists them (`SolidShapes::place`).
+        solids.set_things(SolidShapes::build(&world).place(&rt.things, &rt.templates, |i| rt.created_thing_serial(i).is_some()));
+        rt.solids = Some(solids.clone());
         let player = rt
             .templates
             .iter()
@@ -8979,46 +8982,83 @@ fn main() {
         let health_before = rt.things[actor_index].health;
         println!("hit: `{name}` thing {actor_index} starts with {health_before:.0} health at {actor_pos:?}");
 
-        // The player shoots it from a clear line **in the level**: a shot is stopped by the furniture
-        // (the game's own path), so the spot is chosen where no face or solid thing is between the two
-        // bodies. The engine's forward at yaw 0 is +Y (`yaw_axes`), so a due-west shot needs yaw -90.
-        // `segment_blocked` counts a solid thing's body, and both ends of this line sit inside one (the
-        // shooter's own), so the line is measured between the two bodies' edges, not their centres.
+        // The player shoots it from a clear line **in the level**: the bolt's own sweep stops at
+        // the first face it meets, so the spot is a point a sector holds with no face between the
+        // two bodies. `segment_blocked` counts a solid thing's body, and both ends of this line sit
+        // inside one (each body's own), so the line is measured between the bodies' edges (0.09:
+        // the larger `size=` of the two, 0.0729, plus the bolt's radius), not their centres.
         fn clear_line(solids: Option<&collide::Solids>, a: [f32; 3], b: [f32; 3]) -> bool {
             let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
             let len = (dx * dx + dy * dy).sqrt().max(1e-3);
             let (ux, uy) = (dx / len, dy / len);
-            let a2 = [a[0] + ux * 0.15, a[1] + uy * 0.15, a[2]];
-            let b2 = [b[0] - ux * 0.15, b[1] - uy * 0.15, b[2]];
+            let a2 = [a[0] + ux * 0.09, a[1] + uy * 0.09, a[2]];
+            let b2 = [b[0] - ux * 0.09, b[1] - uy * 0.09, b[2]];
             solids.is_none_or(|s| !s.segment_blocked(a2, b2))
         }
-        // Due west, where the proven yaw 0 fires +X toward the actor (the first bolt's own trace) and
-        // the actor's reply is exactly yaw 180, so neither side depends on the sign of the yaw basis.
-        // The distance steps in until the line between the bodies is clear of the room's furniture.
-        // Due west, with yaw -90 so the engine's forward `(-sin yaw, cos yaw)` is +X toward the
-        // actor; the actor's reply is exactly yaw -90 as well.
+        // The distance steps in from three units, due west first (the proven yaw) and then round the
+        // actor, until a spot a sector holds has its line clear.
         let mut spot = [actor_pos[0] - 1.0, actor_pos[1], actor_pos[2]];
-        for back in [3.0f32, 2.5, 2.0, 1.5, 1.2, 1.0] {
-            let candidate = [actor_pos[0] - back, actor_pos[1], actor_pos[2]];
-            let inside = rt.solids.as_ref().is_none_or(|s| s.sector_at(candidate, 0.05).is_some());
-            if inside && clear_line(rt.solids.as_deref(), candidate, actor_pos) {
-                spot = candidate;
-                break;
+        let mut yaw = -90.0;
+        'search: for back in [3.0f32, 2.5, 2.0, 1.5, 1.2, 1.0, 0.8, 0.6, 0.45] {
+            for step in 0..8 {
+                let (sin, cos) = ((step as f32) * 45.0).to_radians().sin_cos();
+                let candidate = [actor_pos[0] - back * cos, actor_pos[1] - back * sin, actor_pos[2]];
+                let inside = rt.solids.as_ref().is_none_or(|s| s.sector_at(candidate, 0.0).is_some());
+                if inside && clear_line(rt.solids.as_deref(), candidate, actor_pos) {
+                    spot = candidate;
+                    // The engine's forward is `(-sin yaw, cos yaw)`.
+                    yaw = (-(actor_pos[0] - candidate[0])).atan2(actor_pos[1] - candidate[1]).to_degrees();
+                    break 'search;
+                }
             }
         }
-        rt.things[player].pos = spot;
-        rt.things[player].yaw = -90.0;
-        rt.fire(player as i64, "+bryarbolt").expect("a projectile");
+        println!("hit: the player shoots from {spot:?}, yaw {yaw:.0}, in sector {:?}", solids.sector_at(spot, 0.0));
+        // The player thing's position is its eye, `PLAYER_EYE` above the feet: the spot stands the
+        // body where the actor stands, and the engine's hit test is each body's `size=` sphere at
+        // its feet. The body's sector is the spot's: in play the walker keeps it current.
+        rt.things[player].pos = [spot[0], spot[1], spot[2] + crate::PLAYER_EYE];
+        if let Some(sector) = solids.sector_at(spot, 0.0) {
+            rt.things[player].sector = sector as i32;
+        }
+        rt.things[player].yaw = yaw;
+        // The player's own weapon path: `weap_bryar.cog` fires through the verb and names the muzzle
+        // (`cog_weap_bryar.cog:85`, `'0.02 0.15 0.0'`), which the engine adds to the shooter's position.
+        let fired = rt.call(
+            "FireProjectile",
+            &[
+                cog::Value::Num(player as f64),
+                cog::Value::Str("+bryarbolt".into()),
+                cog::Value::Num(-1.0),
+                cog::Value::Num(18.0),
+                cog::Value::Vec([0.02, 0.15, 0.0]),
+                cog::Value::Vec([0.0; 3]),
+                cog::Value::Num(1.0),
+                cog::Value::Num(0x20 as f64),
+                cog::Value::Num(0.0),
+                cog::Value::Num(0.0),
+            ],
+        )
+        .num();
+        assert!(fired >= 0.0, "the player's FireProjectile was refused");
         let dt = 1.0 / 30.0;
+
+        // The engine's own hit: the bolt's sweep runs the weapon's thing handler (`0x4d48c0`),
+        // which applies the damage and destroys the bolt itself. The check reads what the handler
+        // recorded, against the health and sound count from just before the landing step.
         let mut landed = None;
         for _ in 0..60 {
+            let (sounds_before, health) = (rt.sounds.len(), rt.things.iter().map(|t| t.health).collect::<Vec<_>>());
             rt.step(None, dt);
-            if let Some(hit) = rt.impacts(0, dt).into_iter().next() {
-                landed = Some(hit);
+            if let Some(&(index, target, carried)) = rt
+                .hits
+                .iter()
+                .find(|(_, target, _)| matches!(rt.types.get(*target).copied(), Some(2 | 10)))
+            {
+                landed = Some((index, target, carried, sounds_before, health));
                 break;
             }
         }
-        let Some((index, target, carried)) = landed else {
+        let Some((index, target, carried, sounds_before, health)) = landed else {
             // A level whose nearest actor has no clear line from the spot the probe can stand on
             // cannot answer this: say so and leave the rest of the chain to a level that can.
             println!(
@@ -9029,36 +9069,26 @@ fn main() {
         // Not necessarily the actor the probe aimed at: a comrade standing in the line takes the
         // bolt first (level 2 ships one 1.5 units in front), which is what a projectile is supposed
         // to do. What must hold is that the bolt hurt a *body* on its path.
-        assert!(
-            matches!(rt.types.get(target as usize).copied(), Some(2) | Some(10)),
-            "the bolt hit thing {target}, which is not an actor"
-        );
-        // The hurt sound is part of the same hit: `sithActor_DamageActor`'s tail asks the actor's own
-        // class for the damage kind's row (`sithActor_PlayDamageSoundFx`, 0x4ece90).
-        let sounds_before = rt.sounds.len();
-        let health_before = rt.things[target as usize].health;
-        let left = rt.damage(target as i64, carried);
-        rt.things[index].destroyed = true;
+        let health_before = health[target];
+        let left = rt.things[target].health;
+        assert!(rt.things[index].destroyed, "the handler left the landed bolt alive");
         println!(
             "hit: bolt {index} landed on thing {target} for {carried:.0}, {left:.0} health left"
         );
         assert!(left < health_before, "the actor took no damage");
-        match rt.hurt_sound_wav(target, runtime::DAMAGE_IMPACT) {
+        // The hurt sound is part of the same hit: `sithActor_DamageActor`'s tail asks the actor's own
+        // class for the damage kind's row (`sithActor_PlayDamageSoundFx`, 0x4ece90).
+        match rt.hurt_sound_wav(target, rt.shot_damage_kind(index)) {
             Some(wav) => {
-                assert_eq!(
-                    rt.sounds.len(),
-                    sounds_before + 1,
-                    "the hit landed but asked for no hurt sound"
-                );
-                let played = &rt.sounds[rt.sounds.len() - 1];
-                assert_eq!(played.name, wav, "the hurt sound is not the class's own row");
+                let played = rt.sounds[sounds_before..].iter().find(|sound| sound.name == wav);
+                assert!(played.is_some(), "the hit landed but asked for no hurt sound");
                 println!(
                     "hit: the actor cries out with `{wav}` at volume {:.3} (damage / health * 1.5, clamped)",
-                    played.volume
+                    played.unwrap().volume
                 );
             }
             None => println!(
-                "hit: `{}` ships no `hurtimpact` row, so a hit is silent",
+                "hit: `{}` ships no row for the weapon's damage class, so a hit is silent",
                 rt.templates[target]
             ),
         }
@@ -9109,7 +9139,6 @@ fn main() {
         }
 
         // Now the other direction: an actor's bolt has to be able to hit the *player*.
-        let health_before = rt.things[player].health;
         let actor_weapon = rt
             .template_weapon
             .get(&name)
@@ -9121,23 +9150,23 @@ fn main() {
         let to = rt.things[player].pos;
         rt.things[actor_index].yaw = (-(to[0] - from[0])).atan2(to[1] - from[1]).to_degrees();
         println!("hit: thing {actor_index} fires `{actor_weapon}` at the player");
-        rt.fire(actor_index as i64, &actor_weapon).expect("the actor fires");
         let mut landed = None;
+        rt.fire(actor_index as i64, &actor_weapon).expect("the actor fires");
+        // The bolt's own sweep meets the player - the engine's sector list carries the body, the
+        // port's search adds it - and the weapon handler damages the player itself.
         for _ in 0..60 {
+            let before = (rt.player_shields(), rt.things[player].health);
             rt.step(None, dt);
-            if let Some(hit) = rt.impacts(0, dt).into_iter().find(|(_, t, _)| *t == player) {
-                landed = Some(hit);
+            if let Some(&(_, _, carried)) = rt.hits.iter().find(|(_, target, _)| *target == player) {
+                landed = Some((carried, before));
                 break;
             }
         }
         match landed {
-            Some((index, _, carried)) => {
+            Some((carried, (shields_before, health_before))) => {
                 // A bolt on the walkplayer goes through the player's own damage path, which is where
                 // the shield bar stands (`item_shields.cog`'s split), not the generic thing path.
-                let shields_before = rt.player_shields();
-                let kind = rt.shot_damage_kind(index);
-                let (shields, left) = rt.damage_player(carried, kind);
-                rt.things[index].destroyed = true;
+                let (shields, left) = (rt.player_shields(), rt.things[player].health);
                 println!("hit: the player took {carried:.0}, {shields:.0} shield(s) and {left:.0} health left");
                 assert!(
                     shields < shields_before || left < health_before,
@@ -12716,7 +12745,7 @@ fn main() {
                     play_exit,
                 )
                     .run_if(no_screen_open),
-                (demo_aim, health_follows_damage, infrared_follows_force, sprite_demo, draw_created, grow_particles, cycle_particle_cels, projectile_hits, sith_player_restore)
+                (demo_aim, health_follows_damage, infrared_follows_force, sprite_demo, draw_created, grow_particles, cycle_particle_cels, sith_player_restore)
                     .chain()
                     .run_if(no_screen_open),
                 (
@@ -27137,136 +27166,6 @@ fn draw_created(
     }
 }
 
-/// A projectile that reaches an actor damages it.
-///
-/// The engine's projectile collides with the thing's bounding box and applies the weapon's
-/// `damage=`; there is no explosion thing yet and no falloff, so this is the straight hit:
-/// inside half a unit of an actor of type 2 (actor) or 10 (player), apply the weapon's
-/// damage and remove the projectile.
-fn projectile_hits(
-    sim: Option<ResMut<Sim>>,
-    world: Option<Res<World>>,
-    time: Res<Time>,
-    capture: Option<Res<CaptureDt>>,
-    mut created: Option<ResMut<Created>>,
-    mut commands: Commands,
-) {
-    let (Some(mut sim), Some(world), Some(created)) = (sim, world, created.as_mut()) else { return };
-    let handle = sim.world.clone();
-    let mut rt = handle.borrow_mut();
-    // A capture pins the step everywhere else (`sim_dt`); the bolt sweep read the wall clock, so a
-    // hit landed at a different frame from run to run and a replay trace's health was not repeatable.
-    // With no capture the wall delta is what it always was: gameplay is unchanged.
-    let step = capture
-        .as_deref()
-        .and_then(|c| c.0)
-        .unwrap_or_else(|| time.delta_secs());
-    // The scan itself lives in `Runtime::impacts`, so `--hit` drives the same code the game
-    // does instead of a copy of it.
-    // `BK_AI_TRACE`: why a bolt that was fired at the player misses it. Prints every live shot
-    // within two units of the body, with the hit test's own numbers.
-    if std::env::var_os("BK_AI_TRACE").is_some()
-        && let Some(player) = rt.templates.iter().position(|t| t.eq_ignore_ascii_case("walkplayer"))
-        && let Some(body) = rt.things.get(player).map(|t| (t.pos, t.sector))
-    {
-        for shot in (0..rt.things.len()).filter(|&index| rt.created_thing_serial(index).is_some()) {
-            let thing = &rt.things[shot];
-            if thing.destroyed || thing.damage <= 0.0 {
-                continue;
-            }
-            let (dx, dy, dz) = (
-                thing.pos[0] - body.0[0],
-                thing.pos[1] - body.0[1],
-                thing.pos[2] - body.0[2],
-            );
-            let flat = (dx * dx + dy * dy).sqrt();
-            if flat < 2.0 {
-                let name = rt.templates.get(shot).cloned().unwrap_or_default();
-                eprintln!(
-                    "ai: shot {shot} `{name}` at {:.2}s owner {:?} flat {flat:.2} dz {dz:.2} vel {:?} pos {:?} body {:?}",
-                    time.elapsed_secs(),
-                    thing.owner,
-                    thing.vel,
-                    thing.pos,
-                    body.0
-                );
-            }
-        }
-    }
-    // The shot's own move is swept (a fast bolt crosses a body between frames).
-    let impacts: Vec<_> = rt.impacts(0, step).into_iter().filter_map(|(shot, target, damage)| {
-        rt.created_thing_serial(shot).map(|serial| (shot, target, damage, serial))
-    }).collect();
-    let player_index = rt
-        .templates
-        .iter()
-        .position(|t| t.eq_ignore_ascii_case("walkplayer"));
-    // A landed projectile that names `explode=` leaves that thing behind; its damage comes later,
-    // from `sithExplosion_Update`'s blast in the thing update.
-    {
-        let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
-        let mut dispatch = |rt: &mut runtime::Runtime, events| {
-            cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut host), events)
-                .expect("impact creation has a Cog host");
-            true
-        };
-        for (shot, _, _, serial) in &impacts {
-            if rt.created_thing_serial(*shot) == Some(*serial) {
-                rt.explode_with_dispatch(*shot, Some(&mut dispatch));
-            }
-        }
-    }
-    for (shot, target, damage, serial) in impacts {
-        if rt.created_thing_serial(shot) != Some(serial) {
-            continue;
-        }
-        // The player has a shield bar in front of their health; everything else is health only.
-        // `BK_HIT_TRACE` adds the shot's owner, so a trace can say who hit whom.
-        let owner = rt.things.get(shot).and_then(|t| t.owner);
-        let kind = rt.shot_damage_kind(shot);
-        let suffix = if std::env::var_os("BK_HIT_TRACE").is_some() {
-            format!(" owner {owner:?}")
-        } else {
-            String::new()
-        };
-        let left = if Some(target) == player_index {
-            // Retail's fixture observes a shot through its impact; report this shot's launch only
-            // when the hit actually landed (an invulnerable player produces no retail row).
-            let before = rt.player_shields() + rt.things[target].health;
-            let (shields, health) = rt.damage_player(damage, kind);
-            if rt.player_shields() + health < before - 1e-4 {
-                rt.note_shot_landed(shot);
-            } else {
-                // A shot the player's invulnerability swallowed landed no damage; it is not a hit
-                // in the chronology, so the trace says miss.
-                rt.note_shot_lost(shot);
-            }
-            println!(
-                "hit: the player took {damage:.0}, {shields:.0} shield(s) and {health:.0} health left{suffix}"
-            );
-            health
-        } else {
-            // The bolt's owner is the thing that fired it (`sithThing`'s owner field), and the
-            // engine sends it as the damage message's source: a `killed:` handler's `GetSourceRef()`
-            // is how a script knows this death was the player's.
-            rt.note_shot_lost(shot);
-            rt.damage_typed_from(target as i64, damage, kind, owner.unwrap_or(0) as i64)
-        };
-        rt.things[shot].destroyed = true;
-        if created.drawn.get(&shot).is_some_and(|(drawn_serial, _)| *drawn_serial == serial)
-            && let Some((_, entities)) = created.drawn.remove(&shot)
-        {
-            for entity in entities {
-                commands.entity(entity).despawn();
-            }
-        }
-        println!(
-            "hit: thing {target} ({}), {damage:.0} damage, {left:.0} health left{suffix}",
-            rt.templates.get(target).cloned().unwrap_or_default()
-        );
-    }
-}
-
 /// Show a thing's model while it is in the world, hide it once it is gone (taken,
 /// destroyed, or counting down to respawn).
 fn show_taken(
@@ -33308,8 +33207,10 @@ fn a_thing_is_clipped_by_its_render_types_radius() {
 
     #[test]
     fn projectile_and_explosion_created_precede_caller_continuation() {
+        // The verb's fourth argument is the muzzle (`sithWeapon_FireProjectile`, `0x4d5f20`): a zero
+        // vector would leave the bolt at the shooter's position.
         let driver = cog::parse(
-            "symbols\nmessage activated\nmessage user0\nmessage user1\nend\ncode\nactivated:\nFireProjectile(0, \"bolt\", -1, -1, '0 0 0', '0 0 0', 1, 0, 0, 0); Print(GetInv(0, 123));\nreturn;\nuser0:\nFireProjectile(0, \"childbolt\", -1, -1, '0 0 0', '0 0 0', 1, 0, 0, 0); Print(GetInv(0, 123));\nreturn;\nuser1:\nCreateThing(\"blast\", 0); Print(GetInv(0, 125));\nreturn;\nend\n",
+            "symbols\nmessage activated\nmessage user0\nmessage user1\nend\ncode\nactivated:\nFireProjectile(0, \"bolt\", -1, -1, '0 1 0', '0 0 0', 1, 0, 0, 0); Print(GetInv(0, 123));\nreturn;\nuser0:\nFireProjectile(0, \"childbolt\", -1, -1, '0 0 0', '0 0 0', 1, 0, 0, 0); Print(GetInv(0, 123));\nreturn;\nuser1:\nCreateThing(\"blast\", 0); Print(GetInv(0, 125));\nreturn;\nend\n",
         ).expect("Cog parses");
         let bolt = cog::parse(
             "symbols\nmessage created\nend\ncode\ncreated:\nPrint(VectorY(GetThingPos(GetSenderRef()))); SetThingPos(GetSenderRef(), '0 5 0'); SetInv(0, 123, 7);\nreturn;\nend\n",
@@ -33319,12 +33220,14 @@ fn a_thing_is_clipped_by_its_render_types_radius() {
         ).expect("Cog parses");
         let mut world = bare_world(HashMap::from([("driver.cog".into(), driver), ("bolt.cog".into(), bolt), ("blast.cog".into(), blast)]));
         for (name, kind, script) in [("driver", "actor", "driver.cog"), ("bolt", "weapon", "bolt.cog"), ("blast", "explosion", "blast.cog")] {
-            world.level.templates.push(jkl::Template {
-                name: name.into(), base: None,
-                params: vec![("type".into(), kind.into()), ("cog".into(), script.into()), ("damage".into(), "1".into())],
-                model3d: None, sprite: None,
-            });
+            let mut params = vec![("type".into(), kind.into()), ("cog".into(), script.into()), ("damage".into(), "1".into())];
+            if name == "bolt" {
+                // `_weapon` ships `collide=1`: a thing without it searches for nothing.
+                params.push(("collide".into(), "1".into()));
+            }
+            world.level.templates.push(jkl::Template { name: name.into(), base: None, params, model3d: None, sprite: None });
         }
+
         world.level.templates.push(jkl::Template {
             name: "childbolt".into(), base: None,
             params: vec![("type".into(), "weapon".into()), ("creatething".into(), "bolt".into())],
@@ -33404,31 +33307,45 @@ fn a_thing_is_clipped_by_its_render_types_radius() {
         assert!(rt.things[2].destroyed, "expiry must finish destroying the projectile");
         let blast_cog = rt.thing_class_cog[&expiry_blast] as usize;
         drop(rt);
-        let mut rt = handle.borrow_mut();
-        rt.types[1] = 2;
-        rt.things[1].health = 100.0;
-        let impact_shot = rt.player_fire_with_dispatch(0, "bolt", Some(&mut dispatch)).expect("player shot");
-        rt.things[impact_shot].pos = rt.things[1].pos;
-        rt.things[impact_shot].vel = [0.0; 3];
-        assert!(rt.impacts(0, 0.1).iter().any(|(shot, target, _)| *shot == impact_shot && *target == 1));
-        drop(rt);
+        // An impact is the weapon's own thing handler (`0x4d48c0`): the damage lands (`:84-85`),
+        // then the bolt's `fleshhit=` thing is created, its `created` reading the hurt actor
+        // (`:96-99`), then the bolt is destroyed.
+        let mut room = collide::test_room();
+        room.set_things(vec![collide::ThingSolid {
+            index: 1, centre: [0.0, 0.0, -0.9], origin: [0.0, 0.0, -0.9], radius: 0.1, z_min: -0.9, z_max: -0.7,
+            sector: 0, half: None, yaw: 0.0, angles: [0.0; 3], mesh: None, thing_flags: 0, collide: 1, owner: None,
+            kind: 2, item: false,
+        }]);
+        let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
+        let mut dispatch = |rt: &mut runtime::Runtime, events| {
+            cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut host), events).expect("Cog host");
+            true
+        };
+        let impact_shot = {
+            let mut rt = handle.borrow_mut();
+            rt.types[1] = 2;
+            rt.things[1].health = 100.0;
+            rt.things[1].pos = [0.0, 0.0, -0.9];
+            let shot = rt.player_fire_with_dispatch(0, "bolt", Some(&mut dispatch)).expect("player shot");
+            // Half a unit's flight short of the actor, inside the test room, on typeflag 8.
+            rt.things[shot].pos = [0.0, -0.4, -0.9];
+            rt.things[shot].sector = 0;
+            rt.things[shot].vel = [0.0, 4.0, 0.0];
+            rt.things[shot].type_flags = 0x8;
+            rt.template_fleshhit.insert("bolt".into(), "blast".into());
+            shot
+        };
+
+        runtime::Runtime::sith_thing_update_with_dispatch(&handle, Some(&room), 0.2, |_| {}, Some(&mut dispatch));
+
         drop(dispatch);
-        assert_eq!(host.instances[blast_cog].1.trace.prints[0], "0");
-        assert_eq!(host.instances[blast_cog].1.trace.prints[2], "0", "expiry created must precede projectile destruction");
-        drop(host);
-        app.insert_resource(sim)
-            .insert_resource(Time::<()>::default())
-            .insert_resource(CaptureDt(Some(0.1)))
-            .insert_resource(Created::default())
-            .add_systems(Update, projectile_hits);
-        app.update();
-        let sim = app.world().resource::<Sim>();
-        let rt = sim.world.borrow();
+        let rt = handle.borrow();
+        assert_eq!(rt.hits, vec![(impact_shot, 1, 1.0)]);
         assert!(rt.things[impact_shot].destroyed, "impact must remove the projectile");
-        assert_eq!(rt.things[1].health, 99.0, "blast movement must precede impact damage");
-        assert_eq!(sim.instances[blast_cog].1.trace.prints.last().map(String::as_str), Some("100"));
+        assert_eq!(rt.things[1].health, 99.0, "the handler's damage must land");
+        assert_eq!(host.instances[blast_cog].1.trace.prints.last().map(String::as_str), Some("99"), "impact damage must precede the blast's creation");
         drop(rt);
-        let mut sim = app.world_mut().remove_resource::<Sim>().expect("simulation");
+        drop(host);
         sim.world.borrow_mut().call("SetInv", &[cog::Value::Num(0.0), cog::Value::Num(123.0), cog::Value::Num(0.0)]);
         sim.world.borrow_mut().messages.push(("user0".into(), Some(0), Some(owner as i32), [0.0; 2]));
         let world = app.world().resource::<World>();

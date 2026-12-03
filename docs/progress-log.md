@@ -11181,3 +11181,79 @@ Two other differences row 208 names were examined and stay as written there. `si
 stale clip radius follows the sector thing lists, which `sithThing_EnterSector` (`0x4cd2c0`) pushes
 at the head and the port does not keep. The software renderer's eight sprites a frame do not reach
 the captures, which run the 16-bit path (`rdOpen(1)` sets `DAT_00889ef8`).
+
+## A weapon's contacts are the engine's handlers, and a shot's muzzle is the script's (#156, rows 207, 208)
+
+The port's projectile impact was a scan, `Runtime::impacts`: each frame it paired every live bolt
+with every armed body inside a cylinder and applied the first pair's damage, and a bolt that no
+sector held died on the spot. The scan, the Bevy system that applied its pairs and the cylinder are
+gone. A weapon now moves as `sithPhysics_UpdateThingPhysics` moves any `move=physics` thing
+(`prepare_gravity_body` takes a type-3 thing without the gravity bit and without mass; `_weapon`
+ships physflags `0x200`, so its gravity is 0), and `sithCollision_MoveThing` (`0x4e7950`) hands each
+record of its sweep to the weapon thing's collision handler (`0x4d48c0`) or its surface handler
+(`0x4d4e40`), which answer with the engine's word: 1 ends the record loop and carries the remainder
+on, 0 takes the next record. `sith_weapon_at_contact` sets the weapon's pose to the record's first.
+
+The handlers' arms are transliterated. A type-3 mover reaching a thing: typeflag `0x1000` turns the
+weapon into a fuse and passes; typeflag `0x400` on a thing with thingflag 4, or a `type=cog` thing
+under `0x80000`, deflects through `sithCollision_CollideHurt` (`0x4e9090`), six hits at most; an
+actor or the player with typeflag `0x2000` may block (`sithActor_thing_anim_blocked`, `0x4ed3f0`:
+`error` gates the block, `fov` is the least cosine of the look row against the line to the weapon,
+`chance` the scatter, all three from the template chain in `Runtime::template_block`; the blocker
+plays `block` or `block2` and hears `blocked`); a weapon without damage and without `0x808` passes;
+then `sithThing_DamageThing` (`0x4cc7d0`) routes by type — a positive amount on a thing that is
+neither destroyed, dead nor disabled reaches the player's shield script, an actor's path, or a
+weapon's fuse (`sithWeapon_DamageWeapon`, `0x4d4880`: typeflag `0x200` and more than 1.0 light a
+250 ms fuse, a shorter one stays) — and under typeflag 8 the target's `fleshhit=` or `explode=`
+thing is left at the contact (`sith_weapon_create_effect`) and the weapon destroyed, under `0x800`
+without `0x8` it sticks to the target (`sith_weapon_stick_to_thing`). A weapon reaching a face: a
+face with flags `0x600` destroys it; typeflag `0x400` on a `0x4000` face, or `0x80000` on any face,
+bounces it; the damage reaches a Cog-linked face; typeflag `0x4` leaves `explode=` and destroys
+(`sith_weapon_leave_effect`); typeflag `0x80` sticks it to the face. So a weapon without typeflag
+`0x4`, `+grenade2`, waits for its `timer=` as the engine's does, where the old rule killed every
+non-debris projectile on its first surface.
+
+The player is a hit as `sithCollision_SearchForThingCollisions` (`0x4e8430`) finds one. The port's
+registry has no entry for the body the walker owns, so a type-3 mover's search adds the player's
+`size=` sphere at the body's feet (`collide::Solids::search_unlisted_thing`, the function's gates —
+search flags 8 and `0x10` against thingflags `0x80` and `0x40`, `collide` non-zero, thingflags
+`0x80002` clear — its sphere test and its push; `sith_weapon_search_player`). The owner chain
+(`0x4e8430:79-88`) skips a hit whose owner is the mover's owner or that is the owner itself, which
+is how the player's own shots leave her body. `Runtime::hits` records the handlers' damage calls.
+
+The muzzle was wrong for every scripted shot. `sithWeapon_FireProjectile` (`0x4d5f20`,
+`004d5f20:40-52`) takes the muzzle as its fifth parameter: the zero vector leaves the shot where
+`sithWeapon_WeaponFireProjectile` created it, at the shooter's position (`004d45a0:26-29`, no move at
+`:49-53`); any other vector is transformed by the shooter's orient, an actor's or the player's look
+angles included, and added to that position. The `FireProjectile` verb (`0x507650`) passes its
+fourth argument there. The port read no such argument: every shot fired through the verb, each
+shipped weapon Cog's included (`cog_weap_bryar.cog:85` passes `'0.02 0.15 0.0'`), left from the
+fallback written for a shooter with neither a script nor a `fireoffset=` — one unit ahead of the eye
+and 0.1 up — so the player's bolts began through thin walls and past an actor closer than a unit.
+`fire_projectile` passes the argument to `fire_toward` now; the fallback stays for the callers that
+have no script. A shot is also born in the sector its muzzle lies in: `sithCollision_MoveThing`'s
+crossing records set it (`0x4e7950:156-185`), and the port had left the shot in its shooter's sector,
+where a muzzle across a doorway froze outside every plane of the sector it was swept in.
+
+`--hit` was calibrated on the fallback: its spot was exactly one unit from the actor, where the
+fallback muzzle put the bolt inside the body, and the spot's line was tested between points 0.15
+in from each body, which hid a wall 0.149 away. The check now stands the player on a point a sector
+holds with no face between the bodies' edges (0.09: the larger `size=` of the two plus the bolt),
+searching due west first and then round the actor, puts the eye `PLAYER_EYE` over it, and fires
+through the verb with the shipped bryar offset. On level 1 the player stands 0.8 west of thing 131
+(`reeyeesgun`) in sector 167; bolt 75 lands on it for 28 damage (22 of 50 left, the flinch rolled),
+`+bryarbolt` leaves `+laserhit` for its 0.5 s timer, and the actor's `+elaser` reaches the player for
+10 (90 of 100 left), which it never did before. `a_scripted_shot_leaves_from_its_offset_and_a_zero_offset_stays`
+holds the verb's muzzle; the handler tests of row 208 hold the arms.
+
+Readings: 614 tests; `--hit`, `--weapons`, `--items`, `--save`, `--use-item`, `--pickup`, `--muzzle`,
+`--force jump`, `--force speed` and `--force healing` pass; the route gate reads 0 failures (1 204
+fields within 0.000001; retail drift 2 of 342 fields, as before); the audio gate reads 1 drift (tick
+180), 0 failures, over two oracles regenerated from this tree: the troopers' shots now reach the
+player's sphere, so five `+laserfleshhit` `create` rows (`kbodyhit01.wav`, `exp_fleshy.snd`, at the
+contact 0.066 from the player) replace five `+laserhit` ones (`shothit02.wav`); retail's own trace
+carries `kbodyhit01.wav` at 0.487 at tick 216, the port's first at 0.4875 at tick 242. The door
+oracle is unchanged. `--things` fails at `75e53ba` too, at `a resumed path move did not continue
+toward its frame`: its own `TeleportThing(thing 1, thing 0)` has moved thing 1 to (7, 8, 9) and the
+frames it sets are absolute, so the path runs toward x = 4 from x = 7. It is not touched here. No
+shot was watched in a window.
