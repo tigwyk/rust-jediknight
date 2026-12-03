@@ -804,7 +804,7 @@ the summary, is what each check prints:
 | `sleep` suspends and resumes | `--sleep` | volume `0.10 → 0.90` across the wait |
 | the bar's music fade | `--fade` | `0.00 → 1.00 → 0.00` in 4 s of game time |
 | the menus click with their own wavs | `--ui-sounds` | `39 of 41` screens, both names present |
-| force mana | `--mana` | `20.0` per second, clamps at the 400 pool |
+| force mana | `--mana` | `force_well.cog`'s one-second pulse adds `rank / 2` and caps the pool at `rank * 50`; the runtime's own tick adds nothing (rank 4: `100 → 102 → 104`, `199 → 200`, a dead player's `100` stays) |
 | damage is two-way, death respawns | `--hit`, `--die` | 25 of 30 carried damage lands; 0 health respawns full |
 | actors close through doorways | `--ai` | `blocked true, steering at portal …` over 1206 portals |
 | the campaign graph and transitions | `--campaign`, `--transition` | passes over all 35 levels |

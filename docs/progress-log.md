@@ -11543,3 +11543,40 @@ Readings: 620 tests; `--damage-return`, `--force jump`, `--force speed`, `--forc
 `--muzzle` pass; the route gate reads 0 failures (1 204 fields within 0.000001; retail drift
 2 of 342 fields, as before); the audio gate reads 1 drift (tick 180), 0 failures. No window was
 used.
+
+## The engine's mana tick is `force_well.cog`'s (#156)
+
+The port regenerated force mana itself: `sithPlayer_Update`'s slot in the runtime added a
+calibrated 20.0 a second (`MANA_REGEN`) to bin 14 and clamped the pool at 400 (`MANA_MAX`), on the
+ground that `jkPlayer.c` was not in the source tree. The engine has no such tick.
+`sithPlayer_Update` (`0x4c89d0`) reaches the inventory only through `sithInventory_SendFire`
+(`:79`); it writes no bin.
+
+The mana is written by a Cog the engine loads as an item's. `jkHudInv_ItemDatLoad` (`0x409230`)
+reads each `items.dat` row past its five fixed fields as key and value, and a key named `cog` has
+its value loaded with `sithCog_Load` and `0x40` set on the loaded Cog (`:67-69`). The jedi rank
+row (bin 20) names `cog-force_well.cog`. Its `startup` sleeps one second and arms `SetPulse(1.0)`;
+each `pulse` returns at once for a dead player (`GetThingHealth(player) < 1`), otherwise adds
+`rank / 2` to bin 14 through `ChangeInv` and, when the bin is above `rank * 50`, sets it to
+`rank * 50` through `SetInv`. A Jedi therefore regenerates `rank / 2` a second into a pool of
+`rank * 50`: 2 a second into 200 at rank 4, 4 a second into 400 at rank 8, and a rank-0 player
+has neither.
+
+The port already ran that Cog — the item Cogs are instances from level setup, `startup` is
+delivered to them at `sithOpenPostProcess`'s broadcast, `resume_sleeping_labels` resumes the
+`Sleep(1.0)` and `run_pulses_and_timers` fires the pulse — so the live game added the 20 a second
+first and then let the pulse cut the pool back to `rank * 50` once a second. The own tick is gone:
+`MANA_REGEN`, `MANA_MAX`, `Runtime::mana_regen` and `Runtime::mana_max` are deleted, and
+`sith_player_update`'s doc names the Cog.
+
+`--mana` now runs `force_well.cog` from the GOB against a runtime with rank 4 and a pool of 100,
+advancing the clock, the pulses and the sleep as the systems do. Two seconds of the runtime's
+tick alone leave 100. `startup` arms a one-second pulse once its sleep ends. The readings are 102
+at 2.5 s and 104 at 3.5 s (`rank / 2` per pulse, the first one a second after the arm); 199 goes
+to 200 and stays there (`rank * 50`); a dead player's pool stays at 100. The check used to assert
+the calibrated rate (`100 -> 120` in a second, the clamp at 400).
+
+Readings: 620 tests; `--mana`, `--force jump`, `--force speed`, `--force healing`, `--weapons`,
+`--items`, `--save`, `--use-item`, `--pickup`, `--bins`, `--sleep` and `--fade` pass; the route
+gate reads 0 failures (1 204 fields within 0.000001; retail drift 2 of 342 fields, as before);
+the audio gate reads 1 drift (tick 180), 0 failures. No window was used.

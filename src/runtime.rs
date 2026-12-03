@@ -794,15 +794,6 @@ impl ThingState {
     }
 }
 
-/// Force mana per second, and the pool ceiling.
-///
-/// The ceiling is **data**: level 1 starts the player with 400 and `force_heal.cog` takes it to 200
-/// (§16.5), so the pool is 400. The *rate* is calibrated — the engine regenerates in `jkPlayer.c`,
-/// which this source tree does not carry — chosen to refill a spent pool in about twenty seconds.
-pub const MANA_REGEN: f32 = 20.0;
-/// See `MANA_REGEN`.
-pub const MANA_MAX: f32 = 400.0;
-
 /// How fast a grabbed thing is dragged in, how far a pull reaches, and where it stops.
 ///
 /// All three are **calibrated**, not recovered: `jkSetTarget`'s drag lives in `jkPlayer.c`, which this
@@ -2506,12 +2497,6 @@ pub struct Runtime {
     /// world — `sithPlayerActions_Activate` (`0x4fc0a0`) writes it before its sweep, and an actor's
     /// `opendoors` instinct runs the same function, so the two share the 250 ms wait.
     pub last_activate: f32,
-    /// Force mana regeneration per second, and the pool's ceiling. The rate is calibrated: the
-    /// engine's own tick is in `jkPlayer.c`, absent here. `force_heal.cog` spends `20 * rank` of bin
-    /// 14, so a full pool is 200.
-    pub mana_regen: f32,
-    /// See `mana_regen`.
-    pub mana_max: f32,
     /// Per-thing engine state the force scripts read and write, kept beside the core record because
     /// only those scripts use it: `GetActorFlags`/`SetActorFlags` (grip's `0x40000` hold, blinded
     /// `0x800`, excluded `0x100`), `GetItemFlags` (CTF flag `0x8`), `GetLifeLeft`/`SetLifeLeft`, the
@@ -3849,8 +3834,6 @@ impl Runtime {
             sector_links: Vec::new(),
             link_masks: Default::default(),
             surface_links: Vec::new(),
-            mana_regen: MANA_REGEN,
-            mana_max: MANA_MAX,
             // Type flags are initialized with the things above.
             ai_flags: Default::default(),
             life_left: Default::default(),
@@ -5005,8 +4988,9 @@ impl Runtime {
     }
 
     /// `sithPlayer_Update`'s (`0x4c89d0`) slot for the local player: the palette effect's tint
-    /// and add-light decay, then `sithWeapon_UpdateActorWeaponState`, plus the port's force mana
-    /// regeneration (which the engine runs from `jkPlayer`, not here).
+    /// and add-light decay, then `sithWeapon_UpdateActorWeaponState` and `sithInventory_SendFire`.
+    /// Force mana has no tick of its own here: `force_well.cog`, the Cog `items.dat` binds to jedi
+    /// rank (bin 20), adds `rank / 2` to bin 14 on each one-second pulse and caps it at `rank * 50`.
     ///
     /// shortcut: the pit-fall arm runs in the body's move, where the falling velocity is live.
     fn sith_player_update(&mut self, dt: f32) {
@@ -5020,20 +5004,6 @@ impl Runtime {
         }
         self.sith_weapon_update_actor_weapon_state();
         self.sith_inventory_send_fire();
-        // Force mana regenerates — but only for a Jedi that has a pool. `kyle.cog`'s class script
-        // carries the rule (`Set Mana to full`: `SetInv(player, 14, GetInv(player, 20) * 50)`), so a
-        // rank-0 player has no mana to regenerate; retail's level-2 save carries no bin 14 for exactly
-        // that reason, while the port used to credit a pool out of nothing. A pool a script or a save
-        // already gave the player still regenerates whatever the rank.
-        let rank = self.inv.get(&crate::force::RANK).copied().unwrap_or(0.0);
-        let has_pool = self.inv.get(&14).copied().unwrap_or(0.0) > 0.0;
-        if rank > 0.0 || has_pool {
-            // `force_heal.cog` spends `20 * rank` of bin 14; the *rate* is calibrated (§16.5) because
-            // the engine's own tick lives in `jkPlayer.c`, which this source tree does not carry.
-            if let Some(mana) = self.inv.get_mut(&14) {
-                *mana = (*mana + self.mana_regen * dt).min(self.mana_max);
-            }
-        }
     }
 
     /// `sithInventory_SendFire` (`0x4d3020`): every bin with a positive activation delay whose next

@@ -7239,33 +7239,76 @@ fn main() {
     }
 
     if mana_check {
-        // `force_heal.cog` spends `20 * rank` of bin 14 and expects the pool to come back. The rate is
-        // calibrated, the ceiling is data (200), and both are asserted so a drift shows up (§16.5).
-        let handle = runtime::Runtime::handle(&world.level);
-        let mut rt = handle.borrow_mut();
-        let player = rt
-            .templates
-            .iter()
-            .position(|t| t.eq_ignore_ascii_case("walkplayer"))
-            .expect("a level has a walkplayer");
-        // The pool is the rank's: `kyle.cog`'s `Set Mana to full` is `SetInv(player, 14,
-        // GetInv(player, 20) * 50)`, so a Jedi needs a rank before there is anything to regenerate.
-        rt.inv.insert(force::RANK, 4.0);
-        rt.inv.insert(14, 0.0);
-        let empty = rt.inv.get(&14).copied().unwrap_or(0.0) as f64;
-        for _ in 0..60 {
-            rt.step(None, 1.0 / 60.0);
+        // The engine has no mana tick: `sithPlayer_Update` (`0x4c89d0`) writes no inventory bin.
+        // `jkHudInv_ItemDatLoad` (`0x409230`) loads `force_well.cog`, the Cog `items.dat` binds to
+        // jedi rank (bin 20), as a Cog of the static world; its one-second pulse adds `rank / 2` to
+        // bin 14 and caps the pool at `rank * 50`, and does nothing for a dead player. The port used
+        // to add a calibrated 20 a second of its own on top of that.
+        let Some(raw) = gobs.read("cog\\force_well.cog") else {
+            println!("mana: no `cog\\force_well.cog` in this install's archives");
+            return;
+        };
+        let script = cog::parse(&String::from_utf8_lossy(&raw)).expect("`force_well.cog` parses");
+        let sim_world = runtime::Runtime::handle(&world.level);
+        let mut vm = cog::Vm::with_world(sim_world.clone());
+        script.bind(&mut vm, &[]);
+        {
+            let mut rt = sim_world.borrow_mut();
+            rt.inv.insert(force::RANK, 4.0);
+            rt.inv.insert(14, 100.0);
         }
-        let after = rt.inv.get(&14).copied().unwrap_or(0.0) as f64;
-        println!("mana: {empty} -> {after:.1} after one second of regeneration");
-        assert!(after > 10.0, "mana did not regenerate in a second (got {after:.1})");
-        // Keep going to the ceiling, then past it.
-        for _ in 0..1200 {
-            rt.step(None, 1.0 / 60.0);
+        let mana = |rt: &runtime::Runtime| rt.inv.get(&14).copied().unwrap_or(0.0);
+        // The runtime's own tick moves no mana.
+        for _ in 0..120 {
+            sim_world.borrow_mut().step(None, 1.0 / 60.0);
         }
-        let full = rt.inv.get(&14).copied().unwrap_or(0.0) as f64;
-        println!("mana: clamps at {full:.1} (pool {})", rt.mana_max);
-        assert!((full - rt.mana_max as f64).abs() < 0.5, "mana did not clamp at the pool ceiling");
+        let alone = mana(&sim_world.borrow());
+        println!("mana: {alone} after two seconds of the runtime's tick alone (rank 4, pool 100)");
+        assert_eq!(alone, 100.0, "the runtime's tick regenerated mana by itself");
+        // Run game time the way the systems do: the clock advances, a pulse fires when due and the
+        // `Sleep(1.0)` in `startup` resumes. The pulse is armed one second in and first fires a
+        // second later, so every reading is taken half a second past a whole one.
+        let _ = vm.run_label(&script, "startup");
+        let mut advance = |half_seconds: usize| {
+            for _ in 0..half_seconds * 30 {
+                vm.now += 1.0 / 60.0;
+                if let Some((interval, next)) = vm.pulse
+                    && vm.now >= next
+                {
+                    vm.pulse = Some((interval, vm.now + interval));
+                    let _ = vm.run_label(&script, "pulse");
+                }
+                if let Some(label) = vm.sleeping_label().map(str::to_string)
+                    && !vm.sleeping()
+                {
+                    let _ = vm.run_label(&script, &label);
+                }
+            }
+            (mana(&sim_world.borrow()), vm.pulse.map(|(interval, _)| interval))
+        };
+        let (first, armed) = advance(5);
+        println!("mana: `startup` armed a {armed:?} second pulse after its sleep");
+        assert_eq!(armed, Some(1.0), "`force_well.cog` did not arm its one-second pulse");
+        println!("mana: {first} at 2.5 s (one pulse at rank 4)");
+        assert_eq!(first, 102.0, "the first pulse did not add rank / 2");
+        let second = advance(2).0;
+        assert_eq!(second, 104.0, "the second pulse did not add rank / 2 (got {second})");
+        // The pool is the rank's: 200 at rank 4.
+        sim_world.borrow_mut().call("ChangeInv", &[cog::Value::Num(0.0), cog::Value::Num(14.0), cog::Value::Num(199.0)]);
+        let capped = advance(2).0;
+        println!("mana: 199 -> {capped} one pulse later (rank * 50)");
+        assert_eq!(capped, 200.0, "the pulse did not cap the pool at rank * 50");
+        assert_eq!(advance(2).0, 200.0, "the pool rose past rank * 50");
+        // A dead player regenerates nothing.
+        {
+            let mut rt = sim_world.borrow_mut();
+            let player = rt.local_player().expect("a level has a local player");
+            rt.things[player].health = 0.0;
+            rt.call("SetInv", &[cog::Value::Num(0.0), cog::Value::Num(14.0), cog::Value::Num(100.0)]);
+        }
+        let dead = advance(2).0;
+        println!("mana: 100 -> {dead} one pulse later, player dead");
+        assert_eq!(dead, 100.0, "a dead player regenerated mana");
         println!("--- mana check passed ---");
         return;
     }
