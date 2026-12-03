@@ -891,6 +891,16 @@ impl Default for BinFire {
     }
 }
 
+/// A hit on the player that waits for the tick's Cog host: what `sithThing_DamageThing` passed, the
+/// attacker, and for a weapon's own hit the weapon the encounter chronology is told of.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingPlayerDamage {
+    pub amount: f32,
+    pub kind: u32,
+    pub source: usize,
+    pub weapon: Option<usize>,
+}
+
 /// `SITH_SURFACE_COG_LINKED` (2): `sithCog_LinkCog` (`0x4df610:67`) ORs it into a surface's
 /// surfflags when a cog links it; `sithThing_AttachThingToSurface` (`0x4cde80:50`) tests it
 /// before sending `entered`.
@@ -2863,6 +2873,12 @@ pub struct Runtime {
     /// `ActivateBin` activated it, its fire delay and its next fire, each -1 when unset. Absent is all
     /// -1. `sithInventory_SendFire` sends the bin's Cog `fire` on that cadence.
     pub bin_fire: BTreeMap<i32, BinFire>,
+    /// Hits on the player taken inside a thing update, each waiting for the tick's Cog host to run
+    /// its `damaged` broadcast ([`Self::flush_player_damage`]); applied without one when the update
+    /// ends.
+    pub(crate) pending_player_damage: Vec<PendingPlayerDamage>,
+    /// Whether a thing update is running, which is when the player's hits wait for its host.
+    in_thing_update: bool,
     pub bin_wait: BTreeMap<i32, f32>,
     /// Seconds this world has been stepped, which the hold timers read.
     pub time: f32,
@@ -3973,6 +3989,8 @@ impl Runtime {
             inv_available: BTreeMap::new(),
             inv_activated: BTreeMap::new(),
             bin_fire: BTreeMap::new(),
+            pending_player_damage: Vec::new(),
+            in_thing_update: false,
             bin_wait: BTreeMap::new(),
             time: 0.0,
             update_frame: 0,
@@ -4730,7 +4748,7 @@ impl Runtime {
         dt: f32,
         callback: impl FnMut(bool),
     ) -> ThingMotion {
-        Self::sith_thing_update_with_dispatch(world, geometry, dt, callback, None)
+        Self::sith_thing_update_with_dispatch(world, geometry, dt, callback, None, None)
     }
 
     pub(crate) fn sith_thing_update_with_dispatch(
@@ -4739,6 +4757,7 @@ impl Runtime {
         dt: f32,
         mut callback: impl FnMut(bool),
         mut spawn_dispatch: Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
+        mut player_damage: Option<&mut dyn FnMut(&mut Runtime)>,
     ) -> ThingMotion {
         let active = {
             let mut rt = world.borrow_mut();
@@ -4752,6 +4771,7 @@ impl Runtime {
         };
         for index in 0..count {
             let active = world.borrow_mut().sith_thing_update_one(&mut pass, geometry, index, &mut spawn_dispatch);
+            Self::land_queued_player_damage(world, &mut player_damage);
             if active {
                 let mut dispatch = || callback(false);
                 let mut contact = ContactRuntime::Mover { world, index, dispatch: &mut dispatch };
@@ -4764,6 +4784,7 @@ impl Runtime {
                     let mut runtime = world.borrow_mut();
                     spawn_dispatch(&mut runtime, events);
                 }
+                Self::land_queued_player_damage(world, &mut player_damage);
                 world.borrow_mut().sith_puppet_thing_key(&mut pass, index);
                 world.borrow_mut().sith_puppet_update_thing_move(index);
                 world.borrow_mut().sith_puppet_idle_roll(index);
@@ -4785,6 +4806,7 @@ impl Runtime {
     /// The per-frame tables `sithThing_Update`'s loop reads, and the one-time load attach.
     fn thing_update_begin(&mut self, geometry: Option<&crate::collide::Solids>, dt: f32) -> ThingPass {
         self.hits.clear();
+        self.in_thing_update = true;
         let moved = std::mem::take(&mut self.respawned);
         // `sithPhysics.c`: a body in a `SITH_SECTOR_USETHRUST` sector gets `thrust * dt` added to its
         // velocity each step, exactly like gravity. Level 21's core tube lifts what stands in it.
@@ -6186,6 +6208,9 @@ impl Runtime {
 
     /// Finish the thing update and report all moved things.
     fn thing_update_end(&mut self, pass: ThingPass) -> ThingMotion {
+        // What the update queued for the player lands now, without a host when the caller gave none.
+        self.in_thing_update = false;
+        self.flush_player_damage(None);
         let ThingPass { mut moved, turned, blocked, arrived, .. } = pass;
         for index in std::mem::take(&mut self.respawned) {
             if !moved.contains(&index) { moved.push(index); }
@@ -11193,28 +11218,18 @@ impl Runtime {
 
     /// The handlers' `sithThing_DamageThing(target, weapon, damage, damageClass)` (`0x4d48c0:84-85`,
     /// `:110-111`) with the port's encounter chronology and hit lines: a shot that lands on the
-    /// player is a hit, anything else a miss — retail's fixture only sees impacts on the player.
+    /// player is a hit, anything else a miss — retail's fixture only sees impacts on the player. The
+    /// player's hit lands when the tick flushes it ([`Self::flush_player_damage`]), which tells the
+    /// landing there.
     fn sith_weapon_damage_thing(
         contact: &mut ContactRuntime<'_>, weapon: usize, target: usize, damage: f32, kind: u32,
     ) {
         contact.with(|rt| {
             let player = rt.local_player() == Some(target);
-            let before = if player { Some(rt.player_shields() + rt.things[target].health) } else { None };
             rt.hits.push((weapon, target, damage));
             rt.sith_thing_damage_thing(target, weapon, damage, kind);
-            let landed = before.is_some_and(|before| rt.player_shields() + rt.things[target].health < before - 1e-4);
-            if landed {
-                rt.note_shot_landed(weapon);
-            } else {
+            if !player {
                 rt.note_shot_lost(weapon);
-            }
-            if std::env::var_os("BK_HIT_TRACE").is_some() {
-                eprintln!(
-                    "hit: thing {target} ({}) took {damage:.0} from {weapon} (owner {:?}); {:.0} health left",
-                    rt.templates.get(target).map(String::as_str).unwrap_or(""),
-                    rt.things[weapon].owner,
-                    rt.things[target].health
-                );
             }
         });
     }
@@ -14015,8 +14030,9 @@ impl Runtime {
 
     /// `sithThing_DamageThing(target, sender, amount, class)` (`0x4cc7d0`): a positive amount on a
     /// thing that is neither destroyed (`2`), dead (`0x200`) nor disabled (`0x80000`) reaches the
-    /// type's own path — the player the shield script, an actor the actor path with the sender's
-    /// parent as attacker, a weapon [`Self::sith_weapon_damage_weapon`], and any other type nothing.
+    /// type's own path — the player [`Self::damage_player`] with the sender's parent as attacker, an
+    /// actor the actor path with the same attacker, a weapon [`Self::sith_weapon_damage_weapon`], and
+    /// any other type nothing. Inside a thing update the player's hit waits for the tick's Cog host.
     /// shortcut: a cog-linked (`0x400`) thing's scripts are asked to replace the amount only on the
     /// actor path, which runs that round trip itself.
     fn sith_thing_damage_thing(&mut self, target: usize, sender: usize, amount: f32, class: u32) {
@@ -14025,7 +14041,13 @@ impl Runtime {
         }
         match self.types.get(target).copied() {
             Some(2 | 10) if target == self.player_thing() => {
-                self.damage_player(amount, class);
+                let source = self.thing_parent(sender);
+                if self.in_thing_update {
+                    let weapon = (self.types.get(sender).copied() == Some(3)).then_some(sender);
+                    self.pending_player_damage.push(PendingPlayerDamage { amount, kind: class, source, weapon });
+                } else {
+                    self.damage_player(amount, class, source as i64, None);
+                }
             }
             Some(2 | 10) => {
                 let source = self.thing_parent(sender) as i64;
@@ -14351,17 +14373,22 @@ impl Runtime {
         Some(index)
     }
 
-    /// Damage the **player**: `sithActor_DamageActor`'s subtraction, with the shield bar standing
-    /// in front of health the way the shipped `item_shields.cog` does it.
+    /// `sithActor_DamageActor` (`0x4ecc90`) for the local player: the guards, the `damaged`
+    /// broadcast, the subtraction and the kill. A typeflag-8 thing refuses everything but a fall
+    /// (`:19-20`) and a dead one takes nothing (`:21`); then `sithInventory_BroadcastMessage` (`0x4d24a0`)
+    /// sends `damaged` (message 10) under mask `0x10` to the item Cogs that are available and carry
+    /// the flag, in bin order, and each handler's `ReturnEx` is the next one's damage (`:22-26`); an
+    /// answer of zero ends the hit there. What lands is the engine's order: the subtraction, the
+    /// palette tint at `damage × 0.04`, and death under `_DAT_005230b8`, which is 1.0.
     ///
-    /// The engine does not absorb shield-first in C: it broadcasts `damaged` to the player's
-    /// inventory item cogs whose `items.dat` flags carry `0x10` (`sithInventory_BroadcastMessage`,
-    /// `0x4d24a0`) and applies the amount the handler returns. Bin 60's script (`item_shields.cog`)
-    /// owns the bar: it spends the whole hit on it, stops a hit while the bar is above 50, and lets
-    /// health take a share that grows as the bar falls (see [`Self::shield_script`], which is that
-    /// script's arithmetic). The runtime's bar is a field rather than a VM, so the script's branch is
-    /// ported here; the draw and sound half of the script is not (ledger).
-    pub fn damage_player(&mut self, amount: f32, kind: u32) -> (f32, f32) {
+    /// The broadcast needs the app's Cog host. Inside a thing update the handlers queue the hit
+    /// ([`Self::sith_thing_damage_thing`]) and the tick flushes it with its host
+    /// ([`Self::flush_player_damage`]); a call without a host lands unsplit, as it does for a player
+    /// with no item Cog. `damage_typed_from` (the verbs, falls, drowning) still reaches the player
+    /// without the broadcast.
+    pub fn damage_player(
+        &mut self, amount: f32, kind: u32, source: i64, host: Option<&mut dyn crate::cog::CogDispatch>,
+    ) -> (f32, f32) {
         let player = self.player_thing();
         // The player goes through the same guard as any actor (`sithActor_DamageActor` takes the
         // player branch too), so a scripted invulnerability covers bolts as well as everything else.
@@ -14377,34 +14404,21 @@ impl Runtime {
                 self.things.get(player).map(|t| t.health).unwrap_or(0.0),
             );
         }
-        // `sithActor_DamageActor` tints the local player's palette on damage that lands, before the
-        // shields are spent: its call is `sithPlayer_AddDynamicTint(damage * 0.04, 0, 0)`.
-        add_dynamic_tint(&mut self.tint, [amount * DAMAGE_TINT, 0.0, 0.0]);
         let before_shields = self.player_shields();
         let before_health = self.things.get(player).map(|t| t.health).unwrap_or(0.0);
         let before = before_shields + before_health;
-        // `item_shields.cog` has branches for energy (2), fire (4) and saber (16) only; any other
-        // kind reaches health with the bar untouched, exactly as the script does.
-        let mut left = amount;
-        if before_shields > 0.0
-            && matches!(kind, DAMAGE_ENERGY | DAMAGE_FIRE | DAMAGE_SABER)
-        {
-            let (health_part, shields_left) =
-                Self::shield_script(kind, before_shields, amount);
-            self.set_player_shields(shields_left);
-            left = health_part;
+        if before_health <= 0.0 {
+            return (before_shields, before_health);
         }
-        let was_dead = self.things.get(player).is_some_and(|t| t.flags & 0x200 != 0);
-        if let Some(thing) = self.things.get_mut(player) {
-            thing.health = (thing.health - left).max(0.0);
-            if thing.health <= 0.0 {
-                thing.destroyed = true;
-                // `sithActor_KillActor` runs its body only for a thing not yet dead (`0x200`).
-                if !was_dead {
-                    self.sith_player_player_killed_action(player, None);
-                    self.sith_camera_killed_player(player);
-                }
-            }
+        let amount = match host {
+            Some(host) => self.sith_inventory_broadcast_message(host, source, amount, kind),
+            None => amount,
+        };
+        // An answer of zero returns before anything lands (`:24-26`). The rest is the shared path:
+        // the subtraction, the tint, `sithActor_KillActor`'s player arm, the puppet's flinch and the
+        // hurt sound.
+        if amount != 0.0 {
+            self.damage_typed_from(player as i64, amount, kind, source);
         }
         if self.encounter_events_enabled {
             let health = self.things.get(player).map(|t| t.health).unwrap_or(0.0);
@@ -14424,32 +14438,71 @@ impl Runtime {
         (self.player_shields(), self.things.get(player).map(|t| t.health).unwrap_or(0.0))
     }
 
-    /// `item_shields.cog`'s `damaged` arithmetic for one protected hit: `(health damage, bar after)`.
-    ///
-    /// Energy and fire share the branch this mirrors, saber halves the hit first. The bar takes the
-    /// whole hit; a bar above **50** stops it completely; a hit that crosses 50 loses what it
-    /// overshot; and the rest is scaled by `1 - shieldsLeft / 50` on the script's raw `shieldsLeft`.
-    /// That factor is **above 1** when the hit spent the bar (the script keeps the negative value),
-    /// which is why the door fixture's health loss per hit grows as the bar empties.
-    fn shield_script(kind: u32, shields: f32, damage: f32) -> (f32, f32) {
-        let damage = if kind == DAMAGE_SABER { damage * 0.5 } else { damage };
-        let shields_left = shields - damage;
-        let mut health = if shields_left > 50.0 {
-            0.0
-        } else if shields > 50.0 {
-            damage - (shields - 50.0)
-        } else {
-            damage
-        };
-        if health > 0.0 {
-            health *= 1.0 - shields_left / 50.0;
+    /// `sithInventory_BroadcastMessage` (`0x4d24a0`) as `sithActor_DamageActor` sends it for the
+    /// player (`004ecc90:22-23`): message 10, `damaged`, under mask `0x10`. Each bin in order whose
+    /// type is registered (`& 1`), whose entry is available (`+8 & 4`, `SetInvAvailable`), whose
+    /// `items.dat` flags carry the mask and which has a Cog hears it through `sithCog_SendMessageEx`
+    /// with the player as sender (type 3) and the attacker as source, and its answer is the next
+    /// bin's damage (`004d24a0:28-35`). `items.dat` gives the mask to `f_absorb` (28),
+    /// `f_protection` (29) and `shields` (60).
+    fn sith_inventory_broadcast_message(
+        &mut self, host: &mut dyn crate::cog::CogDispatch, source: i64, mut damage: f32, kind: u32,
+    ) -> f32 {
+        let player = self.player_thing();
+        let cogs: Vec<i32> = self
+            .bin_cog_index
+            .iter()
+            .filter(|(bin, _)| self.item_flags.contains_key(*bin) && self.inventory_available(**bin) && self.bin_flag(**bin, 0x10))
+            .map(|(_, cog)| *cog)
+            .collect();
+        for cog in cogs {
+            damage = host.broadcast(self, cog, "damaged", player, source, [damage as f64, kind as f64]);
         }
-        // `damage = damage + halfdamage` puts the saber's other half back before it lands.
-        if kind == DAMAGE_SABER {
-            health += damage;
+        damage
+    }
+
+    /// Land what the update queued for the player, in order, through [`Self::damage_player`] with the
+    /// host; a weapon's own hit is told landed or lost by what the bars did.
+    pub(crate) fn flush_player_damage(&mut self, mut host: Option<&mut dyn crate::cog::CogDispatch>) {
+        for hit in std::mem::take(&mut self.pending_player_damage) {
+            let player = self.player_thing();
+            let before = self.player_shields() + self.things[player].health;
+            let (amount, kind, source) = (hit.amount, hit.kind, hit.source as i64);
+            let _ = match host.as_mut() {
+                Some(host) => self.damage_player(amount, kind, source, Some(&mut **host)),
+                None => self.damage_player(amount, kind, source, None),
+            };
+            let landed = self.player_shields() + self.things[player].health < before - 1e-4;
+            if let Some(weapon) = hit.weapon {
+                if landed {
+                    self.note_shot_landed(weapon);
+                } else {
+                    self.note_shot_lost(weapon);
+                }
+            }
+            if std::env::var_os("BK_HIT_TRACE").is_some() {
+                eprintln!(
+                    "hit: the player took {} from {} (weapon {:?}); {:.0} health left",
+                    hit.amount,
+                    hit.source,
+                    hit.weapon,
+                    self.things[player].health
+                );
+            }
         }
-        // `SetInv(player, 60, shieldsLeft)` clamps at the item's own minimum, 0.
-        (health, shields_left.max(0.0))
+    }
+
+    /// The engine's `sithActor_DamageActor` broadcasts from inside the handler; the port's handler
+    /// has no Cog host, so the hit lands as soon as the caller's flush is at hand, which is after
+    /// that thing's update and before the next thing's.
+    fn land_queued_player_damage(world: &World, player_damage: &mut Option<&mut dyn FnMut(&mut Runtime)>) {
+        if player_damage.is_none() || world.borrow().pending_player_damage.is_empty() {
+            return;
+        }
+        let mut rt = world.borrow_mut();
+        if let Some(flush) = player_damage.as_deref_mut() {
+            flush(&mut rt);
+        }
     }
 
     /// Move the player's body to `pos` and publish the runtime's own pose at once. The one entry
@@ -14561,7 +14614,8 @@ impl Runtime {
         let was_dead = self.things.get(index).is_some_and(|t| t.flags & 0x200 != 0);
         let left = if let Some(t) = self.things.get_mut(index) {
             t.health -= amount;
-            if t.health <= 0.0 {
+            // `sithActor_DamageActor` (`004ecc90:51`) kills under `_DAT_005230b8`, which is 1.0.
+            if t.health < 1.0 {
                 t.health = 0.0;
                 t.destroyed = true;
                 died = true;
@@ -14699,7 +14753,7 @@ impl Runtime {
     fn hurt_mode(kind: u32) -> &'static str {
         match kind {
             DAMAGE_ENERGY => "hurtenergy", // mode 0x39
-            0x04 => "hurtfire",            // 0x3a, `DAMAGE_FIRE`
+            DAMAGE_FIRE => "hurtfire",      // 0x3a
             0x08 => "hurtmagic",           // 0x3b, `DAMAGE_FORCE`
             DAMAGE_SABER => "hurtspecial", // 0x3c
             0x20 => "drowning",            // 0x3d, `DAMAGE_DROWN`
@@ -17980,7 +18034,10 @@ impl Runtime {
             "vectorz" => Value::Num(args.first().map(vec3).unwrap_or([0.0; 3])[2] as f64),
             "getlocalplayerthing" => Value::Num(self.player_thing() as f64),
             "getdifficulty" => Value::Num(1.0),
-            "isinvactivated" => Value::Num(0.0),
+            // `sithInventory_IsInventoryActivated` (`0x4d2110`): a registered bin's activated bit.
+            "isinvactivated" => Value::Num(
+                f64::from(u8::from(self.bin_flag(idx(1) as i32, 1) && self.inv_activated.get(&(idx(1) as i32)) == Some(&true))),
+            ),
             _ => Value::Num(0.0),
         }
     }
@@ -19209,13 +19266,6 @@ mod tests {
         rt
     }
 
-    /// [`door_runtime`] after `kyle.cog`'s `init_kyle`, which starts each level's bar at 100 at least.
-    fn shielded_runtime() -> Runtime {
-        let mut rt = door_runtime();
-        rt.set_player_shields(100.0);
-        rt
-    }
-
     fn walk_body(pos: Vec3) -> PlayerBody {
         PlayerBody {
             pos,
@@ -19771,7 +19821,7 @@ mod tests {
         assert!(!rt.pov_camera(), "the external camera is not the POV");
         rt.sith_camera_killed_player(1);
         assert_eq!(rt.current_camera, 1, "a trooper's death moves no camera");
-        let (_, health) = rt.damage_player(1000.0, DAMAGE_ENERGY);
+        let (_, health) = rt.damage_player(1000.0, DAMAGE_ENERGY, 0, None);
         assert_eq!(health, 0.0);
         assert_eq!(rt.death_camera_body(), Some([50.0, 0.0, 0.0]), "the death camera follows the player's body");
         assert!(!rt.external_camera());
@@ -20590,104 +20640,32 @@ mod tests {
         assert!(!rt.encounter_shot_time.contains_key(&shot), "a resolved shot is not reported twice");
     }
 
-    /// The door fixture's own player bars, hit for hit (`tools/parity/encounter/door_encounter.tsv`,
-    /// 9.9 s: `player` rows at 3, 11, 18, 23, 30, 37, 43, 52, 60, 69, 78, 85 and 93 tenths). The
-    /// engine's split is not shield-first: `item_shields.cog`'s `damaged` handler (bin 60) spends the
-    /// whole hit on the bar but lets health take a share that grows as the bar falls, and the
-    /// fixture's `100 -> 22.3` health is what that arithmetic produces for thirteen ~11.3-point
-    /// energy bolts. The expected bars are the fixture's literals, not a recomputation.
-    #[test]
-    fn the_door_fixtures_player_bars_come_out_of_the_shields_script_per_hit() {
-        let mut rt = shielded_runtime();
-        // (shields, health) after each of the fixture's thirteen hits.
-        let fixture = [
-            (88.6, 100.0),
-            (77.4, 100.0),
-            (66.1, 100.0),
-            (54.8, 100.0),
-            (43.4, 99.1),
-            (32.1, 95.1),
-            (20.7, 88.4),
-            (9.4, 79.2),
-            (0.0, 67.5),
-            (0.0, 56.2),
-            (0.0, 45.0),
-            (0.0, 33.6),
-            (0.0, 22.3),
-        ];
-        for (index, (shields, health)) in fixture.iter().enumerate() {
-            let (got_shields, got_health) = rt.damage_player(11.3, DAMAGE_ENERGY);
-            assert!(
-                (got_shields - shields).abs() < 0.3,
-                "hit {}: shields {got_shields:.2}, fixture {shields}",
-                index + 1
-            );
-            assert!(
-                (got_health - health).abs() < 0.3,
-                "hit {}: health {got_health:.2}, fixture {health}",
-                index + 1
-            );
-        }
-    }
-
-    /// The script only acts on the kinds it names: energy (2) and fire (4) share a branch, saber
-    /// (16) gets half protection, and every other kind — an explosion's impact, force, falls —
-    /// reaches health untouched, bar and all.
-    #[test]
-    fn only_energy_fire_and_saber_hits_meet_the_shield_script() {
-        let mut rt = shielded_runtime();
-        assert_eq!(rt.damage_player(30.0, DAMAGE_IMPACT), (100.0, 70.0), "impact bypasses the bar");
-
-        let mut rt = shielded_runtime();
-        let (shields, health) = rt.damage_player(11.3, DAMAGE_FIRE);
-        assert!((shields - 88.7).abs() < 1e-3, "fire: shields {shields}");
-        assert_eq!(health, 100.0, "fire behind a full bar must not reach health");
-
-        let mut rt = shielded_runtime();
-        // Half of 20 is 10; the bar takes 10 and health the same 10 (`damage + halfdamage`).
-        assert_eq!(rt.damage_player(20.0, DAMAGE_SABER), (90.0, 90.0), "saber half protection");
-    }
-
     /// A landed player hit carries the bar **after** the hit and the amount the bars actually lost,
-    /// which is what the retail capture writes (`amount = previous shields + health - current`).
+    /// which is what the retail capture writes (`amount = previous shields + health - current`); a
+    /// hit the invulnerability refuses is not a landed hit and writes no row.
     #[test]
     fn encounter_telemetry_queues_landed_player_hits_with_the_bar_after() {
         let mut rt = door_runtime();
         rt.encounter_events_enabled = true;
         rt.set_player_shields(50.0);
         rt.time = 3.0;
-        rt.damage_player(11.3, DAMAGE_ENERGY);
-        rt.time = 3.5;
-        rt.damage_player(11.3, DAMAGE_ENERGY);
-        let hits: Vec<(f32, f32, f32, f32, f32, f32)> = rt
-            .encounter_events
-            .iter()
-            .filter_map(|event| match event {
-                EncounterEvent::Hit { t, amount, shields, health, health_lost, shields_lost } =>
-                    Some((*t, *amount, *shields, *health, *health_lost, *shields_lost)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(hits.len(), 2, "one hit row per landed shot");
-        assert!((hits[0].0 - 3.0).abs() < 1e-5);
-        // Bar 50 -> 38.7, health takes 11.3 * (1 - 38.7/50).
-        assert!((hits[0].1 - 13.8538).abs() < 1e-3, "amount {}", hits[0].1);
-        assert!((hits[0].2 - 38.7).abs() < 1e-3, "shields {}", hits[0].2);
-        assert!((hits[0].3 - 97.4462).abs() < 1e-3, "health {}", hits[0].3);
-        // The split: the bar took the whole 11.3, health the rest of the loss.
-        assert!((hits[0].4 - 2.5538).abs() < 1e-3, "health lost {}", hits[0].4);
-        assert!((hits[0].5 - 11.3).abs() < 1e-3, "shields lost {}", hits[0].5);
-        // Bar 38.7 -> 27.4, health takes 11.3 * (1 - 27.4/50).
-        assert!((hits[1].1 - 16.4076).abs() < 1e-3, "amount {}", hits[1].1);
-        assert!((hits[1].2 - 27.4).abs() < 1e-3, "shields {}", hits[1].2);
-        assert!((hits[1].3 - 92.3386).abs() < 1e-3, "health {}", hits[1].3);
-        assert!((hits[1].4 - 5.1076).abs() < 1e-3, "health lost {}", hits[1].4);
-        assert!((hits[1].5 - 11.3).abs() < 1e-3, "shields lost {}", hits[1].5);
+        // Without a host no item Cog answers, so the hit lands on health alone.
+        rt.damage_player(11.3, DAMAGE_ENERGY, 0, None);
+        let hit = rt.encounter_events.iter().find_map(|event| match event {
+            EncounterEvent::Hit { t, amount, shields, health, health_lost, shields_lost } =>
+                Some((*t, *amount, *shields, *health, *health_lost, *shields_lost)),
+            _ => None,
+        });
+        let (t, amount, shields, health, health_lost, shields_lost) = hit.expect("one hit row per landed hit");
+        assert!((t - 3.0).abs() < 1e-5);
+        assert!((amount - 11.3).abs() < 1e-4, "amount {amount}");
+        assert!((shields - 50.0).abs() < 1e-4 && shields_lost.abs() < 1e-4, "shields {shields}, lost {shields_lost}");
+        assert!((health - 88.7).abs() < 1e-3 && (health_lost - 11.3).abs() < 1e-3, "health {health}, lost {health_lost}");
 
-        // A hit the player's invulnerability refuses is not a landed hit and writes no row.
+        // A hit the player's invulnerability refuses writes no row.
         rt.things[0].type_flags = AF_INVULNERABLE;
-        rt.damage_player(20.0, DAMAGE_ENERGY);
-        assert_eq!(rt.encounter_events.len(), 2, "an ignored hit must not be recorded");
+        rt.damage_player(20.0, DAMAGE_ENERGY, 0, None);
+        assert_eq!(rt.encounter_events.len(), 1, "an ignored hit must not be recorded");
     }
 
     /// `sithAI_RandomFireVector` (0x4eb920): the aim error jitters the aim **vector** by ±error/2 per
@@ -20785,7 +20763,7 @@ mod tests {
     fn damage_and_scripts_add_to_one_decaying_palette_tint() {
         let mut rt = door_runtime();
         // 20 damage adds 0.8 of red — before the bar takes any of it, as the engine's call is.
-        rt.damage_player(20.0, 0);
+        rt.damage_player(20.0, 0, 0, None);
         assert!((rt.tint[0] - 0.8).abs() < 1e-5, "tint {:?}", rt.tint);
         // A script adds its own channels: red clamps at 1.0, blue at 0.5, and it is an add.
         rt.call(

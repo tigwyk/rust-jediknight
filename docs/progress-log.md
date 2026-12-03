@@ -11257,3 +11257,45 @@ oracle is unchanged. `--things` fails at `75e53ba` too, at `a resumed path move 
 toward its frame`: its own `TeleportThing(thing 1, thing 0)` has moved thing 1 to (7, 8, 9) and the
 frames it sets are absolute, so the path runs toward x = 4 from x = 7. It is not touched here. No
 shot was watched in a window.
+
+## The player's hit is the engine's: the `damaged` broadcast and the shipped script (#156, row 208)
+
+The port's player damage was a Rust copy of `item_shields.cog`'s arithmetic (`shield_script`):
+`damage_player` spent the bar and the health itself and the script never ran, so `force_absorb.cog`
+and `force_protection.cog` heard nothing of a hit, and the tint, the kill and the death camera were
+a second copy of `sithActor_DamageActor`'s tail without the flinch and the hurt sound.
+
+`sithActor_DamageActor` (`0x4ecc90`) for the player (type 10) is: the invulnerability guard
+(typeflag 8 refuses everything but a fall), the dead guard (`health <= _DAT_005230ac`, 0.0), then
+`sithInventory_BroadcastMessage` (`0x4d24a0`) with message 10 under mask `0x10`. Each bin in
+ascending order whose registered word has bit 0, whose entry is available (`+8 & 4`), whose
+`items.dat` flags carry the mask and which has a Cog hears `damaged` through `sithCog_SendMessageEx`
+(`0x4dedc0`): the player is `GetSenderRef()` (type 3), the attacker is `GetSourceRef()` (type 3),
+`GetParam(0)` and `GetParam(1)` are the damage and the kind, and each answer is the next bin's
+damage (`004d24a0:19-32`). An answer of zero returns (`004ecc90:24-26`); the rest is the shared
+path: the subtraction, `AddDynamicTint(damage * _DAT_005230b4)`, the kill under `_DAT_005230b8`
+(1.0 — the port killed under 0), `sithActor_KillActor`'s player arm, the puppet's flinch roll and
+`sithActor_PlayDamageSoundFx`. A Cog that is heard and answers nothing leaves the engine's sentinel
+`-9999.987` (`param_1[0x13]`) in the amount, and the engine then adds 9 999.987 to the health; the
+port keeps that, since every shipped `0x10` Cog answers. `items.dat` gives the mask to `f_absorb`
+(28), `f_protection` (29) and `shields` (60), so the two force powers run before the bar.
+
+`Runtime::damage_player(amount, kind, source, host)` is that path: the guards, the broadcast over
+`CogDispatch::broadcast` (the app's `CogHost` runs the label with the parameters in place, as its
+`message` arm does; `deliver_now` would clear them), then `damage_typed_from` for the tail and the
+encounter row. `shield_script` and its three tests are gone. A hit that the thing update's handlers
+land on the player has no host there, so `sith_thing_damage_thing` queues it
+(`Runtime::pending_player_damage`) and the tick flushes it after that thing's update through the
+caller's closure (`sith_thing_update_with_dispatch`'s sixth parameter; the live tick builds a
+`CogHost` for it), and a weapon's own hit is told landed or lost by what the bars did when it lands.
+A tick without the closure lands the queue without a host when the update ends, as the verbs, falls
+and drowning still do (shortcut: `damage_typed_from` has no host). `IsInvActivated` answers the
+bin's bit instead of 0.
+
+Readings: 613 tests. `--die` now runs the shipped `item_shields.cog` through the host and holds the
+door fixture's thirteen player bars (`88.6/100` to `0/22.3`, within 0.3: the bars read 88.7 to
+22.5); `--hit`, `--muzzle`, `--weapons`, `--items`, `--save`, `--use-item`, `--pickup`, `--force
+jump`, `--force speed` and `--force healing` pass; `--things` fails at `acb0ff6`'s
+`a resumed path move did not continue toward its frame`, as it did before, and is not touched here.
+The route gate reads 0 failures (1 204 fields within 0.000001; retail drift 2 of 342 fields, as
+before); the audio gate reads 1 drift (tick 180), 0 failures. No window was used.

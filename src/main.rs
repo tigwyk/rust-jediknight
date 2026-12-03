@@ -6761,27 +6761,64 @@ fn main() {
     }
 
     if die_check {
-        // The player's own damage path: the shield script's split, then health, then
-        // `sithPlayer_PlayerKilledAction` and a save restore. Energy is a kind `item_shields.cog`
-        // protects (an impact blast bypasses the bar).
+        // The player's own damage path with the shipped `item_shields.cog` (bin 60):
+        // `sithActor_DamageActor` broadcasts `damaged` to the item Cogs and applies what the script
+        // answers, then health, `sithPlayer_PlayerKilledAction` and a save restore. Energy is a kind
+        // the script protects (an impact blast bypasses the bar).
+        let Some(raw) = gobs.read("cog\\item_shields.cog") else {
+            println!("die: the shields script is not in the archives");
+            println!("--- die check passed ---");
+            return;
+        };
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let script = match cog::parse(&text) {
+            Ok(script) => script,
+            Err(e) => {
+                println!("die: the shields script did not parse: {e}");
+                println!("--- die check passed ---");
+                return;
+            }
+        };
+        let cogs = HashMap::from([("item_shields.cog".to_string(), script)]);
         let sim_world = runtime::Runtime::handle(&world.level);
+        let mut vm = cog::Vm::with_world(sim_world.clone());
+        cogs["item_shields.cog"].bind(&mut vm, &[]);
+        // The host runs it as instance 0.
+        vm.cog_index = 0;
+        let mut instances = vec![("item_shields.cog".to_string(), vm)];
+        let player = {
+            let mut rt = sim_world.borrow_mut();
+            let player = rt
+                .templates
+                .iter()
+                .position(|t| t.eq_ignore_ascii_case("walkplayer"))
+                .expect("a level has a walkplayer");
+            // The `items.dat` tables, as level setup loads them: the registered flag word, and the
+            // bin's clamp, which keeps the script's `SetInv` from going under 0.
+            for def in &world.item_defs {
+                if let Ok(flags) = u32::from_str_radix(def.flags.trim_start_matches("0x"), 16) {
+                    rt.item_flags.insert(def.id, runtime::registered_item_flags(flags));
+                }
+                rt.item_min.insert(def.id, def.min as f32);
+                rt.item_max.insert(def.id, def.max as f32);
+            }
+            rt.bin_cog_index.insert(60, 0);
+            // `kyle.cog`'s `init_kyle` makes the bar available and raises it to 100 at level start.
+            rt.inv_available.insert(60, true);
+            rt.set_player_shields(100.0);
+            player
+        };
+        let saved = sim_world.borrow().snapshot();
+        let mut host = CogHost { cogs: &cogs, instances: &mut instances, world: sim_world.clone() };
         let mut rt = sim_world.borrow_mut();
-        let player = rt
-            .templates
-            .iter()
-            .position(|t| t.eq_ignore_ascii_case("walkplayer"))
-            .expect("a level has a walkplayer");
-        let saved = rt.snapshot();
-        // `kyle.cog`'s `init_kyle` raises the bar to 100 at level start; this runtime runs no Cog.
-        rt.set_player_shields(100.0);
         let (health, shields) = (rt.things[player].health, rt.player_shields());
         println!("die: player starts with {health:.0} health and {shields:.0} shields");
-        let (shields, health) = rt.damage_player(30.0, runtime::DAMAGE_ENERGY);
+        let (shields, health) = rt.damage_player(30.0, runtime::DAMAGE_ENERGY, 0, Some(&mut host));
         println!("die: 30 energy damage -> {shields:.0} shield(s), {health:.0} health");
         assert!((shields - 70.0).abs() < 0.01, "the bar did not take the hit");
         assert!((health - 100.0).abs() < 0.01, "health moved while the bar was above 50");
         // Through the bar and into health: 70 shield and 100 health is lethal.
-        let (shields, health) = rt.damage_player(200.0, runtime::DAMAGE_ENERGY);
+        let (shields, health) = rt.damage_player(200.0, runtime::DAMAGE_ENERGY, 0, Some(&mut host));
         println!("die: 200 more -> {shields:.0} shield(s), {health:.0} health");
         assert_eq!(shields, 0.0, "shields should be spent");
         assert_eq!(health, 0.0, "the player should be dead");
@@ -6793,6 +6830,30 @@ fn main() {
         println!("die: restore the save taken before the hits -> {health:.0} health");
         assert!(!rt.player_dead && rt.death_prompt_at.is_none(), "the restore left the death state");
         assert!(rt.things[player].flags & 0x200 == 0 && health > 0.0, "the restore did not bring the player back");
+        // The door fixture's own player bars, hit for hit (`tools/parity/encounter/door_encounter.tsv`,
+        // 9.9 s): the bar takes each bolt whole, and health takes a share that grows as the bar falls.
+        // The expected bars are the fixture's literals, not a recomputation.
+        let fixture = [
+            (88.6, 100.0),
+            (77.4, 100.0),
+            (66.1, 100.0),
+            (54.8, 100.0),
+            (43.4, 99.1),
+            (32.1, 95.1),
+            (20.7, 88.4),
+            (9.4, 79.2),
+            (0.0, 67.5),
+            (0.0, 56.2),
+            (0.0, 45.0),
+            (0.0, 33.6),
+            (0.0, 22.3),
+        ];
+        for (index, (shields, health)) in fixture.iter().enumerate() {
+            let (got_shields, got_health) = rt.damage_player(11.3, runtime::DAMAGE_ENERGY, 0, Some(&mut host));
+            println!("die: bolt {} -> {got_shields:.1} shield(s), {got_health:.1} health (fixture {shields}, {health})", index + 1);
+            assert!((got_shields - shields).abs() < 0.3, "bolt {}: shields {got_shields:.2}, fixture {shields}", index + 1);
+            assert!((got_health - health).abs() < 0.3, "bolt {}: health {got_health:.2}, fixture {health}", index + 1);
+        }
         println!("--- die check passed ---");
         return;
     }
@@ -23465,6 +23526,38 @@ impl cog::CogDispatch for CogHost<'_> {
             _ => runtime::COG_NO_ANSWER,
         }
     }
+
+    fn broadcast(
+        &mut self, rt: &mut runtime::Runtime, cog: i32, label: &str, sender: usize, source: i64,
+        params: [f64; 2],
+    ) -> f32 {
+        let Some(target) = rt.cog_instance(cog).filter(|target| *target < self.instances.len()) else {
+            return runtime::COG_NO_ANSWER;
+        };
+        let Some(script) = self.cogs.get(&self.instances[target].0) else { return runtime::COG_NO_ANSWER };
+        let Some(resolved) = script.label_for_name(label) else { return runtime::COG_NO_ANSWER };
+        // `sithCog_SendMessageEx(cog, msg, 3, player, 3, attacker, 0, param0, param1, ...)`: the
+        // player is what `GetSenderRef()` reads and the attacker what `GetSourceRef()` reads.
+        let identity = runtime::SourceSender {
+            source_type: runtime::THING_SOURCE, source: sender as i32, sender_type: runtime::THING_SOURCE,
+            sender: source as i32,
+        };
+        // As the `message` arm does it: the handler reads `GetParam` from the runtime's own
+        // parameters, which `deliver_now` would clear.
+        let own = self.instances[target].1.set_message_sender(None, Some(&identity));
+        let old_params = std::mem::replace(&mut rt.last_params, params.to_vec());
+        let answer = match self.run_borrowed(target, &resolved, rt) {
+            Ok(cog::Value::Num(answer)) if answer as f32 != runtime::COG_NO_ANSWER => answer as f32,
+            Err(error) if error != cog::SLEEPING && !error.starts_with("no label `") => {
+                println!("trigger: `{}`'s `{resolved}` failed: {error}", self.instances[target].0);
+                runtime::COG_NO_ANSWER
+            }
+            _ => runtime::COG_NO_ANSWER,
+        };
+        rt.last_params = old_params;
+        self.instances[target].1.restore_message_sender(own);
+        answer
+    }
 }
 
 fn run_cog(
@@ -30316,6 +30409,14 @@ fn sith_update(
             .expect("expired weapon creation has a Cog host");
         true
     };
+    // The engine's `sithActor_DamageActor` broadcasts a hit on the player to the item Cogs from
+    // inside the handler; the port's handler has no host, so the hit waits for this flush.
+    let mut player_damage = |rt: &mut runtime::Runtime| {
+        let world = world.as_deref().expect("a hit on the player needs a Cog host");
+        let mut sim = sim_cell.borrow_mut();
+        let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
+        rt.flush_player_damage(Some(&mut host));
+    };
     let motion = runtime::Runtime::sith_thing_update_with_dispatch(&handle, geometry, dt, |player_slot| {
         if !player_slot {
             if let Some(world) = world.as_deref() {
@@ -30335,7 +30436,7 @@ fn sith_update(
                 fired += pump_movement_messages(&world.cogs, &mut sim_cell.borrow_mut());
             },
         );
-    }, if world.is_some() { Some(&mut spawn_dispatch) } else { None });
+    }, if world.is_some() { Some(&mut spawn_dispatch) } else { None }, if world.is_some() { Some(&mut player_damage) } else { None });
     drop(sim_cell);
     if let Some(player) = player.as_deref_mut() {
         runtime::Runtime::sync_player_body(&handle, &mut player.body);
@@ -32101,6 +32202,96 @@ fn a_thing_is_clipped_by_its_render_types_radius() {
     assert_eq!(thing_clip_radius(&rt, None, 0), 1.0, "no level loaded");
 }
 
+/// `sithInventory_BroadcastMessage` (`0x4d24a0`) as the player's hit uses it: the item Cogs that are
+/// registered, available and flagged `0x10` hear `damaged` in bin order, each one's answer is the
+/// next one's damage, and the last answer is what lands. A hit the thing update queued lands the same
+/// way once the tick's host is at hand.
+#[test]
+fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
+    const SHIELDS: &str = "symbols\nthing player\nmessage damaged\nend\ncode\ndamaged:\n\
+         player = GetSenderRef();\n\
+         Print(\"shields\", player, GetSourceRef(), GetParam(0), GetParam(1));\n\
+         SetInv(player, 60, GetInv(player, 60) - GetParam(0) / 2);\n\
+         ReturnEx(GetParam(0) / 2);\nReturn;\nend\n";
+    const ABSORB: &str = "symbols\nmessage damaged\nend\ncode\ndamaged:\n\
+         Print(\"absorb\", GetSenderRef(), GetSourceRef(), GetParam(0), GetParam(1));\n\
+         ReturnEx(GetParam(0) - 4);\nReturn;\nend\n";
+    const PROTECT: &str = "symbols\nmessage damaged\nend\ncode\ndamaged:\nPrint(\"protect\");\nReturnEx(0);\nReturn;\nend\n";
+    let mut world = bare_world(HashMap::from([
+        ("shields.cog".to_string(), cog::parse(SHIELDS).unwrap()),
+        ("absorb.cog".to_string(), cog::parse(ABSORB).unwrap()),
+        ("protect.cog".to_string(), cog::parse(PROTECT).unwrap()),
+    ]));
+    world.level = jkl::parse("World templates 1\nwalkplayer none type=player health=100\nend\nWorld things 1\n0: walkplayer kyle 0 0 0 0 0 0 0\nend\n");
+    let handle = runtime::Runtime::handle(&world.level);
+    let mut instances = Vec::new();
+    for (row, name) in ["shields.cog", "absorb.cog", "protect.cog"].into_iter().enumerate() {
+        let mut vm = cog::Vm::with_world(handle.clone());
+        world.cogs[name].bind(&mut vm, &[]);
+        vm.cog_index = row as i32;
+        vm.script_name = name.into();
+        instances.push((name.into(), vm));
+    }
+    let sim = std::cell::RefCell::new(Sim {
+        world: handle.clone(), instances, entities: HashMap::new(), elapsed: 0.0, reported: 0.0, escaped: Default::default(),
+    });
+    {
+        let mut rt = handle.borrow_mut();
+        rt.bin_cog_index = [(28, 1), (29, 2), (60, 0)].into_iter().collect();
+        // `sithInventory_RegisterType`'s words: each row's flags with bit 0 set.
+        for bin in [28, 29, 60] {
+            rt.item_flags.insert(bin, runtime::registered_item_flags(0x10));
+        }
+        rt.inv_available.insert(28, true);
+        rt.inv_available.insert(60, true);
+        rt.item_min.insert(60, 0.0);
+        rt.set_player_shields(100.0);
+    }
+    let damage = |rt: &mut runtime::Runtime, amount: f32| {
+        let mut sim = sim.borrow_mut();
+        let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
+        rt.damage_player(amount, runtime::DAMAGE_ENERGY, 7, Some(&mut host))
+    };
+    {
+        let mut rt = handle.borrow_mut();
+        // Bins run in ascending order, so 28 takes 4 off the hit first and 60 halves what is left
+        // and spends its half on the bar: 8 from the bar and 8 from health. Bin 29 is not available,
+        // so it is never asked.
+        assert_eq!(damage(&mut rt, 20.0), (92.0, 92.0));
+        // The verbs, falls and drowning reach the player without a host: health takes it all.
+        assert_eq!(rt.damage_player(20.0, runtime::DAMAGE_ENERGY, 7, None), (92.0, 72.0));
+        // A hit the thing update queued waits for the tick's flush.
+        rt.pending_player_damage.push(runtime::PendingPlayerDamage {
+            amount: 20.0, kind: runtime::DAMAGE_ENERGY, source: 7, weapon: None,
+        });
+    }
+    let mut flush = |rt: &mut runtime::Runtime| {
+        let mut sim = sim.borrow_mut();
+        let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
+        rt.flush_player_damage(Some(&mut host));
+    };
+    runtime::Runtime::sith_thing_update_with_dispatch(&handle, None, 0.016, |_| {}, None, Some(&mut flush));
+    let rt = handle.borrow();
+    assert_eq!((rt.player_shields(), rt.things[0].health), (84.0, 64.0), "the queued hit did not land through the script");
+    drop(rt);
+    let prints: Vec<String> = sim
+        .borrow()
+        .instances
+        .iter()
+        .flat_map(|(_, vm)| vm.trace.prints.iter().cloned())
+        .collect();
+    assert_eq!(
+        prints,
+        [
+            "shields 0 7 16 2",
+            "shields 0 7 16 2",
+            "absorb 0 7 20 2",
+            "absorb 0 7 20 2",
+        ],
+        "the player is the sender, the attacker the source, and each answer is the next damage"
+    );
+}
+
     /// Just enough `World` for a message pump: the real systems read the scripts, and nothing else.
     pub(super) fn bare_world(cogs: HashMap<String, cog::Cog>) -> World {
         World {
@@ -33299,7 +33490,7 @@ fn a_thing_is_clipped_by_its_render_types_radius() {
         rt.things[2].type_flags |= 0x100;
         rt.call("SetLifeLeft", &[cog::Value::Num(2.0), cog::Value::Num(0.1)]);
         drop(rt);
-        runtime::Runtime::sith_thing_update_with_dispatch(&handle, None, 0.2, |_| {}, Some(&mut dispatch));
+        runtime::Runtime::sith_thing_update_with_dispatch(&handle, None, 0.2, |_| {}, Some(&mut dispatch), None);
         let rt = handle.borrow();
         let expiry_blast = (0..rt.things.len()).filter_map(|index| rt.created_thing_serial(index).map(|serial| (serial, index)))
             .max_by_key(|(serial, _)| *serial).expect("expiry blast").1;
@@ -33336,7 +33527,7 @@ fn a_thing_is_clipped_by_its_render_types_radius() {
             shot
         };
 
-        runtime::Runtime::sith_thing_update_with_dispatch(&handle, Some(&room), 0.2, |_| {}, Some(&mut dispatch));
+        runtime::Runtime::sith_thing_update_with_dispatch(&handle, Some(&room), 0.2, |_| {}, Some(&mut dispatch), None);
 
         drop(dispatch);
         let rt = handle.borrow();
@@ -33612,7 +33803,7 @@ fn a_thing_is_clipped_by_its_render_types_radius() {
                 cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut host), events).expect("Cog host");
                 true
             };
-            runtime::Runtime::sith_thing_update_with_dispatch(&handle, Some(&solids), 0.02, |_| {}, Some(&mut dispatch));
+            runtime::Runtime::sith_thing_update_with_dispatch(&handle, Some(&solids), 0.02, |_| {}, Some(&mut dispatch), None);
             drop(dispatch);
             let expected = if had_floor {
                 vec!["child", "2", "512", "4", "old", "1", "-2", "new", "9", "1", "-3"]

@@ -1030,6 +1030,15 @@ pub trait CogDispatch {
         &mut self, rt: &mut crate::runtime::Runtime, active: Option<&mut Vm>, cog: i32, label: &str,
         sender_ref: i32, source: usize,
     ) -> f32;
+    /// `sithCog_SendMessageEx` (`0x4dedc0`) as `sithInventory_BroadcastMessage` (`0x4d24a0`) calls
+    /// it: run `label` on Cog `cog` now with `GetSenderRef()` = `sender` (type 3), `GetSourceRef()`
+    /// = `source` (type 3) and `GetParam(0)`/`GetParam(1)` = `params`, and answer the handler's
+    /// `ReturnEx`, or [`crate::runtime::COG_NO_ANSWER`] when the Cog, the label or the answer is
+    /// missing.
+    fn broadcast(
+        &mut self, rt: &mut crate::runtime::Runtime, cog: i32, label: &str, sender: usize, source: i64,
+        params: [f64; 2],
+    ) -> f32;
 }
 
 #[derive(Clone, Debug, PartialEq)]
