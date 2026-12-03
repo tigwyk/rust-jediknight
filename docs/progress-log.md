@@ -11328,3 +11328,46 @@ Readings: 614 tests; `--die`, `--hit`, `--muzzle`, `--weapons`, `--items`, `--sa
 `--pickup`, `--force jump`, `--force speed` and `--force healing` pass; `--things` fails where it
 did; the route gate reads 0 failures (1 204 fields within 0.000001; retail drift 2 of 342 fields, as
 before); the audio gate reads 1 drift (tick 180), 0 failures. No window was used.
+
+## The weapon handlers' writes to a thing's sizes: a stuck weapon sweeps no radius, a fuse cannot be hit (#156, row 208)
+
+The shortcut the row named is closed. The engine keeps two sizes on a thing: `thing + 0x2c`, the
+radius `sithCollision_MoveThing` sweeps (`0x4e7950:100-104` hands it to
+`sithCollision_SearchForCollisions`), and `thing + 0x30`, the sphere another mover's search hits
+(`sithIntersect_CheckSphereThingIntersection`, `0x5080d0:42-44`); `sithThing_ParseThingArg` sets
+both from `size=` (`0x4cecb0:129-136`). The weapon handlers write them in three places: typeflag
+`0x1000` zeroes the sphere as the weapon turns into a fuse (`0x4d48c0:28`, `param_1[0xc] = 0`), and
+typeflag `0x80` zeroes the sweep radius as the weapon sticks to a thing (`0x4d48c0:133`) or a face
+(`0x4d4e40:89`), `param_1[0xb] = 0`.
+
+The port read both sizes from the template, so the writes had nowhere to land. `ThingState::move_size`
+is the sweep radius once a handler has written it; `Runtime::move_size` answers it, else the
+template's own, and replaces the three per-template reads that fed the per-frame body radius table,
+the riders' sweeps and the body state. The fuse arm zeroes the registry entry's radius, which is the
+sphere the port's searches hit, and plays its mode with `sithSoundClass_PlayModeFirst(thing, 2)`
+(`0x4e6b30`), the function the engine's arm calls, where the port drew the random pick of `0x4e6b70`;
+the two agree on a mode with one row, and no shipped template carries the flag.
+
+Reading the thing handler's sticking tail against `0x4d48c0:93-95` found a second deviation. The
+engine's typeflag `0x800` attach to an actor or the player is the movement reset,
+`sithThing_AttachThingToThing` and the two flags; the `0x80` arm (`:130-139`) alone goes on with
+`sithSoundClass_StopMode(thing, 1)`, `sithSoundClass_PlayModeFirst(thing, 0x2e)` (`hithard`), the
+radius zero and `sithPhysics_SetThingLook`. The port ran one tail for both, so a `+raildet2` bolt
+(typeflags `0x240b81`) that stuck to an actor played `hithard` and was re-aimed.
+`sith_weapon_stick_to_thing` now takes the `0x80` arm's record normal and runs each arm's lines in
+the engine's order. The `0x80` thing arm also lost the `sithCollision_HandleThingHitSurface` call the
+port made before the tail: the engine's thing arm makes none (`:125-139`; its surface arm does,
+`0x4d4e40:86`), so the arm's `hithard` is its own single request at volume 1.0, where the impact
+sound's speed-scaled `hithard` was queued before it.
+
+`a_stuck_weapon_sweeps_no_radius_and_a_fuse_cannot_be_hit` flies a `+seqchrg`-sized bolt (typeflags
+`0x40380` ships `0x80`) at a listed thing, at the ceiling, as a fuse and at an actor: the sweep radius
+reads 0.01 before each stick and 0 after, the fuse's registry radius reads 0, and the actor attach
+keeps the radius, plays no `hithard` and leaves the bolt's angles alone. The face case is the ceiling
+because `test_room`'s two wall faces are wound so `face_edge_mask` misses them, which a direct
+`search_for_collisions` through the wall showed; the room's other tests never search its walls.
+
+Readings: 615 tests; `--die`, `--hit`, `--muzzle`, `--weapons`, `--items`, `--save`, `--use-item`,
+`--pickup`, `--force jump`, `--force speed` and `--force healing` pass; `--things` fails where it
+did; the route gate reads 0 failures (1 204 fields within 0.000001; retail drift 2 of 342 fields, as
+before); the audio gate reads 1 drift (tick 180), 0 failures. No window was used.

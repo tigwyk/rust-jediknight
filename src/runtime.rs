@@ -658,6 +658,10 @@ pub struct ThingState {
     pub light: f32,
     pub light_end: f32,
     pub light_rate: f32,
+    /// `thing + 0x2c`, the radius `sithCollision_MoveThing` sweeps: `None` while the template's
+    /// own `size=` / `movesize=` answers; the weapon handlers write the field when a typeflag
+    /// `0x80` weapon sticks to a thing or a face (`0x4d48c0:133`, `0x4d4e40:89`).
+    pub move_size: Option<f32>,
 }
 
 impl ThingState {
@@ -3645,6 +3649,7 @@ impl Runtime {
                         .get(&t.template.to_ascii_lowercase())
                         .copied()
                         .unwrap_or([0.0; 3]),
+                    move_size: None,
                     paused: false,
                     pulse: 0.0,
                     pulse_at: 0.0,
@@ -4819,20 +4824,7 @@ impl Runtime {
         let player_at = self.local_player();
         // Per-body radius, sampled **before** the mutable iteration: the seat borrows the
         // collider, which the loop below forbids.
-        let body_radius: Vec<f32> = (0..self.things.len())
-            .map(|index| {
-                let Some(name) = self.templates.get(index) else {
-                    return 0.065;
-                };
-                // Template names in the shipped data are already lowercase, so the common path is a
-                // borrowed lookup; only a mixed-case name pays for the lowercased key.
-                self.template_hit
-                    .get(name)
-                    .or_else(|| self.template_hit.get(&name.to_ascii_lowercase()))
-                    .map(|(radius, _)| *radius)
-                    .unwrap_or(0.065)
-            })
-            .collect();
+        let body_radius: Vec<f32> = (0..self.things.len()).map(|index| self.move_size(index)).collect();
         let stored = if geometry.is_none() { self.solids.clone() } else { None };
         // `sithThing_Initialize` attaches a placed physics body to the floor it stands over at
         // load (`FindFloor(thing, 1)`, the forced reach), so an actor keeps the level's authored
@@ -5493,7 +5485,7 @@ impl Runtime {
                     let name = rt.templates.get(index).map(String::as_str).unwrap_or("");
                     let is_player = rt.local_player() == Some(index);
                     let eye = if is_player { rt.player_eye } else { 0.0 };
-                    let radius = if is_player { rt.player_radius } else { rt.template_hit.get(name).map_or(0.065, |v| v.0) };
+                    let radius = if is_player { rt.player_radius } else { rt.move_size(index) };
                     Some((crate::collide::MoveState {
                         pos: [t.pos[0], t.pos[1], t.pos[2] - eye], sector, vel: t.vel,
                         remainder: [0.0; 3], phys_flags: t.phys_flags,
@@ -10623,7 +10615,7 @@ impl Runtime {
         let eye = if is_player { rt.player_eye } else { 0.0 };
         let mut pos = thing.pos;
         pos[2] -= eye;
-        let radius = if is_player { rt.player_radius } else { rt.template_hit.get(name).map_or(0.065, |v| v.0) };
+        let radius = if is_player { rt.player_radius } else { rt.move_size(index) };
         let height = rt.thing_height(Some(index), radius);
         let move_type = match rt.template_move.get(name).map(String::as_str) {
             Some("physics") => 1, Some("path") => 2, _ => 0,
@@ -10860,8 +10852,8 @@ impl Runtime {
     ///
     /// - `:26-31` typeflag `0x1000`: the weapon turns into a fuse instead of colliding — typeflags
     ///   `(tf & !0x1000) | 0x100`, life 550 ms (`0x226`), mode `activate` — and passes through.
-    ///   shortcut: the arm's zero to the thing's hit radius (`+0x30`) is not kept; the port's radii
-    ///   are per template, and no shipped template carries the flag.
+    ///   The arm also zeroes the sphere another mover's search hits (`param_1[0xc] = 0`,
+    ///   `thing + 0x30`): the registry entry's radius.
     /// - `:33-71` a deflect — typeflag `0x400` on a thing with thingflag `4`, or a `type=cog` thing
     ///   under `0x80000` (twice) — counts a hit at `+0x148`, six at most: through
     ///   `sithCollision_ThingCollisionHandler`, then the velocity saved before it mirrored in the
@@ -10896,9 +10888,22 @@ impl Runtime {
         if typeflags & 0x1000 != 0 {
             contact.with(|rt| {
                 rt.things[weapon].type_flags = (typeflags & !0x1000) | 0x100;
+                // `param_1[0xc] = 0`: the sphere another mover's search hits (`thing + 0x30`) is
+                // the registry entry's radius.
+                rt.with_collision_things(|things| {
+                    if let Some(solid) = things
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .iter_mut()
+                        .find(|solid| solid.index == weapon)
+                    {
+                        solid.radius = 0.0;
+                    }
+                });
                 rt.life_left.insert(weapon, 0.55);
                 let at = rt.things[weapon].pos;
-                rt.queue_mode_sound(weapon, "activate", at);
+                // `sithSoundClass_PlayModeFirst(thing, 2)` (`0x4e6b30`).
+                rt.queue_first_mode_sound(weapon, "activate", at, 1.0);
             });
             return false;
         }
@@ -10959,7 +10964,7 @@ impl Runtime {
                 if typeflags & 0x800 == 0 {
                     return true;
                 }
-                Self::sith_weapon_stick_to_thing(contact, weapon, state, target, hit.normal);
+                Self::sith_weapon_stick_to_thing(contact, weapon, state, target, None);
                 return true;
             }
             let effect = contact.with(|rt| {
@@ -10979,8 +10984,7 @@ impl Runtime {
             if typeflags & 0x80 == 0 {
                 return Self::thing_collision_handler(contact, solids, Some(weapon), state, hit, target, crease);
             }
-            Self::handle_thing_hit_surface(contact, Some(weapon), state, hit, crease);
-            Self::sith_weapon_stick_to_thing(contact, weapon, state, target, hit.normal);
+            Self::sith_weapon_stick_to_thing(contact, weapon, state, target, Some(hit.normal));
             return true;
         }
         let effect = contact.with(|rt| rt.template_explode.get(&template).cloned());
@@ -11003,9 +11007,9 @@ impl Runtime {
     /// - `:85-93` typeflag `0x80` sticks the weapon to the face, under physflag `0x400000`.
     /// - Anything else is `HandleThingHitSurface`'s own answer.
     ///
-    /// shortcut: the sticking arm's zero to the thing's own sweep radius (`+0x2c`) is not kept, as
-    /// in the thing handler; `SetThingLook` reads the record's normal, which equals the face's
-    /// (`surface + 0x48`) on a face contact.
+    /// The sticking arm's `param_1[0xb] = 0` is the sweep radius ([`Self::move_size`]);
+    /// `SetThingLook` reads the record's normal, which equals the face's (`surface + 0x48`) on a
+    /// face contact.
     fn sith_weapon_surface_handler(
         contact: &mut ContactRuntime<'_>, solids: &crate::collide::Solids, weapon: usize,
         state: &mut crate::collide::MoveState, hit: crate::collide::Sweep, crease: &mut Option<[f32; 3]>,
@@ -11075,6 +11079,7 @@ impl Runtime {
                 thing.vel = [0.0; 3];
                 set_thing_up(thing, hit.normal);
                 rt.sith_sound_class_stop_mode(weapon, "create");
+                rt.things[weapon].move_size = Some(0.0);
             });
             state.vel = [0.0; 3];
             state.remainder = [0.0; 3];
@@ -11174,25 +11179,34 @@ impl Runtime {
         }
     }
 
-    /// The thing handler's sticking tail (`0x4d48c0:93-98`, `:130-140`, `:168-169`):
-    /// `sithPhysics_ResetThingMovement`, `sithSoundClass_StopMode(thing, 1)` (mode `create`),
-    /// `sithSoundClass_PlayModeFirst(thing, 0x2e)` (`hithard`), `sithThing_AttachThingToThing` and
-    /// `sithPhysics_SetThingLook(thing, normal, 0)`; then attach flag `8` and physflag `1`.
+    /// The thing handler's sticking tail: `0x4d48c0:93-95` for typeflag `0x800` on an actor or
+    /// the player (`normal` is `None`), `:130-139` for typeflag `0x80` on anything else. Both
+    /// reset the movement (`sithPhysics_ResetThingMovement`), attach the weapon to the thing
+    /// (`sithThing_AttachThingToThing`) and set attach flag `8` and physflag `1`; the `0x80` arm
+    /// alone goes on with `sithSoundClass_StopMode(thing, 1)` (mode `create`),
+    /// `sithSoundClass_PlayModeFirst(thing, 0x2e)` (`hithard`), the sweep radius zeroed
+    /// (`param_1[0xb] = 0`, `thing + 0x2c`) and `sithPhysics_SetThingLook(thing, normal, 0)`, in
+    /// the engine's order around the attach.
     fn sith_weapon_stick_to_thing(
         contact: &mut ContactRuntime<'_>, weapon: usize, state: &mut crate::collide::MoveState,
-        target: usize, normal: [f32; 3],
+        target: usize, normal: Option<[f32; 3]>,
     ) {
         state.vel = [0.0; 3];
         state.remainder = [0.0; 3];
         state.attach_flags = contact.with(|rt| {
             let thing = &mut rt.things[weapon];
             thing.vel = [0.0; 3];
-            set_thing_up(thing, normal);
-            let at = thing.pos;
-            rt.sith_sound_class_stop_mode(weapon, "create");
-            rt.queue_first_mode_sound(weapon, "hithard", at, 1.0);
+            if normal.is_some() {
+                let at = thing.pos;
+                rt.sith_sound_class_stop_mode(weapon, "create");
+                rt.queue_first_mode_sound(weapon, "hithard", at, 1.0);
+                rt.things[weapon].move_size = Some(0.0);
+            }
             rt.attach_thing(weapon as i64, target as i64);
             let thing = &mut rt.things[weapon];
+            if let Some(normal) = normal {
+                set_thing_up(thing, normal);
+            }
             thing.attach_flags |= 8;
             thing.phys_flags |= 1;
             thing.attach_flags
@@ -11734,6 +11748,22 @@ impl Runtime {
             }
         });
         crate::collide::get_thing_height(explicit.unwrap_or(0.0), insert, radius)
+    }
+
+    /// `thing + 0x2c`: the radius `sithCollision_MoveThing` sweeps for a placed thing - the
+    /// template's `size=` / `movesize=` until a handler writes the field
+    /// ([`ThingState::move_size`]).
+    fn move_size(&self, index: usize) -> f32 {
+        self.things[index].move_size.unwrap_or_else(|| {
+            // Template names in the shipped data are already lowercase, so the common path is a
+            // borrowed lookup; only a mixed-case name pays for the lowercased key.
+            let name = self.templates.get(index).map(String::as_str).unwrap_or("");
+            self.template_hit
+                .get(name)
+                .or_else(|| self.template_hit.get(&name.to_ascii_lowercase()))
+                .map(|(radius, _)| *radius)
+                .unwrap_or(0.065)
+        })
     }
 
     fn floor_parent_move(&self, index: usize) -> u32 {
@@ -12493,6 +12523,7 @@ impl Runtime {
             prev_sibling: None,
             spin: None,
             rot_vel: [0.0; 3],
+            move_size: None,
             paused: false,
             pulse: 0.0,
             pulse_at: 0.0,
@@ -14339,6 +14370,7 @@ impl Runtime {
             prev_sibling: None,
             spin: None,
             rot_vel: [0.0; 3],
+            move_size: None,
             paused: false,
             pulse: 0.0,
             pulse_at: 0.0,
@@ -19287,6 +19319,7 @@ mod tests {
                 prev_sibling: None,
                 spin: None,
             rot_vel: [0.0; 3],
+            move_size: None,
             paused: false,
                 pulse: 0.0,
                 pulse_at: 0.0,
@@ -28496,6 +28529,112 @@ mod tests {
         assert_eq!(debris.things[1].sector, -1);
         assert_eq!(debris.free_things, vec![1]);
         player.step(None, 1.0 / 30.0);
+    }
+
+    /// The weapon handlers' writes to a thing's two sizes. A mover sweeps its own radius
+    /// (`thing + 0x2c`) and another mover's search hits its sphere (`thing + 0x30`); both are the
+    /// template's `size=` until a handler writes them. Typeflag `0x1000` zeroes the sphere as the
+    /// weapon turns into a fuse (`0x4d48c0:28`, `param_1[0xc] = 0`); typeflag `0x80` zeroes the
+    /// sweep radius as the weapon sticks to a thing (`0x4d48c0:133`) or a face (`0x4d4e40:89`),
+    /// `param_1[0xb] = 0`. Typeflag `0x800` on an actor attaches without the rest (`:93-95`): no
+    /// `hithard`, no re-aim, the radius kept.
+    #[test]
+    fn a_stuck_weapon_sweeps_no_radius_and_a_fuse_cannot_be_hit() {
+        use crate::collide::ThingSolid;
+
+        // A bolt of `+seqchrg`'s sizes (`size=0.01`, `movesize=0.01`, no gravity) flying from
+        // `start` at `vel`, and the listed target at the origin.
+        let fly = |typeflags: u32, target_kind: i32, start: [f32; 3], vel: [f32; 3]| {
+            let solids = crate::collide::test_room();
+            let mut rt = door_runtime();
+            let mut player = rt.things[0].clone();
+            player.pos = [-1.8, 1.8, -0.93];
+            player.sector = 0;
+            let mut target = player.clone();
+            target.pos = [0.0, 0.0, -0.5];
+            let mut bolt = player.clone();
+            bolt.pos = start;
+            bolt.vel = vel;
+            bolt.phys_flags = 0x200;
+            bolt.type_flags = typeflags;
+            bolt.owner = Some(0);
+            let (target_pos, bolt_pos) = (target.pos, bolt.pos);
+            rt.things = vec![player, target, bolt];
+            rt.templates = vec!["walkplayer".into(), "target".into(), "bolt".into()];
+            rt.types = vec![10, target_kind, 3];
+            rt.template_hit.insert("bolt".into(), (0.01, 0.0));
+            rt.template_collide.insert("bolt".into(), 1);
+            rt.template_soundclass.insert("bolt".into(), "seq.snd".into());
+            rt.sound_classes.insert(
+                "seq.snd".into(),
+                [("hithard".to_string(), vec![std::sync::Arc::new(SoundClassRow {
+                    wav: "hithard.wav".into(), class: String::new(), event: "hithard".into(),
+                    min: 0.0, max: 20.0, volume: 1.0, flags: 0,
+                })])].into_iter().collect(),
+            );
+            let target_solid = ThingSolid {
+                index: 1, centre: target_pos, origin: target_pos, radius: 0.2, z_min: -0.7,
+                z_max: -0.3, sector: 0, half: None, yaw: 0.0, angles: [0.0; 3], mesh: None,
+                thing_flags: 0, collide: 1, owner: None, kind: target_kind as u32, item: false,
+            };
+            let mut hit_sphere = target_solid.clone();
+            hit_sphere.index = 2;
+            hit_sphere.centre = bolt_pos;
+            hit_sphere.origin = bolt_pos;
+            hit_sphere.radius = 0.01;
+            hit_sphere.z_min = -0.51;
+            hit_sphere.z_max = -0.49;
+            hit_sphere.kind = 3;
+            solids.set_things(vec![target_solid, hit_sphere]);
+            (rt, solids)
+        };
+        let hit_radius = |solids: &crate::collide::Solids| {
+            solids.things().iter().find(|solid| solid.index == 2).map(|solid| solid.radius)
+        };
+        // World ticks until the bolt stuck to a thing or a face, or - for a fuse - until it met
+        // the target.
+        let stuck = |rt: &mut Runtime, solids: &crate::collide::Solids, fuse: bool| {
+            for _ in 0..120 {
+                rt.step(Some(solids), 1.0 / 30.0);
+                let thing = &rt.things[2];
+                if thing.attach_flags & 8 != 0
+                    || thing.phys_flags & 0x400000 != 0
+                    || (fuse && thing.type_flags & 0x1000 == 0)
+                {
+                    break;
+                }
+            }
+        };
+
+        // `0x80` onto a thing: the arm's own `hithard`, then the radius gone.
+        let (mut rt, solids) = fly(0x80, 7, [0.0, -0.6, -0.5], [0.0, 4.0, 0.0]);
+        assert_eq!(rt.move_size(2), 0.01);
+        stuck(&mut rt, &solids, false);
+        assert_ne!(rt.things[2].attach_flags & 8, 0, "the bolt did not stick to the thing");
+        assert_eq!(rt.move_size(2), 0.0, "a bolt stuck to a thing kept its sweep radius");
+        assert!(rt.sounds.iter().any(|sound| sound.thing == Some(2) && sound.name == "hithard.wav"), "the 0x80 arm played no hithard");
+
+        // `0x80` onto a face: straight up into the room's ceiling at z = 1 (the room's two wall
+        // faces are wound so the face test misses them).
+        let (mut rt, solids) = fly(0x80, 7, [0.0, 1.0, -0.5], [0.0, 0.0, 4.0]);
+        stuck(&mut rt, &solids, false);
+        assert_ne!(rt.things[2].phys_flags & 0x400000, 0, "the bolt did not stick to the ceiling");
+        assert_eq!(rt.move_size(2), 0.0, "a bolt stuck to a face kept its sweep radius");
+
+        // `0x1000`: the fuse passes through, and nothing can hit it again.
+        let (mut rt, solids) = fly(0x1000, 7, [0.0, -0.6, -0.5], [0.0, 4.0, 0.0]);
+        assert_eq!(hit_radius(&solids), Some(0.01));
+        stuck(&mut rt, &solids, true);
+        assert_eq!(rt.things[2].type_flags, 0x100, "the bolt did not turn into a fuse");
+        assert_eq!(hit_radius(&solids), Some(0.0), "the fuse can still be hit");
+
+        // `0x800` onto an actor: the attach alone.
+        let (mut rt, solids) = fly(0x800, 2, [0.0, -0.6, -0.5], [0.0, 4.0, 0.0]);
+        stuck(&mut rt, &solids, false);
+        assert_ne!(rt.things[2].attach_flags & 8, 0, "the bolt did not stick to the actor");
+        assert_eq!(rt.move_size(2), 0.01, "a bolt stuck to an actor lost its sweep radius");
+        assert!(!rt.sounds.iter().any(|sound| sound.thing == Some(2) && sound.name == "hithard.wav"), "a bolt stuck to an actor played hithard");
+        assert_eq!([rt.things[2].pitch, rt.things[2].yaw, rt.things[2].roll], [0.0; 3], "a bolt stuck to an actor was re-aimed");
     }
 
     /// The default arm (`0x4cc1e0:42-47`) messages a cog-linked thing (`0x400`) with `removed`
