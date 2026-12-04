@@ -2305,26 +2305,73 @@ pub(crate) fn walk_target(along: f32, across: f32, yaw: f32) -> [f32; 2] {
 /// `acceleration * OLDSTEP_DELTA_50FPS` to the velocity and applying `sithPhysics_ApplyDrag`,
 /// which multiplies by `1 - drag * dt`. With `acceleration = target * drag` the velocity
 /// approaches `target * (1 - drag * dt)` exponentially; the decay runs inside the same sub-step.
+/// An attached body also takes the drag arm of `sithPhysics_UpdateAttachedThingPhysics`
+/// (`0x4f7430:180-208`) through `attached`: see [`AttachedDrag`].
 ///
 /// The rollover is the engine's `physicsRolloverFrames`: leftover time carries to the next frame,
 /// so 60 fps and 144 fps produce the same motion. Returns the number of 0.02 s sub-steps, which is
 /// also how many times the caller must sweep the body.
-pub(crate) fn integrate_walk(vel: &mut [f32; 2], target: [f32; 2], drag: f32, dt: f32, rollover: &mut f32) -> usize {
-    const STEP: f32 = 1.0 / 50.0;
+pub(crate) fn integrate_walk(
+    vel: &mut [f32; 2], target: [f32; 2], drag: f32, dt: f32, rollover: &mut f32,
+    mut attached: Option<&mut AttachedDrag>,
+) -> usize {
     let drag = drag.max(0.0);
-    *rollover += dt.max(0.0);
-    // A long stall (a load, a menu) must not turn into hundreds of steps.
-    *rollover = rollover.min(STEP * 8.0);
+    let steps = walk_steps(dt, rollover);
+    for _ in 0..steps {
+        let mut full = [vel[0], vel[1], 0.0];
+        walk_step(&mut full, target, drag, attached.as_deref_mut());
+        *vel = [full[0], full[1]];
+    }
+    steps
+}
+
+/// The 50 Hz clock under [`integrate_walk`] (`physicsRolloverFrames`): how many 0.02 s sub-steps
+/// one frame holds. A long stall (a load, a menu) must not turn into hundreds of steps.
+pub(crate) fn walk_steps(dt: f32, rollover: &mut f32) -> usize {
+    *rollover = (*rollover + dt.max(0.0)).min(WALK_STEP * 8.0);
     let mut steps = 0;
-    while *rollover >= STEP {
-        *rollover -= STEP;
-        for axis in 0..2 {
-            vel[axis] += target[axis] * drag * STEP;
-            vel[axis] *= (1.0 - drag * STEP).clamp(0.0, 1.0);
-        }
+    while *rollover >= WALK_STEP {
+        *rollover -= WALK_STEP;
         steps += 1;
     }
     steps
+}
+
+/// The drag arm of `sithPhysics_UpdateAttachedThingPhysics` (`0x4f7430:180-208`) as the walker
+/// takes it for a body attached to a floor.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AttachedDrag {
+    /// `staticdrag` times the floor's friction: a slower body stops dead (`sithPhysics_ApplyDrag`,
+    /// `0x4f5d50`). Zero under the player's own thrust, on a floor holding no more than 0.8 of it
+    /// (`0x5231c8`), or in a thrust sector (sector flag 8).
+    pub stop: f32,
+    /// Physflag `0x8000`: `sithPhysics_ApplyForce` just pushed the body, so its next step takes no drag.
+    pub pushed: bool,
+}
+
+/// `OLDSTEP_DELTA_50FPS`.
+const WALK_STEP: f32 = 1.0 / 50.0;
+
+/// One sub-step: the attached drag arm, then the walk's thrust and drag.
+fn walk_step(vel: &mut [f32; 3], target: [f32; 2], drag: f32, attached: Option<&mut AttachedDrag>) {
+    if let Some(a) = attached {
+        if a.pushed {
+            // `:199-208`: the pushed body's step takes no drag and drops the flag. The thrust arm
+            // (`:209-246`) still runs.
+            a.pushed = false;
+            for axis in 0..2 {
+                vel[axis] += target[axis] * drag * WALK_STEP;
+            }
+            return;
+        } else if a.stop != 0.0 && (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).sqrt() < a.stop {
+            *vel = [0.0; 3];
+            return;
+        }
+    }
+    for axis in 0..2 {
+        vel[axis] += target[axis] * drag * WALK_STEP;
+        vel[axis] *= (1.0 - drag * WALK_STEP).clamp(0.0, 1.0);
+    }
 }
 
 pub(crate) enum SpawnEvent {
@@ -10283,7 +10330,6 @@ impl Runtime {
         };
         let target = walk_target(along * force, across * force, input.yaw);
         let drag = if body.grounded { rules.drag } else { rules.air_drag };
-        let steps = integrate_walk(&mut body.vel, target, drag, dt, &mut body.step_rollover);
         let height = {
             let rt = world.borrow();
             rt.thing_height(rt.local_player(), radius)
@@ -10298,6 +10344,35 @@ impl Runtime {
             .unwrap_or([0.0; 3]);
         if thrust != [0.0; 3] && std::env::var_os("BK_SCROLL_TRACE").is_some() {
             println!("thrust: sector {} accelerates the body at {thrust:?} units/s^2", body.sector);
+        }
+        // `sithPhysics_UpdateAttachedThingPhysics` (`0x4f7430:180-208`): attached, a body with no
+        // thrust of its own stops dead under its `staticdrag` times the floor's friction, on a floor
+        // that holds more than 0.8 (`0x5231c8`) of it and outside a thrust sector (sector flag 8).
+        // A body `sithPhysics_ApplyForce` just pushed (physflag `0x8000`) takes one step without
+        // drag first (`:199-208`) and drops the flag there; the air arm (`0x4f6270`) leaves it set.
+        let (pushed, static_drag) = {
+            let rt = world.borrow();
+            let player = rt.local_player();
+            (
+                player.is_some_and(|i| rt.things[i].phys_flags & 0x8000 != 0),
+                player.and_then(|i| rt.template_drag.get(&rt.templates[i])).map_or(0.0, |drag| drag.1),
+            )
+        };
+        let friction = body.attach.map_or(0.0, |a| a.friction.clamp(0.25, 1.0));
+        let stop = if target == [0.0; 2] && thrust == [0.0; 3] && friction > 0.8 { static_drag * friction } else { 0.0 };
+        let mut attached = body.attach.is_some().then_some(AttachedDrag { stop, pushed });
+        // A pushed body takes each step's drag after the one before it has moved, in the sweep below.
+        let pushed_frame = attached.is_some_and(|a| a.pushed);
+        let steps = if pushed_frame {
+            walk_steps(dt, &mut body.step_rollover)
+        } else {
+            integrate_walk(&mut body.vel, target, drag, dt, &mut body.step_rollover, attached.as_mut())
+        };
+        if pushed_frame && steps > 0 {
+            let mut rt = world.borrow_mut();
+            if let Some(index) = rt.local_player() {
+                rt.things[index].phys_flags &= !0x8000;
+            }
         }
         let mut state = world.borrow().player_move_state(body, body.sector, body.pos.to_array(),
             [body.vel[0], body.vel[1], body.vy]);
@@ -10322,6 +10397,9 @@ impl Runtime {
         let wet = |s: usize| world.borrow().sector_flags.get(s).is_some_and(|f| f & crate::collide::SECTOR_UNDERWATER != 0);
         let mut surface = body.water_surface;
         for _ in 0..steps {
+            if pushed_frame {
+                walk_step(&mut step_vel, target, drag, attached.as_mut());
+            }
             const SUB: f32 = 1.0 / 50.0;
             // Each sub-step moves by the projected velocity, the way the engine re-copies the
             // accumulated `0x234` into the move: a deflection inside one sub-step steers the
@@ -25860,6 +25938,82 @@ mod tests {
     }
 
     #[test]
+    fn step_player_stops_a_standing_body_under_the_static_drag() {
+        let floor = crate::collide::Face {
+            normal: [0.0, 0.0, -1.0],
+            point: [0.0; 3],
+            verts: vec![
+                [-1.0, -1.0, 0.0],
+                [1.0, -1.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [-1.0, 1.0, 0.0],
+            ],
+            surface: 1,
+        };
+        let solids = crate::collide::Solids {
+            sectors: vec![vec![crate::collide::Plane { normal: [0.0, 0.0, -1.0], point: [0.0; 3], surface: 1 }]],
+            floor_of: [(1usize, 0usize)].into_iter().collect(),
+            floors: vec![floor.clone()],
+            faces: vec![floor],
+            surface_owner: vec![0, 0],
+            ..Default::default()
+        };
+        let mut rt = door_runtime();
+        rt.things[0].phys_flags = 0x4a4f;
+        rt.template_move.insert("walkplayer".into(), "physics".into());
+        rt.template_collide.insert("walkplayer".into(), 1);
+        // `walkplayer`: `surfdrag=3.000000`, `staticdrag=0.300000`.
+        rt.template_drag.insert("walkplayer".into(), (3.0, 0.3));
+        let rules = crate::Rules::from_level(&Level::default());
+        let mut body = walk_body(Vec3::new(0.0, 0.0, 0.5));
+        body.grounded = false;
+        let rt = World::new(rt);
+        let step = |body: &mut PlayerBody, input: PlayerInput| {
+            Runtime::step_player(&rt, body, &solids, input, &rules, 1.0 / 30.0, || {});
+        };
+        for _ in 0..200 {
+            step(&mut body, PlayerInput::default());
+        }
+        assert!(body.attach.is_some(), "the body never landed");
+        // A drift slower than `staticdrag * friction` (0.3) stops on the step that adopts it.
+        let start = body.pos.y;
+        rt.borrow_mut().things[0].vel = [0.0, 0.1, 0.0];
+        step(&mut body, PlayerInput::default());
+        assert_eq!(body.pos.y, start, "a 0.1 u/s drift was not stopped dead");
+        // `sithThing_DamageThing`'s momentum arm (`0x4cc7d0`) for a head-on `_weapon` (4 u/s, mass 5,
+        // neither body with physflag 0x20) on `walkplayer` (mass 150) hands the player
+        // 4 * 0.5 * 0.5 * 2 * 5 * 150 / 155 / 150 = 0.0645 u/s and sets physflag 0x8000: one step at
+        // that speed, then the static drag stops the body.
+        let impulse = 4.0 * 0.5 * 0.5 * 2.0 * 5.0 * 150.0 / 155.0 / 150.0;
+        {
+            let mut rt = rt.borrow_mut();
+            rt.things[0].vel = [0.0, impulse, -0.02];
+            rt.things[0].phys_flags |= 0x8000;
+        }
+        let start = body.pos.y;
+        for _ in 0..90 {
+            step(&mut body, PlayerInput::default());
+        }
+        assert!(
+            (body.pos.y - start - impulse * 0.02).abs() < 1e-6,
+            "the pushed body moved {:.5} in three seconds, not one 0.02 s step at {impulse:.5}",
+            body.pos.y - start
+        );
+        assert_eq!(body.vel, [0.0; 2]);
+        assert_eq!(rt.borrow().things[0].phys_flags & 0x8000, 0, "the step that took no drag did not drop physflag 0x8000");
+        // Under the walk's own thrust the static drag never applies.
+        {
+            let mut rt = rt.borrow_mut();
+            rt.things[0].vel = [0.0, impulse, 0.0];
+            rt.things[0].phys_flags |= 0x8000;
+        }
+        for _ in 0..3 {
+            step(&mut body, PlayerInput { forward: 1.0, ..PlayerInput::default() });
+        }
+        assert!(body.vel[1] > 0.1, "a walking body stopped dead at {:?} under the static drag", body.vel);
+    }
+
+    #[test]
     fn step_player_reaches_the_walk_speed() {
         let solids = crate::collide::test_room();
         let rt = Runtime::new(&Level::default());
@@ -26447,13 +26601,13 @@ mod tests {
         let mut rollover = 0.0;
         let mut steps = 0;
         for _ in 0..60 {
-            steps += integrate_walk(&mut vel, [1.0, 0.0], 3.2, 1.0 / 60.0, &mut rollover);
+            steps += integrate_walk(&mut vel, [1.0, 0.0], 3.2, 1.0 / 60.0, &mut rollover, None);
         }
         assert_eq!(steps, 50, "one second at 60 fps was not fifty 0.02 s sub-steps");
         let mut vel = [0.0f32; 2];
         let mut rollover = 0.0;
         assert_eq!(
-            integrate_walk(&mut vel, [1.0, 0.0], 3.2, 0.1, &mut rollover),
+            integrate_walk(&mut vel, [1.0, 0.0], 3.2, 0.1, &mut rollover, None),
             5,
             "a 0.1 s frame was not five 0.02 s sub-steps"
         );
@@ -26461,11 +26615,11 @@ mod tests {
         let mut vel = [0.0f32; 2];
         let mut rollover = 0.0;
         for _ in 0..600 {
-            integrate_walk(&mut vel, [1.2, 0.0], 3.2, 1.0 / 60.0, &mut rollover);
+            integrate_walk(&mut vel, [1.2, 0.0], 3.2, 1.0 / 60.0, &mut rollover, None);
         }
         let settled = vel[0];
         for _ in 0..60 {
-            integrate_walk(&mut vel, [1.2, 0.0], 3.2, 1.0 / 60.0, &mut rollover);
+            integrate_walk(&mut vel, [1.2, 0.0], 3.2, 1.0 / 60.0, &mut rollover, None);
         }
         assert!(
             (vel[0] - settled).abs() < 1e-3,

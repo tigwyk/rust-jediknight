@@ -2503,9 +2503,8 @@ impl LevelGeometry {
     /// with no thrust of its own (the port's pushed actors, crates and goods). Friction clamps into
     /// `[0.25, 1.0]` (`0x5231c4`, `0x523194`); a body `ApplyForce` just pushed (physflag `0x8000`)
     /// skips one drag step and clears the flag; static drag applies only above friction 0.8
-    /// (`0x5231c8`) outside a thrust sector (sector flag 8). Remainder: the player's drag is
-    /// `integrate_walk`'s, which folds thrust and drag together and does not take the one-step
-    /// `0x8000` skip, so a pushed player keeps the flag set.
+    /// (`0x5231c8`) outside a thrust sector (sector flag 8). The player takes the same arm as
+    /// `runtime::AttachedDrag` inside `integrate_walk`, which folds thrust and drag together.
     pub fn apply_attached_drag(
         state: &mut MoveState, surf_drag: f32, static_drag: f32, thrust_sector: bool, dt: f32,
     ) {
