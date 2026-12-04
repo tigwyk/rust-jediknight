@@ -654,10 +654,8 @@ pub struct ThingState {
     /// `ThingLight`/`SetThingLight`/`ThingLightAnim`: how much light this thing emits. Retail uses it
     /// in the dynamic-light pass, which this build does not have, so it is summed into the light of
     /// the sector the thing stands in — a lamp brightens its room and a broken one stops.
-    /// `light_end`/`light_rate` are the ramp (`sithSurface_SetThingLight`'s `field_40`/`field_44`).
+    /// A ramp is a `SurfaceAnim` record (`0x40000`) that `sithSurface_Tick` walks.
     pub light: f32,
-    pub light_end: f32,
-    pub light_rate: f32,
     /// `thing + 0x2c`, the radius `sithCollision_MoveThing` sweeps: `None` while the template's
     /// own `size=` / `movesize=` answers; the weapon handlers write the field when a typeflag
     /// `0x80` weapon sticks to a thing or a face (`0x4d48c0:133`, `0x4d4e40:89`).
@@ -1036,21 +1034,56 @@ fn explosion_template_typeflags(level: &Level, name: &str) -> u32 {
     flags
 }
 
-/// Per-surface state the wall/cel verbs mutate: the texture's current cel, its animation
-/// rate, the offset it has been slid by, and its centre for `SurfaceCenter`.
+/// Per-surface state the wall/cel verbs write: the texture's current cel (`+0x38`), the offset it
+/// has been slid by, the extra light a `SurfaceLightAnim` record writes (`+0x44`), and its centre
+/// for `SurfaceCenter`.
 #[derive(Clone)]
 pub struct SurfaceState {
     pub center: [f32; 3],
     pub cel: f32,
-    pub anim: f32,
     pub slide: [f32; 3],
-    /// When the next cel is due, on the runtime's clock — the engine's `rdSurface.field_30`.
-    pub next: f32,
-    /// `SurfaceLightAnim`'s extra light, added to the level's baked intensity: `start` when the ramp
-    /// begins, `end` where it settles, and the rate it walks at.
     pub light: f32,
-    pub light_end: f32,
-    pub light_rate: f32,
+}
+
+/// One of `sithSurface`'s 256 animation records (`DAT_0084e358`, stride `0x4c`): what `SurfaceAnim`,
+/// `MaterialAnim`, `SurfaceLightAnim`, `SetSectorLight` and `SetThingLight` allocate through
+/// `sithSurface_Alloc` (`0x4f0af0`) and `sithSurface_Tick` (`0x4f0630`) walks. A record is in use
+/// while its flags are nonzero.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SurfaceAnim {
+    /// Word 0, `idx | (level + 1) << 16`: the handle the verbs answer and `StopAnim` takes. It
+    /// outlives the record, since freeing clears only the flags. The level half is this port's 1.
+    pub handle: u32,
+    /// `+0x04`. `0x200000` a cel animation and `0x400000` a light ramp; `0x20000` names a world
+    /// surface, `0x10000` a material, `0x40000` a thing and `0x2000000` a sector. `1` loops (a cel
+    /// animation wraps, a ramp turns back), `2` and `4` keep a wrapping animation off cel 0 (and
+    /// cel 1), and `8` ends a non-looping animation on its first cel instead of its last.
+    pub flags: u32,
+    /// `+0x08` with `+0x0c`: the thing a light ramp moves and its signature (`thing + 0x74`). The
+    /// tick ends the ramp once the slot is free or holds another thing.
+    pub thing: Option<usize>,
+    pub thing_serial: u32,
+    /// `+0x10`: the material a `MaterialAnim` animates, and its `numFrames` (`+0x64`), which a
+    /// `SurfaceAnim` record reads off its own surface's material.
+    pub material: Option<i32>,
+    pub frames: i32,
+    /// `+0x14`: the world surface.
+    pub surface: Option<usize>,
+    /// `+0x18`: the sector.
+    pub sector: Option<usize>,
+    /// `+0x30` and `+0x34`: when the next cel is due, and the step, in milliseconds.
+    pub next_ms: i32,
+    pub step_ms: i32,
+    /// `+0x38`: the cel.
+    pub cel: i32,
+    /// `+0x3c`: 2 under flag `4`, 1 under flag `2`, else 0. Written, never read.
+    pub mode: i32,
+    /// `+0x40` to `+0x4c`: the ramp's value, the end it walks to, its rate, and the other end a
+    /// looping ramp turns back towards.
+    pub value: f32,
+    pub end: f32,
+    pub rate: f32,
+    pub other_end: f32,
 }
 
 /// One thing's saved state: everything about it a save has to put back.
@@ -1789,15 +1822,11 @@ pub struct SaberInfo {
 pub struct SectorState {
     /// `SetSectorThrust(sector, vector)`: the force the sector applies.
     pub thrust: [f32; 3],
-    /// `SetSectorLight(sector, value, time)`: the **extra** light the sector carries, on top of what
-    /// the level baked into its vertices. Zero is the level's own lighting, which is why every sector
-    /// starts there and a door that adds `0.5` brightens its room by half.
+    /// `SetSectorLight(sector, value, time)`: the **extra** light the sector carries (`sector + 8`), on
+    /// top of what the level baked into its vertices. Zero is the level's own lighting, which is why
+    /// every sector starts there and a door that adds `0.5` brightens its room by half. A fade is a
+    /// `SurfaceAnim` record that `sithSurface_Tick` walks.
     pub light: f32,
-    /// Where the fade started, where it is going and how fast, for a non-zero `time` argument. A
-    /// rate of 0 is a settled value.
-    pub light_from: f32,
-    pub light_end: f32,
-    pub light_rate: f32,
     pub tint: [f32; 3],
     pub colormap: i32,
 }
@@ -2557,10 +2586,14 @@ pub struct Runtime {
     /// cel count, and the level's material names are what its argument carries (`09sign.mat`).
     pub material_cels: BTreeMap<i32, u32>,
     pub material_names: BTreeMap<String, i32>,
-    /// The material animations a script asked for, as `(material, cel, next due, fps)`, and what each
-    /// material currently draws — `rdMaterial.curCelNum`, which a surface with no cel of its own uses.
-    pub material_anims: Vec<(i32, f32, f32, f32)>,
+    /// What each material currently draws, the material's `curCelNum` (`+0x68`), which a surface with
+    /// no cel of its own uses.
     pub material_cel: BTreeMap<i32, f32>,
+    /// `sithSurface`'s animation records, the stack of free record indices (`DAT_0084df50`, its top
+    /// last), and the last record in use (`DAT_0084e350`).
+    pub surface_anims: Vec<SurfaceAnim>,
+    pub surface_anim_free: Vec<u32>,
+    pub surface_anim_last: i32,
     /// `SetFaceLightMode`: a face's lighting mode, where 0 is `RD_LIGHTMODE_FULLYLIT` — drawn at full
     /// brightness — and everything else is the bake this build always does.
     pub face_light_mode: BTreeMap<usize, i32>,
@@ -3637,8 +3670,6 @@ impl Runtime {
                     pulse: 0.0,
                     pulse_at: 0.0,
                     light: 0.0,
-                    light_end: 0.0,
-                    light_rate: 0.0,
                 })
                 .collect(),
             templates: level.things.iter().map(|t| t.template.clone()).collect(),
@@ -3917,7 +3948,7 @@ impl Runtime {
             sectors: level
                 .sectors
                 .iter()
-                .map(|_| SectorState { thrust: [0.0; 3], light: 0.0, light_from: 0.0, light_end: 0.0, light_rate: 0.0, tint: [0.0; 3], colormap: 0 })
+                .map(|_| SectorState { thrust: [0.0; 3], light: 0.0, tint: [0.0; 3], colormap: 0 })
                 .collect(),
             sector_flags: level.sectors.iter().map(|s| s.flags).collect(),
             sector_light_baked: level
@@ -3961,7 +3992,7 @@ impl Runtime {
                     } else {
                         [0.0; 3]
                     };
-                    SurfaceState { center, cel: 0.0, anim: 0.0, slide: [0.0; 3], next: 0.0, light: 0.0, light_end: 0.0, light_rate: 0.0 }
+                    SurfaceState { center, cel: 0.0, slide: [0.0; 3], light: 0.0 }
                 })
                 .collect(),
             surface_flags: level.surfaces.iter().map(|s| s.surfflags).collect(),
@@ -4007,7 +4038,11 @@ impl Runtime {
             surface_cels: Vec::new(),
             material_cels: BTreeMap::new(),
             material_names: BTreeMap::new(),
-            material_anims: Vec::new(),
+            // `sithSurface_Startup` (`0x4ef900`): every record clear, the free stack filled so index
+            // 0 comes off first, and the last index 0.
+            surface_anims: vec![SurfaceAnim::default(); 256],
+            surface_anim_free: (0..256).rev().collect(),
+            surface_anim_last: 0,
             material_cel: BTreeMap::new(),
             face_light_mode: BTreeMap::new(),
             thing_geomode: BTreeMap::new(),
@@ -4197,77 +4232,232 @@ impl Runtime {
         World::new(Self::new_with_geometry(level, geometry))
     }
 
-    /// `sithSurface_Update`'s cel animation: a surface with a rate walks its material's cels.
-    ///
-    /// The engine's arm is `if (flags & SITH_SURFACE_200000) && field_30 <= now` then
-    /// `wallCel += (now - field_30) / field_34 + 1` with `field_34 = 1000 / fps` and the next due
-    /// time snapped to the step grid, wrapping at `material->num_texinfo` (and honouring the
-    /// ping-pong/bounce flags, which no shipped surface's `flags` word carries). A rate of 0 is a
-    /// still surface.
-    ///
-    /// The renderer bakes a cel into the mesh, so a step bumps `surface_epoch` — measured at 1.4 ms to
-    /// re-batch all of level 1's 4595 surfaces, i.e. under 2% of a frame at 15 fps. `ponytail:` the
-    /// whole world is re-batched rather than the sectors holding the animated surface, which is the
-    /// same ceiling `SetFaceGeoMode` already lives with.
-    fn advance_surface_cels(&mut self) {
-        let now = self.time;
-        let mut changed = false;
-        for (index, surface) in self.surfaces.iter_mut().enumerate() {
-            // Nothing to animate when the material has one cel, or when the loader never handed the
-            // counts over (the script-only checks run without a `.mat`).
-            let cels = self.surface_cels.get(index).copied().unwrap_or(1);
-            if cels < 2 || surface.anim <= 0.0 {
-                continue;
+    /// The engine's millisecond clock `DAT_00836c14`, which the animation records keep their due
+    /// times on.
+    fn clock_ms(&self) -> i32 {
+        (self.time * 1000.0) as i32
+    }
+
+    /// `sithSurface_Alloc` (`0x4f0af0`): the top of the free stack, or `None` when none is left. The
+    /// record is cleared and its word 0 becomes the handle the verbs answer; the last index in use
+    /// rises to cover it. `sithSurface_Startup` (`0x4ef900`) fills the stack so index 0 comes off
+    /// first, and a freed index goes back on top.
+    fn sith_surface_alloc(&mut self) -> Option<usize> {
+        let index = self.surface_anim_free.pop()? as usize;
+        self.surface_anim_last = self.surface_anim_last.max(index as i32);
+        let record = &mut self.surface_anims[index];
+        *record = SurfaceAnim { handle: index as u32 | 0x1_0000, ..Default::default() };
+        Some(index)
+    }
+
+    /// The free of `sithSurface_StopAnim` (`0x4efa10`), which the tick gives a finished record too:
+    /// the flags clear, the index goes back on the stack, and when it was the last in use that index
+    /// drops past every free record above it.
+    fn sith_surface_free(&mut self, index: usize) {
+        self.surface_anims[index].flags = 0;
+        self.surface_anim_free.push(index as u32);
+        if index as i32 == self.surface_anim_last {
+            while self.surface_anim_last >= 0 && self.surface_anims[self.surface_anim_last as usize].flags == 0 {
+                self.surface_anim_last -= 1;
             }
-            let step = 1.0 / surface.anim.max(0.001);
-            if surface.next <= 0.0 {
-                surface.next = now + step;
-                continue;
-            }
-            if now < surface.next {
-                continue;
-            }
-            let elapsed = now - surface.next;
-            surface.cel += (elapsed / step).floor() + 1.0;
-            surface.next = step + now - elapsed % step;
-            surface.cel %= cels as f32;
-            changed = true;
-        }
-        if changed {
-            self.surface_epoch += 1;
         }
     }
 
-    /// `sithSurface_MaterialAnim`: a material's own cel walks at `fps` and every surface of that
-    /// material that has no cel of its own draws it (`rdActive`'s `cel == -1` rule). The engine keeps
-    /// the record on the same animation list as the surface cels and dispatches by flag
-    /// (`SITH_SURFACE_METAL` -> `material->curCelNum`), which is what this walk is.
-    fn advance_material_cels(&mut self) {
-        let now = self.time;
-        let mut changed = false;
-        for (material, cel, next, fps) in self.material_anims.iter_mut() {
-            let cels = self.material_cels.get(material).copied().unwrap_or(1);
-            if cels < 2 {
-                continue;
-            }
-            let step = 1.0 / fps.max(0.001);
-            if *next <= 0.0 {
-                *next = now + step;
-                continue;
-            }
-            if now < *next {
-                continue;
-            }
-            let elapsed = now - *next;
-            *cel += (elapsed / step).floor() + 1.0;
-            *next = step + now - elapsed % step;
-            *cel %= cels as f32;
-            self.material_cel.insert(*material, *cel);
-            changed = true;
+    /// The common body of `sithSurface_SurfaceAnim` (`0x4f0180`, a world surface) and
+    /// `sithSurface_MaterialAnim` (`0x4f02c0`, a material): a record whose cel steps every
+    /// `ftol(1000 / fps)` milliseconds, the first step one step from now. Flags `4` or `2` of the
+    /// argument select the record's start cel, the argument's low half is the record's flags, and a
+    /// step of 0 frees the record again. Answers the handle.
+    fn sith_surface_cel_anim(&mut self, surface: Option<usize>, material: Option<i32>, fps: f32, flags: u32) -> Option<u32> {
+        let frames = match (surface, material) {
+            (Some(surface), _) => self.surface_cels.get(surface).copied().unwrap_or(1),
+            (None, Some(material)) => self.material_cels.get(&material).copied().unwrap_or(1),
+            (None, None) => return None,
+        };
+        let index = self.sith_surface_alloc()?;
+        let step_ms = (1000.0 / fps) as i32;
+        {
+            let record = &mut self.surface_anims[index];
+            record.mode = if flags & 4 != 0 { 2 } else if flags & 2 != 0 { 1 } else { 0 };
+            record.flags = (flags & 0xffff) | if surface.is_some() { 0x220000 } else { 0x210000 };
+            record.surface = surface;
+            record.material = material;
+            record.frames = frames as i32;
+            record.step_ms = step_ms;
         }
-        if changed {
-            self.surface_epoch += 1;
+        if step_ms == 0 {
+            self.sith_surface_free(index);
+            return None;
         }
+        let now = self.clock_ms();
+        let record = &mut self.surface_anims[index];
+        record.next_ms = now + step_ms;
+        Some(record.handle)
+    }
+
+    /// `sithSurface_GetSurfaceAnim` (`0x4efac0`) and `sithSurface_GetRdSurface` (`0x4f09f0`), one
+    /// search: the first record in index order that is a world surface's (`0x20000`) and names this
+    /// one.
+    fn sith_surface_get_surface_anim(&self, surface: Option<usize>) -> Option<usize> {
+        let surface = surface?;
+        (0..=self.surface_anim_last)
+            .filter_map(|index| usize::try_from(index).ok())
+            .find(|&index| self.surface_anims[index].flags & 0x20000 != 0 && self.surface_anims[index].surface == Some(surface))
+    }
+
+    /// `sithSurface_SurfaceLightAnim` (`0x4f03f0`): a light the surface does not already have gets a
+    /// record that walks there from where it is. Answers the handle.
+    fn sith_surface_surface_light_anim(&mut self, surface: usize, light: f32, seconds: f32) -> Option<u32> {
+        let current = self.surfaces.get(surface)?.light;
+        if light - current == 0.0 {
+            return None;
+        }
+        let index = self.sith_surface_alloc()?;
+        let record = &mut self.surface_anims[index];
+        record.surface = Some(surface);
+        record.flags = 0x420000;
+        record.rate = (light - current) / seconds;
+        record.value = current;
+        record.end = light;
+        Some(record.handle)
+    }
+
+    /// `sithSurface_SetSectorLight` (`0x4f04a0`): a light the sector does not already have gets a
+    /// record that walks there from where it is. Answers the handle.
+    fn sith_surface_set_sector_light(&mut self, sector: usize, light: f32, seconds: f32, flags: u32) -> Option<u32> {
+        let current = self.sectors.get(sector)?.light;
+        if light - current == 0.0 {
+            return None;
+        }
+        let index = self.sith_surface_alloc()?;
+        let record = &mut self.surface_anims[index];
+        record.sector = Some(sector);
+        record.flags = (flags & 1) | 0x2400000;
+        record.rate = (light - current) / seconds;
+        record.value = current;
+        record.other_end = current;
+        record.end = light;
+        Some(record.handle)
+    }
+
+    /// `sithSurface_SetThingLight` (`0x4f0560`): a light the thing does not already have gets a
+    /// record that walks there, and the thing's flag `1` is set with it. Answers the handle.
+    fn sith_surface_set_thing_light(&mut self, thing: usize, light: f32, seconds: f32, flags: u32) -> Option<u32> {
+        let current = self.things.get(thing)?.light;
+        if light - current == 0.0 {
+            return None;
+        }
+        let index = self.sith_surface_alloc()?;
+        self.things[thing].flags |= 1;
+        let record = &mut self.surface_anims[index];
+        record.thing = Some(thing);
+        record.thing_serial = self.signature.get(thing).copied().unwrap_or(0);
+        record.flags = (flags & 1) | 0x440000;
+        record.rate = (light - current) / seconds;
+        record.value = current;
+        record.other_end = current;
+        record.end = light;
+        Some(record.handle)
+    }
+
+    /// `sithSurface_Tick` (`0x4f0630`), `sithUpdate`'s slot (`0x4c4c00:34`): the records in index
+    /// order up to the last one in use. A record whose thing is gone ends (`:39-44`). A light ramp
+    /// (`0x400000`) walks every tick; a cel animation (`0x200000`) steps once the clock reaches its
+    /// next due time (`:84-86`). Answers whether the renderer's bake changed.
+    ///
+    /// shortcut: a scrolling wall or sky (`0x100000`) has no record here; `SlideWall` and the sky
+    /// verbs keep the port's own scroll, which [`Self::bump_scroll_epoch`] re-lays.
+    fn sith_surface_tick_anims(&mut self, dt: f32) -> bool {
+        let now_ms = self.clock_ms();
+        let mut redraw = false;
+        for index in 0..=self.surface_anim_last {
+            let Ok(index) = usize::try_from(index) else { break };
+            let Some(record) = self.surface_anims.get(index).copied() else { break };
+            if record.flags == 0 {
+                continue;
+            }
+            if let Some(thing) = record.thing
+                && (self.types.get(thing) == Some(&0) || self.signature.get(thing) != Some(&record.thing_serial))
+            {
+                self.sith_surface_free(index);
+            } else if record.flags & 0x400000 != 0 {
+                self.sith_surface_light_step(index, dt);
+                redraw = true;
+            } else if record.flags & 0x200000 != 0 && now_ms >= record.next_ms {
+                self.sith_surface_cel_step(index, now_ms);
+                redraw = true;
+            }
+        }
+        redraw
+    }
+
+    /// The tick's cel arm (`0x4f0630:91-140`): `cel += elapsed / step + 1` in whole milliseconds and
+    /// the next due time snapped to the step grid. Past the last cel, a looping animation wraps from
+    /// its first cel and any other holds its first cel under flag `8` or its last, and ends. The cel
+    /// lands on the surface (`+0x38`) or the material (`+0x68`).
+    fn sith_surface_cel_step(&mut self, index: usize, now_ms: i32) {
+        let Some(mut record) = self.surface_anims.get(index).copied() else { return };
+        let elapsed = now_ms - record.next_ms;
+        record.cel += elapsed / record.step_ms + 1;
+        record.next_ms = (now_ms - elapsed % record.step_ms) + record.step_ms;
+        let frames = record.frames.max(1);
+        let mut done = false;
+        if frames <= record.cel {
+            if record.flags & 1 == 0 {
+                record.cel = if record.flags & 8 != 0 { 0 } else { frames - 1 };
+                done = true;
+            } else {
+                let first = if record.flags & 2 != 0 { 1 } else if record.flags & 4 != 0 { 2 } else { 0 };
+                record.cel = if frames > first { (record.cel - first) % (frames - first) + first } else { 0 };
+                record.cel = record.cel.min(frames - 1);
+            }
+        }
+        self.surface_anims[index] = record;
+        if record.flags & 0x20000 != 0 {
+            if let Some(surface) = record.surface && let Some(state) = self.surfaces.get_mut(surface) {
+                state.cel = record.cel as f32;
+            }
+        } else if record.flags & 0x10000 != 0 && let Some(material) = record.material {
+            self.material_cel.insert(material, record.cel as f32);
+        }
+        if done {
+            self.sith_surface_free(index);
+        }
+    }
+
+    /// The tick's light arm (`0x4f0630:49-71`): `value += rate * dt`, held at the end it was walking
+    /// to. The value lands on the surface (`+0x44`), the thing (`+0x118`) or the sector (`+8`); a
+    /// ramp that arrived ends, unless flag `1` turns it back (the rate negates and the ends swap).
+    fn sith_surface_light_step(&mut self, index: usize, dt: f32) {
+        let Some(mut record) = self.surface_anims.get(index).copied() else { return };
+        let mut value = record.rate * dt + record.value;
+        let mut done = false;
+        if (record.rate < 0.0 && value < record.end) || (0.0 < record.rate && record.end < value) {
+            value = record.end;
+            done = true;
+        }
+        record.value = value;
+        if record.flags & 0x20000 != 0 {
+            if let Some(surface) = record.surface && let Some(state) = self.surfaces.get_mut(surface) {
+                state.light = value;
+            }
+        } else if record.flags & 0x40000 != 0 {
+            if let Some(thing) = record.thing && let Some(state) = self.things.get_mut(thing) {
+                state.light = value;
+            }
+        } else if let Some(sector) = record.sector && let Some(state) = self.sectors.get_mut(sector) {
+            state.light = value;
+        }
+        if done {
+            if record.flags & 1 == 0 {
+                self.surface_anims[index] = record;
+                self.sith_surface_free(index);
+                return;
+            }
+            record.rate = -record.rate;
+            std::mem::swap(&mut record.end, &mut record.other_end);
+        }
+        self.surface_anims[index] = record;
     }
 
     /// A scrolling surface (`SlideWall`) needs its texture re-laid, and only the scrolling batches
@@ -4521,21 +4711,6 @@ impl Runtime {
             .filter(|_| self.things.get(index).is_some_and(|thing| !thing.destroyed))
     }
 
-    /// `SetThingLight`/`ThingLight`/`ThingLightAnim`: set or ramp a thing's own light, which
-    /// `sithSurface_SetThingLight` does with the same `(from, rate, to)` record as a sector fade.
-    fn set_thing_light(&mut self, index: usize, value: f32, time: f32) {
-        if let Some(thing) = self.things.get_mut(index) {
-            if time > 0.0 {
-                thing.light_end = value;
-                thing.light_rate = (value - thing.light) / time;
-            } else {
-                thing.light = value;
-                thing.light_end = value;
-                thing.light_rate = 0.0;
-            }
-        }
-    }
-
     /// The light a thing emits, summed per sector: what the renderer adds to a sector's own light.
     /// Retail lights a radius around the thing; this build has one baked sector light, so the sum is
     /// the granularity available (`ponytail:` a per-surface distance falloff is the upgrade).
@@ -4550,26 +4725,6 @@ impl Runtime {
             }
         }
         out
-    }
-
-    /// Advance a thing's light ramp: `sithSurface_Update`'s `0x400000` arm, the same one a sector fade
-    /// and `SurfaceLightAnim` use.
-    fn advance_thing_lights(&mut self, dt: f32) {
-        for thing in self.things.iter_mut() {
-            if thing.light_rate == 0.0 {
-                continue;
-            }
-            thing.light += thing.light_rate * dt;
-            let arrived = if thing.light_rate > 0.0 {
-                thing.light >= thing.light_end
-            } else {
-                thing.light <= thing.light_end
-            };
-            if arrived {
-                thing.light = thing.light_end;
-                thing.light_rate = 0.0;
-            }
-        }
     }
 
     /// Advance `ChangeSoundVol`'s fades: the mixer reads `sound_volume`, so the ramp lives here.
@@ -4610,49 +4765,6 @@ impl Runtime {
                     0.0
                 };
             }
-        }
-    }
-
-    /// `SurfaceLightAnim` and a fading `SetSectorLight`: both ramp a light term onto the level's
-    /// baked intensity and then settle, so a door's room brightens once and stays bright.
-    fn advance_lights(&mut self, dt: f32) {
-        let mut changed = false;
-        for surface in self.surfaces.iter_mut() {
-            if surface.light_rate == 0.0 {
-                continue;
-            }
-            surface.light += surface.light_rate * dt;
-            // Walking past the target means arriving; a rate is one-shot, like the engine's anim
-            // records (`field_44`/`field_40`), which free themselves when the value reaches its end.
-            let arrived = if surface.light_rate > 0.0 {
-                surface.light >= surface.light_end
-            } else {
-                surface.light <= surface.light_end
-            };
-            if arrived {
-                surface.light = surface.light_end;
-                surface.light_rate = 0.0;
-            }
-            changed = true;
-        }
-        for sector in self.sectors.iter_mut() {
-            if sector.light_rate == 0.0 {
-                continue;
-            }
-            sector.light += sector.light_rate * dt;
-            let arrived = if sector.light_rate > 0.0 {
-                sector.light >= sector.light_end
-            } else {
-                sector.light <= sector.light_end
-            };
-            if arrived {
-                sector.light = sector.light_end;
-                sector.light_rate = 0.0;
-            }
-            changed = true;
-        }
-        if changed {
-            self.surface_epoch += 1;
         }
     }
 
@@ -4712,16 +4824,15 @@ impl Runtime {
         }
     }
 
-    /// `sithSurface_Tick`'s slot (`0x4c4c00:34`): surface and material cels, scrolling, sector and
-    /// thing light ramps. shortcut: the port's own advances stand in for `sithSurface_Tick`'s
-    /// internals; transliterate that function when a surface mechanic disagrees.
+    /// `sithSurface_Tick`'s slot (`0x4c4c00:34`): the animation records
+    /// ([`Self::sith_surface_tick_anims`]), then the port's own slots, the scrolling epoch and the
+    /// palette tint decay.
     pub fn sith_surface_tick(&mut self, dt: f32) {
         self.decay_dynamic_tint_unowned(dt);
-        self.advance_surface_cels();
-        self.advance_material_cels();
+        if self.sith_surface_tick_anims(dt) {
+            self.surface_epoch += 1;
+        }
         self.bump_scroll_epoch();
-        self.advance_lights(dt);
-        self.advance_thing_lights(dt);
     }
 
     /// `sithThing_Update` (`0x4cc1e0`) with the player body: every thing in index order, and at
@@ -6460,6 +6571,7 @@ impl Runtime {
                 | "thinglight"
                 | "setthinglight"
                 | "thinglightanim"
+                | "getthinglight"
                 | "setsurfaceflags"
                 | "capturething"
                 | "takeitem"
@@ -12511,8 +12623,6 @@ impl Runtime {
             pulse: 0.0,
             pulse_at: 0.0,
             light: 0.0,
-            light_end: 0.0,
-            light_rate: 0.0,
             extra_speed: 0.0,
             ai_target: None,
             ai_wait: 0.0,
@@ -14411,8 +14521,6 @@ impl Runtime {
             pulse: 0.0,
             pulse_at: 0.0,
             light: 0.0,
-            light_end: 0.0,
-            light_rate: 0.0,
             extra_speed: 0.0,
             ai_target: None,
             ai_wait: 0.0,
@@ -15341,10 +15449,14 @@ impl Runtime {
         }
         for (sector, light) in self.sectors.iter_mut().zip(&save.sector_light) {
             sector.light = *light;
-            sector.light_from = *light;
-            sector.light_end = *light;
-            sector.light_rate = 0.0;
         }
+        // `sithGamesave_RestoreFile` (`0x4dab70`) runs `sithSurface_Startup3` (`0x4ef9c0`), which
+        // clears the table: a save carries no animation record, so every ramp and cel animation ends
+        // here.
+        self.surface_anims.fill(SurfaceAnim::default());
+        self.surface_anim_free.clear();
+        self.surface_anim_free.extend((0..256).rev());
+        self.surface_anim_last = 0;
         // `sithPlayer_NewPlayer` (`004c8ec0:22-25`), which `sithPlayer_KillPlayer` and a load both run:
         // cameras 0 and 1 point at the player again and the cycle camera is current, whatever the
         // death camera or a script left.
@@ -15628,19 +15740,20 @@ impl Runtime {
         (self.shake_pos, self.shake_angle)
     }
 
-    /// `SetSectorLight(sector, value, time)`: set the sector's extra light, fading over `time`
-    /// seconds when that is positive (`sithSurface_SetSectorLight` builds the same rate from the
-    /// value it is leaving).
-    fn set_sector_light(&mut self, index: i64, value: f32, time: f32) {
-        if let Some(s) = self.sector_mut(index) {
-            s.light_from = s.light;
-            s.light_end = value;
-            s.light_rate = if time > 0.0 { (value - s.light) / time } else { 0.0 };
-            if s.light_rate == 0.0 {
-                s.light = value;
-            }
-            self.surface_epoch += 1;
+    /// `SetSectorLight(sector, light, time)` (`FUN_004fea30`): a light of 0 changes nothing. A
+    /// negative time sets the light at once; any other time is a record (`sithSurface_SetSectorLight`,
+    /// `0x4f04a0`), and a time of 0 gives it an infinite rate, so the tick lands it next frame.
+    fn set_sector_light(&mut self, index: i64, light: f32, seconds: f32) {
+        let Ok(sector) = usize::try_from(index) else { return };
+        if sector >= self.sectors.len() || light == 0.0 {
+            return;
         }
+        if seconds >= 0.0 {
+            self.sith_surface_set_sector_light(sector, light, seconds, 0);
+        } else {
+            self.sectors[sector].light = light;
+        }
+        self.surface_epoch += 1;
     }
 
     /// Unlink a child from its parent's intrusive attachment list (`0x4ce380`).
@@ -15787,47 +15900,45 @@ impl Runtime {
                 }
                 Value::Nil
             }
-            // `SurfaceAnim(surface, fps, ...)`: a zero or negative rate means the engine's
-            // default 15 fps (`sithCogFunction_SurfaceAnim`).
+            // `SurfaceAnim(surface, fps, flags)` (`FUN_00505fb0`): a rate of 0 or less is the
+            // engine's 15 fps, and the verb answers the record's handle (`sithSurface_SurfaceAnim`,
+            // `0x4f0180`), or -1.
             "surfaceanim" => {
-                let rate = if num(1) > 0.0 { num(1) as f32 } else { 15.0 };
-                let now = self.time;
-                if let Some(s) = self.surface_mut(idx(0)) {
-                    s.anim = rate;
-                    // The first cel is due one step from now, which is also how the engine starts
-                    // (`field_30 = now + field_34`).
-                    s.next = now + 1.0 / rate;
-                }
-                Value::Num(idx(0) as f64)
+                let fps = if num(1) <= 0.0 { 15.0 } else { num(1) as f32 };
+                let surface = usize::try_from(idx(0)).ok().filter(|&surface| self.surfaces.get(surface).is_some());
+                Value::Num(self.sith_surface_cel_anim(surface, None, fps, idx(2) as u32).map_or(-1.0, f64::from))
             }
-            "getsurfaceanim" => Value::Num(self.surface(idx(0)).map(|s| s.anim).unwrap_or(0.0) as f64),
+            // `GetSurfaceAnim(surface)` (`FUN_00506180`): the index of the first record that is a
+            // world surface's and names this one, or -1.
+            "getsurfaceanim" => {
+                Value::Num(self.sith_surface_get_surface_anim(usize::try_from(idx(0)).ok()).map_or(-1.0, |index| index as f64))
+            }
+            // `StopSurfaceAnim(surface)` (`FUN_00506130`): the record `GetSurfaceAnim` reports
+            // (`sithSurface_GetRdSurface`, `0x4f09f0`) is freed (`sithSurface_StopAnim`, `0x4efa10`).
             "stopsurfaceanim" => {
-                if let Some(s) = self.surface_mut(idx(0)) {
-                    s.anim = 0.0;
+                if let Some(index) = self.sith_surface_get_surface_anim(usize::try_from(idx(0)).ok()) {
+                    self.sith_surface_free(index);
                 }
                 Value::Nil
             }
             "sectorlight" => {
-                self.set_sector_light(idx(0), num(1) as f32, args.get(2).map(|v| v.num() as f32).unwrap_or(0.0));
+                self.set_sector_light(idx(0), num(1) as f32, num(2) as f32);
                 Value::Nil
             }
-            // `SurfaceLightAnim(surface, start, end, fps)`: `sithCogFunctionSurface_SurfaceLightAnim`
-            // sets the surface's extra light to `start` and ramps it to `end` over `fps * 0.5`
-            // seconds, answering the surface index (or -1 when the arguments make no ramp).
+            // `SurfaceLightAnim(surface, start, end, fps)` (`FUN_00500170`): `end` must differ from
+            // `start` and `fps` be positive; the surface's light becomes `start` and a record walks it
+            // to `end` over `fps * 0.5` seconds (`sithSurface_SurfaceLightAnim`, `0x4f03f0`). The
+            // verb answers the record's handle, and pushes nothing at all when it refuses.
             "surfacelightanim" => {
                 let (start, end, fps) = (num(1) as f32, num(2) as f32, num(3) as f32);
-                if end < start || fps <= 0.0 {
-                    return Value::Num(-1.0);
+                let surface = usize::try_from(idx(0)).ok().filter(|&surface| self.surfaces.get(surface).is_some());
+                let Some(surface) = surface else { return Value::Nil };
+                if end == start || fps <= 0.0 {
+                    return Value::Nil;
                 }
-                let index = idx(0);
-                if let Some(s) = self.surface_mut(index) {
-                    s.light = start;
-                    s.light_end = end;
-                    s.light_rate = (end - start) / (fps * 0.5);
-                    self.surface_epoch += 1;
-                    return Value::Num(index as f64);
-                }
-                Value::Num(-1.0)
+                self.surfaces[surface].light = start;
+                self.surface_epoch += 1;
+                self.sith_surface_surface_light_anim(surface, end, fps * 0.5).map_or(Value::Nil, |handle| Value::Num(f64::from(handle)))
             }
             "getsectorlight" => Value::Num(self.sectors.get(idx(0) as usize).map(|s| s.light).unwrap_or(0.0) as f64),
 
@@ -16225,47 +16336,47 @@ impl Runtime {
                     .map(|i| self.face_light_mode.get(&i).copied().unwrap_or(3) as f64)
                     .unwrap_or(0.0),
             ),
-            // `ThingLight(thing, value, time)`: `sithCogFunctionThing_ThingLight` sets the thing's own
-            // light outright when `time` is 0 and otherwise ramps it there over `time` seconds
-            // (`sithSurface_SetThingLight(pThing, light, time, 0)`). A negative value is ignored, which
-            // is the engine's guard.
-            "thinglight" => {
-                let value = num(1) as f32;
-                let time = num(2) as f32;
-                if value >= 0.0
-                    && let Some(index) = usize::try_from(idx(0)).ok()
+            // `ThingLight(thing, value, time)` and `SetThingLight` are one verb (`FUN_005029d0`): a
+            // value of 0 changes nothing. A negative time sets the light at once, and a value that is
+            // not negative then raises the thing's flag `1`; any other time is a ramp
+            // (`sithSurface_SetThingLight`, `0x4f0560`), whose record lands the next tick when the
+            // time is 0.
+            "thinglight" | "setthinglight" => {
+                let (value, time) = (num(1) as f32, num(2) as f32);
+                let thing = usize::try_from(idx(0)).ok().filter(|&thing| self.things.get(thing).is_some());
+                if let Some(thing) = thing
+                    && value != 0.0
                 {
-                    self.set_thing_light(index, value, time);
+                    if time < 0.0 {
+                        self.things[thing].light = value;
+                        if value >= 0.0 {
+                            self.things[thing].flags |= 1;
+                        }
+                        self.surface_epoch += 1;
+                    } else {
+                        self.sith_surface_set_thing_light(thing, value, time, 0);
+                    }
                 }
                 Value::Nil
             }
-            // `SetThingLight(thing, value)`: the plain setter, no ramp.
-            "setthinglight" => {
-                let value = num(1) as f32;
-                if value >= 0.0
-                    && let Some(index) = usize::try_from(idx(0)).ok()
-                {
-                    self.set_thing_light(index, value, 0.0);
-                }
-                Value::Nil
-            }
-            // `ThingLightAnim(thing, start, end, period)`: from `start` to `end` over `period * 0.5`
-            // seconds, answering the record or -1 — `10_powercore.cog` pulses four lights with it and
-            // `00_lightanim.cog` is the generic form.
+            // `ThingLightAnim(thing, start, end, fps)` (`FUN_00502a60`): `SurfaceLightAnim` for a
+            // thing, and its ramp loops (flag `1`): the light walks to `end` and back to `start`
+            // until `StopAnim`. Answers the record's handle, or -1 when the thing is not there, `end`
+            // equals `start`, or `fps` is not positive. `10_powercore.cog` pulses four lights with it
+            // and `00_lightanim.cog` is the generic form.
             "thinglightanim" => {
-                let (start, end, period) = (num(1) as f32, num(2) as f32, num(3) as f32);
-                if end < start || period <= 0.0 {
+                let (start, end, fps) = (num(1) as f32, num(2) as f32, num(3) as f32);
+                let thing = usize::try_from(idx(0)).ok().filter(|&thing| self.things.get(thing).is_some());
+                let Some(thing) = thing else { return Value::Num(-1.0) };
+                if end == start || fps <= 0.0 {
                     return Value::Num(-1.0);
                 }
-                let Some(index) = usize::try_from(idx(0)).ok() else { return Value::Num(-1.0) };
-                if let Some(thing) = self.things.get_mut(index) {
-                    thing.light = start;
-                    thing.light_end = end;
-                    thing.light_rate = (end - start) / (period * 0.5);
-                    return Value::Num(index as f64);
-                }
-                Value::Num(-1.0)
+                self.things[thing].light = start;
+                Value::Num(self.sith_surface_set_thing_light(thing, end, fps * 0.5, 1).map_or(-1.0, f64::from))
             }
+            // `GetThingLight(thing)` (`FUN_00502990`): the thing's light (`+0x118`), or -1 for a
+            // thing that is not there.
+            "getthinglight" => Value::Num(self.thing(idx(0)).map_or(-1.0, |thing| f64::from(thing.light))),
             // Surface flags decide footstep and landing sounds (`SITH_SURFACE_*`); the
             // renderer does not animate them, so this is recorded as answered only.
             "setsurfaceflags" => Value::Nil,
@@ -16783,8 +16894,14 @@ impl Runtime {
                     _ => Value::Num(-1.0),
                 }
             }
+            // `StopAnim(handle)` (`FUN_005060e0`): the handle `SurfaceAnim`, `MaterialAnim` and the
+            // light animations answered. `sithSurface_GetByIdx` (`0x4f0aa0`) finds the record whose
+            // word 0 it is, and `sithSurface_StopAnim` (`0x4efa10`) frees it.
             "stopanim" => {
-                self.play_key.remove(&ti(0));
+                let handle = idx(0) as u32;
+                if let Some(index) = self.surface_anims.iter().position(|record| record.flags != 0 && record.handle == handle) {
+                    self.sith_surface_free(index);
+                }
                 Value::Nil
             }
             "jumptoframe" => {
@@ -16801,37 +16918,27 @@ impl Runtime {
             "getgoalframe" => Value::Num(
                 self.thing(idx(0)).and_then(|t| t.target).map_or(0.0, |(frame, _)| frame as f64),
             ),
-            // `MaterialAnim(material, fps, mode)`: `sithCogFunction_MaterialAnim` builds an animation
-            // record whose discrete arm sets `material->curCelNum`, so every surface of that material
-            // without a cel of its own animates. The starting cel comes from `mode` (`& 4` -> 2,
-            // `& 2` -> 1, else 0) and a non-positive rate is the engine's 15 fps.
+            // `MaterialAnim(material, fps, flags)` (`FUN_00506030`): `SurfaceAnim` for a material
+            // (`sithSurface_MaterialAnim`, `0x4f02c0`); the record steps the material's own current
+            // cel (`+0x68`). A rate of 0 or less is the engine's 15 fps. Answers the record's handle,
+            // or -1 for a material the level does not have.
             "materialanim" => {
-                let fps = if num(1) > 0.0 { num(1) as f32 } else { 15.0 };
-                let mode = idx(2) as i32;
-                // The argument is a material *name* (`materialanim(animmat, fps, 1)` with
-                // `animmat` bound to `09sign.mat` by the level).
-                let name = match args.first() {
-                    Some(Value::Str(s)) => s.trim().to_ascii_lowercase(),
-                    Some(v) => format!("{}", v.num() as i64),
-                    None => return Value::Num(-1.0),
+                let fps = if num(1) <= 0.0 { 15.0 } else { num(1) as f32 };
+                // The argument is a material *name* (`materialanim(animmat, fps, 1)` with `animmat`
+                // bound to `09sign.mat` by the level), or its index.
+                let material = match args.first() {
+                    Some(Value::Str(name)) => self
+                        .material_names
+                        .get(&name.trim().to_ascii_lowercase())
+                        .copied()
+                        .or_else(|| name.trim().parse().ok()),
+                    Some(value) => Some(value.num() as i32),
+                    None => None,
                 };
-                let Some(&material) = self.material_names.get(&name) else {
+                let Some(material) = material.filter(|material| self.material_cels.contains_key(material)) else {
                     return Value::Num(-1.0);
                 };
-                let cel = if mode & 4 != 0 {
-                    2.0
-                } else if mode & 2 != 0 {
-                    1.0
-                } else {
-                    0.0
-                };
-                let next = self.time + 1.0 / fps;
-                self.material_anims.push((material, cel, next, fps));
-                self.material_cel.insert(material, cel);
-                self.surface_epoch += 1;
-                // The engine answers the animation record's index; the material's own index is the
-                // handle this port has for the same thing.
-                Value::Num(material as f64)
+                Value::Num(self.sith_surface_cel_anim(None, Some(material), fps, idx(2) as u32).map_or(-1.0, f64::from))
             }
             // ---- the camera slots and POV shake ----
             //
@@ -19340,8 +19447,6 @@ mod tests {
                 pulse: 0.0,
                 pulse_at: 0.0,
                 light: 0.0,
-                light_end: 0.0,
-                light_rate: 0.0,
                 extra_speed: 0.0,
                 ai_target: None,
                 ai_wait: 0.0,
@@ -19357,7 +19462,7 @@ mod tests {
         rt.template_types = BTreeMap::from([("walkplayer".to_string(), 10)]);
         rt.template_health = BTreeMap::from([("walkplayer".to_string(), 100.0)]);
         rt.gravity = 4.0;
-        rt.sectors = vec![SectorState { thrust: [0.0; 3], light: 0.0, light_from: 0.0, light_end: 0.0, light_rate: 0.0, tint: [0.0; 3], colormap: 0 }];
+        rt.sectors = vec![SectorState { thrust: [0.0; 3], light: 0.0, tint: [0.0; 3], colormap: 0 }];
         rt.sector_flags = vec![0];
         rt.adjoin_flags = vec![0x7];
         rt.surface_adjoin = vec![0];
@@ -21187,48 +21292,50 @@ mod tests {
     }
 
     #[test]
-    fn an_animated_surface_walks_its_cels_and_wraps() {
+    fn an_animated_surface_steps_on_the_clock_and_ends_on_its_last_cel() {
         let mut rt = door_runtime();
-        rt.surfaces.push(SurfaceState {
-            center: [0.0; 3],
-            cel: 0.0,
-            anim: 0.0,
-            slide: [0.0; 3],
-            next: 0.0,
-            light: 0.0,
-            light_end: 0.0,
-            light_rate: 0.0,
-        });
+        rt.surfaces.push(SurfaceState { center: [0.0; 3], cel: 0.0, slide: [0.0; 3], light: 0.0 });
         let index = rt.surfaces.len() - 1;
         // The material's cel count comes from the `.mat`; 3 cels here.
         rt.surface_cels = vec![1; index];
         rt.surface_cels.push(3);
         let epoch = rt.surface_epoch;
-        // `SurfaceAnim(surface, 15)`: a cel every 1/15 s. Half a second is 7 steps of 1/15,
-        // so cel 7, and 7 % 3 = 1.
-        rt.call("SurfaceAnim", &[Value::Num(index as f64), Value::Num(15.0)]);
+        // `SurfaceAnim(surface, 15)`: a cel every `ftol(1000 / 15)` = 66 ms. Half a second is
+        // 434 ms past the first due time (`0x4f0630:85-87`), 7 steps, and without the loop flag
+        // the animation holds its last cel and ends.
+        let handle = rt.call("SurfaceAnim", &[Value::Num(index as f64), Value::Num(15.0)]);
+        assert_eq!(handle, Value::Num(0x1_0000 as f64), "the handle is `index | level serial << 16`");
+        assert_eq!(rt.call("GetSurfaceAnim", &[Value::Num(index as f64)]), Value::Num(0.0), "the first record allocated is index 0");
+        rt.step(None, 0.5);
+        assert_eq!(rt.surfaces[index].cel, 2.0);
+        assert!(rt.surface_epoch > epoch, "a cel step did not ask for a rebuild");
+        assert_eq!(rt.call("GetSurfaceAnim", &[Value::Num(index as f64)]), Value::Num(-1.0), "a finished animation frees its record");
+        // The loop flag wraps the step count into the material's cels: 7 % 3 = 1.
+        let handle = rt.call("SurfaceAnim", &[Value::Num(index as f64), Value::Num(15.0), Value::Num(1.0)]);
         rt.step(None, 0.5);
         assert_eq!(rt.surfaces[index].cel, 1.0);
-        assert!(rt.surface_epoch > epoch, "a cel step did not ask for a rebuild");
-        // A material with one cel never advances, whatever the rate says.
+        // `StopSurfaceAnim(surface)` frees the record `GetSurfaceAnim` names. Left alone, the next
+        // half second is 8 more steps, which is cel 0.
+        rt.call("StopSurfaceAnim", &[Value::Num(index as f64)]);
+        rt.step(None, 0.5);
+        assert_eq!(rt.surfaces[index].cel, 1.0, "a stopped animation kept stepping");
+        // `StopAnim(handle)`: the freed index is back on top of the stack, so this record has the
+        // same handle as the one it answers.
+        rt.call("SurfaceAnim", &[Value::Num(index as f64), Value::Num(15.0), Value::Num(1.0)]);
+        rt.call("StopAnim", &[handle]);
+        assert_eq!(rt.call("GetSurfaceAnim", &[Value::Num(index as f64)]), Value::Num(-1.0));
+        // One cel is its own last cel: the animation ends there, whatever the rate says.
         rt.surface_cels[index] = 1;
-        rt.step(None, 1.0);
-        assert_eq!(rt.surfaces[index].cel, 1.0);
+        rt.call("SurfaceAnim", &[Value::Num(index as f64), Value::Num(15.0), Value::Num(1.0)]);
+        rt.step(None, 0.5);
+        assert_eq!(rt.surfaces[index].cel, 0.0);
     }
 
     #[test]
-    fn a_sector_light_fades_and_a_surface_light_ramps_once() {
+    fn a_sector_light_fades_and_a_surface_light_ramps() {
         let mut rt = door_runtime();
         // `SetSectorLight(sector, 0.5, 2)`: half a unit of extra light over two seconds.
-        rt.sectors.push(SectorState {
-            thrust: [0.0; 3],
-            light: 0.0,
-            light_from: 0.0,
-            light_end: 0.0,
-            light_rate: 0.0,
-            tint: [0.0; 3],
-            colormap: 0,
-        });
+        rt.sectors.push(SectorState { thrust: [0.0; 3], light: 0.0, tint: [0.0; 3], colormap: 0 });
         let sector = rt.sectors.len() - 1;
         rt.call(
             "SetSectorLight",
@@ -21239,28 +21346,25 @@ mod tests {
         assert!((rt.sectors[sector].light - 0.25).abs() < 1e-5);
         rt.step(None, 1.0);
         assert!((rt.sectors[sector].light - 0.5).abs() < 1e-5);
-        // Settled: the rate is one-shot, so a long step does not overshoot.
+        // Settled: the record ends at its target, so a long step does not overshoot.
         rt.step(None, 10.0);
         assert!((rt.sectors[sector].light - 0.5).abs() < 1e-5);
+        // A light of 0 is the verb's "no change" (`FUN_004fea30`), and a negative time sets the
+        // light at once.
+        rt.call("SetSectorLight", &[Value::Num(sector as f64), Value::Num(0.0), Value::Num(1.0)]);
+        assert_eq!(rt.sectors[sector].light, 0.5);
+        rt.call("SetSectorLight", &[Value::Num(sector as f64), Value::Num(0.3), Value::Num(-1.0)]);
+        assert_eq!(rt.sectors[sector].light, 0.3);
 
         // `SurfaceLightAnim(surface, 0.2, 1.0, 0.5)`: `cog_00_forcefield.cog`'s startup ramp,
-        // `(1.0 - 0.2) / (0.5 * 0.5)` = 3.2 a second, so 0.25 s lands at 1.0 and stops.
-        rt.surfaces.push(SurfaceState {
-            center: [0.0; 3],
-            cel: 0.0,
-            anim: 0.0,
-            slide: [0.0; 3],
-            next: 0.0,
-            light: 0.0,
-            light_end: 0.0,
-            light_rate: 0.0,
-        });
+        // `(1.0 - 0.2) / (0.5 * 0.5)` = 3.2 a second, so 0.1 s lands at 0.52 and 0.25 s at 1.0.
+        rt.surfaces.push(SurfaceState { center: [0.0; 3], cel: 0.0, slide: [0.0; 3], light: 0.0 });
         let surface = rt.surfaces.len() - 1;
         let answer = rt.call(
             "SurfaceLightAnim",
             &[Value::Num(surface as f64), Value::Num(0.2), Value::Num(1.0), Value::Num(0.5)],
         );
-        assert_eq!(answer, Value::Num(surface as f64), "the verb answers the surface index");
+        assert_eq!(answer, Value::Num(0x1_0000 as f64), "the verb answers the record's handle");
         assert_eq!(rt.surfaces[surface].light, 0.2);
         rt.step(None, 0.1);
         assert!((rt.surfaces[surface].light - 0.52).abs() < 1e-4);
@@ -21268,12 +21372,36 @@ mod tests {
         assert!((rt.surfaces[surface].light - 1.0).abs() < 1e-5);
         rt.step(None, 1.0);
         assert!((rt.surfaces[surface].light - 1.0).abs() < 1e-5, "the ramp kept walking");
-        // A backwards ramp is no ramp: the engine answers -1 and leaves the surface alone.
-        let refused = rt.call(
+        // A ramp can walk down: only ends that are equal or a rate that is not positive are
+        // refused, and then the verb pushes nothing. This one walks the light back to 0 in 0.5 s.
+        let down = rt.call(
             "SurfaceLightAnim",
             &[Value::Num(surface as f64), Value::Num(1.0), Value::Num(0.0), Value::Num(1.0)],
         );
-        assert_eq!(refused, Value::Num(-1.0));
+        assert_ne!(down, Value::Nil, "a ramp towards a lower light is still a ramp");
+        rt.step(None, 0.25);
+        assert!((rt.surfaces[surface].light - 0.5).abs() < 1e-4);
+        rt.step(None, 0.25);
+        assert!((rt.surfaces[surface].light - 0.0).abs() < 1e-5);
+        rt.step(None, 1.0);
+        assert_eq!(rt.surfaces[surface].light, 0.0, "the ramp kept walking");
+        for (start, end, fps) in [(1.0, 1.0, 1.0), (0.2, 1.0, 0.0), (0.2, 1.0, -1.0)] {
+            let refused = rt.call(
+                "SurfaceLightAnim",
+                &[Value::Num(surface as f64), Value::Num(start), Value::Num(end), Value::Num(fps)],
+            );
+            assert_eq!(refused, Value::Nil, "a refused ramp pushes nothing");
+            assert_eq!(rt.surfaces[surface].light, 0.0, "a refused ramp leaves the light alone");
+        }
+        // `StopAnim(handle)` ends the record whose word 0 the handle is: a 50 s ramp to 1.0 that
+        // `StopAnim` takes stays where it started.
+        let handle = rt.call(
+            "SurfaceLightAnim",
+            &[Value::Num(surface as f64), Value::Num(0.0), Value::Num(1.0), Value::Num(100.0)],
+        );
+        rt.call("StopAnim", &[handle]);
+        rt.step(None, 1.0);
+        assert_eq!(rt.surfaces[surface].light, 0.0, "a stopped ramp kept walking");
     }
 
     #[test]
@@ -21298,13 +21426,17 @@ mod tests {
     fn the_new_world_verbs_act_on_the_world() {
         let mut rt = door_runtime();
         // A surface's cel round-trips, and its centre is whatever the level said.
-        rt.surfaces.push(SurfaceState { center: [1.0, 2.0, 3.0], cel: 0.0, anim: 0.0, slide: [0.0; 3], next: 0.0, light: 0.0, light_end: 0.0, light_rate: 0.0 });
+        rt.surfaces.push(SurfaceState { center: [1.0, 2.0, 3.0], cel: 0.0, slide: [0.0; 3], light: 0.0 });
         rt.call("SetWallCel", &[Value::Num(0.0), Value::Num(4.0)]);
         assert_eq!(rt.call("GetWallCel", &[Value::Num(0.0)]), Value::Num(4.0));
         assert_eq!(rt.call("SurfaceCenter", &[Value::Num(0.0)]), Value::Vec([1.0, 2.0, 3.0]));
-        // A zero rate means the engine's default 15 fps, not "stopped".
-        rt.call("SurfaceAnim", &[Value::Num(0.0), Value::Num(0.0)]);
-        assert_eq!(rt.call("GetSurfaceAnim", &[Value::Num(0.0)]), Value::Num(15.0));
+        // A zero rate means the engine's default 15 fps, not "stopped": the record exists, and
+        // `GetSurfaceAnim` answers its index where a surface without a record answers -1.
+        let handle = rt.call("SurfaceAnim", &[Value::Num(0.0), Value::Num(0.0)]);
+        assert_ne!(handle, Value::Num(-1.0));
+        assert_eq!(rt.call("GetSurfaceAnim", &[Value::Num(0.0)]), Value::Num(0.0));
+        rt.call("StopAnim", &[handle]);
+        assert_eq!(rt.call("GetSurfaceAnim", &[Value::Num(0.0)]), Value::Num(-1.0));
 
         // `SectorAdjoins` is the same switch as `SetSectorAdjoins`.
         rt.call("SectorAdjoins", &[Value::Num(0.0), Value::Num(0.0)]);
@@ -22112,8 +22244,6 @@ mod tests {
         );
         rt.call("JumpToFrame", &[Value::Num(0.0), Value::Num(4.0)]);
         assert_eq!(rt.play_key.get(&0).map(|entry| entry.2), Some(4));
-        rt.call("StopAnim", &[Value::Num(0.0)]);
-        assert!(rt.play_key.is_empty(), "StopAnim left the scripted key in place");
         // `GetGoalFrame` reports a path mover's destination, and 0 for a thing that is not moving.
         assert_eq!(rt.call("GetGoalFrame", &[Value::Num(0.0)]), Value::Num(0.0));
         rt.things[0].target = Some((1.0, 8.0));
@@ -24375,9 +24505,6 @@ mod tests {
         rt.sectors = vec![SectorState {
             thrust: [0.0, 0.0, 5.0],
             light: 0.0,
-            light_from: 0.0,
-            light_end: 0.0,
-            light_rate: 0.0,
             tint: [0.0; 3],
             colormap: 0,
         }];
@@ -25811,12 +25938,8 @@ mod tests {
         SurfaceState {
             center: [0.0; 3],
             cel: 0.0,
-            anim: 0.0,
             slide: [1.0, 0.0, 0.0],
-            next: 0.0,
             light: 0.0,
-            light_end: 0.0,
-            light_rate: 0.0,
         }
     }
 
@@ -26073,9 +26196,6 @@ mod tests {
         rt.sectors.push(SectorState {
             thrust: [0.0, 0.0, 20.0],
             light: 0.0,
-            light_from: 0.0,
-            light_end: 0.0,
-            light_rate: 0.0,
             tint: [0.0; 3],
             colormap: 0,
         });
@@ -27537,12 +27657,8 @@ mod tests {
         both.surfaces = vec![SurfaceState {
             center: [1.20, 9.70, 6.357],
             cel: 0.0,
-            anim: 0.0,
             slide: [0.0; 3],
-            next: 0.0,
             light: 0.0,
-            light_end: 0.0,
-            light_rate: 0.0,
         }];
         both.surface_sector = vec![74];
         both.surface_links = vec![(0, 2, 0)];
@@ -27706,12 +27822,8 @@ mod tests {
         let surface = |center: [f32; 3]| SurfaceState {
             center,
             cel: 0.0,
-            anim: 0.0,
             slide: [0.0; 3],
-            next: 0.0,
             light: 0.0,
-            light_end: 0.0,
-            light_rate: 0.0,
         };
         let mut near = door_runtime();
         near.surfaces = vec![surface([-0.1, 0.0, 0.0]), surface([-0.5, 0.0, 0.0])];
@@ -27751,12 +27863,8 @@ mod tests {
         rt.surfaces = vec![SurfaceState {
             center: [-0.1, 0.0, 0.0],
             cel: 0.0,
-            anim: 0.0,
             slide: [0.0; 3],
-            next: 0.0,
             light: 0.0,
-            light_end: 0.0,
-            light_rate: 0.0,
         }];
         rt.surface_links = vec![(0, 2, 0)];
         rt.surface_sector = vec![7];
@@ -27782,12 +27890,8 @@ mod tests {
             rt.surfaces = vec![SurfaceState {
                 center: [-0.1, 0.0, 0.0],
                 cel: 0.0,
-                anim: 0.0,
                 slide: [0.0; 3],
-                next: 0.0,
                 light: 0.0,
-                light_end: 0.0,
-                light_rate: 0.0,
             }];
             rt.surface_links = vec![(0, 2, 0)];
             rt.surface_sector = vec![7];
@@ -27847,12 +27951,8 @@ mod tests {
         rt.surfaces = vec![SurfaceState {
             center: [-0.1, 0.0, 0.0],
             cel: 0.0,
-            anim: 0.0,
             slide: [0.0; 3],
-            next: 0.0,
             light: 0.0,
-            light_end: 0.0,
-            light_rate: 0.0,
         }];
         rt.surface_links = vec![(0, 2, 0)];
         assert_eq!(rt.sith_cog_surface_send_message(0, None, "sighted"), 1);

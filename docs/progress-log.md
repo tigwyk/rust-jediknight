@@ -11649,3 +11649,99 @@ Readings: 623 tests; `--pull`, `--mana`, `--force jump`, `--force speed`, `--for
 (1 204 fields within 0.000001; retail drift 2 of 342 fields, as before); the audio gate reads 1
 drift (tick 180), 0 failures. The marker was not seen in a window, and one HUD redraw's cost was
 not measured. No window was used.
+
+## The surface animations are `sithSurface`'s records: the table, its tick and the verbs (#156, row 208)
+
+The port kept a cel rate and a next-cel time on each surface, a list of material animations, and a
+light end and rate on each surface, sector and lit thing, each with its own loop in the world tick
+(`advance_lights`, `advance_thing_lights`, the material loop). The engine has one table for all of
+it: 256 records (`DAT_0084e358`, stride `0x4c`), a stack of free indices (`DAT_0084df50`) and the
+last record in use (`DAT_0084e350`). Those are `Runtime::surface_anims` (`SurfaceAnim`),
+`surface_anim_free` and `surface_anim_last`; the per-surface rate and time, the three light fields
+and the material list are gone. `sithSurface_Startup` (`0x4ef900`) fills the stack so that index 0
+comes off first and a freed index goes back on top, and `sithGamesave_RestoreFile` (`0x4dab70`)
+runs `sithSurface_Startup3` (`0x4ef9c0`) on a restore, which clears the table: the restore clears it
+too, so every ramp and cel animation ends there.
+
+`sithSurface_Alloc` (`0x4f0af0`) is `Runtime::sith_surface_alloc`: the top of the stack, the record
+cleared, and its word 0 the handle the verbs answer, `index | (DAT_0083199c + 1) << 16`. That
+counter is a global the level load raises, so the port writes 1 in its place. `sithSurface_StopAnim`
+(`0x4efa10`) is the free, `Runtime::sith_surface_free`: flags to zero, the index back on the stack,
+and when it was the last in use the last index drops past every free record above it.
+
+`sithSurface_Tick` (`0x4f0630`) runs from `sithUpdate`'s slot (`0x4c4c00:34`), after the time
+advance: `Runtime::sith_surface_tick_anims`, first thing in `sith_surface_tick`. It walks the
+records in index order up to the last one in use. A record whose thing is gone (its type is 0, or
+its signature is another thing's) is freed. A light record (`0x400000`) walks every tick:
+`value += rate * dt`, held at the end it was walking to; a ramp that arrived ends, unless flag `1`
+turns it back (the rate negates and the two ends swap), and the value lands on the surface
+(`+0x44`), the thing (`+0x118`) or the sector (`+8`). A cel record (`0x200000`) steps once the
+millisecond clock reaches its due time: `cel += elapsed / step + 1`, and the next due time snaps to
+the step grid, `(now - elapsed % step) + step`, in whole milliseconds. Past the last cel a looping
+animation wraps from its first cel (flag `2` keeps cel 1 and flag `4` cels 0 and 1 out of the
+wrap), any other holds its first cel under flag `8` or its last, and ends. The cel lands on the
+surface (`+0x38`) or on the material's current cel (`+0x68`, `Runtime::material_cel`). The step is
+`ftol(1000 / fps)`, and a step of 0 frees the record at once. A tick that stepped a cel or walked a
+light raises `surface_epoch`, so the baked mesh follows.
+
+Shortcut: a scrolling wall or sky (`0x100000`) has no record here. `SlideWall` and the sky verbs
+keep the port's own scroll (`scroll_epoch`), and the tick's doc comment says so. The engine's tick
+also sets `0x8000` in a stepping surface's flags; nothing in the port reads it.
+
+The verbs, each read off its wrapper in `JK.EXE`:
+
+- `SurfaceAnim(surface, fps, flags)` (`FUN_00505fb0`): a rate of 0 or less is 15 fps;
+  `sithSurface_SurfaceAnim` (`0x4f0180`) makes the record, and the verb answers its handle or -1.
+  The record's flags are the argument's low half plus `0x220000`.
+- `MaterialAnim(material, fps, flags)` (`FUN_00506030`, `sithSurface_MaterialAnim` `0x4f02c0`):
+  the same for a material, flags plus `0x210000`. The argument is a material the level has, by
+  name or by index, and anything else answers -1. The port answered the material's own index and
+  wrote the start cel at once; the engine writes a cel only on the first step.
+- `GetSurfaceAnim(surface)` (`FUN_00506180`, `sithSurface_GetSurfaceAnim` `0x4efac0`): the index
+  of the first record that is a world surface's and names this one, or -1. The port answered the
+  rate.
+- `StopSurfaceAnim(surface)` (`FUN_00506130`): the record `sithSurface_GetRdSurface` (`0x4f09f0`)
+  finds is stopped.
+- `StopAnim(handle)` (`FUN_005060e0`): `sithSurface_GetByIdx` (`0x4f0aa0`) finds the record whose
+  word 0 the handle is, and it is stopped. The port's `stopanim` cleared a thing's scripted key,
+  which is `StopKey`.
+- `SurfaceLightAnim(surface, start, end, fps)` (`FUN_00500170`): refused when `end` equals `start`
+  or `fps` is not positive, and then it pushes nothing at all. Otherwise the surface's light becomes
+  `start`, `sithSurface_SurfaceLightAnim` (`0x4f03f0`) makes a record that walks to `end` over
+  `fps * 0.5` seconds, and the verb answers its handle, or nothing when no record was made. A ramp
+  towards a lower light is a ramp; the port refused it with -1.
+- `ThingLight(thing, value, time)` and `SetThingLight` are one function (`FUN_005029d0`): a value
+  of 0 changes nothing; a negative time sets the light at once and raises the thing's flag `1` when
+  the value is not negative; any other time goes to `sithSurface_SetThingLight` (`0x4f0560`), which
+  sets the flag `1` itself. A time of 0 gives the record an infinite rate, so the light lands on the
+  next tick, not in the verb.
+- `ThingLightAnim(thing, start, end, fps)` (`FUN_00502a60`): refused with -1 when the thing is not
+  there, the ends are equal or `fps` is not positive. Otherwise the light becomes `start` and
+  `sithSurface_SetThingLight` walks it to `end` over `fps * 0.5` seconds under flag `1`, so it turns
+  back at the end and walks to `start` again until `StopAnim`. The port's ramp stopped at the end,
+  and the verb answered the thing's index.
+- `SetSectorLight(sector, light, time)` and `SectorLight` (`FUN_004fea30`): the time rule of
+  `ThingLight` through `sithSurface_SetSectorLight` (`0x4f04a0`).
+- `GetThingLight(thing)` (`FUN_00502990`): the thing's light, or -1. `--weapons` had two
+  unanswered calls to it.
+
+`an_animated_surface_steps_on_the_clock_and_ends_on_its_last_cel` (it was
+`an_animated_surface_walks_its_cels_and_wraps`) holds `SurfaceAnim` at 15 fps to 7 steps in half a
+second (the step is 66 ms) and to its last cel without the loop flag, to `7 % 3` with it, to
+`StopSurfaceAnim` and `StopAnim(handle)`, and to record index 0 with the handle `0x10000`.
+`a_sector_light_fades_and_a_surface_light_ramps` (it was
+`a_sector_light_fades_and_a_surface_light_ramps_once`) holds the sector fade, the value-0 and
+negative-time rules of `SetSectorLight`, the surface ramp to 1.0 and back to 0, the three refusals
+that push nothing, and `StopAnim`.
+`the_new_world_verbs_act_on_the_world` holds that a zero rate still makes a record. The `--cel`
+check steps the runtime once after `ThingLight`, since the light lands on the tick; it holds
+`ThingLightAnim` to 1.0 after three seconds and 0.5 after four, and reads `MaterialAnim`'s answer
+as a handle. On level 1 the fifteen surfaces its startup scripts animate step two cels in the first
+second (`surface 765: 0 -> 2` at 2 fps), which is the whole-millisecond arithmetic above.
+
+Readings: 623 tests; `--cel`, `--pull`, `--mana`, `--force jump`, `--force speed`,
+`--force healing`, `--weapons`, `--items`, `--save`, `--use-item`, `--pickup`, `--bins`, `--die`,
+`--hit`, `--muzzle`, `--align`, `--ai`, `--damage-return`, `--sleep` and `--fade` pass;
+`--weapons` reads 0 unimplemented verb calls (it read 2); the route gate reads 0 failures (1 204
+fields within 0.000001; retail drift 2 of 342 fields, as before); the audio gate reads 1 drift
+(tick 180), 0 failures. The scroll records were not ported, and no window was used.

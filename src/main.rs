@@ -10843,7 +10843,7 @@ fn main() {
                     cog::Value::Num(1.0),
                 ],
             );
-            assert_eq!(answer, cog::Value::Num(material as f64), "the verb did not resolve the material");
+            assert_ne!(answer, cog::Value::Num(-1.0), "the verb did not resolve the material");
             let start = rt.material_cel.get(&material).copied().unwrap_or(-1.0);
             // 4 fps: a cel every 250 ms, so 300 ms is one step and takes cel 0 to 1 (of the material's
             // own count) — the shipped `09sign.mat` has 2.
@@ -10860,7 +10860,7 @@ fn main() {
             );
             assert_eq!(missing, cog::Value::Num(-1.0));
             println!(
-                "cel: MaterialAnim on `{name}` answered material {material}, stepped its cel {start} -> {stepped} at 4 fps, and that changed the vertex data ({lit:016x} -> {animated:016x}); an unknown name answers -1"
+                "cel: MaterialAnim on `{name}` answered handle {answer:?}, stepped its cel {start} -> {stepped} at 4 fps, and that changed the vertex data ({lit:016x} -> {animated:016x}); an unknown name answers -1"
             );
         }
         // `ThingLight`/`SetThingLight`/`ThingLightAnim`: a lamp brightens the sector it stands in, and
@@ -10880,6 +10880,9 @@ fn main() {
                 "ThingLight",
                 &[cog::Value::Num(lamp as f64), cog::Value::Num(2.0), cog::Value::Num(0.0)],
             );
+            // A time of 0 is a ramp with an infinite rate (`FUN_005029d0`): the record lands the
+            // light on the next tick, not in the verb.
+            rt.step(None, 1.0 / 60.0);
             assert_eq!(rt.things[lamp].light, 2.0, "ThingLight did not set the thing's light");
             assert!(
                 rt.thing_light_by_sector()[sector] >= 2.0,
@@ -10890,7 +10893,8 @@ fn main() {
                 "cel: ThingLight(thing {lamp}, 2) lifts its sector's drawn light {before:.2} -> {after:.2}"
             );
             assert!(after > before + 1.5, "the thing's light did not reach the vertex data");
-            // `ThingLightAnim`: from 0 to 1 over period * 0.5 seconds, one step per second.
+            // `ThingLightAnim`: from 0 to 1 over period * 0.5 seconds, one step per second, and the
+            // engine's ramp loops (`FUN_00502a60` passes flag `1`): it turns back at the end.
             let answer = rt.call(
                 "ThingLightAnim",
                 &[
@@ -10900,19 +10904,23 @@ fn main() {
                     cog::Value::Num(4.0),
                 ],
             );
-            assert_eq!(answer, cog::Value::Num(lamp as f64), "ThingLightAnim did not answer the record");
+            assert_ne!(answer, cog::Value::Num(-1.0), "ThingLightAnim did not answer a record");
             assert_eq!(rt.things[lamp].light, 0.0, "ThingLightAnim did not start from `start`");
             rt.step(None, 1.0);
             let half = rt.things[lamp].light;
             rt.step(None, 1.0);
             let full = rt.things[lamp].light;
+            rt.step(None, 1.0);
+            let turned = rt.things[lamp].light;
+            rt.step(None, 1.0);
+            let back = rt.things[lamp].light;
             println!(
-                "cel: ThingLightAnim(0 -> 1, period 4) ramps over period/2 = 2 s: {half:.2} after one second and {full:.2} after two, then stops ({})",
-                rt.things[lamp].light_rate == 0.0
+                "cel: ThingLightAnim(0 -> 1, period 4) ramps over period/2 = 2 s: {half:.2} after one second and {full:.2} after two, then turns back ({turned:.2} after three, {back:.2} after four)"
             );
             assert!((half - 0.5).abs() < 0.05, "the ramp did not reach half in half the time: {half}");
             assert!((full - 1.0).abs() < 0.01, "the ramp did not reach the end: {full}");
-            assert_eq!(rt.things[lamp].light_rate, 0.0, "the ramp did not stop at its target");
+            assert!((turned - 1.0).abs() < 0.01, "the ramp did not turn back at the end: {turned}");
+            assert!((back - 0.5).abs() < 0.05, "the ramp did not walk back towards its start: {back}");
             // Which placed scripts in this level light things.
             let mut lamps = Vec::new();
             for inst in &world.level.cogs {
