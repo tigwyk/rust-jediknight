@@ -11920,3 +11920,61 @@ any sample, and the clip rect stayed the whole virtual screen. The first watcher
 `Process.MainWindowHandle`, which counts that event target, and so called the route and audio gates
 windowed; a run started on a private desktop (`CreateDesktopW`) named the three classes without
 showing anything.
+
+## The AI names its move target when it finds one, and `follow` keeps its rings (#166)
+
+The encounter capture of `3fc362d` had the first gunner's cadence lag retail's by the ninth hit
+while the other two Ree-Yees stood where they were placed. `follow` (`0x5093f0`), `circlestrafe`
+(`0x509890`) and the view refresh `sithAI_sub_4EAF40` (`0x4eaf40`) all read `ai + 0x214` as *the
+target*: with it set the refresh takes its target branch, which writes the target's position to
+`ai + 0x22c` and `+0x230` and the reach distance to `+0x234` — the eye-to-target length less the
+target's radius — and `follow` returns at once when the slot is null. The engine has three writers
+for it, not the one the port modelled: `sithAI_SetMoveThing`, `sithAICmd_LookForTarget`'s find
+(`0x50aa80`: `param_1[0x85] = param_1[0x74]`, the player it has just found, written before the
+handler answers 1) and `listen` (`0050a6f0`: the heard actor). The port wrote it only from
+`AISetMoveThing`, so an actor that found the player by sight never refreshed its view and its
+`follow` never ran: a class whose only mover is `follow` stood still.
+
+With the slot written the arm ran, and its arithmetic was not the engine's. The port read the
+standoff off the body's own x, y and z with the sign turned (`standoff - ax`), ordering the body
+to a point behind its own position: the test's goal 1.95 away ordered a point 3.25 from the body.
+`005094d2-0050951e` measures the reach distance instead. Outside `fltArg[1]` the point is the
+body's position plus the view direction scaled by `dist - fltArg[1]`, so the body walks in to that
+ring; between `fltArg[1]` and `fltArg[0]` nothing is ordered and the body stands; inside
+`fltArg[0]` it backs out to that ring, by `fltArg[2]` when that is set and by `fltArg[0]` when it
+is not. The reach test (`sithAI_sub_4EB300`) gates the order while `fltArg[3]` is clear, its sweep
+radius being the reach distance.
+
+`Runtime::sith_ai_cmd_follow` follows those branches on `view.dist`. `Runtime::thing_radius`
+gives the target's radius as `sithAI_CheckSightThing` reads it (the template's hit radius, else
+0.065), a number that function had inline. `sith_ai_cmd_look_for_target`, the sight preamble's
+acquisition (the port's mirror of the same branch) and `listen`'s find write `ai_move_thing`
+alongside `ai_fire_target`.
+
+`follow_holds_the_standoff_and_walks_the_last_known_position` is rewritten from the engine's
+arithmetic, on a body level with the player's body and `Follow 0.5, 0.75`: a target 2 units away is
+a reach of 1.935 and draws the point (0.815, 0, 0) at speed 1.5 with the look at the target; one
+0.6 away (a reach of 0.535) orders no move; one 0.55 away (0.485) backs the body out to
+(2.015, 0, 0); a lost one walks the last-known position at 2.0 under the latch.
+`an_actor_that_acquires_draws_its_weapon_and_waits_out_its_first_shot` holds the find's slot.
+
+Readings: 627 tests; `--force jump`, `--force speed`, `--force healing`, `--weapons`, `--items`,
+`--save`, `--use-item` and `--pickup` pass; the route gate reads 0 failures (1 204 fields within
+0.000001; retail drift 2 of 342 fields, as before). The encounter gate, grading the headless
+capture (`BK_HEADLESS=1`, `BK_EXIT_FRAMES=300`), reads 0 failures and 1 drift: shots 13 against
+retail's 13 with none missed, the 12 cadence intervals within 250 ms (retail's sorted 500..900
+against the port's 634..834, the worst 134 apart), hits 13 against 13, the first hit at 433 ms
+against 300 ms, the per-shot timing 633 ms at worst (tolerance 1 000), the settled health 22.0
+against 22.3, and one actor's yaw 89.3 degrees out. The fist Ree-Yees walks from 1.0 s and stands
+against the player where retail holds it to 6.1 s, and the other gunner turns and walks from 4.6 s
+where retail never moves it. My reading is that both come from when an actor wakes — the awareness
+sweep's work, row 210, set aside — and not from `follow`; I have not verified it.
+
+The audio gate's two port oracles move with the walking gunner and are refreshed from the gate's
+own runs: tick 684's window carries `trprsht1.wav` at 0.529 and `kbodyhit01.wav` at 0.365 where
+0.750 and 0.487 stood, and the one-shot schedule's last pair moves from ticks 650 and 651 to 674.
+Retail's reference holds both shots in the same windows, so the retail reading is the one drift as
+before: tick 180's `01cantinaband02.wav` at 0.600 against 0.300.
+
+Every port run of this section went through the same watcher as the section before: no window with
+a surface in any sample, and the pointer's clip rect the whole virtual screen.

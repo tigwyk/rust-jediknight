@@ -8049,6 +8049,9 @@ impl Runtime {
                     self.sith_ai_awareness_create_transmitting_event(sector, ctx.from, 0, AI_AWARE_SIGHT, Some(player));
                 }
                 self.ai_fire_target.insert(index, player);
+                // `param_1[0x85] = param_1[0x74]` (`0x50aa80`): the find also names the player
+                // as the move target, the slot `follow`, `circlestrafe` and the view refresh read.
+                self.ai_move_thing.insert(index, player);
                 if std::env::var_os("BK_AI_TRACE").is_some() {
                     eprintln!(
                         "ai: {index} `{}` LookForTarget finds the body at {:?}",
@@ -8218,11 +8221,14 @@ impl Runtime {
     /// `follow` (`0x5093f0`, the scheduler's event-0 arm): re-armed at `now + 1000` up front, the
     /// view refreshed, then one branch per sight code. Codes 1 and 3 (out of range, no line) walk
     /// the last-known position at speed 2.0 under the instinct's own latch
-    /// (`instinct + 8 = 1.0`); 0 and 2 hold a **standoff ring**: the point is the body's position
-    /// plus the view direction scaled by `standoff − <the body's coordinate past the standoff>`
-    /// (the engine reads its own x/y/z, taking y first, then x or z — z when the body's z is not
-    /// zero), the z from the target (a flyer aims 0.02 under it), and `SetMoveThing(point, 1.5)`
-    /// only when `fltArg[3]` is zero or the point passes the reach test at the target.
+    /// (`instinct + 8 = 1.0`); 0 and 2 hold a **standoff ring** around the target, measured on the
+    /// reach distance `ai + 0x234` (the body-to-target length less the target's radius): outside
+    /// `fltArg[1]` the point is the body's position plus the view direction scaled by
+    /// `dist - fltArg[1]`, between `fltArg[1]` and `fltArg[0]` the body stands, inside `fltArg[0]`
+    /// it backs out to that ring by `fltArg[2]` when that is set and by `fltArg[0]` when it is
+    /// not; the z is the target's when the body is a flyer (0.02 under it) or either thing carries
+    /// `0x2000000`, else its own, and `SetMoveThing(point, 1.5)` runs only when `fltArg[3]` is
+    /// set or the point passes the reach test at the target (`005094d2-005095f0`).
     fn sith_ai_cmd_follow(
         &mut self,
         index: usize,
@@ -8248,19 +8254,16 @@ impl Runtime {
         }
         *word = 0.0;
         self.ai_set_look_frame(index, tpos);
-        let (ax, ay, az) = self
-            .things
-            .get(index)
-            .map(|t| (t.pos[0], t.pos[1], t.pos[2]))
-            .unwrap_or((0.0, 0.0, 0.0));
-        let standoff = instinct.args.first().copied().unwrap_or(0.0) as f32;
-        let scale = if ay <= standoff {
-            if ax <= standoff {
-                return false;
-            }
-            if az == 0.0 { standoff - ax } else { standoff - az }
+        let [ax, ay, az] = self.things.get(index).map_or([0.0; 3], |t| t.pos);
+        let reach = (view.dist - self.thing_radius(target)).max(0.0);
+        let standoff = instinct.args.first().copied().unwrap_or(0.0);
+        let scale = if reach > standoff {
+            reach - standoff
+        } else if instinct.weight <= reach {
+            return false;
         } else {
-            standoff - ay
+            let back_off = instinct.args.get(1).copied().unwrap_or(0.0);
+            reach - if back_off == 0.0 { instinct.weight } else { back_off }
         };
         let z = if self.things.get(index).is_some_and(|t| t.phys_flags & 0x2000 != 0) {
             tpos[2] - 0.02 // -_DAT_00523298
@@ -8278,6 +8281,16 @@ impl Runtime {
         }
         self.ai_set_move_thing(index, point, 1.5);
         false
+    }
+
+    /// A thing's radius as the sight checks read it (`sithAI_CheckSightThing`'s `param_3[0xc]`):
+    /// the template's hit radius, else 0.065.
+    fn thing_radius(&self, target: usize) -> f32 {
+        self.templates
+            .get(target)
+            .and_then(|name| self.template_hit.get(&name.to_ascii_lowercase()))
+            .map(|(r, _)| *r)
+            .unwrap_or(0.065)
     }
 
     /// `follow`'s event arms. `0x200` and `0x400` share the sidestep (`0x5093f0:90-116`): gated
@@ -8657,6 +8670,8 @@ impl Runtime {
                 && matches!(self.types.get(source).copied(), Some(2 | 10))
             {
                 self.ai_fire_target.insert(index, source);
+                // `piVar4[0x85] = iVar1` (`0050a6f0`): the heard actor is the move target too.
+                self.ai_move_thing.insert(index, source);
                 let flags = self.ai_flags.get(&index).copied().unwrap_or(0);
                 self.ai_flags.insert(index, (flags & !0x4) | 0x232);
             }
@@ -9241,12 +9256,7 @@ impl Runtime {
     ) -> u8 {
         let Some(t) = self.things.get(target) else { return 3; };
         let tpos = self.ai_thing_pos(target).unwrap_or(t.pos);
-        let radius = self
-            .templates
-            .get(target)
-            .and_then(|name| self.template_hit.get(&name.to_ascii_lowercase()))
-            .map(|(r, _)| *r)
-            .unwrap_or(0.065);
+        let radius = self.thing_radius(target);
         let d = [tpos[0] - eye[0], tpos[1] - eye[1], tpos[2] - eye[2]];
         let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
         let dist = (len - radius).max(0.0);
@@ -9627,6 +9637,9 @@ impl Runtime {
                     if self.can_detect(index, player) {
                         self.ai_detected.insert(index);
                         self.remember(index, target, "sight");
+                        // `param_1[0x85] = param_1[0x74]` (`0x50aa80`): the find names the player
+                        // as the move target too.
+                        self.ai_move_thing.insert(index, player);
                         // `FUN_0050aa80`'s branch A — the engine's acquisition path — writes
                         // `(flags & 0xffff_fffb) | 0x232` (clear awake, set engaged/searching) and
                         // broadcasts `CreateTransmittingEvent(player->sector, actor->pos, kind 0,
@@ -27535,6 +27548,8 @@ mod tests {
         add_spawn_slots(&mut rt, 1);
         assert_eq!(rt.ai_tick(0, 1.0 / 60.0), 0, "the actor fired on the tick it saw the player");
         assert!(rt.ai_detected.contains(&1), "the actor did not acquire the player");
+        // `param_1[0x85] = param_1[0x74]`: the find names the player as the move target as well.
+        assert_eq!(rt.ai_move_thing.get(&1), Some(&0), "the find named no move target");
         assert_eq!(rt.armed_mode.get(&1), Some(&1), "acquisition did not draw the weapon");
         assert!(
             (rt.things[1].ai_wait - 0.5).abs() < 1e-6,
@@ -28716,16 +28731,19 @@ mod tests {
         assert_eq!(reach([-1.0, 0.0, -0.93], [-1.0, 1.0, -0.93], -0.5), 0, "ahead under a negative limit");
     }
 
-    /// `follow` (`0x5093f0`), the scheduler arm: a **visible** target (sight 0) holds the
-    /// standoff ring — the point sits `standoff − x` along the view direction behind the body,
-    /// the look goes at the target — and a **lost** one (sight 1, out of range) walks the
-    /// last-known position at speed 2.0 under the latch.
+    /// `follow` (`0x5093f0`), the scheduler arm, on the reach distance `ai + 0x234`: a **visible**
+    /// target outside `fltArg[1]` is walked in to that ring (the point is the body's position plus
+    /// the view direction scaled by `dist - fltArg[1]`, and the look goes at the target), one
+    /// between `fltArg[1]` and `fltArg[0]` is held, one inside `fltArg[0]` is backed out to that
+    /// ring, and a **lost** one (sight 1, out of range) walks the last-known position at speed
+    /// 2.0 under the latch.
     #[test]
     fn follow_holds_the_standoff_and_walks_the_last_known_position() {
         let follower = |target_at: [f32; 3]| {
             let mut rt = door_runtime();
             let mut actor = rt.things[0].clone();
-            actor.pos = [2.0, 0.0, 0.0];
+            // The player's body is an eye below its pose: the actor stands level with it.
+            actor.pos = [2.0, 0.0, -crate::PLAYER_EYE];
             let mut player = rt.things[0].clone();
             player.pos = target_at;
             rt.things = vec![player, actor];
@@ -28742,12 +28760,23 @@ mod tests {
         let mut rt = follower([0.0, 0.0, 0.0]);
         rt.ai_tick(0, 1.0 / 30.0);
         let point = rt.ai_move.get(&1).copied().expect("follow ordered no move");
-        // The view direction is toward the target (-1, 0, 0) and the scale is 0.75 - 2 = -1.25,
-        // so the point lands 1.25 **behind** the body: the standoff ring, not the target.
-        assert!((point[0] - 3.25).abs() < 1e-3 && point[1].abs() < 1e-3, "standoff point: {point:?}");
+        // 2 units less the body's 0.065 radius is 1.935 of reach, 1.185 outside the 0.75 ring, and
+        // the point is that ring along the view direction (-1, 0, 0).
+        assert!((point[0] - 0.815).abs() < 1e-3 && point[1].abs() < 1e-3, "standoff point: {point:?}");
         assert_eq!(rt.ai_move_speed.get(&1), Some(&1.5));
         let look = rt.ai_look_dir.get(&1).copied();
         assert_eq!(look, Some([-1.0, 0.0]), "the look did not go at the target: {look:?}");
+
+        // 0.6 away is a reach of 0.535, between the 0.75 and the 0.5 ring: the body stands.
+        let mut held = follower([1.4, 0.0, 0.0]);
+        held.ai_tick(0, 1.0 / 30.0);
+        assert!(held.ai_move.get(&1).is_none(), "a target between the rings ordered a move");
+
+        // 0.55 away is a reach of 0.485, inside the 0.5 ring: the body backs out 0.015 to it.
+        let mut close = follower([1.45, 0.0, 0.0]);
+        close.ai_tick(0, 1.0 / 30.0);
+        let point = close.ai_move.get(&1).copied().expect("the inner ring ordered no move");
+        assert!((point[0] - 2.015).abs() < 1e-3, "back-off point: {point:?}");
 
         // Out of the class's sight range: the last-known position, at speed 2.0, latch set.
         let mut lost = follower([-9.0, 0.0, 0.0]);
