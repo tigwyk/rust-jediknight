@@ -8491,7 +8491,7 @@ fn main() {
             let mut ticks = (seconds * 60.0) as i32;
             while ticks > 0 {
                 ticks -= 1;
-                runtime::integrate_walk(&mut vel, [terminal, 0.0], rules.drag, 1.0 / 60.0, &mut rollover);
+                runtime::integrate_walk(&mut vel, [terminal, 0.0], rules.drag, 1.0 / 60.0, &mut rollover, None);
             }
             (vel[0] * vel[0] + vel[1] * vel[1]).sqrt()
         };
@@ -8507,10 +8507,10 @@ fn main() {
         assert!(after[3] > terminal * 0.9, "the walk never reaches its terminal speed");
         let mut rollover = 0.0;
         let mut vel = [0.0f32; 2];
-        runtime::integrate_walk(&mut vel, [terminal, 0.0], rules.drag, 1.0, &mut rollover);
+        runtime::integrate_walk(&mut vel, [terminal, 0.0], rules.drag, 1.0, &mut rollover, None);
         let held = vel[0];
         for _ in 0..6 {
-            runtime::integrate_walk(&mut vel, [0.0, 0.0], rules.drag, 1.0 / 60.0, &mut rollover);
+            runtime::integrate_walk(&mut vel, [0.0, 0.0], rules.drag, 1.0 / 60.0, &mut rollover, None);
         }
         println!("feel: released at {held:.2} u/s, 0.1 s later {:.2}", vel[0]);
         assert!(vel[0] < held * 0.9 && vel[0] > 0.0, "the walk does not slide to a stop");
