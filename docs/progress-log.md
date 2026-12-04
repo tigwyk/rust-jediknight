@@ -11745,3 +11745,44 @@ Readings: 623 tests; `--cel`, `--pull`, `--mana`, `--force jump`, `--force speed
 `--weapons` reads 0 unimplemented verb calls (it read 2); the route gate reads 0 failures (1 204
 fields within 0.000001; retail drift 2 of 342 fields, as before); the audio gate reads 1 drift
 (tick 180), 0 failures. The scroll records were not ported, and no window was used.
+
+## A puppet row whose key did not load is no row (#165)
+
+`#165`'s fourth acceptance criterion: a row whose `.key` did not load counts as no key. In the
+engine a mode row exists only when its key loaded before the puppet was parsed.
+`sithAnimClass_LoadPupEntry` (`0x4e5180`) looks each row's key up in the keyframe table
+(`stdHashtbl_Find(DAT_00847e90, key)`, `:118`) and writes the slot only when the lookup answers. A
+template's puppet is parsed once, from `sithThing_ParseThingArg` (`0x4cecb0`) through
+`sithAnimClass_LoadEntry` (`0x4e50a0`), and a level reads its keyfile section and its Cogs'
+`keyframe` symbols (`sithCog_ParseSymbolRef` calls `sithKeyFrame_LoadEntry`, `0x4e5850`) before its
+templates, which follow both in the file. So a row whose `.key` is missing or fails to parse is an
+empty slot: `sithPuppet_PlayMode` (`0x4e47d0`) reads the slot's key (`:19`), finds zero and answers
+-1 (`:40`) without touching a track, and `sithAI_Jump` adds the velocity hop for it. A key loaded
+afterwards, by the `LoadKeyframe` verb (`0x506200`), adds no row.
+
+The issue named `rdPuppet_AddTrack` as the way a missing key reaches -1. That refusal is a
+different one: `rdPuppet_AddTrack` (`0x43e780`) answers -1 when the puppet's four tracks are all in
+use and none is finished and unlocked, and `sithPuppet_PlayKey` (`0x4e48b0`) returns -1 with it. The
+port has no track count, so that refusal is not modelled: `PlayMode` answers a handle for every row
+that exists.
+
+The port parsed every row of a `.pup`. `Runtime::drop_unloaded_puppet_rows` drops the rows whose
+key is not in `key_lengths`, the table the app's level setup fills from the parsed keys. It runs
+right after that table is filled, so the rule is the engine's, once at load.
+`a_row_whose_key_did_not_load_is_no_row` holds a stand row whose key loaded to a handle and a jump
+row whose key did not to -1, and holds that a key loaded afterwards brings no row back.
+
+No shipped row is dropped: `--audit` reads 49 `.pup` files and 934 animation states with 0
+keyframe references missing, and the loader reads each state's key by name, so every row's key is
+loaded. A count left in the level setup for one build read 0 rows dropped on the route gate's
+replay of level 1. The headless checks build their own runtimes and do not pass through the app's
+level setup, so they do not exercise the rule; the route gate, which replays the app, does.
+
+Readings: 624 tests; `--cel`, `--pull`, `--mana`, `--force jump`, `--force speed`,
+`--force healing`, `--weapons`, `--items`, `--save`, `--use-item`, `--pickup`, `--bins`, `--die`,
+`--hit`, `--muzzle`, `--align`, `--ai`, `--damage-return`, `--sleep`, `--fade`, `--scroll`,
+`--cog-check`, `--engine-audit`, `--geomode`, `--camera`, `--move`, `--activation`, `--triggers`,
+`--secret`, `--transition`, `--quicksave`, `--sound`, `--audio-state`, `--weapon +elaser`,
+`--fire +bryarbolt`, `--episodes`, `--tour` and `--audit` pass; the route gate reads 0 failures
+(1 204 fields within 0.000001; retail drift 2 of 342 fields, as before); the audio gate reads 1
+drift (tick 180), 0 failures. No window was used.

@@ -28573,6 +28573,8 @@ fn setup(
     sim.world.borrow_mut().key_lengths = world.keys.iter()
         .map(|(name, key)| (name.clone(), if key.fps == 0.0 { 0.0 } else { key.frames as f32 / key.fps }))
         .collect();
+    // A puppet row whose key did not load is no row (`sithAnimClass_LoadPupEntry` `0x4e5180:118`).
+    sim.world.borrow_mut().drop_unloaded_puppet_rows();
     // A key that drives a *thing's* pose (a script camera) is sampled from the parsed file, so the
     // runtime needs them too — the loader is the only place with archive access.
     sim.world.borrow_mut().keys = world.keys.iter().map(|(name, key)| (name.clone(), key.as_ref().clone())).collect();

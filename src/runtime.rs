@@ -6198,12 +6198,25 @@ impl Runtime {
 
     /// The row a mode plays for the thing, `(key, flags)`, in its puppet's current block
     /// (`sithPuppet_PlayMode` `004e47d0:17-20`: the slot `mode + block * 0x2b + 2`): none when
-    /// the thing has no puppet or the slot is empty.
+    /// the thing has no puppet or the slot is empty, which a row whose key did not load is
+    /// ([`Self::drop_unloaded_puppet_rows`]).
     fn puppet_row(&self, index: usize, mode: usize) -> Option<&(String, u32)> {
         let template = self.templates.get(index)?;
         self.puppet_tables
             .get(&(template.to_ascii_lowercase(), self.puppet_block(index)))?
             .get(&mode)
+    }
+
+    /// `sithAnimClass_LoadPupEntry` (`0x4e5180:118`) writes a mode row only for a key the keyframe
+    /// table already holds, and a template's puppet is parsed once, after the level's keyfile
+    /// section and the Cogs' keys. So a row whose `.key` did not load is an empty slot, and
+    /// `sithPuppet_PlayMode` (`0x4e47d0:19-20`, its -1 at `:40`) answers -1 for it for good: a key
+    /// loaded later adds no row. The port parses every row, so the level's setup drops the rest
+    /// once its keys are known.
+    pub fn drop_unloaded_puppet_rows(&mut self) {
+        for rows in self.puppet_tables.values_mut() {
+            rows.retain(|_, (key, _)| self.key_lengths.contains_key(key));
+        }
     }
 
     /// `sithPuppet_PlayMode` (`0x4e47d0`): a thing with a puppet reads the row at
@@ -23680,6 +23693,42 @@ mod tests {
             !rt.emit_ai_event(1, 0x400, None),
             "a standing actor took the jump event"
         );
+    }
+
+    /// `sithAnimClass_LoadPupEntry` (`0x4e5180:118`) writes a mode row only for a key the keyframe
+    /// table holds, so a row whose `.key` did not load is an empty slot and `sithPuppet_PlayMode`
+    /// (`0x4e47d0:19-20`) answers -1 for it, for good: the puppet was parsed once, and a key that
+    /// loads later adds no row.
+    #[test]
+    fn a_row_whose_key_did_not_load_is_no_row() {
+        let mut level = Level::default();
+        level.templates.push(crate::jkl::Template {
+            name: "tuskan".into(),
+            base: None,
+            params: vec![("puppet".into(), "walker.pup".into())],
+            model3d: None,
+            sprite: None,
+        });
+        level.puppets.insert(
+            "walker.pup".into(),
+            std::sync::Arc::new(crate::pup::parse(
+                "stand\twalker.key\t0x00\t0\t0\njump\tbojump.key\t0x00\t0\t0\n",
+            )),
+        );
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        rt.things = vec![base.clone(), base];
+        rt.templates = vec!["walkplayer".into(), "tuskan".into()];
+        rt.types = vec![10, 2];
+        rt.puppet_tables = level.puppet_tables();
+        // The level's keys: the stride's loaded, the jump's did not.
+        rt.key_lengths.insert("walker.key".into(), 1.0);
+        rt.drop_unloaded_puppet_rows();
+        assert_eq!(rt.sith_puppet_play_mode(1, 1), 0, "the stand row plays");
+        assert_eq!(rt.sith_puppet_play_mode(1, 0x1b), -1, "a jump row whose key did not load answers -1");
+        // A key that loads afterwards is the `LoadKeyframe` verb's: the row stays empty.
+        rt.key_lengths.insert("bojump.key".into(), 1.0);
+        assert_eq!(rt.sith_puppet_play_mode(1, 0x1b), -1, "a later key brought the row back");
     }
 
     /// `sithPuppet_PlayMode` (`0x4e47d0:17-21`) finds the row at `mode + block * 0x2b + 2`, the
