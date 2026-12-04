@@ -7222,9 +7222,8 @@ impl Runtime {
     /// nothing and a shot (2.0) is heard by every line under 2.0; the sector's **kind-1** slot must
     /// name a source; and `sithAI_CheckSightThing` (`0x4eb090`) must not answer 1 or 3. That call
     /// passes the class's `heardist` (`class + 0x18`) with a `-1.0` cone, so the check is a range
-    /// plus a clear line, not a view cone. Two substitutions: the cloak rules the helper also
-    /// applies are not modelled, and the arm's sound (mode `0x4f`) has no name in the port's table,
-    /// so it is not played.
+    /// plus a clear line, not a view cone. One substitution: the arm's sound (mode `0x4f`) has no
+    /// name in the port's table, so it is not played.
     fn sensedanger_from_awareness(&mut self, actor: usize, weight: f32) -> bool {
         let flags = self.ai_flags.get(&actor).copied().unwrap_or(0);
         if flags & 0x4 == 0 || flags & 0x800 != 0 {
@@ -9163,8 +9162,11 @@ impl Runtime {
     ///   is inside `sightdist` stays visible out to `sightdist + 2·radius` of centre.
     /// - The cone is the sideways-component test ([`crate::ai::cone_holds`]) over the observer's
     ///   yaw frame: `lvec = (−sin yaw, cos yaw)`, `rvec = (cos yaw, sin yaw)`.
-    /// - The engine's cloak rules (`thingflags & 0x2000000` on either side return 3) are not
-    ///   modelled — the same ledger entry as `detect_chance`'s dark-sector rule.
+    /// - The water rules (`004eb101-004eb13c`, ahead of the range and the cone): thing flag
+    ///   `0x2000000` is "in water" (`sithThing_EnterWater`, `0x4cd370`). A dry looker cannot see a
+    ///   target in water unless it is the player (type 1) standing on an underwater floor
+    ///   (physflag `0x100000`, which `sithPhysics_FindFloor` `0x4f5550` sets); a looker in water
+    ///   cannot see a dry target. Both answer 3.
     /// - The engine's collision sweep (flags `0x102`) stops on surfaces and on type-2/7 things and
     ///   counts the target itself as visible; the port's stand-in is the `segment_blocked` +
     ///   `segment_thing` pair, which covers surfaces and placed solid things but not other actors'
@@ -9188,6 +9190,15 @@ impl Runtime {
         let d = [tpos[0] - eye[0], tpos[1] - eye[1], tpos[2] - eye[2]];
         let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
         let dist = (len - radius).max(0.0);
+        // The water rules (`004eb101-004eb13c`), ahead of the range and the cone.
+        let target_wet = t.flags & 0x2000000 != 0;
+        let looker_wet = self.things.get(observer).is_some_and(|looker| looker.flags & 0x2000000 != 0);
+        if !looker_wet && target_wet && (self.types.get(target) != Some(&1) || t.phys_flags & 0x100000 == 0) {
+            return 3;
+        }
+        if looker_wet && !target_wet {
+            return 3;
+        }
         // `param_5 < fVar9 - r` on a `fVar9` that already removed the radius: twice.
         if sightdist < dist - radius {
             return 1;
@@ -29333,6 +29344,52 @@ mod tests {
             rt.ai_last_seen.contains_key(&1),
             "the scan must accept a body whose edge is inside sightdist"
         );
+    }
+
+    /// `sithAI_CheckSightThing`'s water rules (`004eb101-004eb13c`), read from the decomp: thing
+    /// flag `0x2000000` is "in water". A dry looker cannot see a target in water unless it is the
+    /// player (type 1) standing on an underwater floor (physflag `0x100000`, `sithPhysics_FindFloor`
+    /// `0x4f5550`); a looker in water cannot see a dry target. Both answer 3, ahead of the range and
+    /// the cone.
+    #[test]
+    fn check_sight_thing_refuses_across_the_water_line() {
+        let mut rt = door_runtime();
+        let mut actor = rt.things[0].clone();
+        actor.pos = [0.0, 0.0, 0.0];
+        actor.yaw = 0.0;
+        actor.flags = 0;
+        actor.phys_flags = 0;
+        let mut player = rt.things[0].clone();
+        player.pos = [0.0, 3.0, 0.0];
+        player.flags = 0;
+        player.phys_flags = 0;
+        rt.things = vec![player, actor];
+        rt.templates = vec!["walkplayer".into(), "greedo".into()];
+        rt.types = vec![1, 2];
+        let look = |rt: &Runtime| rt.check_sight_thing(1, [0.0, 0.0, 0.0], 0, 0.0, 5.0);
+        // Both dry, or both in water: visible.
+        assert_eq!(look(&rt), 0);
+        rt.things[1].flags |= 0x2000000;
+        rt.things[0].flags |= 0x2000000;
+        assert_eq!(look(&rt), 0, "two things in the same water see each other");
+        // The looker in water, the target dry: no line.
+        rt.things[0].flags &= !0x2000000;
+        assert_eq!(look(&rt), 3, "a looker in water saw a dry target");
+        // The looker dry and the player in water: visible only with the player standing on the
+        // underwater floor.
+        rt.things[1].flags &= !0x2000000;
+        rt.things[0].flags |= 0x2000000;
+        assert_eq!(look(&rt), 3, "a dry looker saw a player off the underwater floor");
+        rt.things[0].phys_flags |= 0x100000;
+        assert_eq!(look(&rt), 0, "a dry looker could not see the player standing in the water");
+        // The same thing, not the player: no line even standing on the floor.
+        rt.types[0] = 2;
+        assert_eq!(look(&rt), 3, "a dry looker saw a thing in water that is not the player");
+        // Ahead of the range: a player in water beyond `sightdist` answers 3, not 1.
+        rt.things[0].pos = [0.0, 50.0, 0.0];
+        rt.types[0] = 1;
+        rt.things[0].phys_flags &= !0x100000;
+        assert_eq!(look(&rt), 3, "the range test ran before the water rules");
     }
 
     /// `sithAI_CheckSightThing` (`0x4eb090`) returns the engine's own codes: 0 visible, 1 out of

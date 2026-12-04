@@ -11786,3 +11786,41 @@ Readings: 624 tests; `--cel`, `--pull`, `--mana`, `--force jump`, `--force speed
 `--fire +bryarbolt`, `--episodes`, `--tour` and `--audit` pass; the route gate reads 0 failures
 (1 204 fields within 0.000001; retail drift 2 of 342 fields, as before); the audio gate reads 1
 drift (tick 180), 0 failures. No window was used.
+
+## AI sight refuses across the water line (#156, row 207)
+
+The ledger's `sensedanger` row and `Runtime::check_sight_thing`'s own note called two tests of
+`sithAI_CheckSightThing` (`0x4eb090`) "cloak rules" and left them unmodelled: a `thingflags &
+0x2000000` on either side answers 3. The flag is not a cloak. `sithThing_EnterWater` (`0x4cd370`)
+sets it (`*thing | 0x2000000`), `kyle.cog` reads it for the player's bubbles and splashes
+(`GetThingFlags(player) & 0x2000000`), and the port sets it on the body's contact with water. The
+tests are the engine's water rules for sight, in the decomp and at `004eb101-004eb13c`, ahead of
+the range and the cone:
+
+- A dry looker cannot see a target in water (`(*looker & 0x2000000) == 0 && (*target & 0x2000000)
+  != 0`) unless the target is the player (`thing + 0x10 == 1`) with physflag `0x100000`
+  (`thing + 0x1d0`): `cmp [ecx+0x10], 1; jne -> 3; test [ecx+0x1d0], 0x100000; jne on`. Any other
+  thing in water, and the player without that flag, answer 3. `sithPhysics_FindFloor` (`0x4f5550`)
+  sets the physflag when its upward search under water finds a floor, so the flag is "standing on
+  an underwater floor": the wading player is seen, the swimming one is not.
+- A looker in water cannot see a dry target (`test eax, eax; je on; test [ecx], 0x2000000; jne on`),
+  which answers 3 too. Two things in the same water, or both dry, are unaffected.
+
+The shipped campaign places 56 things with the bit in their `thingflags=` (levels 3, 4, 6, 9, 14
+and 17: rocks, a block bottom, light fixtures, a detonator and a revive pack among them), and every
+actor that wades takes the flag from its own contact, so the rule is reachable in play: an enemy in
+water does not see a dry player, and a dry enemy sees the player in water only while the player
+stands on the floor.
+
+`Runtime::check_sight_thing` takes the two tests between the radius-removed distance and the range
+gate, where the engine has them. `check_sight_thing_refuses_across_the_water_line` holds both dry,
+both in water, the refusal of a dry target by a looker in water, the refusal of the player in water
+by a dry looker and of a thing in water that is not the player, the player's visibility once the
+physflag is set, and that a target in water beyond `sightdist` answers 3 and not 1. The
+`sensedanger` doc and the ledger row now name the one substitution left there, the arm's sound.
+
+Readings: 625 tests; `--ai`, `--hit`, `--die`, `--weapons`, `--items`, `--pickup` and `--scroll`
+pass headless; the route gate reads 0 failures (1 204 fields within 0.000001; retail drift 2 of 342
+fields, as before); the audio gate reads 1 drift (tick 180, `01cantinaband02.wav` expected 0.300,
+trace 0.500), 0 failures. No window was used. The game data was read statically, from the `.gob`
+files of the local install.
