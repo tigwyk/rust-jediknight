@@ -11978,3 +11978,15 @@ before: tick 180's `01cantinaband02.wav` at 0.600 against 0.300.
 
 Every port run of this section went through the same watcher as the section before: no window with
 a surface in any sample, and the pointer's clip rect the whole virtual screen.
+
+The two open readings have an engine fact behind them. `sithAI_idk_msgarrived_target`
+(`0x4ea890:6-8`) returns while the mode word carries `0x1000`: the latch `sithAI_Create` (`0x4e9cb0`)
+seeds with `0x1004`, and only event 2 clears it (`sithAI_EmitEvent`, `0x4e9f80`). The scheduler runs
+an actor's instincts while it is latched, so retail's fist turns to the player at 1.65 s — the
+failed attempt's look in `sithAICmd_PrimaryFire` (`0x509e40`), the direction to the body at 9.7017 —
+and `follow` orders its move, but the body stands until the awareness task (`0x4f2b60`) sends event
+2 to a sector its sweep stamped. Retail's first samples of the walk are between 5500 and 6000 ms,
+along the corridor the port's walks at once: x = 1.0771, then down it. The port's sweep is the
+row-210 shortcut, so its fist walks from 1.05 s, and its second gunner, which has no sight of the
+player (a `BK_AI_TRACE` run prints no `sees 155` line for it), walks from about 4.6 s on an event
+retail's never gets. That is the row-210 work and stays open there.
