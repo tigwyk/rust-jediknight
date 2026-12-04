@@ -10459,3 +10459,1330 @@ The row ladder's last arm was corrected red first. A floor inside the `0x1f0000`
 The test now holds `jump`, `jumpearth` and `jumpwater` for the `0x100000`, `0x80000` and `0x20000`
 floors. After it the suite, the battery and both gates read the same, and the three traces are
 byte-identical.
+
+## The mixer's listener cull and replay gate refuse thing sounds (#156, row 210)
+
+`sithSoundMixer_PlaySoundThing` (`0x4dba60`) is one function now,
+`Runtime::sith_sound_mixer_play_sound_thing`, and its answer decides whether a request is queued.
+The port ran only its awareness arm: the listener's cull dropped the event and kept the request, and
+the replay gate did not run. Both are the engine's, in the engine's order.
+
+The listener's cull (`004dba60:36-47`): a call without the loop flag (`0x1`) plays nothing, sound or
+event, while the listener is farther than the call's maximum radius, and with no local player's
+thing there is no listener (`DAT_0082f104`) and nothing plays. Three callers take the answer: the
+class seam (`sithSoundClass_PlayModeEntry`, `004e6cd0:34`), the shot's named sound
+(`sithWeapon_WeaponFireProjectile`, `004d45a0:81`, radius 4.0) and the `PlaySoundThing` verb, whose
+refused call answers 0 before a channel slot is taken.
+
+The replay gate (`004dba60:49-55`): on a thing of type 2 or 10, a call whose flags carry `0x10000`
+and neither `0x100` nor `0x200` plays nothing while the engine clock (`DAT_00836c14`, the port's
+`game_clock`) is under `thing+0x1bc`, and an accepted call sets that to the clock plus the sound's
+length. The length is `sound+0x38` as `sithSound_Load` stores it (`004ef1d0:73-83`): the data size
+over the rate per millisecond, halved for 16-bit samples and again for stereo.
+`runtime::wav_length_ms` reads it from the file the way `stdSound_ParseWav` (`0x437770`) does, by
+fixed positions and never a chunk id: `WAVE` at 8, the `fmt ` size at 16, 16 bytes of its body,
+then four bytes and the data size there, whatever chunk they name. Every one of the 644 shipped
+wavs has a 16-byte `fmt ` and then `data` at those positions. Level setup fills
+`Runtime::wav_length_ms` from the shipped wavs,
+and `ThingState::sound_replay_until` holds the gate. A savegame does not carry it
+(`sithDSSThing_FullDescription`, `0x4f4210`, has no `thing+0x1bc`), so `Runtime::restore` clears
+it: the clock goes back to the save's time, and a stamp from after it would refuse the thing's
+`0x10000` rows until the clock caught up. `a_restore_clears_the_replay_gate` holds that; it was red
+first, the stamp from after the save surviving the restore.
+
+The gate clears where the engine clears it (`004dd080:51-54`): `sithSoundClass_StopSound(thing, 0)`
+clears an actor's gate and any call of it clears the player's. The port runs that clear from
+`sithActor_KillActor` (`004ecfe0:20`; `damage_typed_from` once a thing dies), from
+`sithPlayer_KillPlayer` (`004c91e0:21`) and from `sithSoundClass_StopMode` (`0x4e6ca0`) on the
+player. A kill therefore lets the death sound play right after a hurt sound that stamped the gate.
+The channel release of those calls is still the app's sound stop. The Cog verb `StopSound` is not
+one of the engine's callers and was left as it was.
+
+`a_0x10000_sound_does_not_replay_inside_its_length` was red first: the field stayed at 0 and the
+replay was queued. `wav_length_reads_the_riff_header_as_sith_sound_load_does` holds the length rule.
+
+Thirteen tests had encoded the old behaviour, a request queued whatever the distance.
+`a_class_sound_is_an_event_at_its_max_radius_for_the_player_or_a_path_mover` and
+`an_ai_fire_row_raises_the_class_seams_event_for_a_path_mover` now assert that the request past
+the row's radius is refused, and `a_shot_queues_the_shooters_fire_sound` that a shot 7.07 units off
+is refused while one 1.73 units off plays. The other ten stood on synthetic rows with no radius or
+on fixtures without a local player's thing, which the engine would not have played either:
+`a_hit_that_leaves_the_body_alive_plays_its_hurt_sound`,
+`a_talking_actor_queues_its_mood_sound_on_the_instincts_clock`,
+`an_instinct_fires_on_its_own_armed_interval_not_every_frame`,
+`an_awake_sensedanger_actor_alerts_when_it_sees_the_player`,
+`sensedanger_reacts_to_damage_with_a_surprise_and_an_alert`,
+`an_ai_event_stops_at_the_first_instinct_that_reacts` and
+`an_arriving_actor_releases_its_moving_sound` give their rows a radius that reaches the player;
+`a_puppet_thing_walks_runs_strafes_and_falls_by_its_own_frame`,
+`expiring_actor_delivers_detach_and_floor_messages_before_landing` and
+`static_template_class_cog_is_shared_across_level_things` give the fixture a `walkplayer` thing
+beside the actor.
+
+After the change `cargo test --release` passes 599 tests; the headless checks `--force jump`,
+`--force speed`, `--force healing`, `--weapons`, `--items`, `--save`, `--use-item` and `--pickup`
+pass; the route gate reads 85/1204 and the audio gate 1 drift (tick 180, `01cantinaband02.wav`),
+0 failures, both as before.
+
+## Row 208's stride compare is ported in `animate_actors`; row 207's blind-shot skip is a limit of a test (#156)
+
+The pick order for the next remainder put row 208's stride compare and row 207's blind-shot skip
+first. Both were read against the engine before any code moved. The first was a difference in the
+app after all; the second is a limit of a test.
+
+The stride compare. `sithPuppet_UpdateThingMove` (`0x4e4380`) skips `sithPuppet_sub_4E4A20`
+(`0x4e4a20`) while the stride's table entry — `(mode + block × 43 + 2) × 16` bytes into the model's
+key table at `thing+0x128`, block = the armed mode (`sithPuppet_SetArmedMode`, `0x4e47a0`) plus 3
+in water (`sithPuppet_SetMoveMode`, `0x4e4760`, from `sithThing_EnterWater` and `ExitWater`) — is
+the one it last played (`puppet+0x10`). `sithPuppet_sub_4E4A20` then replays only when the new
+entry's key id differs from the last entry's. The port's `changed` compares the index alone and
+gates only the `falling` sound arm: a block change with the index unchanged enters no new `fall`
+(the typeflag is already set) and stops nothing, so the arm reads the same. The first reading took
+`animate_actors` to restart a clip when its key changes (`drawn_key`); it restarted on every state
+change as well (`actor.state != state ||`), so `ky.pup`'s water `walk` to `run` — one key,
+`kysbswim.key`, one id from the keyframe hash table (`sithAnimClass_LoadPupEntry`, `0x4e5180`) —
+restarted the swim clip where the engine runs on. The rule is `clip_restarts` now: a key change
+replays, and a script's `PlayKey` restarts on entry; the state name still changes, for the phase
+restore and the log. `two_states_that_share_one_key_run_on` was red first on the old rule. The
+shipped puppets' `BasedOn=` chains give each block their rows. Row 208 and the function's doc say
+this.
+
+The blind shot. Row 207's cell said the `0x202` skip "is not driven at the tick seam".
+`sithAI_Process` (`0x4e9e20`) skips a `0x202`-flagged, dead or `0x3000`-worded actor before any
+instinct runs, and the port's `ai_tick_with_dispatch` has the same gates, so
+`sith_ai_cmd_blind_fire`'s own `0x202` refusal can never be reached by a test: a limit of the test,
+as #158's section recorded it, not a missing port. The cell now says so.
+
+After the change `cargo test --release` passes 600 tests. The route and audio readings first
+recorded here (85/1204, 1 drift) came from a stale `target\release\bevi-knight.exe`; see "The
+gates ran a stale binary" below. The restarted clip itself was not watched in a window.
+
+## A state that starts its own track restarts on entry, and a `basedon=` block takes its base's rows (#156)
+
+Two follow-ups to the previous section, both from the review of `a79650a550`.
+
+The restart rule. `clip_restarts` compared keys alone, so a draw or holster row that shared its
+stride's key kept the stride's phase. In the engine such a row starts its own track:
+`sithPuppet_PlayMode` (`0x4e47d0`) and `PlayKey` always play, as death does through the actor's
+dying flag. The rule is `(own_track && drawn_state != state) || drawn_key != next` now: a
+script's `PlayKey`, a draw or holster row and death restart on entry, and a stride on a key
+change. The staying case of `two_states_that_share_one_key_run_on` was red first, since the old
+entry test restarted a playing draw row every frame.
+
+The state table. An actor's `states` held each move mode's declared rows alone, keyed
+`(name, mode)`, and `animate_actors` fell back to block 0. `ky.pup`'s gun-swim block (Mode 4,
+`BasedOn=3`) declares only `fire` and `fire2`, so a swimming actor with a drawn weapon played
+block 0's land `walk` and `run` (`kywalkF.key`, `kyrun0.key`) where the engine plays the swim
+block's `kysbswim.key`: `sithAnimClass_LoadPupEntry`
+(`0x4e5180`) copies the base mode's 43 slots before the mode's own rows are read. `Pup::rows_in_mode`
+walks the `basedon=` chain - the mode's rows, then the base's rows the mode does not define - and
+the app builds the table from it for every mode. `a_block_takes_the_rows_it_does_not_define_from_its_base`
+was red first on the declared rows alone. The block-0 fallback stays for a name the whole chain
+lacks.
+
+After the change `cargo test --release` passes 601 tests. The check and gate readings first
+recorded here came from a stale `target\release\bevi-knight.exe`; see "The gates ran a stale
+binary" below. The swim and drawn-row clips were not watched in a window.
+
+## Every template's puppet is parsed, placed or not (#156, row 207)
+
+Row 207's named limit: a template that is neither placed nor static had no parsed puppet. The
+port collected puppets from the static rows and the placed things' templates, so a Cog-created
+actor from any other template read as having no `jump` row and kept `sithAI_Jump`'s velocity
+fallback, where the engine plays the key. The engine parses a template's `puppet=` with the
+template: `sithTemplate_Parse` (`0x4ddf30`) runs `sithThing_ParseArg` over the template's
+arguments, and `sithThing_ParseThingArg` (`0x4cecb0`) answers `puppet=` with
+`sithAnimClass_LoadEntry` (`0x4e50a0`), which reads `misc/pup/<name>.pup` into the class table
+unless the name is already there. Every template of the level takes that path, placed or not.
+
+The collection walks all of `level.templates` now; a template before the static count still
+caches into the static assets, as before, and the placed-things chain is gone, since a placed
+thing's template is in that list. Level 1 reads 11 puppets and 121 keyframes.
+`static_template_class_cog_is_shared_across_level_things` gained an unplaced template with its
+own puppet (`unplaced _base puppet=unplaced.pup`), and its assert that the puppet is parsed was
+red first.
+
+After the change `cargo test --release` passes 601 tests with a clean environment, the eight
+headless checks pass on a fresh build, and the route gate reads 85/1204.
+
+## The gates ran a stale binary; the audio oracles are regenerated (#156)
+
+A fresh build of the tree read differently from the binary the gates had been running. The
+session's environment carried `CARGO_TARGET_DIR` pointing at another checkout's target
+directory, so `cargo build --release` wrote there while `route-gate.ps1` and `audio-gate.ps1`
+replay `target\release\bevi-knight.exe` (`route-gate.ps1:140`, `audio-gate.ps1:77`), a file
+last written on 29 November at 19:36. `cargo test --release` compiles from source and was not
+affected; a route or audio reading taken in this environment for a commit after `3adf2ce` came
+from that stale binary and says nothing about the tree it was recorded for. The headless
+checks ran the same binary. `BK_EXIT_FRAMES=1` and `BK_AI_TRACE=1` had also leaked into the
+session; the commands unset all three now.
+
+Two `git bisect run` passes over `3adf2ce..HEAD`, each step a fresh build gated by the audio
+gate's exit code, found where the audio route's one-shot schedule moved. `1cdfc56` (#159, the
+awareness queue and its 1000 ms task) is the first commit the port oracle fails on: the first
+trooper shot moves from tick 504 to 216, where the retail capture's row carries `trprsht1.wav`
+and `pistol-1.wav`. `fa090e7` (#169, a sound's awareness at its maximum radius × 0.6) is the
+first with three or more differences: the schedule grows from 10 to 17 one-shots. On the working
+tree it is 14 one-shots, 7 differences from `level1-audio-port.tsv`. The retail comparison at the
+comparator's default epsilon (0.02) reports three ambient-volume rows (ticks 108, 144 and 180 at
+0.400, 0.400 and 0.500 where retail reads 0.300) where the stale binary reported tick 180 alone;
+at the gate's 0.12 the two new rows sit inside the tolerance it grants a one-sample phase shift,
+and the gate reads 1 drift as before. They come with #159 too: `1cdfc56` reads the same three
+rows, and `d231ec9`, which carries #161 but not #159, reads one. The schedule and the trace at
+`1c2b154` and on the working tree are byte-identical, so `a79650a550`, `7ed7dea63b` and the
+template puppets above move nothing on the audio route.
+
+The port's audio oracles (`level1-audio-port.tsv`, `level1-audio-schedule.tsv`) are the replay's
+own output, and the user chose to regenerate them: both files are the current tree's replay (the
+door oracle did not change), and the audio gate reads 14 one-shots with every oracle stage
+passing, 1 drift (tick 180), 0 failures.
+
+## The route and audio gates resolve their executable through cargo and refuse a stale or foreign build
+
+`route-gate.ps1` and `audio-gate.ps1` took `target\release\bevi-knight.exe` whatever `cargo build
+--release` had written, which is how the readings above went stale. Each takes the executable from
+`cargo metadata`'s `target_directory` now, prints the path and its build time, and refuses two
+kinds of wrong build before the first replay. One older than the newest file under `src/` or
+`Cargo.toml`/`Cargo.lock` stops the gate on `stale build`. One compiled from another tree stops it
+on `foreign build`: `--build-id` prints the executable's own `CARGO_MANIFEST_DIR`, fixed at compile
+time, and the gate compares it with its root, because a checkout sharing cargo's target directory
+can write a newer executable of its own - the bisects above did exactly that to `target\release`.
+
+Proven on this tree: with `CARGO_TARGET_DIR` set in the shell both gates stopped on `stale build`
+for the other directory's executable; a source file touched after the build stopped both the same
+way; a worktree built into the shared target directory left an executable that both gates refused
+as `built from 'G:\GameDev\bk-bisect'`; rebuilt here, the route gate printed
+`G:\GameDev\bevi-knight\target\release\bevi-knight.exe` with its build time and read 85/1204, and
+the audio gate its 1 drift, 0 failures. The identity is the tree's path, not a content hash: two
+builds of one path are told apart by the time check alone. The other scripts under
+`tools/parity/` still name `target\release\bevi-knight.exe`. The README says so beside the gates'
+usage.
+
+## A jump from a thing face reads the stood-on thing's flag word (#156, row 207)
+
+Row 207's named shortcut: a thing face carries no surface flags in the port, so a jump from one
+played `jump` where the engine reads the face's own. The engine reads no surface flags there
+either. `sithPlayerActions_JumpWithVel` (`0x4fc270`) branches on the attach word (`thing+0x34`):
+with `attach & 6` clear the thing stands on a world surface and `(*(thing+0x58))[4]` is that
+surface's flag word; with a bit set it stands on a thing or a thing face, `thing+0x58` is that
+thing (`sithThing_AttachThingToThingFace`, `004ce050:41`), and `**(thing+0x58)` is the thing's
+own first word, which the `thingflags=` argument writes whole (`sithThing_ParseThingArg`,
+`004cecb0:142`). `0x400000` plays `0x25` `jumpmetal`, `0x800000` `0x27` `jumpearth`, any other
+thing `0x24` `jump` (`:55-63`). The landing row reads the same word (`004ce050:86-96`,
+`landmetal`/`landearth`/`landhard`), and the port's `floor_landing` already had it; only the jump
+lacked it. The shipped data uses both bits: `_walkstruct` and the things based on it (`crate6_1`,
+`crate6_2`, `xtank1a`) carry `thingflags=0x400048` or `0x400448` and are metal, and 03katarn's
+`bed` and `chair2` carry `0x800048` and are earth; 120 `thingflags=` words over the fifteen
+levels and `static.jkl` set one of the two bits.
+
+`sith_player_actions_jump_with_vel` reads the stood-on thing's `flags` when the seat has no
+surface. `jump_with_vel_runs_the_engines_type_typeflag_and_physics_gates` gained a thing-face
+seat over a `0x400000`, a `0x800000` and an unflagged thing; the first two were red first
+(`jump`).
+
+After the change `cargo test --release` passes 601 tests, the eight headless checks pass, the
+route gate reads 85/1204 and the audio gate 1 drift (tick 180), 0 failures, all on a fresh build
+through the gates' guard.
+
+## The `0x1b` jump track plays its row in the puppet's mode slot (#156, row 207)
+
+Row 207's last shortcut on the jump said the recorded `0x1b` track was not animated. Reading
+the engine first corrected the premise: the track does not move a physics body at all.
+`sithAI_Jump` (`0x4eacf0`) sets the move at 2.0 toward the point and calls
+`sithPuppet_PlayMode(thing, 0x1b, 0)`; with a `jump` row the call answers a track and
+`sithPlayerActions_JumpWithVel` is not called, so no velocity is added, and
+`sithPuppet_UpdatePuppet` (`004e3de0:95-125`) moves a thing by its keyframes only when
+`moveType` is 2, a path mover. A puppet with a row therefore dashes under the track and one
+without hops, in the engine as in the port. What the port lacked was the row itself:
+`Runtime::play_mode` recorded the mode and nothing played it.
+
+`sithPuppet_PlayMode` (`0x4e47d0:24-36`) takes the puppet's mode slot (`puppet+0x1c`): it
+removes the track there — a draw or holster row still playing — and plays the row's key at
+once (the shipped `jump` rows carry flags `0x38`: reuse, no fade-in, status `0x80`). The
+runtime now publishes each track it starts (`Runtime::mode_tracks`, `(thing, mode)`;
+`ai_jump_move` only when `has_jump_key`, since without a row the call answers -1), and
+`animate_actors` drains the list and sets the actor's mode slot — the same `drawing` field a
+draw row uses — to the row and its key's playtime.
+`a_jump_adds_velocity_only_when_the_puppet_has_no_jump_row` asserts the publication with a row
+and its absence without one; `static_template_class_cog_is_shared_across_level_things` pushes a
+`0x1b` track at its puppet actor and reads `jump` in the slot for the key's two seconds.
+
+Windowed check, with the user's leave: a temporary hook fired event `0x400` on level 1's thing
+144 (`reeyeesfist`, `ryfist.pup`) at AI tick 90 of a `--shot` capture at 1/30 s from a vantage
+aimed at the actor, with the goal placed behind it so the leap's gates pass. The log read
+`thing 144 plays `ryjumpa.key` (jump, 0.13 u/s at yaw 105)`; frame 97 differs from the same
+capture without the hook in 452 pixels, all in that actor, which stands with an arm raised
+without the track and is crouched with both arms forward with it. The hook is not in the tree.
+
+After the change `cargo test --release` passes 601 tests, the eight headless checks pass, the
+route gate reads 85/1204 and the audio gate 1 drift (tick 180), 0 failures, all on a fresh
+build through the gates' guard.
+
+## The external and the death cameras are the engine's table (#156, row 208)
+
+Row 208's shortcut said the pit arm's external camera was not switched to. The engine's camera
+state is one pointer, `DAT_0082f104`, into a fixed table `sithCamera_Startup` builds
+(`0x4c4de0`): camera 0 is the POV (type 1), camera 1 the external one (type 4, the toggle's
+third person), 2 type 8, 3 the Cog camera (`0x20`, the console's after 30 s), 4 the death camera
+(`0x40`) and 5 type `0x80`; the Cog verbs `SetCameraFocus(slot, thing)` and
+`SetCurrentCamera(slot)` index that table (`0x506f60`, `0x507070`), and
+`sithCamera_ResetAllCameras` (`0x4c5150`, from the game start at `0x403c9b`) points every camera
+at the local player. Three sites move the pointer around the player's death: the pit arm
+(`004c89d0:84-86`) focuses camera 1 on the player and makes it current; `sithActor_KillActor`
+(`004ecfe0:44-45`) makes camera 4 current when the thing it killed is the local player's, after
+`sithPlayer_PlayerKilledAction`; and `sithPlayer_NewPlayer` (`004c8ec0:22-25`), which
+`sithPlayer_KillPlayer` and a load both run, focuses cameras 0 and 1 on the player again and
+calls `sithCamera_SetCurrentToCycleCamera`, the table's `{0, 1}` walk whose index
+`DAT_008ee5a8` the death never touches.
+
+The runtime's `current_camera` and `camera_focus` are that table already. The pit arm now calls
+`Runtime::sith_camera_external_camera` (focus 1 on the player, current 1), both kill sites call
+`Runtime::sith_camera_killed_player` (current 4 for the local player alone), and
+`Runtime::restore` ends with `NewPlayer`'s three lines. `Runtime::external_camera` is true while
+camera 1 is current on the player and not on a script's thing, and `Runtime::death_camera_body`
+gives the body the death camera reads.
+
+The death camera is `sithCamera_Update`'s `0x40` case. It normalizes `DAT_005490a0` = (0, 1, 1)
+in place, builds the frame from the negated vector (second row) and `DAT_00522b30` = 1.0 (the
+first and third rows, which `rdMatrix_Normalize34` make `(-1, 0, 0)` and `(0, -s, s)`),
+translates by the positive vector times `_DAT_00522df0` = 0.2 plus the thing's position, and
+runs `sithCamera_SearchSectorInRadius` from the thing's position to that eye. In the port's
+terms (`yaw_axes`: yaw `a` faces `(-sin a, cos a)`): the eye 0.2 along the normalized (0, 1, 1)
+from the body, looking back down the line (yaw 180, pitched 45 degrees down), with the natural
+up and no roll. `death_camera_pose` is that; the camera system takes it in place of
+`camera_placement` while camera 4 is current, a capture's `--shot-at` still wins, and the lean
+rig is third person whatever the toggle says, and `cull_sectors`'s seen test and
+`draw_player_body` treat the view as third person; the body stays hidden under the death camera
+by `draw_player_body`'s 0.6 rule (the eye is 0.2 from it).
+
+`a_killed_player_leaves_the_death_camera_current_until_the_restore` covers the pit arm's camera,
+a trooper's death moving none, the death camera on the player's body and the cycle camera after
+the restore; `a_dead_player_restores_the_level_autosave_on_the_activate_key` reads the death
+camera before the restore and none after;
+`the_death_camera_sits_a_fifth_along_the_body_and_looks_back_down` holds the pose to
+`camera_aim(π, -π/4)`.
+
+Not watched: both views are a dead player's, which needs a windowed run; the user's leave was
+for the jump alone.
+
+After the change `cargo test --release` passes 603 tests, the eight headless checks pass, the
+route gate reads 85/1204 and the audio gate 1 drift (tick 180), 0 failures, all on a fresh build
+through the gates' guard.
+
+## A model thing is clipped by its model's radius (#156, row 208)
+
+Row 208's sentence on the drawn test said a 1-unit sphere stands in for
+`sithRender_RenderThings`' model-radius clip. The engine's loop (`0x4c7be0`) skips flags `0x80012`
+and `0x8` and the first-person camera's own thing (`*DAT_0082f104 & 0xfc == 0` and the focus),
+transforms the thing's position, and calls `rdClip_SphereInFrustrum(sector + 0x94, thing + 0x10c,
+radius)` with a radius per render type: a model's is `model3 + 0x5c`, the `.3do` header's
+`RADIUS` (`rdModel3_LoadEntry`, `00443e80:111`). `sithRender_RenderThing` runs only when the
+sphere is not wholly outside, the answer 2. `rdClip_SphereInFrustrum` (`0x4756e0`) is a box test in
+camera space whose x and y limits widen with depth; the port's six planes say the same of a
+sphere.
+
+`cull_sectors`'s seen test now reads the radius through `thing_clip_radius`: a model thing's
+(type 1) from its template's model in `World::models`, which the loader keeps as the engine uses
+it, a world quantity; a sprite's (`renderData + 0x24`), a particle's (`+ 0x3c`) or any other
+type's is still the port's 1 unit, since the port's sprite and particle records carry no radius.
+`a_model_thing_is_clipped_by_its_models_radius` holds the four readings.
+
+After the change `cargo test --release` passes 604 tests, the eight headless checks pass, the
+route gate reads 85/1204 and the audio gate 1 drift (tick 180), 0 failures, all on a fresh build
+through the gates' guard.
+
+## The mixer's channels, timed by the runtime, gate the `0x400`/`0x800` rows (#156, row 210)
+
+Row 210's first declared difference was `sithSoundClass_PlayModeEntry`'s early return
+(`004e6cd0:21-31`): a row whose flags carry `0x400` returns while `sithSoundMixer_GetThingSoundIdx(0,
+sound)` finds a channel, one carrying `0x800` while `GetThingSoundIdx(thing, sound)` does. The
+lookup (`0x4dc750`) walks the mixer's channel table (`DAT_00836030`, stride 0x5c): a channel matches
+when its sound is the one asked for and, when a thing is given, its bound thing is that thing.
+`sithSoundClass_StopSound(thing, mode)` (`0x4dd080`) releases the thing's channels (`0x80`) whose
+class entry is `mode`, every one for mode 0; `sithSoundMixer_FreeThing` (`0x4dcf20`) ends the
+thing's loops and unbinds its one-shots, which play on where they were requested. The port had no
+list of what the mixer is playing, so those rows queued again.
+
+The runtime now keeps the channels it can time (`Runtime::sound_channels`,
+`SoundChannel { thing, wav, row, until }`): `queue_sound_class_entry` and the `PlaySound*` verb
+push one when the mixer accepts the call, bound to the thing through `PlaySoundThing` and to none
+through `PlaySoundPos`, ending at the engine clock plus the wav's length (`u32::MAX` for a loop),
+the same length the replay gate reads. `sith_sound_mixer_get_thing_sound_idx` drops the channels
+the clock has passed and answers the engine's index or -1; `stop_sound(thing, 0)` drops the thing's
+channels, `stop_mode` the ones its own mode's rows started, `free_thing` the loops and the binding,
+and `restore` all of them. `queue_sound_class_entry` returns early as the engine does before any
+call. Two shipped rows carry `0x800`, the probe droids' `activate` rows in `pb.snd` and `rs.snd`.
+
+What the model cannot see: a channel the app ends early for a reason the runtime does not know
+(the audio schedule's own cull) counts as playing until its length passes, as the replay gate
+already does.
+
+`a_0x800_row_does_not_restart_while_its_sound_plays_on_the_thing` holds the same-thing refusal,
+the other thing playing, the length passing, the `0x400` refusal from another thing's channel,
+`StopMode` releasing its own mode alone, `FreeThing` unbinding and `StopSound(thing, 0)`.
+
+After the change `cargo test --release` passes 605 tests, the eight headless checks pass, the
+route gate reads 85/1204 and the audio gate 1 drift (tick 180), 0 failures, all on a fresh build
+through the gates' guard.
+
+## The POV weapon, the reticle and the toggle read the engine's camera (#156, row 208)
+
+The external camera of the pit arm and the death camera left the port's first-person weapon, the
+saber blade and the reticle on screen: each was shown by its own condition (the viewmodel by the
+rig's `Chase` mode, the reticle always). The engine draws the weapon from one camera only:
+`jkPlayer_DrawPov` (`004051e0:28-29`) asks for camera 0, the POV, and the reticle of `jkHud_Draw`
+(`00407c10:222`) asks for the same camera and a player without `0x200`, the dead flag.
+
+`Runtime::pov_camera` is that test: camera 0 current and no focus thing. The viewmodel, the blade
+and the reticle (a new `Hud::crosshair` flag) follow it, so the external camera and the death camera
+draw none of the three, and the restore brings them back with camera 0.
+
+`sithCamera_CycleCamera` (`0x4c54d0`) is now `Runtime::sith_camera_cycle_camera`, which the verb
+and the V/C toggle both call. The toggle used to move the rig's `Chase` mode alone, so the runtime's
+cycle index and current camera stayed at 0 while the rig drew third person. The camera system also
+replays the call when the rig is in third person and the runtime's cycle index is 0, which is the
+state `BK_CHASE` boots in and the state a level change leaves (the engine's index outlives the
+level; the port's new `Runtime` starts at 0).
+
+`actors_follow_runtime` no longer skips the walkplayer. Its comment said the parts would fight
+`place_camera`; they cannot, because `place_camera` reads the body from the `Player` resource and
+not from the parts. Before, the local player's parts stayed where the level placed them.
+
+What this found and did not fix: the local player's parts still do not reach the frame in third
+person. The parts are at the player thing (`GlobalTransform`), `ViewVisibility` is true, the
+composed rest mesh of `ky.3do` is 313 triangles in a box 0.18 tall (`--model ky.3do`'s own
+numbers), and neither a sphere swapped into the mesh nor a flat red material shows at the body's
+place, 3 units ahead of the camera at zero angle. The cause is not in `draw_player_body`,
+`actors_follow_runtime`, the mesh builder or the material. Retail draws no local body from the POV,
+so the parity captures do not depend on it. The next step is the render-world extraction of the
+parts of `sim.entities[0]` against a patron's part (`ExtractMeshesForCamera`).
+
+`a_killed_player_leaves_the_death_camera_current_until_the_restore` asserts `pov_camera` at the
+start, under the external camera, under the death camera and after the restore. `cargo test
+--release` passes 605 tests, the eight headless checks pass, the route gate reads 85/1204 and the
+audio gate 1 drift (tick 180), 0 failures.
+
+## A model face is drawn by its authored normal, not its winding (#156, row 208)
+
+The local player's body was never drawn in third person, and the previous section could not say
+why. The cause is the cull. `rdModel3_DrawMesh` (`0x446110`) walks a mesh's faces and keeps one by
+its **authored normal** (`face + 0x34`, read in the mesh's own frame against the camera): the face
+is drawn when `normal · (camera - v0)` is positive, and skipped otherwise unless flag bit 0 is set,
+in which case `rdModel3_DrawFace` (`0x446580`) draws it with the normal negated for lighting. The
+vertex order plays no part. The port built each triangle in the authored vertex order and let the
+GPU cull by winding, so a model whose faces wind against their normals lost exactly the faces the
+engine draws. `ky.3do` is such a model, and it is the one model only the local player uses.
+
+The isolation: a fresh sphere at the body's position drew, a fresh entity with Kyle's first
+part's mesh and a flat material did not, the same mesh with a two-sided material did, and a
+patron's mesh drew either way. `model_mesh_posed_with` now compares each face's wound normal with
+its authored one in mesh space and reverses the triangle order when they disagree (and negates the
+vertex normal with it); a face without a normal row keeps its order. The two-sided bit still adds
+the second winding.
+
+The same flip shows other models from the side their normals face: at the level 1 spawn a patron
+and the figure on the bench were culled from the first-person view before and draw now, and the
+cantina's building block is solid from outside.
+
+`a_face_wound_against_its_authored_normal_is_drawn_by_the_normal` holds the reversed face, the
+face wound with its normal and a face with no normal row. `cargo test --release` passes 606 tests,
+the eight headless checks pass, the route gate reads 85/1204 and the audio gate 1 drift (tick
+180), 0 failures. The spawn capture and the goal-sight third-person capture show the body and the
+patrons; no retail pair was captured for this change.
+
+## The path movers' sound modes (#156, row 207)
+
+The AI move arm's arrival stops sound mode 5 (`43a8954`), but the engine's other
+`sithSoundClass_StopMode` callers are the path movers, and none of them was ported. The retail
+sound-mode table (`.rdata` at `0x54b408`, 96 names, which is `StopMode`'s `mode < 0x60`) names
+mode 3 `startmove`, mode 4 `stopmove` and mode 5 `moving`.
+
+- `sithTrackThing_MoveToFrame` (`004fa840:13-14`): with the frame in range, `PlayModeFirst(thing, 3)`
+  then `PlayModeFirst(thing, 5)`, before the arrival check, which may stop the latter at once.
+- `sithTrackThing_Arrivedidk` (`004faac0:41-42`) and `sithTrackThing_Stop` (`004fb5f0:14-15`):
+  `StopMode(thing, 5)`, `PlayModeFirst(thing, 4)`, then `arrived` to the thing's Cogs.
+- `sithTrackThing_PathMovePause` (`004fb650:12`): `StopMode(thing, 5)` and flag `0x80`;
+  `sithTrackThing_PathMoveResume` (`004fb690:12`): `PlayModeFirst(thing, 5)` and the flag cleared.
+
+The port: `MoveToFrame` queues `startmove` then `moving` through `queue_first_mode_sound` before
+`move_to_frame`. `sith_track_thing_arrived`, the one place `ThingState::stop_path` is read (a path's
+arrival and `StopThing` both end there), stops `moving` and queues `stopmove`. The pause and
+resume verbs stop and replay `moving`. A class without the rows queues nothing.
+
+`a_path_mover_plays_and_stops_its_moving_modes` holds the two plays of `MoveToFrame`, the pause's
+release, the resume's replay, `StopThing`'s release and `stopmove`, the travelled arrival's pair,
+and a class without the rows. `cargo test --release` passes 607 tests and the eight headless checks
+pass. The route gate reads 89/1204, four more than before: rows 720, 828, 864 and 1116 now carry
+`df_door1-1/-2/-3.wav`, the `sm_door.snd` foley of the door the route opens, which the committed
+port oracle predates (the retail audio trace ends at tick 684 and has no sample there). The fixtures
+are frozen; refreshing the port oracle is the user's call. The audio gate reads 1 drift (tick 180),
+0 failures.
+
+## The route oracles are refreshed (#156)
+
+Both route oracles are the replay of the current port, each taken from a double run whose two
+files were byte-identical. The fixtures were last refreshed before the walk, door and sound work of
+the later sections, so each gate compared the port against its own older behavior.
+
+- `level1-route-port.tsv`: 26 rows change. The path movers' sound modes add `df_door1-1/-2/-3.wav`
+  to rows 720, 828, 864 and 1116 (the `sm_door.snd` foley of the door the route opens). The other
+  changes are the player's position and velocity from tick 216 on (42 fields), the door's status and
+  move status (42 fields) and one sector reading, all from changes recorded in their own sections
+  while the oracle stayed: 89 fields in all. The gate reads 43 rows, 1204 fields within 0.000001.
+  The retail prefix reads 342 fields, 2 mismatches beyond its tolerance.
+- `level2-route-port.tsv`: unchanged since #24 created it. The six rows move in position and
+  velocity (35 fields), the player's sector on three rows, the ambient loop on two
+  (`00wind03.wav` for `CrowEngineWhine02.wav`) and one landing sound (`landbasic01.wav` at tick
+  72). The gate reads 7 rows, 147 fields within 0.000001.
+
+Refreshing an oracle re-anchors the port's regression baseline; it says nothing about retail, which
+level 2's manifest has no prefix for.
+
+## A thing is clipped by its render type's radius (#156, row 208)
+
+`sithRender_RenderThings` (`0x4c7be0`) clips each thing by the radius its render type names: a
+model's `RADIUS` (`model3 + 0x5c`), a sprite's the half-diagonal of its sheet's size
+(`rdSprite_NewEntry`, `0046ca20`: `+0x54` and `+0x58` are `width * 0.5` and `height * 0.5`, and
+`+0x24` is their root sum of squares), and a particle cloud's own `rdParticle + 0x3c`, which
+`sithParticle_Initalize` (`004f1da0:96`) sets to the thing's `range=` and `sithParticle_Update`
+multiplies by the grow arm's scale. For a render type its switch does not name, the engine goes on
+reading the previous thing's radius.
+
+The port's `thing_clip_radius` read the render type from `Runtime::types`, which are the template
+`type=` numbers (1 camera, 2 actor, 10 player, 11 particle, 13 sprite). Only a camera took its
+model's radius; every actor, item and the player had the port's 1-unit sphere, so a thing counted as
+drawn while up to a unit outside the view. It now reads the radius the way the engine does, from
+what the template places: its model's `RADIUS`, else the first row of its `sprite=`, else its
+cloud's radius, else 1 unit. `a_thing_is_clipped_by_its_render_types_radius` holds the three radii
+and the fallback.
+
+A run that traced each thing's first draw under both rules shows the reach: nothing is drawn
+earlier, 31 things are first drawn later, and 33 slots drawn under the old rule never enter the
+view during the route (items and Ree-Yees that sat within a unit of the frustum's edge, and effect
+slots a later thing reuses). Level 1's goal follows: seeing 8t88 (`01_goal0.cog` 204, `RADIUS`
+0.17) counts at tick 1296 instead of 1260, and the level ends at 1476 instead of 1440. That is the
+route gate's 30 moved fields, all in the rows between; the exit evidence still reads `goal_bin100`
+= 3 and `level_end` = 1, and level 2's replay is unchanged. With the AI on, the actors' latches
+clear when they are really drawn, so a trooper's shots move and the one-shot schedule goes from 15
+events to 13.
+
+The port fixtures are refreshed from double runs again: `level1-route-port.tsv`,
+`level1-audio-port.tsv` and `level1-audio-schedule.tsv`. Retail is graded apart and reads as
+before: the route's retail prefix 342 fields, 2 beyond tolerance; the audio gate 1 drift (tick
+180). 607 tests and the nine headless checks pass.
+
+Not ported: the engine draws no more than 8 sprites a frame unless `DAT_00889ef8` is set
+(`004c7be0:52`); the app draws its sprites outside this clip.
+
+## The backpack's record test and the unnamed shot's silence (#156, row 210)
+
+`sithInventory_CreateBackpack` (`0x4d2740`) walks the `items.dat` records and carries a bin only
+when its registered word has `0x1` and `0x80` and its amount is above 0.0, at most 16;
+`sithInventory_PickupBackpack` (`0x4d2860`) adds a carried bin back behind the same test, and the
+`+backpack` thing gets typeflag 4. In the shipped table those rows are the nine weapons (`0x0a4`)
+and `energy`, `power` and `railcharges` (`0x80`). The port's `fill_backpack` carried any bin with
+an amount; the shortcut's stated blocker, no record flags in the runtime, ended with the
+weapon-selection work that keeps `item_flags`. `a_backpack_carries_the_flagged_bins_and_gives_them_back`
+holds the carried set, the typeflag and the pickup. Not modelled: the engine makes a backpack in
+multiplayer only (`DAT_00832628` clear answers 0), and `kyle.cog` calls the verb under `IsMulti()`
+alone.
+
+Row 210's declared difference is gone. An unnamed shot that is not `sithAI_FireWeapon`'s own played
+the shooter's `fire1` row as a plain request where the engine plays nothing: `FireProjectile`'s call
+names the verb's sound or none (`004d5f20:103`, `:87`), and `BlindFire` (`00509b30`) and
+`turretfire` (`0050a0f0`) reach `WeaponFire` with no sound and no row. `queue_shot_sound` now plays
+the class row for the AI's own shot alone, and `push_shot_sound` lost its class-row parameter. The
+one-shot schedule goes from 13 events to 11; the two it loses are `rystr.snd` shots at ticks 214
+and 244 that no `sithAI_FireWeapon` call made. `a_shot_queues_its_named_sound_and_the_ai_fire_its_class_row`
+(renamed from `a_shot_queues_the_shooters_fire_sound`) holds the named sound, the AI's own row and
+a scripted shot's silence; `an_ai_fire_row_raises_the_class_seams_event_for_a_path_mover` holds the
+same for a blind shot and the player's own fire.
+
+Readings: 607 tests, the nine headless checks, the route gate at level 1 (1204 fields; retail
+prefix 342 fields, 2 beyond tolerance) and level 2, and the audio gate with 1 retail drift (tick
+180). `level1-audio-port.tsv` and `level1-audio-schedule.tsv` are refreshed from the gate's double
+runs.
+
+## The thing's `create` row and the engine's load order (#156, row 208)
+
+The roadmap's "placed clouds draw after placed explosions" was about the `rand()` stream at level
+load, and both draws sit in `sithThing_Initialize` (`0x4cd100`): by a thing's type an item's, an
+explosion's (`sithExplosion_CreateThing`, the roll) or a cloud's (`sithParticle_Initalize`) arm,
+then the puppet, the AI block, the sound and the creation attach. The engine runs it for every
+placed thing in thing order (the load loop's call at `004ceae4`), so the draws interleave; the
+port rolled every placed explosion in the constructor and generated every placed cloud
+afterwards. No shipped level places a particle or explosion thing (all fourteen in
+`Episode/JK1.GOB`), so the order never showed; it is the engine's now anyway:
+`Runtime::initialize_placed_things` runs the three arms thing by thing once the app has handed over
+its tables, before any `created` message, and writes the rolled explosion back into the restore
+baseline. `placed_effects_draw_in_thing_order` holds it.
+
+The function's sound arm was missing altogether. `sithSoundClass_PlayModeRandom(thing, 1)`
+(`004cd100:27-29`) plays a made thing's `create` row, and that row is every impact's and
+explosion's sound: `+laserhit` carries `exp_laserhit.snd`, whose `create` is `ShotHit02.wav`; the
+flesh hits, the detonators and the rail charge's fly loop are the same kind of row. Retail's audio
+trace carries them (`kbodyhit01.wav` at tick 216, `shothit02.wav` at 288) and the port played
+none. `initialize_thing_sound` runs at the end of each of the port's three creation paths. The
+pick rule is the engine's too (`004e6b70:25-33`): a mode with one row plays without a draw, one
+with several draws once. `chatter_wav` drew for every mode, so each single-row pick moved the AI's
+stream by one. `a_made_thing_plays_its_create_row` holds both.
+
+Readings: 609 tests, the nine headless checks, the route gate at level 1 (1204 fields; retail
+prefix 342 fields, 2 beyond tolerance) and level 2, and the audio gate with 1 retail drift (tick
+180). The one-shot schedule goes from 11 events to 18, the seven new ones `exp_laserhit.snd`'s
+`create` rows; one trooper shot moves 36 ticks with the stream. `level1-audio-port.tsv` and
+`level1-audio-schedule.tsv` are refreshed from the gate's double runs.
+
+## The idle roll of `sithPuppet_UpdatePuppet` and the puppets' blocks (#156, rows 207, 208)
+
+`sithPuppet_UpdatePuppet` (`0x4e3de0:39-92`) has an arm the port lacked. After the stride of a
+thing physics moves, a `stand` stride (`puppet+0xc == 1`) whose mode slot is empty
+(`puppet+0x1c == -1`) rolls `rand()` once the clock is past the fidget stamp (`puppet+0x20`) by
+30 000 ms (`_DAT_00522fc0` is -30000.0). Under 0.3 (`_DAT_00522fc8`) the block's `fidget` row
+(`0x21`, the table's thirty-fourth name) takes the slot and the stamp becomes now; from 0.3 under
+0.6 (`_DAT_00522fcc`) `fidget2` (`0x22`) takes it and the stamp stays, so the roll repeats as soon
+as that track ends; from 0.6 nothing. An empty slot is key 0 and gives no track, and only the
+`fidget` roll stamps. Every change of stride entry stamps too (`sithPuppet_sub_4E4A20`,
+`0x4e4a20:17-18`), as does `sithPuppet_PlayMode` for any mode but the two fidgets
+(`0x4e47d0:24-25`), so a body fidgets 30 s after it last changed stride. A fidget track ends with
+its key and the fade its `0x20` flag gives it (`rdPuppet_AdvanceTrack` `0x43eaa0:48-53`, rate 4.0
+from a level of 1.0), and the default callback `LAB_004e4b10` then empties the slot. 10 of the 49
+shipped puppets carry the rows (`ky`, `ja`, `atst`, `m2`, `mn`, `s2`, `s3`, `st`, `w2`, `wm`), all
+flagged `0x20`; every other puppet draws and stamps without a track, so the arm moves the shared
+stream for each standing physics puppet after half a minute.
+
+The port holds the entry, the stamp and the slot's end per puppet thing (`Runtime::puppet_idle`).
+`sith_puppet_update_thing_move` now compares the stride's table entry, block and index, as the
+engine does (it compared the index alone), and stamps on a change. `sith_puppet_idle_roll` runs
+after the stride from `step` and publishes a row to `mode_tracks`, which `animate_actors` already
+plays once for its key's length. A restore clears the clock. Named remainder: the port's other
+`sithPuppet_PlayMode` callers (`victory`, `place`, the saber rows, the verb) record their mode
+without stamping the clock or holding the slot.
+
+Reading the rows needs the puppets' tables in the runtime. `Level::puppet_tables` gives each
+`(template, block)` its rows by animation index through `basedon=`, replacing the jump-only set
+`template_jump_keys`. The block is `thing+300+8`, the armed mode plus 3 in water
+(`sithPuppet_SetArmedMode` `0x4e47a0`; `sithPuppet_UpdateThingMove` `004e4380:63-84`), and the jump
+lookup had read the move mode alone, so a `jump` row in the gun block served a swimming unarmed
+actor and not an armed one; the test that pinned that is corrected to the engine's blocks.
+`Pup::has_state_in_mode` and its test went with the old lookup; `rows_in_mode` carries the
+`basedon=` chain.
+
+Readings: 609 tests, the nine headless checks, the route gate (1204 fields; retail prefix 342
+fields, 2 beyond tolerance) and the audio gate with 1 retail drift (tick 180), all as before: both
+captures end before 30 s, so no roll falls in them. A fidget was not watched in a window.
+`a_standing_puppet_fidgets_after_thirty_seconds` holds the arm.
+
+## `sithPuppet_PlayMode` and the flinch roll (#156, rows 207, 208)
+
+`sithPuppet_PlayMode` (`0x4e47d0`) is one runtime helper now, `sith_puppet_play_mode`, over
+every caller the port has: the `PlayMode` verb (`0x503680`, which answers its handle or -1; the
+shipped cogs test it against -1 and hand it to `StopKey`), `sithAI_Jump`, the deferred shot
+(`sithAI_FireWeapon`, `004eba10:110`), the landing row (`sithThing_AttachThingToSurface`,
+`004cde80:91`), the victory row (`PrimaryFire`, `00509e40:44`), the saber's picked row
+(`jkSaber_UpdateCollision`, `0040b860:230`), the use key's `activate` row
+(`sithPlayerActions_Activate`, `004fc0a0:43`) and the kill's `death` row (`sithActor_KillActor`,
+`004ecfe0:46-55`, after `sithPuppet_ResetTrack` clears the stride entry and the track slots). A
+row of any mode but the two fidgets stamps the fidget clock and empties the idle track's slot
+first (`:24-33`), cutting a fidget short; the row's own track is an ordinary one. That corrects
+the roadmap's note that a jump row takes the puppet's mode slot: `puppet+0x1c` is written by
+`sithPuppet_New`, `sithPuppet_ResetTrack`, `PlayMode`'s clear, `sithPuppet_sub_4E4A20` and the
+idle arm alone, so only a fidget ever sits in it. A change of stride entry empties the slot too
+(`0x4e4a20:17-25`). The app still plays only the jump row through `mode_tracks`; the other rows
+stay recorded in `play_mode`.
+
+`sithActor_DamageActor` (`004ecc90:53-57`) rolls the flinch: a body with a puppet that survived
+the blow and is not its own attacker draws `rand()` and plays its `hit` row when `rand() / 32768`
+is under `damage × 0.05` (`_DAT_005230c0`). The port flinched on every blow and drew nothing, so
+every non-fatal hit on a puppet moved the shared stream one draw against the engine; level 1's
+audio replay has nine (seven on the player, two on the Ree-Yees). `last_hit` is now the rolls that
+passed, and `--hit` and `--fire` hold the flinch only where the roll cannot refuse, a blow of 20
+or more.
+
+Readings: 610 tests, the nine headless checks and `--hit` (thing 131 flinches on 27 damage), the
+route gate (1204 fields; retail prefix 342 fields, 2 beyond tolerance) and the audio gate with 1
+retail drift (tick 180). The replay's new draws move one trooper shot from tick 609 to 673;
+`level1-audio-port.tsv` and `level1-audio-schedule.tsv` are refreshed from the gate's double runs.
+A flinch was not watched in a window. `a_survivor_flinches_on_a_roll_of_the_damage` holds the
+roll and the kill's reset, and `a_standing_puppet_fidgets_after_thirty_seconds` the helper's
+stamp and clear.
+
+## The player's death: the puppet sync and the physflags (#156, row 208)
+
+`sithPlayer_PlayerKilledAction` (`0x4c9150`) and `sithPlayer_KillPlayer` (`0x4c91e0`) wrote four
+things the port skipped. Both set the physflags to `(physflags & !0x900) | 0x11`. `0x900` holds
+`0x800`, the bit `update_attached_thing_physics` reads for a straight-up correction (`collide.rs`),
+and `0x100`, which `set_floor_attach` clears when the floor changes; `0x11` sets bit 1, which the
+player's slope pull reads (`main.rs` names its absence `gravity_off`), and bit `0x10`. `KillPlayer`
+cleared typeflag `0x2000` (`SITH_AF_`), where the port cleared it from the killed action alone.
+Both called `sithPhysics_ResetThingMovement` (`0x4f61a0`), which zeroes the velocity and the
+angular velocity, and `sithWeapon_SyncPuppet` (`0x4d6320`).
+
+The sync is the part with a visible effect. It reads the player's current weapon bin
+(`sithInventory_GetCurrentWeapon`, `thing + 0x1c0 + 0x134c`). A bin with the weapon flag (4) and
+a Cog, while a mode is selected (`DAT_008bd064`, the port's `weapon_mode`, not -1), hears
+`deactivated` (0x15) from `sithCog_SendMessage(cog, 0x15, 1, mode, player, 0)` with that mode as
+the sender reference: the same message the fire key's release sends
+(`sithWeapon_ProcessWeaponControls`, `0x4d5830`). Every shipped weapon Cog's `deactivated:`
+handler calls `DeactivateWeapon(player, mode)` after `jkSetWaggle`; `weap_crossbow.cog` stops its
+`channel` loop and `weap_repeater.cog` its `fireChannel`. The port sent nothing, so a killed
+player's weapon Cog never ran that handler and its variables stayed as the fire left them.
+
+Both deaths now write the words, zero the velocity and the angular velocity, and call the new
+`sith_weapon_sync_puppet`. `sithPhysics_ResetThingMovement`'s other vectors, the thrust and the
+walk offsets, stay in the walker's body and are named as the remaining shortcut at the site. The
+sound stop's channel release, which the old shortcut line listed as unported, was already ported
+with the channel table (#156, row 210): `sith_sound_class_stop_sound(thing, true)` drops the
+thing's channels.
+
+Readings: 611 tests, the ten headless checks (`--force jump`, `--force speed`, `--force healing`,
+`--ai`, `--weapons`, `--items`, `--save`, `--use-item`, `--pickup`, `--hit`), the route gate (1204
+fields; retail prefix 342 fields, 2 beyond tolerance) and the audio gate with 1 retail drift (tick
+180). The death was not watched in a window. `a_killed_player_deactivates_its_weapon_cog` holds
+the send, its two gates (a selected mode, a weapon with a Cog; a bin without a Cog and a bin
+without the weapon flag hear nothing) and both deaths' words.
+
+## The saber's block, read for rows 208 and 181 (#156)
+
+The last handoff named `jkSaber_UpdateCollision` (`0x40b860`) and `sithActor_thing_anim_blocked`
+(`0x4ed3f0`) as the next step. Both are read in full now. Neither is ported: each waits on a part
+the port does not have.
+
+An actor's blocking is three template arguments. `chance`, `fov` and `error` are the thing
+parser's ids `0x46`, `0x45` and `0x44` (the name table at `PTR_DAT_00549234`, ids from 1), and
+`sithActor_ParseArg` (`0x4ed7e0:132-143`) stores them in the thing's `+0x1b0`, `+0x1b4` and
+`+0x1b8`: the block chance, the least dot of the blocker's look with the line to the attacker, and
+the ricochet chance. `_darkjedi` carries typeflag `0x2000`, the bit both block sites test. The
+shipped values, in that order, are `walkplayer` 1.00/0.71/0.50, `yun` 1.00/0.50/0.60, `gorc`
+1.00/0.50/0.40, `pic` 0.80/0.40/0.50, `maw` 1.00/0.40/0.35, `sariss` 1.00/0.40, `yun2`
+`yun`'s/0.40/0.30, `boc` 1.00/0.40/0.25 and `jerec` 1.00/-0.40/0.10. The port parses none of the
+three.
+
+`jkSaber_Enable` (`0x40bfc0`) takes `(player, damage, radius, a third number)`: the saber block at
+`player + 0x2a4` stores the damage at `+0x1a8`, the search radius at `+0x1ac` and the third
+number at `+0x1b0`, arms (`+0x1a4 = 1`) and clears the six hit-thing slots, the six hit-surface
+slots and the spark clock. `weap_saber.cog` calls `jkEnableSaber(player, 50, 0.15, 0.25)` on
+each swing. Row 181 still calls this order unrecovered; it is read here.
+
+`jkSaber_UpdateCollision` needs the blade mesh's matrix in the player's POV model
+(`rdModel3_GetMeshMatrix` on `playerInfo + 0x104c` and `+0x1050`, from `jkSaber_UpdateLength`
+`0x40b6d0`, each frame), which follows the POV keyframes the port does not play. Its search is
+`sithCollision_SearchForCollisions` along the blade. A blow on a `0x2000` actor outside the
+blocker's cone draws nothing and damages; inside the cone it draws `rand()` once and damages when
+the draw is at or above `chance`; a block draws once more, plays `block` (`0x1d`) at or under 0.5
+and `block2` (`0x1e`) above it, creates the `saber_sparks` thing and sends message 5.
+
+`sithActor_thing_anim_blocked` has one caller, `0x4d4c74`, in the weapon thing's collision handler,
+an unnamed function from `0x4d48c0` to `sithWeapon_DestroyWeapon` (`0x4d5160`) that the decomp
+index does not list. The port's projectile impact is its own scan (`Runtime::impacts`), so that
+handler is not ported and the block cannot be reached through it.
+
+Two other differences row 208 names were examined and stay as written there. `sithRender_RenderThings`'
+stale clip radius follows the sector thing lists, which `sithThing_EnterSector` (`0x4cd2c0`) pushes
+at the head and the port does not keep. The software renderer's eight sprites a frame do not reach
+the captures, which run the 16-bit path (`rdOpen(1)` sets `DAT_00889ef8`).
+
+## A weapon's contacts are the engine's handlers, and a shot's muzzle is the script's (#156, rows 207, 208)
+
+The port's projectile impact was a scan, `Runtime::impacts`: each frame it paired every live bolt
+with every armed body inside a cylinder and applied the first pair's damage, and a bolt that no
+sector held died on the spot. The scan, the Bevy system that applied its pairs and the cylinder are
+gone. A weapon now moves as `sithPhysics_UpdateThingPhysics` moves any `move=physics` thing
+(`prepare_gravity_body` takes a type-3 thing without the gravity bit and without mass; `_weapon`
+ships physflags `0x200`, so its gravity is 0), and `sithCollision_MoveThing` (`0x4e7950`) hands each
+record of its sweep to the weapon thing's collision handler (`0x4d48c0`) or its surface handler
+(`0x4d4e40`), which answer with the engine's word: 1 ends the record loop and carries the remainder
+on, 0 takes the next record. `sith_weapon_at_contact` sets the weapon's pose to the record's first.
+
+The handlers' arms are transliterated. A type-3 mover reaching a thing: typeflag `0x1000` turns the
+weapon into a fuse and passes; typeflag `0x400` on a thing with thingflag 4, or a `type=cog` thing
+under `0x80000`, deflects through `sithCollision_CollideHurt` (`0x4e9090`), six hits at most; an
+actor or the player with typeflag `0x2000` may block (`sithActor_thing_anim_blocked`, `0x4ed3f0`:
+`error` gates the block, `fov` is the least cosine of the look row against the line to the weapon,
+`chance` the scatter, all three from the template chain in `Runtime::template_block`; the blocker
+plays `block` or `block2` and hears `blocked`); a weapon without damage and without `0x808` passes;
+then `sithThing_DamageThing` (`0x4cc7d0`) routes by type — a positive amount on a thing that is
+neither destroyed, dead nor disabled reaches the player's shield script, an actor's path, or a
+weapon's fuse (`sithWeapon_DamageWeapon`, `0x4d4880`: typeflag `0x200` and more than 1.0 light a
+250 ms fuse, a shorter one stays) — and under typeflag 8 the target's `fleshhit=` or `explode=`
+thing is left at the contact (`sith_weapon_create_effect`) and the weapon destroyed, under `0x800`
+without `0x8` it sticks to the target (`sith_weapon_stick_to_thing`). A weapon reaching a face: a
+face with flags `0x600` destroys it; typeflag `0x400` on a `0x4000` face, or `0x80000` on any face,
+bounces it; the damage reaches a Cog-linked face; typeflag `0x4` leaves `explode=` and destroys
+(`sith_weapon_leave_effect`); typeflag `0x80` sticks it to the face. So a weapon without typeflag
+`0x4`, `+grenade2`, waits for its `timer=` as the engine's does, where the old rule killed every
+non-debris projectile on its first surface.
+
+The player is a hit as `sithCollision_SearchForThingCollisions` (`0x4e8430`) finds one. The port's
+registry has no entry for the body the walker owns, so a type-3 mover's search adds the player's
+`size=` sphere at the body's feet (`collide::Solids::search_unlisted_thing`, the function's gates —
+search flags 8 and `0x10` against thingflags `0x80` and `0x40`, `collide` non-zero, thingflags
+`0x80002` clear — its sphere test and its push; `sith_weapon_search_player`). The owner chain
+(`0x4e8430:79-88`) skips a hit whose owner is the mover's owner or that is the owner itself, which
+is how the player's own shots leave her body. `Runtime::hits` records the handlers' damage calls.
+
+The muzzle was wrong for every scripted shot. `sithWeapon_FireProjectile` (`0x4d5f20`,
+`004d5f20:40-52`) takes the muzzle as its fifth parameter: the zero vector leaves the shot where
+`sithWeapon_WeaponFireProjectile` created it, at the shooter's position (`004d45a0:26-29`, no move at
+`:49-53`); any other vector is transformed by the shooter's orient, an actor's or the player's look
+angles included, and added to that position. The `FireProjectile` verb (`0x507650`) passes its
+fourth argument there. The port read no such argument: every shot fired through the verb, each
+shipped weapon Cog's included (`cog_weap_bryar.cog:85` passes `'0.02 0.15 0.0'`), left from the
+fallback written for a shooter with neither a script nor a `fireoffset=` — one unit ahead of the eye
+and 0.1 up — so the player's bolts began through thin walls and past an actor closer than a unit.
+`fire_projectile` passes the argument to `fire_toward` now; the fallback stays for the callers that
+have no script. A shot is also born in the sector its muzzle lies in: `sithCollision_MoveThing`'s
+crossing records set it (`0x4e7950:156-185`), and the port had left the shot in its shooter's sector,
+where a muzzle across a doorway froze outside every plane of the sector it was swept in.
+
+`--hit` was calibrated on the fallback: its spot was exactly one unit from the actor, where the
+fallback muzzle put the bolt inside the body, and the spot's line was tested between points 0.15
+in from each body, which hid a wall 0.149 away. The check now stands the player on a point a sector
+holds with no face between the bodies' edges (0.09: the larger `size=` of the two plus the bolt),
+searching due west first and then round the actor, puts the eye `PLAYER_EYE` over it, and fires
+through the verb with the shipped bryar offset. On level 1 the player stands 0.8 west of thing 131
+(`reeyeesgun`) in sector 167; bolt 75 lands on it for 28 damage (22 of 50 left, the flinch rolled),
+`+bryarbolt` leaves `+laserhit` for its 0.5 s timer, and the actor's `+elaser` reaches the player for
+10 (90 of 100 left), which it never did before. `a_scripted_shot_leaves_from_its_offset_and_a_zero_offset_stays`
+holds the verb's muzzle; the handler tests of row 208 hold the arms.
+
+Readings: 614 tests; `--hit`, `--weapons`, `--items`, `--save`, `--use-item`, `--pickup`, `--muzzle`,
+`--force jump`, `--force speed` and `--force healing` pass; the route gate reads 0 failures (1 204
+fields within 0.000001; retail drift 2 of 342 fields, as before); the audio gate reads 1 drift (tick
+180), 0 failures, over two oracles regenerated from this tree: the troopers' shots now reach the
+player's sphere, so five `+laserfleshhit` `create` rows (`kbodyhit01.wav`, `exp_fleshy.snd`, at the
+contact 0.066 from the player) replace five `+laserhit` ones (`shothit02.wav`); retail's own trace
+carries `kbodyhit01.wav` at 0.487 at tick 216, the port's first at 0.4875 at tick 242. The door
+oracle is unchanged. `--things` fails at `75e53ba` too, at `a resumed path move did not continue
+toward its frame`: its own `TeleportThing(thing 1, thing 0)` has moved thing 1 to (7, 8, 9) and the
+frames it sets are absolute, so the path runs toward x = 4 from x = 7. It is not touched here. No
+shot was watched in a window.
+
+## The player's hit is the engine's: the `damaged` broadcast and the shipped script (#156, row 208)
+
+The port's player damage was a Rust copy of `item_shields.cog`'s arithmetic (`shield_script`):
+`damage_player` spent the bar and the health itself and the script never ran, so `force_absorb.cog`
+and `force_protection.cog` heard nothing of a hit, and the tint, the kill and the death camera were
+a second copy of `sithActor_DamageActor`'s tail without the flinch and the hurt sound.
+
+`sithActor_DamageActor` (`0x4ecc90`) for the player (type 10) is: the invulnerability guard
+(typeflag 8 refuses everything but a fall), the dead guard (`health <= _DAT_005230ac`, 0.0), then
+`sithInventory_BroadcastMessage` (`0x4d24a0`) with message 10 under mask `0x10`. Each bin in
+ascending order whose registered word has bit 0, whose entry is available (`+8 & 4`), whose
+`items.dat` flags carry the mask and which has a Cog hears `damaged` through `sithCog_SendMessageEx`
+(`0x4dedc0`): the player is `GetSenderRef()` (type 3), the attacker is `GetSourceRef()` (type 3),
+`GetParam(0)` and `GetParam(1)` are the damage and the kind, and each answer is the next bin's
+damage (`004d24a0:19-32`). An answer of zero returns (`004ecc90:24-26`); the rest is the shared
+path: the subtraction, `AddDynamicTint(damage * _DAT_005230b4)`, the kill under `_DAT_005230b8`
+(1.0 — the port killed under 0), `sithActor_KillActor`'s player arm, the puppet's flinch roll and
+`sithActor_PlayDamageSoundFx`. A Cog that is heard and answers nothing leaves the engine's sentinel
+`-9999.987` (`param_1[0x13]`) in the amount, and the engine then adds 9 999.987 to the health; the
+port keeps that, since every shipped `0x10` Cog answers. `items.dat` gives the mask to `f_absorb`
+(28), `f_protection` (29) and `shields` (60), so the two force powers run before the bar.
+
+`Runtime::damage_player(amount, kind, source, host)` is that path: the guards, the broadcast over
+`CogDispatch::broadcast` (the app's `CogHost` runs the label with the parameters in place, as its
+`message` arm does; `deliver_now` would clear them), then `damage_typed_from` for the tail and the
+encounter row. `shield_script` and its three tests are gone. A hit that the thing update's handlers
+land on the player has no host there, so `sith_thing_damage_thing` queues it
+(`Runtime::pending_player_damage`) and the tick flushes it after that thing's update through the
+caller's closure (`sith_thing_update_with_dispatch`'s sixth parameter; the live tick builds a
+`CogHost` for it), and a weapon's own hit is told landed or lost by what the bars did when it lands.
+A tick without the closure lands the queue without a host when the update ends, as the verbs, falls
+and drowning still do (shortcut: `damage_typed_from` has no host). `IsInvActivated` answers the
+bin's bit instead of 0.
+
+Readings: 613 tests. `--die` now runs the shipped `item_shields.cog` through the host and holds the
+door fixture's thirteen player bars (`88.6/100` to `0/22.3`, within 0.3: the bars read 88.7 to
+22.5); `--hit`, `--muzzle`, `--weapons`, `--items`, `--save`, `--use-item`, `--pickup`, `--force
+jump`, `--force speed` and `--force healing` pass; `--things` fails at `acb0ff6`'s
+`a resumed path move did not continue toward its frame`, as it did before, and is not touched here.
+The route gate reads 0 failures (1 204 fields within 0.000001; retail drift 2 of 342 fields, as
+before); the audio gate reads 1 drift (tick 180), 0 failures. No window was used.
+
+## Every hit on the player takes the `damaged` broadcast, and `DamageThing` is the engine's verb (#156, row 208)
+
+The shortcut the previous section named is closed. `damage_typed_from` routes the local player (type
+10) through `damage_player`, so a fall, a drowning and a script's `DamageThing` take the item Cogs'
+`damaged` broadcast; `damage_player` queues a hit that arrives inside a thing update without a host
+(`Runtime::pending_player_damage`), and the tick flushes it with the host once that thing's update,
+its motion or the player's step is done — a third flush point after the player's callback, where the
+walker's own landing deals its fall. What both paths share past the guards and the broadcast is
+`damage_tail`, the former body of `damage_typed_from`. `hurt_player_fall`'s log line says when the
+hit is still waiting.
+
+`DamageThing` was a subtraction on the thing's health and nothing else: no kill, no `killed`
+message, and no guard on a dead thing. The engine's verb (`0x502430`, read from the disassembly, since
+`decomp/` has no copy of it) pops its arguments from the end, which makes
+`DamageThing(thing, damage, class, sender)` the call `sithThing_DamageThing(thing, sender, damage,
+class)` on a damage above zero (`00502468-00502478`), with a missing or `-1` sender being the thing
+itself (`0050247e-00502482`); the 56 shipped calls all pass the four. `Runtime::damage_verb` is
+that: the player's hit through `damage_player` with the host a running Cog has (the VM's `call_verb`
+hands it over, as it does for `FireProjectile`), any other thing through `sith_thing_damage_thing`,
+so a script's kill of an actor runs the kill's work. `damage_thing_is_the_engines_damage_path`
+holds an actor's hit, a damage of zero and a kill; the broadcast test in `main.rs` runs a script's
+`DamageThing` on the player through the VM and a fall in the player's callback through the tick's
+flush.
+
+Readings: 614 tests; `--die`, `--hit`, `--muzzle`, `--weapons`, `--items`, `--save`, `--use-item`,
+`--pickup`, `--force jump`, `--force speed` and `--force healing` pass; `--things` fails where it
+did; the route gate reads 0 failures (1 204 fields within 0.000001; retail drift 2 of 342 fields, as
+before); the audio gate reads 1 drift (tick 180), 0 failures. No window was used.
+
+## The weapon handlers' writes to a thing's sizes: a stuck weapon sweeps no radius, a fuse cannot be hit (#156, row 208)
+
+The shortcut the row named is closed. The engine keeps two sizes on a thing: `thing + 0x2c`, the
+radius `sithCollision_MoveThing` sweeps (`0x4e7950:100-104` hands it to
+`sithCollision_SearchForCollisions`), and `thing + 0x30`, the sphere another mover's search hits
+(`sithIntersect_CheckSphereThingIntersection`, `0x5080d0:42-44`); `sithThing_ParseThingArg` sets
+both from `size=` (`0x4cecb0:129-136`). The weapon handlers write them in three places: typeflag
+`0x1000` zeroes the sphere as the weapon turns into a fuse (`0x4d48c0:28`, `param_1[0xc] = 0`), and
+typeflag `0x80` zeroes the sweep radius as the weapon sticks to a thing (`0x4d48c0:133`) or a face
+(`0x4d4e40:89`), `param_1[0xb] = 0`.
+
+The port read both sizes from the template, so the writes had nowhere to land. `ThingState::move_size`
+is the sweep radius once a handler has written it; `Runtime::move_size` answers it, else the
+template's own, and replaces the three per-template reads that fed the per-frame body radius table,
+the riders' sweeps and the body state. The fuse arm zeroes the registry entry's radius, which is the
+sphere the port's searches hit, and plays its mode with `sithSoundClass_PlayModeFirst(thing, 2)`
+(`0x4e6b30`), the function the engine's arm calls, where the port drew the random pick of `0x4e6b70`;
+the two agree on a mode with one row, and no shipped template carries the flag.
+
+Reading the thing handler's sticking tail against `0x4d48c0:93-95` found a second deviation. The
+engine's typeflag `0x800` attach to an actor or the player is the movement reset,
+`sithThing_AttachThingToThing` and the two flags; the `0x80` arm (`:130-139`) alone goes on with
+`sithSoundClass_StopMode(thing, 1)`, `sithSoundClass_PlayModeFirst(thing, 0x2e)` (`hithard`), the
+radius zero and `sithPhysics_SetThingLook`. The port ran one tail for both, so a `+raildet2` bolt
+(typeflags `0x240b81`) that stuck to an actor played `hithard` and was re-aimed.
+`sith_weapon_stick_to_thing` now takes the `0x80` arm's record normal and runs each arm's lines in
+the engine's order. The `0x80` thing arm also lost the `sithCollision_HandleThingHitSurface` call the
+port made before the tail: the engine's thing arm makes none (`:125-139`; its surface arm does,
+`0x4d4e40:86`), so the arm's `hithard` is its own single request at volume 1.0, where the impact
+sound's speed-scaled `hithard` was queued before it.
+
+`a_stuck_weapon_sweeps_no_radius_and_a_fuse_cannot_be_hit` flies a `+seqchrg`-sized bolt (typeflags
+`0x40380` ships `0x80`) at a listed thing, at the ceiling, as a fuse and at an actor: the sweep radius
+reads 0.01 before each stick and 0 after, the fuse's registry radius reads 0, and the actor attach
+keeps the radius, plays no `hithard` and leaves the bolt's angles alone. The face case is the ceiling
+because `test_room`'s two wall faces are wound so `face_edge_mask` misses them, which a direct
+`search_for_collisions` through the wall showed; the room's other tests never search its walls.
+
+Readings: 615 tests; `--die`, `--hit`, `--muzzle`, `--weapons`, `--items`, `--save`, `--use-item`,
+`--pickup`, `--force jump`, `--force speed` and `--force healing` pass; `--things` fails where it
+did; the route gate reads 0 failures (1 204 fields within 0.000001; retail drift 2 of 342 fields, as
+before); the audio gate reads 1 drift (tick 180), 0 failures. No window was used.
+
+## `sithThing_DamageThing` asks the thing's own Cogs first, and their answer is the amount (#156, row 208)
+
+`sithThing_DamageThing` (`0x4cc7d0`) asks before it damages. On an amount above zero and a thing
+that is neither destroyed (`2`), dead (`0x200`) nor disabled (`0x80000`) (`:14-16`), a thing that
+is cog-linked (`0x400`) and does not carry `0x100` first gets `sithCog_ThingSendMessageEx(thing,
+sender, 10, amount, class, 0, 0)` (`:17-20`), and what that answers is the amount from there on.
+In `sithCog_ThingSendMessageEx` (`0x4dfaf0`) message 10 starts as the amount (`:24-26`); a null
+sender reads as source -1 (`:27-31`) and any other as its own index (`:32-36`); each of the thing's
+script slots and mask subscribers hears the message with the thing as the sender reference, and an
+answer that is not `COG_NO_ANSWER` (`_DAT_00522fa4`) becomes the amount (`:39-46`). Only then does
+the type's route run (`:21-35`): types 2 and 10 take `sithActor_DamageActor`, type 3
+`sithWeapon_DamageWeapon`, and no other type is touched. No caller reads the function's return,
+which is the amount that did not land.
+
+The port had the order backwards for everything but the player. A hit on an actor or any other
+thing went straight to the actor path, which queued `damaged` and `killed` on the bus for
+afterwards, and the app's message pump refunded the difference between what had landed and the
+handler's answer (`amend_damage`): the scripts had seen the whole hit, health was given back after
+them, and nothing let an answer of zero stop the blow. `Runtime::damage_thing` is now the one path,
+for `DamageThing`, the weapon and explosion handlers and the port's own hits: the guards, the round
+(`thing_damaged_round` over `CogDispatch::broadcast`, the thing as `GetSenderRef()`, the sender as
+`GetSourceRef()` and -1 for none, the amount and the class as `GetParam(0)`/`GetParam(1)`), the
+guards again in case a handler destroyed the thing, and the type's route (`damage_route`).
+`amend_damage` and `damage_applied` are gone, `damage_tail` sends `killed` alone, and the verb's own
+player branch went with them: a cog-linked player's own Cogs answer first and its item Cogs'
+broadcast next, as the engine runs them.
+
+The round needs the app's Cog host. A hit with none inside a thing update whose caller gave a
+flush, which is the live tick's, waits for that flush (`Runtime::pending_damage`, the player's
+`PendingPlayerDamage` widened to `PendingDamage` with the target and the sender; `flush_damage`,
+`land_queued_damage` and the tick's `flush` closure), and the flush lands it between that thing's
+step and the next, before the step's spawn events, so a blast's `created` still reads the hurt
+actor. Where no host is coming, outside an update or in one whose caller gave no flush, the hit
+lands whole at once as the port's always did and the Cogs hear `damaged` through the bus, their
+answer unheard; `flush_at_hand` is what tells the two apart. That is the shortcut that remains: the
+AI tick deals its saber damage before the thing update with no host, so a defensive force power
+does not hear it.
+
+Reading the route found a second deviation. The port had damaged every thing type through
+`damage_typed_from`, where the engine's route takes only 2, 3 and 10, so an item now keeps its
+health while its Cog still hears `damaged`;
+`spawned_thing_created_reenters_shared_class_cog_before_create_returns` held 95 and holds 100.
+The round's sender is `damage_typed_from`'s `source` as the index it is, 0 included, as the
+`killed` message's source already went: the player is thing 0 in level 1 (`--endlevel` prints it).
+`--damage-return` now deals a real hit through a Cog host: on the first placed cog-linked actor a
+handler answers half of 100 and 50 lands, with the thing as the sender and the player as the
+source, and a handler without `ReturnEx` leaves the next 40 standing. The first draft of that check
+sent the hit with no sender, so the actor was its own attacker and the actor-versus-actor tenth
+took 50 to 5; a second draft let the 100 kill the actor. `a_cog_linked_thing_waits_for_the_host_only_inside_a_flushed_update`
+holds the three cases in the runtime with a host that answers half.
+
+Readings: 616 tests; `--damage-return`, `--die`, `--hit`, `--muzzle`, `--weapons`, `--items`,
+`--save`, `--use-item`, `--pickup`, `--align`, `--ai`, `--force jump`, `--force speed` and
+`--force healing` pass; `--attach` (`the attached thing did not follow its parent: [1.0, 0.0, 0.5]`)
+and `--endlevel` (`AISetMoveFrame did not land on the level's own frame 1`) fail, each with the
+same message on `f990e3e`'s own build; the route gate reads 0 failures (1 204 fields within
+0.000001; retail drift 2 of 342 fields, as before); the audio gate reads 1 drift (tick 180), 0
+failures. No window was used.
+
+## An AI's hit takes the Cog round, and thing 0 can be the attacker (#156, rows 207, 208)
+
+The handler behind `saberfighting` and `specialattack` (`0x40fa40`) keeps the contact event and the
+saber's swing in one place. Event 4 (`0040fd00`) compares `[edi + 8]` with 0.0 and skips on equality
+(`0040fd15-0040fd23`); from `0040fd29` both demand that the target be the local player
+(`DAT_008319a4`), then call `sithThing_DamageThing(player, actor, damage, DAMAGE_SABER)`
+(`0040fd41-0040fd56`: the target from the stack, the sender `[esi]`, the handler's own thing, the
+amount `[ebp + 0x28]`, the class `0x10`). The actor is the sender.
+
+The port's saber and special attack passed no sender, so both read as the world's, and the AI tick
+dealt them before the thing update with no host: they landed whole and the player's item Cogs never
+heard them, so `f_absorb`, `f_protection` and `shields` did nothing against a dark Jedi's blade.
+`ai_tick_with_dispatch` now takes a flush closure, sets `flush_at_hand` for the tick, and flushes
+what an actor's pass dealt at the start of the next actor's pass and once after the loop
+(`flush_queued`, which `land_queued_damage` shares). The first draft flushed at the end of the pass's
+body, which its seven `continue`s skip: the new test found the hit still waiting after the tick. The
+live tick passes one closure over the AI's `CogHost`, in a `RefCell` that the spawn dispatch shares.
+The hit waits as a `PendingDamage` and lands through `damage_thing` with the host: the round, then
+the item Cogs' broadcast.
+
+`sithActor_DamageActor` gates its event 1 on the sender not being the victim and its tenth on the
+sender's parent being an actor (`004ecc90:27-35`), and no caller of `sithThing_DamageThing` passes a
+null sender: a fall, a drowning and a crush name the victim itself (`004e9550:16`, `004ecbe0:24`,
+`004e9090:60`), the saber names its wielder (`0040b860:219`, `:253`). The port read `source` 0 as
+the world's, and the player is thing 0 in level 1, so a bolt of the player's raised no event 1 on
+the actor it struck and the player's saber named no attacker. `damage_tail` now takes the index as
+it is; `damage_typed` passes -1, the engine's null sender; `saber_swing` passes the player; the
+turret's self-kill (`sithActor_KillActor(thing, thing, 2)`) names itself; and the `killed` identity
+and the player's killed action take the killer as it is. That exposed a test pinned to the old
+reading: `projectile_and_explosion_created_precede_caller_continuation` fires a type-2 thing as a
+type-2 actor, which the engine's tenth takes to a tenth. Its shooter now carries
+`AF_ACTOR_FULL_DAMAGE`, since the check reads the order of the impact and the `created`, not the
+amount.
+
+`an_ai_sabers_hit_waits_for_the_ticks_flush_and_lands_through_the_item_cogs` puts the shields bin's
+Cog under a host that answers half: it hears `damaged` with the player as sender and the actor as
+source, and 15 of the 30 land. `specialattack_event_four_damages_the_collided_player` also holds a
+killing blow's `killed` naming the actor.
+
+Readings: 617 tests; `--damage-return`, `--die`, `--hit`, `--muzzle`, `--weapons`, `--items`,
+`--save`, `--use-item`, `--pickup`, `--align`, `--ai`, `--force jump`, `--force speed` and
+`--force healing` pass; the route gate reads 0 failures (1 204 fields within 0.000001; retail drift
+2 of 342 fields, as before); the audio gate reads 1 drift (tick 180), 0 failures. No window was
+used.
+
+## The damage event names the bolt, not the shooter (#156, rows 207, 208)
+
+`sithActor_DamageActor` raises event 1 with the sender before it takes the parent (`004ecc90:29`;
+the `sithThing_GetThingParent` is `:31`), and the two handlers that read a source take different
+things from it. `dodge`'s event-1 arm steps away from the source's own position (`0x50b360:26-45`:
+`param_5 + 0xb8` is the source's, the vector from the actor to it is normalized, scaled by
+`-fltArg[1]` and added to the actor) and looks no parent up; `sensedanger`'s plays `surprise` and
+takes `sithThing_GetThingParent(source)` as its target (`0x50b9b0:39-46`). For a bolt's hit the
+sender is the bolt, so an actor dodges from where the bolt lies and turns on whoever fired it.
+
+The port raised the event with the shooter for both, since `damage_tail` only had the parent.
+`damage_thing` has the sender: `damage_route`, `damage_unsplit` and `damage_tail` carry it now, and
+the event is raised with the sender when there is one and the attacker otherwise; the player's path
+passes none, since a type-10 thing raises no event. `sensedanger_from_damage` already followed
+`owner` to the parent, so it needed nothing.
+`a_bolts_hit_dodges_from_the_bolt_and_turns_on_its_shooter` holds both readings: a bolt at
+`[1.1, 0.1, 0]` owned by a shooter at `[3, 0, 0]` makes an actor at `[1, 0, 0]` step 0.3 along
+`(-1, -1, 0) / √2` and remember the shooter's place, with the tenth still read from the shooter.
+
+Readings: 618 tests; `--damage-return`, `--die`, `--hit`, `--muzzle`, `--weapons`, `--items`,
+`--save`, `--use-item`, `--pickup`, `--align`, `--ai`, `--force jump`, `--force speed` and
+`--force healing` pass; the route gate reads 0 failures (1 204 fields within 0.000001; retail drift
+2 of 342 fields, as before); the audio gate reads 1 drift (tick 180), 0 failures. No window was
+used.
+
+## The search's owner chain reads the hit's side (#156, row 208)
+
+`sithCollision_SearchForThingCollisions` (`0x4e8430`) gates each thing a mover may touch over
+the owner chain twice. Lines `:79-83` read the mover's chain and `:84-88` the hit's: a type-3 side
+whose typeflags carry `0x1` and that has an owner (`+0x80`) skips a counterpart that shares its
+owner or that is its owner. The serial words confirm that the index still names the same instance
+(`+0x84` against the other side's `+0x74`; `sithThing_CreateThingAtPos` `0x4cd9e0:110-114` writes
+the owner and its serial, and `sithActor_thing_anim_blocked` `0x4ed3f0:105-108` rewrites both on a
+deflect). So a bolt never strikes the thing that fired it, and the player's own search records
+no contact with it, because the hit's chain skips the mover that is its owner.
+
+The port applied the mover's half to both sides and from the mover's owner alone: a mover that
+had an owner skipped a hit that shared it or was it, whatever the hit was. The walker, which has
+no owner, skipped nothing in the search; its contacts with weapons were settled one step later,
+by `solid_contact`, which passes the walker through every weapon contact. The hit's half is in
+the search now. `mover_thing_admitted` takes the mover's own index, which is its search's first
+exclusion and which the live walker sets; a type-3 hit skips a mover that shares its owner or is
+its owner; and the registry lists a weapon's owner as its chain only under typeflag `0x1`
+(`SolidShapes::place`, each frame, and `Runtime::register_collision_thing` for a made thing's
+first frame). Of the 85 weapon template variants the shipped levels declare, 27 carry no such
+flag and keep no chain: the debris (`_debris`, `shrapnel_*`, `probedebris_*`, `tieb_debris_*`,
+`vapdebris_*`, typeflags `0xc`), the sequencer charges (`+seqchrg`, `+seqchrg2`),
+`sequencermine` and `+force_ltpeice`. The walker's own weapon is now dropped in the search, as
+the engine's is; the outcome for the walker did not change, and neither did the gates.
+
+Two limits stay, named at the gate and at `solid_contact`. The serial words are not kept, and the
+mover's own flag is not read, so a weapon mover without `0x1` (debris) skips its owner where the
+engine's admits it. And `solid_contact` passes the walker through every weapon contact, where the
+engine's handler goes on from a positive relative speed (`sithCollision_ThingCollisionHandler`
+`0x4e8c50:56-60`, then the damage at `0x4d48c0:82-87`).
+
+`the_hits_chain_skips_the_mover_that_owns_the_weapon` holds the gate: a type-3 hit owned by
+thing 9 records no contact for a mover that is thing 9 or that thing 9 made, and one for a
+stranger, for an anonymous body and for the same weapon without the flag.
+`a_placed_weapons_owner_chain_follows_its_typeflag` holds the listing: the registry carries a
+`0x20000d` bolt's owner, not a `0xc` shard's and not a type-7 thing's.
+
+Readings: 620 tests; `--damage-return`, `--force jump`, `--force speed`, `--force healing`,
+`--weapons`, `--items`, `--save`, `--use-item`, `--pickup`, `--align`, `--ai`, `--die`, `--hit` and
+`--muzzle` pass; the route gate reads 0 failures (1 204 fields within 0.000001; retail drift
+2 of 342 fields, as before); the audio gate reads 1 drift (tick 180), 0 failures. No window was
+used.
+
+## The engine's mana tick is `force_well.cog`'s (#156)
+
+The port regenerated force mana itself: `sithPlayer_Update`'s slot in the runtime added a
+calibrated 20.0 a second (`MANA_REGEN`) to bin 14 and clamped the pool at 400 (`MANA_MAX`), on the
+ground that `jkPlayer.c` was not in the source tree. The engine has no such tick.
+`sithPlayer_Update` (`0x4c89d0`) reaches the inventory only through `sithInventory_SendFire`
+(`:79`); it writes no bin.
+
+The mana is written by a Cog the engine loads as an item's. `jkHudInv_ItemDatLoad` (`0x409230`)
+reads each `items.dat` row past its five fixed fields as key and value, and a key named `cog` has
+its value loaded with `sithCog_Load` and `0x40` set on the loaded Cog (`:67-69`). The jedi rank
+row (bin 20) names `cog-force_well.cog`. Its `startup` sleeps one second and arms `SetPulse(1.0)`;
+each `pulse` returns at once for a dead player (`GetThingHealth(player) < 1`), otherwise adds
+`rank / 2` to bin 14 through `ChangeInv` and, when the bin is above `rank * 50`, sets it to
+`rank * 50` through `SetInv`. A Jedi therefore regenerates `rank / 2` a second into a pool of
+`rank * 50`: 2 a second into 200 at rank 4, 4 a second into 400 at rank 8, and a rank-0 player
+has neither.
+
+The port already ran that Cog — the item Cogs are instances from level setup, `startup` is
+delivered to them at `sithOpenPostProcess`'s broadcast, `resume_sleeping_labels` resumes the
+`Sleep(1.0)` and `run_pulses_and_timers` fires the pulse — so the live game added the 20 a second
+first and then let the pulse cut the pool back to `rank * 50` once a second. The own tick is gone:
+`MANA_REGEN`, `MANA_MAX`, `Runtime::mana_regen` and `Runtime::mana_max` are deleted, and
+`sith_player_update`'s doc names the Cog.
+
+`--mana` now runs `force_well.cog` from the GOB against a runtime with rank 4 and a pool of 100,
+advancing the clock, the pulses and the sleep as the systems do. Two seconds of the runtime's
+tick alone leave 100. `startup` arms a one-second pulse once its sleep ends. The readings are 102
+at 2.5 s and 104 at 3.5 s (`rank / 2` per pulse, the first one a second after the arm); 199 goes
+to 200 and stays there (`rank * 50`); a dead player's pool stays at 100. The check used to assert
+the calibrated rate (`100 -> 120` in a second, the clamp at 400).
+
+Readings: 620 tests; `--mana`, `--force jump`, `--force speed`, `--force healing`, `--weapons`,
+`--items`, `--save`, `--use-item`, `--pickup`, `--bins`, `--sleep` and `--fade` pass; the route
+gate reads 0 failures (1 204 fields within 0.000001; retail drift 2 of 342 fields, as before);
+the audio gate reads 1 drift (tick 180), 0 failures. No window was used.
+
+## `jkSetTarget` is the HUD's marker, not an aim query (#156)
+
+`jkSetTarget(thing)` is `jkHud_SetTarget` (`0x409150`): it stores the thing in `DAT_00553e80` and,
+for a nonzero thing, raises the marker's flag (`_DAT_00553e7c`). `jkEndTarget` is `jkHud_EndTarget`
+(`0x409170`): the flag down and the name cleared. `jkSetTargetColors` is `jkHud_SetTargetColors`
+(`0x4090d0`): three palette indices, converted to the 16-bit palette. While the flag and the name
+are set, `jkHud_Draw` (`00407c10:246-273`) projects the thing's position to the screen and draws
+three circles on it whose radius pulses with the clock (`rdPrimit2_DrawClippedCircle`, `0x446d10`),
+one per color. None of the three asks where the player looks, and none moves a thing: a pull's
+motion is the script's `ApplyForce`, and every shipped caller (the absorb, destruction, protection
+and speed Cogs) passes the `victim` it took from `FirstThingInView`.
+
+The port gave the verb a second arm: with no argument it chose the nearest thing within 30 units
+(`PULL_RANGE`) inside a cone of cosine 0.94 around the player's facing, a query it called the
+engine's own and calibrated because `jkPlayer.c` was not in the tree. No shipped script reaches
+that arm. It is gone with `aimed_thing`, `PULL_RANGE`, `PULL_SPEED` and `PULL_REACH`, which had no
+reader left since the drag was replaced by `ApplyForce`. The three verbs now write the engine's
+state, `Runtime::force_target`, `force_target_flag` and `force_target_colors`. The marker itself is
+drawn (the next section).
+
+Readings: 620 tests; `--pull`, `--mana`, `--force jump`, `--force speed`, `--force healing`,
+`--weapons`, `--items`, `--save`, `--use-item`, `--pickup`, `--bins`, `--die`, `--hit`, `--muzzle`,
+`--align`, `--ai` and `--damage-return` pass; the route gate reads 0 failures (1 204 fields within
+0.000001; retail drift 2 of 342 fields, as before); the audio gate reads 1 drift (tick 180), 0
+failures. No window was used.
+
+## The force target's marker is drawn (#156)
+
+`jkHud_Draw` (`00407c10:246-273`) draws the force target's marker while the flag and the name are
+set. `rdPrimit3_GetScreenCoord` (`0x446f60`) projects the thing's position, which it gives only for
+a point `rdClip_Point3` (`0x46da50`) keeps inside the frustum (the near gate, then the left, right,
+top and bottom planes; its far gate is not modelled). On that place go three circles, one per
+`jkSetTargetColors` color, each one `rdPrimit2_DrawClippedCircle` (`0x446d10`): 18 chords, a point
+every 20 degrees, each end `ftol(cos(a) * r)` and `ftol(sin(a) * r)` from the centre. The radii are
+`sin(t * 200deg) * 20`, `sin((t - 0.1) * 200deg) * 20` and `sin((t - 0.2) * 200deg) * 20`, the floats
+at `0x5220a4` (200.0), `0x5220a8` (20.0), `0x5220ac` (0.1) and `0x5220b0` (0.2), over the game
+clock `DAT_00836c18` (`sithTime_Advance`, `0x4dd640`): a circle's radius swings from 0 through 20
+back to 0 every 0.9 s, the three a tenth of a second apart.
+
+The HUD canvas carries it. `force_target_follows_camera` reads the flag, the thing, the colors and
+the clock off the runtime each frame and hands `hud::TargetMarker` to the canvas, which is redrawn
+every frame the marker is on; a menu owns the canvas instead. The thing's place on the canvas is
+where its ray crosses the HUD quad's plane in the world camera's own frame: the quad is that
+camera's child at `OVERLAY_DISTANCE` and spans the view's height, so the place is the thing's
+whatever the window's shape, and there is no marker when the crossing point is off the quad or the
+thing is behind the eye. The system reads the camera's `Transform`, which `place_camera` has
+written this frame, and runs before `refresh_overlay`, so the canvas of the same frame carries the
+marker. `refresh_overlay` has a frame-trace span.
+
+`the_target_marker_draws_each_circle_in_its_own_entry` holds the circles to their palette entries,
+their chord ends and a radius of 0; `the_marker_sits_where_the_thing_is_and_pulses_three_ways`
+holds the place and the radii at t = 0.45 (`[20, 18, 15]`) and the two refusals;
+`a_held_force_target_reaches_the_hud_canvas` runs the system headless, with a camera at the origin
+looking up +Y and a target seven units ahead, to the canvas centre, `jkHud_Startup`'s colors and
+the flag down.
+
+The marker was first registered in the UI tuple before `refresh_overlay`. The route gate then read
+12 mismatches from tick 1296, the body 0.002 units off the oracle, while every headless check
+passed: systems that touch the same resource are ordered by their place in `add_systems`, and the
+new system's conflicts reordered the UI systems against the HUD chain. In the HUD chain, after
+`health_follows_damage`, the gate reads 0 failures (`docs/agents/pitfalls.md`, section 8).
+
+Readings: 623 tests; `--pull`, `--mana`, `--force jump`, `--force speed`, `--force healing`,
+`--weapons`, `--items`, `--save`, `--use-item`, `--pickup`, `--bins`, `--die`, `--hit`, `--muzzle`,
+`--align`, `--ai`, `--damage-return`, `--sleep` and `--fade` pass; the route gate reads 0 failures
+(1 204 fields within 0.000001; retail drift 2 of 342 fields, as before); the audio gate reads 1
+drift (tick 180), 0 failures. The marker was not seen in a window, and one HUD redraw's cost was
+not measured. No window was used.
+
+## The surface animations are `sithSurface`'s records: the table, its tick and the verbs (#156, row 208)
+
+The port kept a cel rate and a next-cel time on each surface, a list of material animations, and a
+light end and rate on each surface, sector and lit thing, each with its own loop in the world tick
+(`advance_lights`, `advance_thing_lights`, the material loop). The engine has one table for all of
+it: 256 records (`DAT_0084e358`, stride `0x4c`), a stack of free indices (`DAT_0084df50`) and the
+last record in use (`DAT_0084e350`). Those are `Runtime::surface_anims` (`SurfaceAnim`),
+`surface_anim_free` and `surface_anim_last`; the per-surface rate and time, the three light fields
+and the material list are gone. `sithSurface_Startup` (`0x4ef900`) fills the stack so that index 0
+comes off first and a freed index goes back on top, and `sithGamesave_RestoreFile` (`0x4dab70`)
+runs `sithSurface_Startup3` (`0x4ef9c0`) on a restore, which clears the table: the restore clears it
+too, so every ramp and cel animation ends there.
+
+`sithSurface_Alloc` (`0x4f0af0`) is `Runtime::sith_surface_alloc`: the top of the stack, the record
+cleared, and its word 0 the handle the verbs answer, `index | (DAT_0083199c + 1) << 16`. That
+counter is a global the level load raises, so the port writes 1 in its place. `sithSurface_StopAnim`
+(`0x4efa10`) is the free, `Runtime::sith_surface_free`: flags to zero, the index back on the stack,
+and when it was the last in use the last index drops past every free record above it.
+
+`sithSurface_Tick` (`0x4f0630`) runs from `sithUpdate`'s slot (`0x4c4c00:34`), after the time
+advance: `Runtime::sith_surface_tick_anims`, first thing in `sith_surface_tick`. It walks the
+records in index order up to the last one in use. A record whose thing is gone (its type is 0, or
+its signature is another thing's) is freed. A light record (`0x400000`) walks every tick:
+`value += rate * dt`, held at the end it was walking to; a ramp that arrived ends, unless flag `1`
+turns it back (the rate negates and the two ends swap), and the value lands on the surface
+(`+0x44`), the thing (`+0x118`) or the sector (`+8`). A cel record (`0x200000`) steps once the
+millisecond clock reaches its due time: `cel += elapsed / step + 1`, and the next due time snaps to
+the step grid, `(now - elapsed % step) + step`, in whole milliseconds. Past the last cel a looping
+animation wraps from its first cel (flag `2` keeps cel 1 and flag `4` cels 0 and 1 out of the
+wrap), any other holds its first cel under flag `8` or its last, and ends. The cel lands on the
+surface (`+0x38`) or on the material's current cel (`+0x68`, `Runtime::material_cel`). The step is
+`ftol(1000 / fps)`, and a step of 0 frees the record at once. A tick that stepped a cel or walked a
+light raises `surface_epoch`, so the baked mesh follows.
+
+Shortcut: a scrolling wall or sky (`0x100000`) has no record here. `SlideWall` and the sky verbs
+keep the port's own scroll (`scroll_epoch`), and the tick's doc comment says so. The engine's tick
+also sets `0x8000` in a stepping surface's flags; nothing in the port reads it.
+
+The verbs, each read off its wrapper in `JK.EXE`:
+
+- `SurfaceAnim(surface, fps, flags)` (`FUN_00505fb0`): a rate of 0 or less is 15 fps;
+  `sithSurface_SurfaceAnim` (`0x4f0180`) makes the record, and the verb answers its handle or -1.
+  The record's flags are the argument's low half plus `0x220000`.
+- `MaterialAnim(material, fps, flags)` (`FUN_00506030`, `sithSurface_MaterialAnim` `0x4f02c0`):
+  the same for a material, flags plus `0x210000`. The argument is a material the level has, by
+  name or by index, and anything else answers -1. The port answered the material's own index and
+  wrote the start cel at once; the engine writes a cel only on the first step.
+- `GetSurfaceAnim(surface)` (`FUN_00506180`, `sithSurface_GetSurfaceAnim` `0x4efac0`): the index
+  of the first record that is a world surface's and names this one, or -1. The port answered the
+  rate.
+- `StopSurfaceAnim(surface)` (`FUN_00506130`): the record `sithSurface_GetRdSurface` (`0x4f09f0`)
+  finds is stopped.
+- `StopAnim(handle)` (`FUN_005060e0`): `sithSurface_GetByIdx` (`0x4f0aa0`) finds the record whose
+  word 0 the handle is, and it is stopped. The port's `stopanim` cleared a thing's scripted key,
+  which is `StopKey`.
+- `SurfaceLightAnim(surface, start, end, fps)` (`FUN_00500170`): refused when `end` equals `start`
+  or `fps` is not positive, and then it pushes nothing at all. Otherwise the surface's light becomes
+  `start`, `sithSurface_SurfaceLightAnim` (`0x4f03f0`) makes a record that walks to `end` over
+  `fps * 0.5` seconds, and the verb answers its handle, or nothing when no record was made. A ramp
+  towards a lower light is a ramp; the port refused it with -1.
+- `ThingLight(thing, value, time)` and `SetThingLight` are one function (`FUN_005029d0`): a value
+  of 0 changes nothing; a negative time sets the light at once and raises the thing's flag `1` when
+  the value is not negative; any other time goes to `sithSurface_SetThingLight` (`0x4f0560`), which
+  sets the flag `1` itself. A time of 0 gives the record an infinite rate, so the light lands on the
+  next tick, not in the verb.
+- `ThingLightAnim(thing, start, end, fps)` (`FUN_00502a60`): refused with -1 when the thing is not
+  there, the ends are equal or `fps` is not positive. Otherwise the light becomes `start` and
+  `sithSurface_SetThingLight` walks it to `end` over `fps * 0.5` seconds under flag `1`, so it turns
+  back at the end and walks to `start` again until `StopAnim`. The port's ramp stopped at the end,
+  and the verb answered the thing's index.
+- `SetSectorLight(sector, light, time)` and `SectorLight` (`FUN_004fea30`): the time rule of
+  `ThingLight` through `sithSurface_SetSectorLight` (`0x4f04a0`).
+- `GetThingLight(thing)` (`FUN_00502990`): the thing's light, or -1. `--weapons` had two
+  unanswered calls to it.
+
+`an_animated_surface_steps_on_the_clock_and_ends_on_its_last_cel` (it was
+`an_animated_surface_walks_its_cels_and_wraps`) holds `SurfaceAnim` at 15 fps to 7 steps in half a
+second (the step is 66 ms) and to its last cel without the loop flag, to `7 % 3` with it, to
+`StopSurfaceAnim` and `StopAnim(handle)`, and to record index 0 with the handle `0x10000`.
+`a_sector_light_fades_and_a_surface_light_ramps` (it was
+`a_sector_light_fades_and_a_surface_light_ramps_once`) holds the sector fade, the value-0 and
+negative-time rules of `SetSectorLight`, the surface ramp to 1.0 and back to 0, the three refusals
+that push nothing, and `StopAnim`.
+`the_new_world_verbs_act_on_the_world` holds that a zero rate still makes a record. The `--cel`
+check steps the runtime once after `ThingLight`, since the light lands on the tick; it holds
+`ThingLightAnim` to 1.0 after three seconds and 0.5 after four, and reads `MaterialAnim`'s answer
+as a handle. On level 1 the fifteen surfaces its startup scripts animate step two cels in the first
+second (`surface 765: 0 -> 2` at 2 fps), which is the whole-millisecond arithmetic above.
+
+Readings: 623 tests; `--cel`, `--pull`, `--mana`, `--force jump`, `--force speed`,
+`--force healing`, `--weapons`, `--items`, `--save`, `--use-item`, `--pickup`, `--bins`, `--die`,
+`--hit`, `--muzzle`, `--align`, `--ai`, `--damage-return`, `--sleep` and `--fade` pass;
+`--weapons` reads 0 unimplemented verb calls (it read 2); the route gate reads 0 failures (1 204
+fields within 0.000001; retail drift 2 of 342 fields, as before); the audio gate reads 1 drift
+(tick 180), 0 failures. The scroll records were not ported, and no window was used.
+
+## A puppet row whose key did not load is no row (#165)
+
+`#165`'s fourth acceptance criterion: a row whose `.key` did not load counts as no key. In the
+engine a mode row exists only when its key loaded before the puppet was parsed.
+`sithAnimClass_LoadPupEntry` (`0x4e5180`) looks each row's key up in the keyframe table
+(`stdHashtbl_Find(DAT_00847e90, key)`, `:118`) and writes the slot only when the lookup answers. A
+template's puppet is parsed once, from `sithThing_ParseThingArg` (`0x4cecb0`) through
+`sithAnimClass_LoadEntry` (`0x4e50a0`), and a level reads its keyfile section and its Cogs'
+`keyframe` symbols (`sithCog_ParseSymbolRef` calls `sithKeyFrame_LoadEntry`, `0x4e5850`) before its
+templates, which follow both in the file. So a row whose `.key` is missing or fails to parse is an
+empty slot: `sithPuppet_PlayMode` (`0x4e47d0`) reads the slot's key (`:19`), finds zero and answers
+-1 (`:40`) without touching a track, and `sithAI_Jump` adds the velocity hop for it. A key loaded
+afterwards, by the `LoadKeyframe` verb (`0x506200`), adds no row.
+
+The issue named `rdPuppet_AddTrack` as the way a missing key reaches -1. That refusal is a
+different one: `rdPuppet_AddTrack` (`0x43e780`) answers -1 when the puppet's four tracks are all in
+use and none is finished and unlocked, and `sithPuppet_PlayKey` (`0x4e48b0`) returns -1 with it. The
+port has no track count, so that refusal is not modelled: `PlayMode` answers a handle for every row
+that exists.
+
+The port parsed every row of a `.pup`. `Runtime::drop_unloaded_puppet_rows` drops the rows whose
+key is not in `key_lengths`, the table the app's level setup fills from the parsed keys. It runs
+right after that table is filled, so the rule is the engine's, once at load.
+`a_row_whose_key_did_not_load_is_no_row` holds a stand row whose key loaded to a handle and a jump
+row whose key did not to -1, and holds that a key loaded afterwards brings no row back.
+
+No shipped row is dropped: `--audit` reads 49 `.pup` files and 934 animation states with 0
+keyframe references missing, and the loader reads each state's key by name, so every row's key is
+loaded. A count left in the level setup for one build read 0 rows dropped on the route gate's
+replay of level 1. The headless checks build their own runtimes and do not pass through the app's
+level setup, so they do not exercise the rule; the route gate, which replays the app, does.
+
+Readings: 624 tests; `--cel`, `--pull`, `--mana`, `--force jump`, `--force speed`,
+`--force healing`, `--weapons`, `--items`, `--save`, `--use-item`, `--pickup`, `--bins`, `--die`,
+`--hit`, `--muzzle`, `--align`, `--ai`, `--damage-return`, `--sleep`, `--fade`, `--scroll`,
+`--cog-check`, `--engine-audit`, `--geomode`, `--camera`, `--move`, `--activation`, `--triggers`,
+`--secret`, `--transition`, `--quicksave`, `--sound`, `--audio-state`, `--weapon +elaser`,
+`--fire +bryarbolt`, `--episodes`, `--tour` and `--audit` pass; the route gate reads 0 failures
+(1 204 fields within 0.000001; retail drift 2 of 342 fields, as before); the audio gate reads 1
+drift (tick 180), 0 failures. No window was used.

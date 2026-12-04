@@ -74,11 +74,29 @@ $DoorRoutePath = Resolve-PathUnderRoot $DoorRoute
 $DoorPortPath = Resolve-PathUnderRoot $DoorPortFixture
 $DoorRetailPath = Resolve-PathUnderRoot $DoorRetailFixture
 $OutDir = Resolve-PathUnderRoot $Out
-$Exe = Join-Path $Root 'target\release\bevi-knight.exe'
+# The executable is cargo's own output, so a `CARGO_TARGET_DIR` in the environment cannot leave
+# this gate replaying a `target\release` build of another tree.
+$TargetDir = try { (& cargo metadata --no-deps --format-version 1 2>$null | ConvertFrom-Json).target_directory } catch { $null }
+if (-not $TargetDir) { $TargetDir = Join-Path $Root 'target' }
+$Exe = Join-Path $TargetDir 'release\bevi-knight.exe'
 
 if (-not (Test-Path -LiteralPath $Exe)) {
   throw "missing $Exe; run cargo build --release first (the audio gate replays the port)"
 }
+# A build older than the newest source file replays another tree; refuse it here, not in a verdict.
+$Sources = @(Get-ChildItem -LiteralPath (Join-Path $Root 'src') -Recurse -File) + @(Get-Item -LiteralPath (Join-Path $Root 'Cargo.toml'), (Join-Path $Root 'Cargo.lock') -ErrorAction SilentlyContinue)
+$Newest = $Sources | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+$Built = (Get-Item -LiteralPath $Exe).LastWriteTimeUtc
+if ($Built -lt $Newest.LastWriteTimeUtc) {
+  throw ("stale build: {0} was written {1:u}; {2} is newer ({3:u}); run cargo build --release" -f $Exe, $Built, $Newest.FullName, $Newest.LastWriteTimeUtc)
+}
+# And the build must be this tree's: another checkout sharing cargo's target directory writes a
+# newer executable of its own, which the time check above would pass.
+$BuiltFrom = (& $Exe --build-id 2>$null | Select-Object -Last 1)
+if ($LASTEXITCODE -ne 0 -or -not $BuiltFrom -or [System.IO.Path]::GetFullPath($BuiltFrom).TrimEnd('\', '/') -ine [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/')) {
+  throw "foreign build: $Exe was built from '$BuiltFrom', not from '$Root'; run cargo build --release here"
+}
+Write-Host ("port: {0} (built {1:u})" -f $Exe, $Built)
 if (-not (Test-Path -LiteralPath $PortPath)) {
   throw "missing the committed port fixture $PortPath"
 }

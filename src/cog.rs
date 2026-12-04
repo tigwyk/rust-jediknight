@@ -1030,6 +1030,15 @@ pub trait CogDispatch {
         &mut self, rt: &mut crate::runtime::Runtime, active: Option<&mut Vm>, cog: i32, label: &str,
         sender_ref: i32, source: usize,
     ) -> f32;
+    /// `sithCog_SendMessageEx` (`0x4dedc0`) as `sithInventory_BroadcastMessage` (`0x4d24a0`) calls
+    /// it: run `label` on Cog `cog` now with `GetSenderRef()` = `sender` (type 3), `GetSourceRef()`
+    /// = `source` (type 3) and `GetParam(0)`/`GetParam(1)` = `params`, and answer the handler's
+    /// `ReturnEx`, or [`crate::runtime::COG_NO_ANSWER`] when the Cog, the label or the answer is
+    /// missing.
+    fn broadcast(
+        &mut self, rt: &mut crate::runtime::Runtime, cog: i32, label: &str, sender: usize, source: i64,
+        params: [f64; 2],
+    ) -> f32;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1638,6 +1647,16 @@ impl Vm {
                 Self::dispatch_send(Some(&mut *self), runtime, host, cog, label, sender_ref, source)
             };
             return Ok(runtime.weapon_verb(&lower, &args, &mut send));
+        }
+        // A script's `DamageThing` is `sithThing_DamageThing`: the thing's own `damaged` round,
+        // and for the player its item Cogs' broadcast, run through the host.
+        if lower == "damagething" && let Some(runtime) = rt.as_deref_mut() {
+            *self.trace.calls.entry(name.to_string()).or_default() += 1;
+            let value = match host.as_deref_mut() {
+                Some(host) => runtime.damage_verb(&args, Some(&mut *host)),
+                None => runtime.damage_verb(&args, None),
+            };
+            return Ok(value);
         }
         let mut events = Vec::new();
         let value = self.call_verb_inner(name, args, rt, &mut events);

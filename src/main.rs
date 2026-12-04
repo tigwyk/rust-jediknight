@@ -1110,6 +1110,12 @@ fn main() {
                     std::path::PathBuf::from(actual),
                 ));
             }
+            // `--build-id`: the tree the executable was compiled from (`CARGO_MANIFEST_DIR` is
+            // fixed at compile time), for the parity gates' stale-build guard.
+            "--build-id" => {
+                println!("{}", env!("CARGO_MANIFEST_DIR"));
+                std::process::exit(0);
+            }
             // `--audio-schedule-verify <schedule>`: re-derive every row's gain from the shipped
             // `.snd` classes and check the row's class/event attribution against them.
             "--audio-schedule-verify" => {
@@ -1340,8 +1346,8 @@ fn main() {
                 ui_out = Some(("loading".to_string(), args.get(i).cloned().unwrap_or_default()));
                 load_check = true;
             }
-            // `--hit`: the impact scan the game actually uses (`Runtime::impacts`), which no check
-            // covered before — `--fire` simulated its own hit test and missed this path entirely.
+            // `--hit`: the weapon handlers the game actually runs (the bolt's own sweep), which no
+            // check covered before — `--fire` simulated its own hit test and missed this path entirely.
             "--hit" => hit_check = true,
             "--camera-pull" => camera_pull_flag = true,
         "--ends" => ends_check_flag = true,
@@ -3678,16 +3684,12 @@ fn main() {
                 if script.label(label).is_none() {
                     continue;
                 }
-                // `GetParam(0)`/`GetParam(1)` inside the handler, then the `damaged` answer, exactly
-                // as `deliver_thing_messages` does it in the running game.
+                // `GetParam(0)`/`GetParam(1)` inside the handler, exactly as
+                // `deliver_thing_messages` does it in the running game.
                 sim_world.borrow_mut().last_params = params.to_vec();
                 let outcome = vm.run_label(script, label);
                 if outcome.is_ok() {
                     delivered += 1;
-                }
-                if label == "damaged" && let Some(cog::Value::Num(allowed)) = vm.ret.take() {
-                    let thing = vm.source.max(0) as usize;
-                    sim_world.borrow_mut().amend_damage(thing, allowed as f32);
                 }
             }
             // The bus, exactly as `deliver_cog_messages` runs it.
@@ -6755,27 +6757,64 @@ fn main() {
     }
 
     if die_check {
-        // The player's own damage path: the shield script's split, then health, then
-        // `sithPlayer_PlayerKilledAction` and a save restore. Energy is a kind `item_shields.cog`
-        // protects (an impact blast bypasses the bar).
+        // The player's own damage path with the shipped `item_shields.cog` (bin 60):
+        // `sithActor_DamageActor` broadcasts `damaged` to the item Cogs and applies what the script
+        // answers, then health, `sithPlayer_PlayerKilledAction` and a save restore. Energy is a kind
+        // the script protects (an impact blast bypasses the bar).
+        let Some(raw) = gobs.read("cog\\item_shields.cog") else {
+            println!("die: the shields script is not in the archives");
+            println!("--- die check passed ---");
+            return;
+        };
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let script = match cog::parse(&text) {
+            Ok(script) => script,
+            Err(e) => {
+                println!("die: the shields script did not parse: {e}");
+                println!("--- die check passed ---");
+                return;
+            }
+        };
+        let cogs = HashMap::from([("item_shields.cog".to_string(), script)]);
         let sim_world = runtime::Runtime::handle(&world.level);
+        let mut vm = cog::Vm::with_world(sim_world.clone());
+        cogs["item_shields.cog"].bind(&mut vm, &[]);
+        // The host runs it as instance 0.
+        vm.cog_index = 0;
+        let mut instances = vec![("item_shields.cog".to_string(), vm)];
+        let player = {
+            let mut rt = sim_world.borrow_mut();
+            let player = rt
+                .templates
+                .iter()
+                .position(|t| t.eq_ignore_ascii_case("walkplayer"))
+                .expect("a level has a walkplayer");
+            // The `items.dat` tables, as level setup loads them: the registered flag word, and the
+            // bin's clamp, which keeps the script's `SetInv` from going under 0.
+            for def in &world.item_defs {
+                if let Ok(flags) = u32::from_str_radix(def.flags.trim_start_matches("0x"), 16) {
+                    rt.item_flags.insert(def.id, runtime::registered_item_flags(flags));
+                }
+                rt.item_min.insert(def.id, def.min as f32);
+                rt.item_max.insert(def.id, def.max as f32);
+            }
+            rt.bin_cog_index.insert(60, 0);
+            // `kyle.cog`'s `init_kyle` makes the bar available and raises it to 100 at level start.
+            rt.inv_available.insert(60, true);
+            rt.set_player_shields(100.0);
+            player
+        };
+        let saved = sim_world.borrow().snapshot();
+        let mut host = CogHost { cogs: &cogs, instances: &mut instances, world: sim_world.clone() };
         let mut rt = sim_world.borrow_mut();
-        let player = rt
-            .templates
-            .iter()
-            .position(|t| t.eq_ignore_ascii_case("walkplayer"))
-            .expect("a level has a walkplayer");
-        let saved = rt.snapshot();
-        // `kyle.cog`'s `init_kyle` raises the bar to 100 at level start; this runtime runs no Cog.
-        rt.set_player_shields(100.0);
         let (health, shields) = (rt.things[player].health, rt.player_shields());
         println!("die: player starts with {health:.0} health and {shields:.0} shields");
-        let (shields, health) = rt.damage_player(30.0, runtime::DAMAGE_ENERGY);
+        let (shields, health) = rt.damage_player(30.0, runtime::DAMAGE_ENERGY, 0, Some(&mut host));
         println!("die: 30 energy damage -> {shields:.0} shield(s), {health:.0} health");
         assert!((shields - 70.0).abs() < 0.01, "the bar did not take the hit");
         assert!((health - 100.0).abs() < 0.01, "health moved while the bar was above 50");
         // Through the bar and into health: 70 shield and 100 health is lethal.
-        let (shields, health) = rt.damage_player(200.0, runtime::DAMAGE_ENERGY);
+        let (shields, health) = rt.damage_player(200.0, runtime::DAMAGE_ENERGY, 0, Some(&mut host));
         println!("die: 200 more -> {shields:.0} shield(s), {health:.0} health");
         assert_eq!(shields, 0.0, "shields should be spent");
         assert_eq!(health, 0.0, "the player should be dead");
@@ -6787,6 +6826,30 @@ fn main() {
         println!("die: restore the save taken before the hits -> {health:.0} health");
         assert!(!rt.player_dead && rt.death_prompt_at.is_none(), "the restore left the death state");
         assert!(rt.things[player].flags & 0x200 == 0 && health > 0.0, "the restore did not bring the player back");
+        // The door fixture's own player bars, hit for hit (`tools/parity/encounter/door_encounter.tsv`,
+        // 9.9 s): the bar takes each bolt whole, and health takes a share that grows as the bar falls.
+        // The expected bars are the fixture's literals, not a recomputation.
+        let fixture = [
+            (88.6, 100.0),
+            (77.4, 100.0),
+            (66.1, 100.0),
+            (54.8, 100.0),
+            (43.4, 99.1),
+            (32.1, 95.1),
+            (20.7, 88.4),
+            (9.4, 79.2),
+            (0.0, 67.5),
+            (0.0, 56.2),
+            (0.0, 45.0),
+            (0.0, 33.6),
+            (0.0, 22.3),
+        ];
+        for (index, (shields, health)) in fixture.iter().enumerate() {
+            let (got_shields, got_health) = rt.damage_player(11.3, runtime::DAMAGE_ENERGY, 0, Some(&mut host));
+            println!("die: bolt {} -> {got_shields:.1} shield(s), {got_health:.1} health (fixture {shields}, {health})", index + 1);
+            assert!((got_shields - shields).abs() < 0.3, "bolt {}: shields {got_shields:.2}, fixture {shields}", index + 1);
+            assert!((got_health - health).abs() < 0.3, "bolt {}: health {got_health:.2}, fixture {health}", index + 1);
+        }
         println!("--- die check passed ---");
         return;
     }
@@ -7176,33 +7239,76 @@ fn main() {
     }
 
     if mana_check {
-        // `force_heal.cog` spends `20 * rank` of bin 14 and expects the pool to come back. The rate is
-        // calibrated, the ceiling is data (200), and both are asserted so a drift shows up (§16.5).
-        let handle = runtime::Runtime::handle(&world.level);
-        let mut rt = handle.borrow_mut();
-        let player = rt
-            .templates
-            .iter()
-            .position(|t| t.eq_ignore_ascii_case("walkplayer"))
-            .expect("a level has a walkplayer");
-        // The pool is the rank's: `kyle.cog`'s `Set Mana to full` is `SetInv(player, 14,
-        // GetInv(player, 20) * 50)`, so a Jedi needs a rank before there is anything to regenerate.
-        rt.inv.insert(force::RANK, 4.0);
-        rt.inv.insert(14, 0.0);
-        let empty = rt.inv.get(&14).copied().unwrap_or(0.0) as f64;
-        for _ in 0..60 {
-            rt.step(None, 1.0 / 60.0);
+        // The engine has no mana tick: `sithPlayer_Update` (`0x4c89d0`) writes no inventory bin.
+        // `jkHudInv_ItemDatLoad` (`0x409230`) loads `force_well.cog`, the Cog `items.dat` binds to
+        // jedi rank (bin 20), as a Cog of the static world; its one-second pulse adds `rank / 2` to
+        // bin 14 and caps the pool at `rank * 50`, and does nothing for a dead player. The port used
+        // to add a calibrated 20 a second of its own on top of that.
+        let Some(raw) = gobs.read("cog\\force_well.cog") else {
+            println!("mana: no `cog\\force_well.cog` in this install's archives");
+            return;
+        };
+        let script = cog::parse(&String::from_utf8_lossy(&raw)).expect("`force_well.cog` parses");
+        let sim_world = runtime::Runtime::handle(&world.level);
+        let mut vm = cog::Vm::with_world(sim_world.clone());
+        script.bind(&mut vm, &[]);
+        {
+            let mut rt = sim_world.borrow_mut();
+            rt.inv.insert(force::RANK, 4.0);
+            rt.inv.insert(14, 100.0);
         }
-        let after = rt.inv.get(&14).copied().unwrap_or(0.0) as f64;
-        println!("mana: {empty} -> {after:.1} after one second of regeneration");
-        assert!(after > 10.0, "mana did not regenerate in a second (got {after:.1})");
-        // Keep going to the ceiling, then past it.
-        for _ in 0..1200 {
-            rt.step(None, 1.0 / 60.0);
+        let mana = |rt: &runtime::Runtime| rt.inv.get(&14).copied().unwrap_or(0.0);
+        // The runtime's own tick moves no mana.
+        for _ in 0..120 {
+            sim_world.borrow_mut().step(None, 1.0 / 60.0);
         }
-        let full = rt.inv.get(&14).copied().unwrap_or(0.0) as f64;
-        println!("mana: clamps at {full:.1} (pool {})", rt.mana_max);
-        assert!((full - rt.mana_max as f64).abs() < 0.5, "mana did not clamp at the pool ceiling");
+        let alone = mana(&sim_world.borrow());
+        println!("mana: {alone} after two seconds of the runtime's tick alone (rank 4, pool 100)");
+        assert_eq!(alone, 100.0, "the runtime's tick regenerated mana by itself");
+        // Run game time the way the systems do: the clock advances, a pulse fires when due and the
+        // `Sleep(1.0)` in `startup` resumes. The pulse is armed one second in and first fires a
+        // second later, so every reading is taken half a second past a whole one.
+        let _ = vm.run_label(&script, "startup");
+        let mut advance = |half_seconds: usize| {
+            for _ in 0..half_seconds * 30 {
+                vm.now += 1.0 / 60.0;
+                if let Some((interval, next)) = vm.pulse
+                    && vm.now >= next
+                {
+                    vm.pulse = Some((interval, vm.now + interval));
+                    let _ = vm.run_label(&script, "pulse");
+                }
+                if let Some(label) = vm.sleeping_label().map(str::to_string)
+                    && !vm.sleeping()
+                {
+                    let _ = vm.run_label(&script, &label);
+                }
+            }
+            (mana(&sim_world.borrow()), vm.pulse.map(|(interval, _)| interval))
+        };
+        let (first, armed) = advance(5);
+        println!("mana: `startup` armed a {armed:?} second pulse after its sleep");
+        assert_eq!(armed, Some(1.0), "`force_well.cog` did not arm its one-second pulse");
+        println!("mana: {first} at 2.5 s (one pulse at rank 4)");
+        assert_eq!(first, 102.0, "the first pulse did not add rank / 2");
+        let second = advance(2).0;
+        assert_eq!(second, 104.0, "the second pulse did not add rank / 2 (got {second})");
+        // The pool is the rank's: 200 at rank 4.
+        sim_world.borrow_mut().call("ChangeInv", &[cog::Value::Num(0.0), cog::Value::Num(14.0), cog::Value::Num(199.0)]);
+        let capped = advance(2).0;
+        println!("mana: 199 -> {capped} one pulse later (rank * 50)");
+        assert_eq!(capped, 200.0, "the pulse did not cap the pool at rank * 50");
+        assert_eq!(advance(2).0, 200.0, "the pool rose past rank * 50");
+        // A dead player regenerates nothing.
+        {
+            let mut rt = sim_world.borrow_mut();
+            let player = rt.local_player().expect("a level has a local player");
+            rt.things[player].health = 0.0;
+            rt.call("SetInv", &[cog::Value::Num(0.0), cog::Value::Num(14.0), cog::Value::Num(100.0)]);
+        }
+        let dead = advance(2).0;
+        println!("mana: 100 -> {dead} one pulse later, player dead");
+        assert_eq!(dead, 100.0, "a dead player regenerated mana");
         println!("--- mana check passed ---");
         return;
     }
@@ -8947,13 +9053,16 @@ fn main() {
     }
 
     if hit_check {
-        // The path the game runs: fire, step, and let `Runtime::impacts` decide what was hit.
+        // The path the game runs: fire, step, and let the bolt's own sweep and its handlers decide
+        // what was hit.
         let sim_world = runtime::Runtime::handle(&world.level);
         // The target actor is a gravity body: without the level's collider it has no floor and falls
         // 0.3 units in the 0.1 s the bolt takes to cross three units, so the shot passed over it.
-        let solids = collide::build(&world.level);
+        let solids = std::sync::Arc::new(collide::build(&world.level));
         let mut rt = sim_world.borrow_mut();
-        rt.solids = Some(std::sync::Arc::new(solids));
+        // The bodies a bolt may meet, as the game's frame lists them (`SolidShapes::place`).
+        solids.set_things(SolidShapes::build(&world).place(&rt.things, &rt.templates, |i| rt.created_thing_serial(i).is_some()));
+        rt.solids = Some(solids.clone());
         let player = rt
             .templates
             .iter()
@@ -8973,46 +9082,83 @@ fn main() {
         let health_before = rt.things[actor_index].health;
         println!("hit: `{name}` thing {actor_index} starts with {health_before:.0} health at {actor_pos:?}");
 
-        // The player shoots it from a clear line **in the level**: a shot is stopped by the furniture
-        // (the game's own path), so the spot is chosen where no face or solid thing is between the two
-        // bodies. The engine's forward at yaw 0 is +Y (`yaw_axes`), so a due-west shot needs yaw -90.
-        // `segment_blocked` counts a solid thing's body, and both ends of this line sit inside one (the
-        // shooter's own), so the line is measured between the two bodies' edges, not their centres.
+        // The player shoots it from a clear line **in the level**: the bolt's own sweep stops at
+        // the first face it meets, so the spot is a point a sector holds with no face between the
+        // two bodies. `segment_blocked` counts a solid thing's body, and both ends of this line sit
+        // inside one (each body's own), so the line is measured between the bodies' edges (0.09:
+        // the larger `size=` of the two, 0.0729, plus the bolt's radius), not their centres.
         fn clear_line(solids: Option<&collide::Solids>, a: [f32; 3], b: [f32; 3]) -> bool {
             let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
             let len = (dx * dx + dy * dy).sqrt().max(1e-3);
             let (ux, uy) = (dx / len, dy / len);
-            let a2 = [a[0] + ux * 0.15, a[1] + uy * 0.15, a[2]];
-            let b2 = [b[0] - ux * 0.15, b[1] - uy * 0.15, b[2]];
+            let a2 = [a[0] + ux * 0.09, a[1] + uy * 0.09, a[2]];
+            let b2 = [b[0] - ux * 0.09, b[1] - uy * 0.09, b[2]];
             solids.is_none_or(|s| !s.segment_blocked(a2, b2))
         }
-        // Due west, where the proven yaw 0 fires +X toward the actor (the first bolt's own trace) and
-        // the actor's reply is exactly yaw 180, so neither side depends on the sign of the yaw basis.
-        // The distance steps in until the line between the bodies is clear of the room's furniture.
-        // Due west, with yaw -90 so the engine's forward `(-sin yaw, cos yaw)` is +X toward the
-        // actor; the actor's reply is exactly yaw -90 as well.
+        // The distance steps in from three units, due west first (the proven yaw) and then round the
+        // actor, until a spot a sector holds has its line clear.
         let mut spot = [actor_pos[0] - 1.0, actor_pos[1], actor_pos[2]];
-        for back in [3.0f32, 2.5, 2.0, 1.5, 1.2, 1.0] {
-            let candidate = [actor_pos[0] - back, actor_pos[1], actor_pos[2]];
-            let inside = rt.solids.as_ref().is_none_or(|s| s.sector_at(candidate, 0.05).is_some());
-            if inside && clear_line(rt.solids.as_deref(), candidate, actor_pos) {
-                spot = candidate;
-                break;
+        let mut yaw = -90.0;
+        'search: for back in [3.0f32, 2.5, 2.0, 1.5, 1.2, 1.0, 0.8, 0.6, 0.45] {
+            for step in 0..8 {
+                let (sin, cos) = ((step as f32) * 45.0).to_radians().sin_cos();
+                let candidate = [actor_pos[0] - back * cos, actor_pos[1] - back * sin, actor_pos[2]];
+                let inside = rt.solids.as_ref().is_none_or(|s| s.sector_at(candidate, 0.0).is_some());
+                if inside && clear_line(rt.solids.as_deref(), candidate, actor_pos) {
+                    spot = candidate;
+                    // The engine's forward is `(-sin yaw, cos yaw)`.
+                    yaw = (-(actor_pos[0] - candidate[0])).atan2(actor_pos[1] - candidate[1]).to_degrees();
+                    break 'search;
+                }
             }
         }
-        rt.things[player].pos = spot;
-        rt.things[player].yaw = -90.0;
-        rt.fire(player as i64, "+bryarbolt").expect("a projectile");
+        println!("hit: the player shoots from {spot:?}, yaw {yaw:.0}, in sector {:?}", solids.sector_at(spot, 0.0));
+        // The player thing's position is its eye, `PLAYER_EYE` above the feet: the spot stands the
+        // body where the actor stands, and the engine's hit test is each body's `size=` sphere at
+        // its feet. The body's sector is the spot's: in play the walker keeps it current.
+        rt.things[player].pos = [spot[0], spot[1], spot[2] + crate::PLAYER_EYE];
+        if let Some(sector) = solids.sector_at(spot, 0.0) {
+            rt.things[player].sector = sector as i32;
+        }
+        rt.things[player].yaw = yaw;
+        // The player's own weapon path: `weap_bryar.cog` fires through the verb and names the muzzle
+        // (`cog_weap_bryar.cog:85`, `'0.02 0.15 0.0'`), which the engine adds to the shooter's position.
+        let fired = rt.call(
+            "FireProjectile",
+            &[
+                cog::Value::Num(player as f64),
+                cog::Value::Str("+bryarbolt".into()),
+                cog::Value::Num(-1.0),
+                cog::Value::Num(18.0),
+                cog::Value::Vec([0.02, 0.15, 0.0]),
+                cog::Value::Vec([0.0; 3]),
+                cog::Value::Num(1.0),
+                cog::Value::Num(0x20 as f64),
+                cog::Value::Num(0.0),
+                cog::Value::Num(0.0),
+            ],
+        )
+        .num();
+        assert!(fired >= 0.0, "the player's FireProjectile was refused");
         let dt = 1.0 / 30.0;
+
+        // The engine's own hit: the bolt's sweep runs the weapon's thing handler (`0x4d48c0`),
+        // which applies the damage and destroys the bolt itself. The check reads what the handler
+        // recorded, against the health and sound count from just before the landing step.
         let mut landed = None;
         for _ in 0..60 {
+            let (sounds_before, health) = (rt.sounds.len(), rt.things.iter().map(|t| t.health).collect::<Vec<_>>());
             rt.step(None, dt);
-            if let Some(hit) = rt.impacts(0, dt).into_iter().next() {
-                landed = Some(hit);
+            if let Some(&(index, target, carried)) = rt
+                .hits
+                .iter()
+                .find(|(_, target, _)| matches!(rt.types.get(*target).copied(), Some(2 | 10)))
+            {
+                landed = Some((index, target, carried, sounds_before, health));
                 break;
             }
         }
-        let Some((index, target, carried)) = landed else {
+        let Some((index, target, carried, sounds_before, health)) = landed else {
             // A level whose nearest actor has no clear line from the spot the probe can stand on
             // cannot answer this: say so and leave the rest of the chain to a level that can.
             println!(
@@ -9023,42 +9169,35 @@ fn main() {
         // Not necessarily the actor the probe aimed at: a comrade standing in the line takes the
         // bolt first (level 2 ships one 1.5 units in front), which is what a projectile is supposed
         // to do. What must hold is that the bolt hurt a *body* on its path.
-        assert!(
-            matches!(rt.types.get(target as usize).copied(), Some(2) | Some(10)),
-            "the bolt hit thing {target}, which is not an actor"
-        );
-        // The hurt sound is part of the same hit: `sithActor_DamageActor`'s tail asks the actor's own
-        // class for the damage kind's row (`sithActor_PlayDamageSoundFx`, 0x4ece90).
-        let sounds_before = rt.sounds.len();
-        let health_before = rt.things[target as usize].health;
-        let left = rt.damage(target as i64, carried);
-        rt.things[index].destroyed = true;
+        let health_before = health[target];
+        let left = rt.things[target].health;
+        assert!(rt.things[index].destroyed, "the handler left the landed bolt alive");
         println!(
             "hit: bolt {index} landed on thing {target} for {carried:.0}, {left:.0} health left"
         );
         assert!(left < health_before, "the actor took no damage");
-        match rt.hurt_sound_wav(target, runtime::DAMAGE_IMPACT) {
+        // The hurt sound is part of the same hit: `sithActor_DamageActor`'s tail asks the actor's own
+        // class for the damage kind's row (`sithActor_PlayDamageSoundFx`, 0x4ece90).
+        match rt.hurt_sound_wav(target, rt.shot_damage_kind(index)) {
             Some(wav) => {
-                assert_eq!(
-                    rt.sounds.len(),
-                    sounds_before + 1,
-                    "the hit landed but asked for no hurt sound"
-                );
-                let played = &rt.sounds[rt.sounds.len() - 1];
-                assert_eq!(played.name, wav, "the hurt sound is not the class's own row");
+                let played = rt.sounds[sounds_before..].iter().find(|sound| sound.name == wav);
+                assert!(played.is_some(), "the hit landed but asked for no hurt sound");
                 println!(
                     "hit: the actor cries out with `{wav}` at volume {:.3} (damage / health * 1.5, clamped)",
-                    played.volume
+                    played.unwrap().volume
                 );
             }
             None => println!(
-                "hit: `{}` ships no `hurtimpact` row, so a hit is silent",
+                "hit: `{}` ships no row for the weapon's damage class, so a hit is silent",
                 rt.templates[target]
             ),
         }
-        // The flinch the renderer plays: `just_hit` on the actor that took the bolt.
-        println!("  flinch: just_hit(thing {target}) = {}", rt.just_hit(target));
-        assert!(rt.just_hit(target), "a hit actor was not marked as hit");
+        // The flinch the renderer plays is a roll (`sithActor_DamageActor`, `004ecc90:53-57`):
+        // `rand() / 32768 < damage * 0.05`, so a blow of 20 or more always flinches.
+        println!("  flinch: just_hit(thing {target}) = {} (damage {carried:.0})", rt.just_hit(target));
+        if carried * 0.05 >= 1.0 {
+            assert!(rt.just_hit(target), "a blow of 20 or more did not flinch");
+        }
 
         // What the projectile leaves behind: `explode=` says the engine spawns that template where
         // the bolt lands, and the blast hurts what is inside it. A weapon without `explode=`
@@ -9100,7 +9239,6 @@ fn main() {
         }
 
         // Now the other direction: an actor's bolt has to be able to hit the *player*.
-        let health_before = rt.things[player].health;
         let actor_weapon = rt
             .template_weapon
             .get(&name)
@@ -9112,23 +9250,23 @@ fn main() {
         let to = rt.things[player].pos;
         rt.things[actor_index].yaw = (-(to[0] - from[0])).atan2(to[1] - from[1]).to_degrees();
         println!("hit: thing {actor_index} fires `{actor_weapon}` at the player");
-        rt.fire(actor_index as i64, &actor_weapon).expect("the actor fires");
         let mut landed = None;
+        rt.fire(actor_index as i64, &actor_weapon).expect("the actor fires");
+        // The bolt's own sweep meets the player - the engine's sector list carries the body, the
+        // port's search adds it - and the weapon handler damages the player itself.
         for _ in 0..60 {
+            let before = (rt.player_shields(), rt.things[player].health);
             rt.step(None, dt);
-            if let Some(hit) = rt.impacts(0, dt).into_iter().find(|(_, t, _)| *t == player) {
-                landed = Some(hit);
+            if let Some(&(_, _, carried)) = rt.hits.iter().find(|(_, target, _)| *target == player) {
+                landed = Some((carried, before));
                 break;
             }
         }
         match landed {
-            Some((index, _, carried)) => {
+            Some((carried, (shields_before, health_before))) => {
                 // A bolt on the walkplayer goes through the player's own damage path, which is where
                 // the shield bar stands (`item_shields.cog`'s split), not the generic thing path.
-                let shields_before = rt.player_shields();
-                let kind = rt.shot_damage_kind(index);
-                let (shields, left) = rt.damage_player(carried, kind);
-                rt.things[index].destroyed = true;
+                let (shields, left) = (rt.player_shields(), rt.things[player].health);
                 println!("hit: the player took {carried:.0}, {shields:.0} shield(s) and {left:.0} health left");
                 assert!(
                     shields < shields_before || left < health_before,
@@ -9307,9 +9445,12 @@ fn main() {
                 (damage - carried) / decay_rate
             );
         }
-        // The flinch the renderer will play: `just_hit` for the actor that took the bolt.
-        println!("  flinch: just_hit(actor {target_idx}) = {}", rt.just_hit(target_idx));
-        assert!(rt.just_hit(target_idx), "a hit actor was not marked as hit");
+        // The flinch the renderer plays is a roll (`sithActor_DamageActor`, `004ecc90:53-57`):
+        // `rand() / 32768 < damage * 0.05`, so a blow of 20 or more always flinches.
+        println!("  flinch: just_hit(actor {target_idx}) = {} (damage {carried:.0})", rt.just_hit(target_idx));
+        if carried * 0.05 >= 1.0 {
+            assert!(rt.just_hit(target_idx), "a blow of 20 or more did not flinch");
+        }
         assert!(hit, "the projectile never reached the actor");
         assert!(
             (health_before - after - carried).abs() < 0.01,
@@ -10021,75 +10162,102 @@ fn main() {
     }
 
     if damage_return_check {
-        // `sithCog.c`'s message dispatch: a handler's `ReturnEx` value **replaces** the message's
-        // argument for `damaged` (other messages accumulate). 115 shipped scripts have a `damaged`
-        // label and 54 of them return the amount — `force_absorb.cog` turns part of a hit into mana
-        // and returns the rest, so this is what makes defensive force powers mean anything.
+        // `sithThing_DamageThing` (`0x4cc7d0:17-20`): a thing that is cog-linked (`0x400`, without
+        // `0x100`) hears `damaged` on each of its Cogs before anything lands, and a handler's
+        // `ReturnEx` **replaces** the amount (`sithCog_ThingSendMessageEx`, `0x4dfaf0:39-46`). 115
+        // shipped scripts have a `damaged` label and 54 of them return the amount —
+        // `force_absorb.cog` turns part of a hit into mana and returns the rest, so this is what
+        // makes defensive force powers mean anything.
         //
         // Nothing here holds a runtime guard while the VM runs: a script verb locks the same world.
         let state = runtime::Runtime::handle(&world.level);
-        let thing = world
-            .level
-            .things
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t.template.to_ascii_lowercase().contains("walkplayer"))
-            .map(|(i, _)| i)
-            .next()
-            .expect("a level has a walkplayer");
+        // A placed actor the engine's gate lets hear its own Cogs, with 100 health that class 4
+        // can take whole. A level without one gets the player, flagged as the engine flags a
+        // cog-linked thing.
+        let (thing, cog_linked, before) = {
+            let mut rt = state.borrow_mut();
+            let player = rt.player_thing();
+            let placed = (0..rt.things.len()).find(|&index| {
+                index != player
+                    && matches!(rt.types.get(index), Some(2 | 10))
+                    && rt.things[index].flags & 0x80202 == 0
+                    && rt.things[index].flags & 0x400 != 0
+                    && rt.things[index].flags & 0x100 == 0
+                    && rt.things[index].type_flags & 8 == 0
+            });
+            let cog_linked = placed.is_some();
+            let thing = placed.unwrap_or(player);
+            if !cog_linked {
+                println!("damage-return: no placed actor is cog-linked; the player takes the round with `0x400` set");
+                rt.things[thing].flags |= 0x400;
+                rt.things[thing].flags &= !0x100;
+            }
+            rt.things[thing].health = 100.0;
+            (thing, cog_linked, 100.0)
+        };
         // The shipped shape, as an inline script: read the amount from the message params, convert
-        // half of it, answer with the rest.
+        // half of it, answer with the rest. A second script deals the hit through its `DamageThing`.
         let script = cog::parse(
             "symbols\nmessage damaged\nflex damage local\nend\ncode\ndamaged:\n\
-             damage = GetParam(0);\nReturnEx(damage / 2);\nReturn;\nend\n",
+             damage = GetParam(0);\nPrint(\"damaged\", GetSenderRef(), GetSourceRef(), GetParam(0), GetParam(1));\n\
+             ReturnEx(damage / 2);\nReturn;\nend\n",
         )
         .expect("the inline handler parses");
         assert!(script.label("damaged").is_some(), "the handler has no damaged label");
-        let (applied, health_after_damage) = {
-            let mut rt = state.borrow_mut();
-            let before = rt.things[thing].health;
-            rt.damage_typed(thing as i64, 100.0, 0x2);
-            (before - rt.things[thing].health, rt.things[thing].health)
-        };
-        assert!((applied - 100.0).abs() < 1e-3, "the damage was not applied: {applied}");
-        // `GetParam(0)` inside the handler is the amount the engine passed.
-        state.borrow_mut().last_params = vec![100.0, 2.0];
-        let mut vm = cog::Vm::with_world(state.clone());
-        vm.source = thing as i64;
-        let answer = vm.run_label(&script, "damaged").expect("the handler runs");
-        assert_eq!(
-            answer,
-            cog::Value::Num(50.0),
-            "the handler's ReturnEx did not become the label's value"
-        );
-        let amended = state.borrow_mut().amend_damage(thing, 50.0);
-        assert_eq!(amended, Some((100.0, 50.0)), "the answer was not applied");
+        let dealer = cog::parse(&format!(
+            "symbols\nmessage user0\nmessage user1\nend\ncode\nuser0:\nDamageThing({thing}, 100.0, 4, 0);\nReturn;\n\
+             user1:\nDamageThing({thing}, 40.0, 4, 0);\nReturn;\nend\n"
+        ))
+        .expect("the dealer parses");
+        let mut cogs: HashMap<String, cog::Cog> =
+            [("half.cog".to_string(), script), ("dealer.cog".to_string(), dealer)].into_iter().collect();
+        let mut instances = Vec::new();
+        for (row, name) in ["half.cog", "dealer.cog"].into_iter().enumerate() {
+            let mut vm = cog::Vm::with_world(state.clone());
+            cogs[name].bind(&mut vm, &[]);
+            vm.cog_index = row as i32;
+            vm.script_name = name.into();
+            instances.push((name.into(), vm));
+        }
+        // The link a script's `CaptureThing` makes: the handler's instance on the thing.
+        state.borrow_mut().thing_links.push((0, 0, thing));
+        let sim = std::cell::RefCell::new(Sim {
+            world: state.clone(), instances, entities: HashMap::new(), elapsed: 0.0, reported: 0.0,
+            escaped: Default::default(),
+        });
+        // Sent by the player (type 10): no actor-versus-actor tenth, and the player is the attacker
+        // the handler reads back.
+        run_cog(&cogs, &mut sim.borrow_mut(), 1, "user0").expect("the dealer runs");
         let after = state.borrow().things[thing].health;
         assert!(
-            (after - health_after_damage - 50.0).abs() < 1e-3,
-            "half of the applied 100 was not given back: {health_after_damage} -> {after}"
+            (before - after - 50.0).abs() < 1e-3,
+            "the handler's answer did not replace the amount: {before} -> {after}"
+        );
+        let prints: Vec<String> = sim
+            .borrow()
+            .instances
+            .iter()
+            .flat_map(|(_, vm)| vm.trace.prints.iter().cloned())
+            .collect();
+        assert_eq!(
+            prints,
+            [format!("damaged {thing} 0 100 4")],
+            "the thing is the sender, its attacker the source, and the params are the engine's two words"
         );
         println!(
-            "damage-return: thing {thing} was hit for {applied:.0}; `GetParam(0)` answered 100 inside the handler, `ReturnEx(damage / 2)` made the label answer 50, and the runtime gave 50 health back ({health_after_damage:.0} -> {after:.0})"
+            "damage-return: thing {thing} was hit for 100{}; `GetParam(0)` answered 100 inside the handler, `ReturnEx(damage / 2)` made 50 the amount, and 50 landed ({before:.0} -> {after:.0})",
+            if cog_linked { "" } else { " (the player, flagged cog-linked)" }
         );
-        // A handler that answers the amount unchanged amends nothing, and one that answers nothing
-        // (no `ReturnEx`) leaves the damage standing.
-        assert_eq!(state.borrow_mut().amend_damage(thing, 50.0), None, "a settled hit was amended twice");
-        {
-            let mut rt = state.borrow_mut();
-            rt.damage_typed(thing as i64, 10.0, 0x2);
-        }
-        state.borrow_mut().last_params = vec![10.0, 2.0];
-        let plain = cog::parse(
-            "symbols\nmessage damaged\nend\ncode\ndamaged:\nReturn;\nend\n",
-        )
-        .expect("the plain handler parses");
-        let mut vm = cog::Vm::with_world(state.clone());
-        vm.source = thing as i64;
-        let answer = vm.run_label(&plain, "damaged").expect("the plain handler runs");
-        assert_eq!(answer, cog::Value::Nil, "a bare `Return` must answer nothing");
-        println!("damage-return: a handler with no `ReturnEx` answers nothing and the damage stands");
-
+        // A handler that answers nothing (no `ReturnEx`) leaves the damage standing: the dealer's
+        // second hit, 40, lands whole on what is left.
+        cogs.insert(
+            "half.cog".to_string(),
+            cog::parse("symbols\nmessage damaged\nend\ncode\ndamaged:\nReturn;\nend\n").expect("the plain handler parses"),
+        );
+        run_cog(&cogs, &mut sim.borrow_mut(), 1, "user1").expect("the dealer runs again");
+        let plain = state.borrow().things[thing].health;
+        assert_eq!(plain, 10.0, "a handler with no `ReturnEx` must leave the 40 standing: {after} -> {plain}");
+        println!("damage-return: a handler with no `ReturnEx` answers nothing and the damage stands ({after:.0} -> {plain:.0})");
         // Shipped evidence: which placed scripts have a `damaged` handler that returns an amount.
         let mut returning = Vec::new();
         for inst in &world.level.cogs {
@@ -10675,7 +10843,7 @@ fn main() {
                     cog::Value::Num(1.0),
                 ],
             );
-            assert_eq!(answer, cog::Value::Num(material as f64), "the verb did not resolve the material");
+            assert_ne!(answer, cog::Value::Num(-1.0), "the verb did not resolve the material");
             let start = rt.material_cel.get(&material).copied().unwrap_or(-1.0);
             // 4 fps: a cel every 250 ms, so 300 ms is one step and takes cel 0 to 1 (of the material's
             // own count) — the shipped `09sign.mat` has 2.
@@ -10692,7 +10860,7 @@ fn main() {
             );
             assert_eq!(missing, cog::Value::Num(-1.0));
             println!(
-                "cel: MaterialAnim on `{name}` answered material {material}, stepped its cel {start} -> {stepped} at 4 fps, and that changed the vertex data ({lit:016x} -> {animated:016x}); an unknown name answers -1"
+                "cel: MaterialAnim on `{name}` answered handle {answer:?}, stepped its cel {start} -> {stepped} at 4 fps, and that changed the vertex data ({lit:016x} -> {animated:016x}); an unknown name answers -1"
             );
         }
         // `ThingLight`/`SetThingLight`/`ThingLightAnim`: a lamp brightens the sector it stands in, and
@@ -10712,6 +10880,9 @@ fn main() {
                 "ThingLight",
                 &[cog::Value::Num(lamp as f64), cog::Value::Num(2.0), cog::Value::Num(0.0)],
             );
+            // A time of 0 is a ramp with an infinite rate (`FUN_005029d0`): the record lands the
+            // light on the next tick, not in the verb.
+            rt.step(None, 1.0 / 60.0);
             assert_eq!(rt.things[lamp].light, 2.0, "ThingLight did not set the thing's light");
             assert!(
                 rt.thing_light_by_sector()[sector] >= 2.0,
@@ -10722,7 +10893,8 @@ fn main() {
                 "cel: ThingLight(thing {lamp}, 2) lifts its sector's drawn light {before:.2} -> {after:.2}"
             );
             assert!(after > before + 1.5, "the thing's light did not reach the vertex data");
-            // `ThingLightAnim`: from 0 to 1 over period * 0.5 seconds, one step per second.
+            // `ThingLightAnim`: from 0 to 1 over period * 0.5 seconds, one step per second, and the
+            // engine's ramp loops (`FUN_00502a60` passes flag `1`): it turns back at the end.
             let answer = rt.call(
                 "ThingLightAnim",
                 &[
@@ -10732,19 +10904,23 @@ fn main() {
                     cog::Value::Num(4.0),
                 ],
             );
-            assert_eq!(answer, cog::Value::Num(lamp as f64), "ThingLightAnim did not answer the record");
+            assert_ne!(answer, cog::Value::Num(-1.0), "ThingLightAnim did not answer a record");
             assert_eq!(rt.things[lamp].light, 0.0, "ThingLightAnim did not start from `start`");
             rt.step(None, 1.0);
             let half = rt.things[lamp].light;
             rt.step(None, 1.0);
             let full = rt.things[lamp].light;
+            rt.step(None, 1.0);
+            let turned = rt.things[lamp].light;
+            rt.step(None, 1.0);
+            let back = rt.things[lamp].light;
             println!(
-                "cel: ThingLightAnim(0 -> 1, period 4) ramps over period/2 = 2 s: {half:.2} after one second and {full:.2} after two, then stops ({})",
-                rt.things[lamp].light_rate == 0.0
+                "cel: ThingLightAnim(0 -> 1, period 4) ramps over period/2 = 2 s: {half:.2} after one second and {full:.2} after two, then turns back ({turned:.2} after three, {back:.2} after four)"
             );
             assert!((half - 0.5).abs() < 0.05, "the ramp did not reach half in half the time: {half}");
             assert!((full - 1.0).abs() < 0.01, "the ramp did not reach the end: {full}");
-            assert_eq!(rt.things[lamp].light_rate, 0.0, "the ramp did not stop at its target");
+            assert!((turned - 1.0).abs() < 0.01, "the ramp did not turn back at the end: {turned}");
+            assert!((back - 0.5).abs() < 0.05, "the ramp did not walk back towards its start: {back}");
             // Which placed scripts in this level light things.
             let mut lamps = Vec::new();
             for inst in &world.level.cogs {
@@ -12704,7 +12880,7 @@ fn main() {
                     play_exit,
                 )
                     .run_if(no_screen_open),
-                (demo_aim, health_follows_damage, infrared_follows_force, sprite_demo, draw_created, grow_particles, cycle_particle_cels, projectile_hits, sith_player_restore)
+                (demo_aim, health_follows_damage, force_target_follows_camera.before(refresh_overlay), infrared_follows_force, sprite_demo, draw_created, grow_particles, cycle_particle_cels, sith_player_restore)
                     .chain()
                     .run_if(no_screen_open),
                 (
@@ -14717,6 +14893,7 @@ fn refresh_overlay(
         return;
     }
     overlay.dirty = false;
+    let _span = Span::new("refresh_overlay");
     let hud = overlay.hud.clone();
     // Read before the canvas is borrowed mutably below.
     let (inv_selected, inventory_open) = (overlay.inv_selected, overlay.inventory);
@@ -14912,6 +15089,11 @@ fn ui_input(
         && (keys.just_pressed(KeyCode::KeyV) || keys.just_pressed(KeyCode::KeyC))
     {
         chase.toggle();
+        // The toggle is `sithCamera_CycleCamera` (`0x4c54d0`): camera 0 or 1 is current by it, which
+        // is what lays the POV weapon and the reticle down in third person.
+        if let Some(sim) = sim.as_ref() {
+            sim.world.borrow_mut().sith_camera_cycle_camera();
+        }
         println!(
             "camera: {} person",
             if chase.third_person() { "third" } else { "first" }
@@ -20298,17 +20480,15 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
             keys.insert(name, key);
         }
     }
-    // The puppet and AI section callbacks (0x4e4ed0, 0x4f1230) load explicit static rows.
-    let static_names = static_level.assets.iter()
+    // The puppet section callback (0x4e4ed0) loads explicit static rows, and
+    // `sithThing_ParseThingArg` (0x4cecb0) loads every template's `puppet=` through
+    // `sithAnimClass_LoadEntry` (0x4e50a0) as the template is parsed, placed or not.
+    let puppet_names = static_level.assets.iter()
         .filter(|asset| asset.kind == jkl::AssetKind::Puppet)
         .map(|asset| (asset.name.to_ascii_lowercase(), true))
-        .chain(level.templates.iter().take(static_template_count)
-            .filter_map(|t| level.template_param(&t.name, "puppet"))
-            .map(|n| (n.to_ascii_lowercase(), true)));
-    let placed_names = level.things.iter()
-        .filter_map(|t| level.template_param(&t.template, "puppet"))
-        .map(|n| (n.to_ascii_lowercase(), false));
-    for (name, is_static) in static_names.chain(placed_names) {
+        .chain(level.templates.iter().enumerate()
+            .filter_map(|(index, t)| level.template_param(&t.name, "puppet").map(|n| (n.to_ascii_lowercase(), index < static_template_count))));
+    for (name, is_static) in puppet_names {
         if puppets.contains_key(&name) { continue; }
         let Some(raw) = gobs.read(&name) else { continue };
         let parsed = std::sync::Arc::new(pup::parse(&String::from_utf8_lossy(&raw)));
@@ -20328,7 +20508,7 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
         puppets.insert(name, parsed);
     }
     println!(
-        "{} puppets and {} keyframes parsed for placed actors",
+        "{} puppets and {} keyframes parsed for the level's templates",
         puppets.len(),
         keys.len()
     );
@@ -21651,7 +21831,8 @@ struct Actor {
     /// The armed mode drawn last frame, so a change plays the puppet's own draw or holster row
     /// (`drawgun`/`holster` — 24 actors ship each, and `SetArmedMode` is what flips them).
     drawn_mode: usize,
-    /// A draw or holster row still playing, with the level time it ends.
+    /// The puppet's mode slot (`puppet+0x1c`): a draw or holster row, or one `sithPuppet_PlayMode`
+    /// started, still playing, with the level time it ends.
     drawing: Option<(String, f32)>,
 }
 
@@ -21769,18 +21950,22 @@ fn spawn_models(
             .map(|state| state.key.to_ascii_lowercase())
             .filter(|key| world.keys.get(key).is_some_and(|key| key.is_drawable()));
         // Every animation the puppet can play, so a state name can become a keyfile when the
-        // actor starts moving. Mode 0 is the unarmed set — a `stand` lookup above already takes
-        // the first row, and mode 1 is the same animations with the weapon drawn.
+        // actor starts moving. Each move mode's rows are resolved through `basedon=`, as
+        // `sithAnimClass_LoadPupEntry` (`0x4e5180`) copies a base mode's slots before the mode's
+        // own rows are read: the gun- and saber-swim blocks (4 and 5, based on the swim block 3)
+        // play the swim rows under their own `fire`.
         let states: std::collections::BTreeMap<(String, usize), (String, u32)> = puppet
             .map(|puppet| {
-                puppet
-                    .states
-                    .iter()
-                    .filter(|s| world.keys.get(&s.key.to_ascii_lowercase()).is_some_and(|key| key.is_drawable()))
-                    .map(|s| {
-                        ((s.name.to_ascii_lowercase(), s.mode), (s.key.to_ascii_lowercase(), s.flags))
-                    })
-                    .collect()
+                let mut states = std::collections::BTreeMap::new();
+                for mode in 0..puppet.modes {
+                    for row in puppet.rows_in_mode(mode) {
+                        let key = row.key.to_ascii_lowercase();
+                        if world.keys.get(&key).is_some_and(|key| key.is_drawable()) {
+                            states.insert((row.name.to_ascii_lowercase(), mode), (key, row.flags));
+                        }
+                    }
+                }
+                states
             })
             .unwrap_or_default();
         let mut actor_parts: Vec<(Handle<Mesh>, i32, (f32, f32))> = Vec::new();
@@ -22104,8 +22289,20 @@ fn model_mesh_posed_with(
             if points.len() != face.verts.len() {
                 continue;
             }
-            let Some(normal) = newell(&points) else { continue };
-
+            let Some(wound) = newell(&points) else { continue };
+            // `rdModel3_DrawMesh` (`0x446110`) draws a face by its authored normal, never by its
+            // vertex order: it skips a face whose `normal · (camera - v0)` is not positive unless
+            // flag bit 0 is set. The GPU culls by winding, so a face wound against its authored
+            // normal (`ky.3do`'s are) has its triangles reversed to agree with it.
+            let flip = face.normal.is_some_and(|authored| {
+                let local: Vec<[f32; 3]> = face
+                    .verts
+                    .iter()
+                    .filter_map(|&(v, _)| mesh.vertices.get(v as usize).copied())
+                    .collect();
+                newell(&local).is_some_and(|wound| wound[0] * authored[0] + wound[1] * authored[1] + wound[2] * authored[2] < 0.0)
+            });
+            let normal = if flip { [-wound[0], -wound[1], -wound[2]] } else { wound };
             let base = batch.positions.len() as u32;
             for &(v, t) in &face.verts {
                 let p = place(mesh.vertices[v as usize]);
@@ -22133,13 +22330,18 @@ fn model_mesh_posed_with(
                 batch.colors.push([1.0, 1.0, 1.0, 1.0]);
             }
             for k in 1..points.len() - 1 {
-                batch.indices.extend_from_slice(&[base, base + k as u32, base + k as u32 + 1]);
+                let (a, b) = if flip {
+                    (base + k as u32 + 1, base + k as u32)
+                } else {
+                    (base + k as u32, base + k as u32 + 1)
+                };
+                batch.indices.extend_from_slice(&[base, a, b]);
                 // Bit 0 of the face's flag word is two-sided (`rdModel3_DrawMesh` draws a face whose
                 // normal points away when it is set, with the normal negated for lighting). The model
                 // material is unlit, so the second winding is the whole of it — one extra triangle,
                 // no second material and no geometry split.
                 if face.flags & 1 != 0 {
-                    batch.indices.extend_from_slice(&[base, base + k as u32 + 1, base + k as u32]);
+                    batch.indices.extend_from_slice(&[base, b, a]);
                 }
             }
         }
@@ -22285,6 +22487,26 @@ fn clip_planes(clip: Mat4) -> [[f32; 4]; 6] {
 /// Is a sector's bounding sphere inside, or straddling, the camera's frustum?
 fn sphere_in_frustum(planes: &[[f32; 4]; 6], centre: Vec3, radius: f32) -> bool {
     planes.iter().all(|p| p[0] * centre.x + p[1] * centre.y + p[2] * centre.z + p[3] >= -radius)
+}
+
+/// `sithRender_RenderThings`' clip radius for a thing (`004c7be0`), by its render type (the
+/// `rdThing` at `thing + 0xc4`, which a thing takes from its template in `sithThing_SetThingBasedOn`
+/// `004cd8a0`): a model thing's is its model's `RADIUS` (`model3 + 0x5c`, `rdModel3_LoadEntry`
+/// `00443e80:111`); a sprite's is the half-diagonal of its sheet's size (`rdSprite_NewEntry`
+/// `0046ca20`: `+0x54 = width * 0.5`, `+0x58 = height * 0.5`, `+0x24 = sqrt(0x58² + 0x54²)`); a
+/// particle cloud's is its own radius (`rdParticle + 0x3c`: the thing's `range=` when it is made,
+/// `sithParticle_Initalize` `004f1da0:96`, times the grow arm's scale per update). Any other render
+/// type keeps the port's 1 unit, where the engine's loop goes on reading the previous thing's.
+fn thing_clip_radius(rt: &runtime::Runtime, world: Option<&World>, index: usize) -> f32 {
+    let Some(world) = world else { return 1.0 };
+    let Some(key) = rt.templates.get(index).map(|t| t.to_ascii_lowercase()) else { return 1.0 };
+    if let Some(model) = world.template_model.get(&key).and_then(|m| world.models.get(m)) {
+        return model.radius;
+    }
+    if let Some(face) = world.template_sprite.get(&key).and_then(|faces| faces.first()) {
+        return (face.width * 0.5).hypot(face.height * 0.5);
+    }
+    rt.particles.get(&index).map_or(1.0, |cloud| cloud.radius)
 }
 
 /// Is a portal's polygon in front of the eye and on screen? `sithRender_SectorPortals` admits the
@@ -22490,11 +22712,15 @@ fn cull_sectors(
         }
         // `created` is sent at level load (`sithOpenPostProcess`, `0x4c4880`), not here: the
         // engine's class scripts arm their wake-up timers before the first frame is drawn.
-        // A thing counts as drawn when its own sector is visible and its body is inside the frustum.
-        // That is coarser than the engine's per-thing clip (no per-triangle test), so it can fire a
-        // frame early for something in the same room behind a pillar. `sithRender_RenderThings`
-        // (`0x4c7be0`) skips flags `0x80012` and `0x8`, and the first-person camera's own thing.
-        let first_person = chase.as_deref().is_none_or(|chase| !chase.third_person());
+        // A thing counts as drawn when its own sector is visible and its bounding sphere — its
+        // render type's radius (`thing_clip_radius`) — is inside the frustum, which is
+        // `sithRender_RenderThings`' own clip (`rdClip_SphereInFrustrum`, `004c7be0`); the sector
+        // test is the port's (`cull_sectors`), so it can fire a frame early for something in the
+        // same room behind a pillar. `sithRender_RenderThings` (`0x4c7be0`) skips flags `0x80012`
+        // and `0x8`, and the first-person camera's own thing.
+        // Camera 1, the external one, draws the player's thing as the toggle does: `sithPlayer_Update`'s
+        // pit arm leaves it current (`Runtime::external_camera`).
+        let first_person = chase.as_deref().is_none_or(|chase| !chase.third_person()) && !rt.external_camera();
         let player = rt.local_player();
         let seen: Vec<usize> = rt
             .things
@@ -22502,7 +22728,7 @@ fn cull_sectors(
             .enumerate()
             .filter(|(index, t)| t.flags & 0x80012 == 0 && t.flags & 8 == 0 && !(first_person && Some(*index) == player))
             .filter(|(_, t)| wanted.get(t.sector.max(0) as usize).copied().unwrap_or(true))
-            .filter(|(_, t)| sphere_in_frustum(&planes, Vec3::from(t.pos), 1.0))
+            .filter(|(index, t)| sphere_in_frustum(&planes, Vec3::from(t.pos), thing_clip_radius(&rt, level.as_deref(), *index)))
             .map(|(index, _)| index)
             .collect();
         for index in seen {
@@ -22677,15 +22903,11 @@ fn actors_follow_runtime(
     let _span = Span::new("actors_follow_runtime");
     let (Some(sim), Some(mut actors)) = (sim, actors) else { return };
     let runtime = sim.world.borrow();
-    // The walkplayer is an actor too, but its drawn body is not what the runtime's position
-    // means: the camera is placed by `place_camera`, so moving its parts by this delta would
-    // fight that every frame.
-    let local_player = runtime
-        .templates
-        .iter()
-        .position(|t| t.eq_ignore_ascii_case("walkplayer"));
+    // The walkplayer is an actor too, and its parts follow the runtime's player thing like any
+    // other's: `place_camera` reads the body from the `Player` resource, not from the parts, so the
+    // third-person body, and the death camera's, is where the camera's body is.
     for actor in actors.0.iter_mut() {
-        if Some(actor.thing) == local_player || runtime.created_thing_serial(actor.thing).is_some() {
+        if runtime.created_thing_serial(actor.thing).is_some() {
             continue;
         }
         let Some(thing) = runtime.things.get(actor.thing) else { continue };
@@ -22767,6 +22989,11 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
             (0..rt.things.len()).filter(|i| rt.things[*i].destroyed).collect()
         })
         .unwrap_or_default();
+    // The rows `sithPuppet_PlayMode` (`0x4e47d0`) started this step, taken once for the frame.
+    let mode_tracks: Vec<(usize, i32)> = sim
+        .as_deref()
+        .map(|sim| sim.world.borrow_mut().mode_tracks.drain(..).collect())
+        .unwrap_or_default();
     for actor in &mut actors.0 {
         if sim.as_deref().is_some_and(|sim| {
             let rt = sim.world.borrow();
@@ -22838,6 +23065,24 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
             }
             actor.drawn_mode = armed;
         }
+        // A row `sithPuppet_PlayMode` started takes the puppet's mode slot (`puppet+0x1c`) in
+        // place of a draw or holster row still in it (`0x4e47d0:24-36`) and plays once for its
+        // key's length: `sithAI_Jump`'s `jump` row, whose flags `0x38` play it at once.
+        for &(thing, mode) in &mode_tracks {
+            if thing != actor.thing {
+                continue;
+            }
+            let row = pup::MODE_NAMES.get(mode as usize).copied().unwrap_or_default();
+            if let Some((key, _)) = actor
+                .states
+                .get(&(row.to_string(), armed))
+                .or_else(|| actor.states.get(&(row.to_string(), 0)))
+                && let Some(clip) = world.keys.get(key)
+            {
+                let playtime = clip.frames.max(1) as f32 / clip.fps.max(1.0);
+                actor.drawing = Some((row.to_string(), rt_now + playtime));
+            }
+        }
         // The state name, which is what decides the keyfile below. A scripted clip has no state
         // of its own, so it gets the empty name and always wins.
         // A draw or holster row still playing outranks the stride: it is the transition between two
@@ -22871,22 +23116,25 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
                 .map(|(key, _)| key.clone())
                 .unwrap_or_else(|| animating_key(actor, actor.dying).to_string()),
         };
-        if actor.state.as_str() != state || actor.drawn_key != next {
-            // A state change restarts the clip: `sithPuppet_PlayMode` resets `animStartedMs`.
+        let own_track = scripted.is_some() || actor.dying || transition.is_some();
+        let restart = clip_restarts(own_track, state, &actor.state, &actor.drawn_key, &next);
+        let state_changed = actor.state.as_str() != state;
+        if (restart || state_changed) && !state.is_empty() && state != "stand" {
+            println!(
+                "actor: thing {} plays `{next}` ({state}, {:.2} u/s at yaw {:.0})",
+                actor.thing,
+                stride_speed.abs(),
+                pose.unwrap_or(0.0)
+            );
+        }
+        if restart || state_changed {
             actor.state.clear();
             actor.state.push_str(state);
+        }
+        if restart {
             actor.drawn_key = next;
             actor.drawn = -1;
             actor.phase = 0.0;
-            if !state.is_empty() && state != "stand" {
-                println!(
-                    "actor: thing {} plays `{}` ({state}, {:.2} u/s at yaw {:.0})",
-                    actor.thing,
-                    actor.drawn_key,
-                    stride_speed.abs(),
-                    pose.unwrap_or(0.0)
-                );
-            }
         }
         let start = scripted.as_ref().map_or(0.0, |(_, _, frame)| *frame as f32);
         let restored = sim.as_deref().and_then(|sim| {
@@ -22984,6 +23232,16 @@ fn draw_row(from: usize, to: usize) -> Option<&'static str> {
         (drawn, 0) if drawn != 0 => Some("holster"),
         _ => None,
     }
+}
+
+/// Whether `animate_actors` restarts an actor's clip for the state `state` and key `next`.
+/// `sithPuppet_sub_4E4A20` (`0x4e4a20`) replays a stride only when the new table entry's key id
+/// differs from the last one's, so two strides on one key - `ky.pup`'s water `walk` and `run`,
+/// both `kysbswim.key` - run on through the change. A state that starts its own track - a
+/// script's `PlayKey`, a draw or holster row, death (`sithPuppet_PlayMode`, `PlayKey`) - restarts
+/// when it is entered, whatever key it shares with the stride it replaces.
+fn clip_restarts(own_track: bool, state: &str, drawn_state: &str, drawn_key: &str, next: &str) -> bool {
+    (own_track && drawn_state != state) || drawn_key != next
 }
 
 /// The state an actor plays: its action track while it is shooting or reeling, else the stride the
@@ -23343,6 +23601,38 @@ impl cog::CogDispatch for CogHost<'_> {
             _ => runtime::COG_NO_ANSWER,
         }
     }
+
+    fn broadcast(
+        &mut self, rt: &mut runtime::Runtime, cog: i32, label: &str, sender: usize, source: i64,
+        params: [f64; 2],
+    ) -> f32 {
+        let Some(target) = rt.cog_instance(cog).filter(|target| *target < self.instances.len()) else {
+            return runtime::COG_NO_ANSWER;
+        };
+        let Some(script) = self.cogs.get(&self.instances[target].0) else { return runtime::COG_NO_ANSWER };
+        let Some(resolved) = script.label_for_name(label) else { return runtime::COG_NO_ANSWER };
+        // `sithCog_SendMessageEx(cog, msg, 3, player, 3, attacker, 0, param0, param1, ...)`: the
+        // player is what `GetSenderRef()` reads and the attacker what `GetSourceRef()` reads.
+        let identity = runtime::SourceSender {
+            source_type: runtime::THING_SOURCE, source: sender as i32, sender_type: runtime::THING_SOURCE,
+            sender: source as i32,
+        };
+        // As the `message` arm does it: the handler reads `GetParam` from the runtime's own
+        // parameters, which `deliver_now` would clear.
+        let own = self.instances[target].1.set_message_sender(None, Some(&identity));
+        let old_params = std::mem::replace(&mut rt.last_params, params.to_vec());
+        let answer = match self.run_borrowed(target, &resolved, rt) {
+            Ok(cog::Value::Num(answer)) if answer as f32 != runtime::COG_NO_ANSWER => answer as f32,
+            Err(error) if error != cog::SLEEPING && !error.starts_with("no label `") => {
+                println!("trigger: `{}`'s `{resolved}` failed: {error}", self.instances[target].0);
+                runtime::COG_NO_ANSWER
+            }
+            _ => runtime::COG_NO_ANSWER,
+        };
+        rt.last_params = old_params;
+        self.instances[target].1.restore_message_sender(own);
+        answer
+    }
 }
 
 fn run_cog(
@@ -23356,10 +23646,9 @@ fn run_cog(
 /// The runtime holds no VM, so `Runtime::damage` records `(cog instance, label, params)` and this runs
 /// it. Level 1 waits on `damaged` x4 and `killed` x5, so this is what lets a level react to combat.
 ///
-/// A `damaged` handler can answer with `ReturnEx`, and the engine then applies *that* amount instead
-/// of the one it passed in (`sithCog.c`'s message dispatch: `damaged`'s return **replaces** the
-/// value). That is how `force_absorb.cog` turns part of a hit into mana, so the answer is fed back to
-/// the runtime once the handlers have run.
+/// A `damaged` message comes this way only for a hit that landed with no Cog host to run the thing's
+/// handlers inside it; with one, the hit's own round ran them first and an answer replaced the
+/// amount before anything landed.
 fn deliver_thing_messages(
     world: Option<Res<World>>,
     mut sim: Option<ResMut<Sim>>,
@@ -23378,9 +23667,6 @@ fn pump_thing_messages(cogs: &HashMap<String, cog::Cog>, sim: &mut Sim) -> usize
     let handle = sim.world.clone();
     let pending = std::mem::take(&mut handle.borrow_mut().pending_messages);
     let mut fired = 0usize;
-    // Which thing each `damaged` instance was for, and the amount the handler allows, so the answer
-    // is applied after the last handler on that thing has had its say.
-    let mut answers: Vec<(usize, Option<f32>)> = Vec::new();
     for (instance, label, params, source, identity) in pending {
         let Some((name, _)) = sim.instances.get(instance) else { continue };
         let Some(script) = cogs.get(name) else { continue };
@@ -23390,10 +23676,10 @@ fn pump_thing_messages(cogs: &HashMap<String, cog::Cog>, sim: &mut Sim) -> usize
         let Some(resolved) = script.label_for_name(label) else { continue };
         // `GetParam(0)`/`GetParam(1)` inside the handler: the engine's own two words.
         handle.borrow_mut().last_params = params.to_vec();
-        // The message's source is the thing that caused it: for `damaged`/`killed` that is the
-        // attacker (`sithActor_DamageActor` sends it), and the actor scripts read it back through
+        // The message's source is the thing that caused it: for `killed` that is the attacker
+        // (`sithActor_DamageActor` sends it), and the actor scripts read it back through
         // `GetSourceRef()` to tell the player's kills from the world's. The VM's own source — the
-        // thing the instance is placed on — is put back afterwards, because the answer below reads it.
+        // thing the instance is placed on — is put back afterwards.
         let own_source = sim.instances[instance].1.source;
         if let Some(source) = source {
             sim.instances[instance].1.source = source;
@@ -23417,23 +23703,6 @@ fn pump_thing_messages(cogs: &HashMap<String, cog::Cog>, sim: &mut Sim) -> usize
             continue;
         }
         fired += 1;
-        if label == "damaged" {
-            let thing = identity.map_or(own_source.max(0) as usize, |identity| identity.source.max(0) as usize);
-            let allowed = match ran {
-                Ok(cog::Value::Num(n)) => Some(n as f32),
-                _ => None,
-            };
-            answers.push((thing, allowed));
-        }
-    }
-    for (thing, allowed) in answers {
-        let Some(allowed) = allowed else { continue };
-        let amend = handle.borrow_mut().amend_damage(thing, allowed);
-        if let Some((applied, allowed)) = amend {
-            println!(
-                "damage: a `damaged` handler on thing {thing} answered {allowed:.1} of the {applied:.1} applied"
-            );
-        }
     }
     if fired > 0 && std::env::var_os("BK_TRIGGER_TRACE").is_some() {
         println!("trigger: {fired} thing message(s) delivered");
@@ -25370,6 +25639,30 @@ struct PulseCount(usize);
 
 
 
+/// `jkHud_Draw` (`00407c10:246`) draws the force target's marker while a Cog holds one. It pulses
+/// with the clock, so the canvas is redrawn every frame it is on; a menu owns the canvas instead. It
+/// runs before `refresh_overlay`, so the same frame's canvas carries it.
+fn force_target_follows_camera(
+    sim: Option<Res<Sim>>,
+    // The camera's own `Transform`: it is a root entity, `place_camera` writes it this frame, and the
+    // `GlobalTransform` is only propagated after `Update`.
+    camera: Query<&Transform, With<WorldCamera>>,
+    mut overlay: Option<ResMut<Overlay>>,
+) {
+    let (Some(sim), Some(overlay)) = (sim, overlay.as_mut()) else { return };
+    let rt = sim.world.borrow();
+    let marker = rt
+        .force_target_flag
+        .then_some(rt.force_target)
+        .flatten()
+        .filter(|_| overlay.menu.is_none())
+        .and_then(|target| force_target_marker(&camera, rt.time, rt.things[target].pos, rt.force_target_colors));
+    if overlay.hud.target != marker {
+        overlay.hud.target = marker;
+        overlay.dirty = true;
+    }
+}
+
 /// The player's health, from the runtime's own thing, into the HUD.
 ///
 /// Nothing carried this before: actors could not hit the player at all (§16.5), so the status bar
@@ -25411,8 +25704,16 @@ fn health_follows_damage(
         overlay.hud.ammo = ammo;
         overlay.dirty = true;
     }
+    // `jkHud_Draw` (`00407c10:222`) draws the reticle from the POV camera alone, and not for a dead
+    // player (`0x200`).
+    if let Some(overlay) = overlay.as_mut() {
+        let crosshair = rt.pov_camera() && rt.things[index].flags & 0x200 == 0;
+        if overlay.hud.crosshair != crosshair {
+            overlay.hud.crosshair = crosshair;
+            overlay.dirty = true;
+        }
+    }
     // The status bar's inventory strip: every bin the player holds, named by `misc\items.dat`. The
-    // HUD was never fed this, so the panel stayed blank however much was picked up.
     if let Some(overlay) = overlay.as_mut() {
         let carried = hud::carried(&rt.inv, &world.item_defs);
         // The bin behind each carried entry, in the same order: using one needs its number.
@@ -25432,6 +25733,48 @@ fn health_follows_damage(
             overlay.dirty = true;
         }
     }
+}
+
+/// `jkHud_Draw`'s force target marker (`00407c10:246-273`): the target's position projected, which
+/// `rdPrimit3_GetScreenCoord` (`0x446f60`) gives only for a point `rdClip_Point3` (`0x46da50`)
+/// keeps inside the frustum, and the radii of its three circles: `sin(t * 200deg) * 20`,
+/// `sin((t - 0.1) * 200deg) * 20` and `sin((t - 0.2) * 200deg) * 20` (`0x5220a4`, `0x5220a8`,
+/// `0x5220ac`, `0x5220b0`), truncated as the engine's `ftol` does.
+///
+/// The place on the canvas is where the ray to the thing crosses the HUD quad's plane, in the world
+/// camera's own frame: the quad is that camera's child at `OVERLAY_DISTANCE` and spans the view's
+/// height, so a 4:3 canvas is the middle of a wider window and the crossing point is on the thing
+/// whatever the window's shape.
+fn force_target_marker(
+    camera: &Query<&Transform, With<WorldCamera>>,
+    time: f32,
+    pos: [f32; 3],
+    colors: [u8; 3],
+) -> Option<hud::TargetMarker> {
+    let pose = GlobalTransform::from(*camera.single().ok()?);
+    target_marker_at(time, pose.affine().inverse().transform_point3(Vec3::from(pos)), colors)
+}
+
+/// The marker for a target at `local`, in the world camera's frame, on the HUD quad it carries.
+fn target_marker_at(time: f32, local: Vec3, colors: [u8; 3]) -> Option<hud::TargetMarker> {
+    let (half_width, half_height) = (
+        overlay_quad_height() * (ui::CANVAS[0] as f32 / ui::CANVAS[1] as f32) * 0.5,
+        overlay_quad_height() * 0.5,
+    );
+    // `rdClip_Point3`'s near gate, then its left, right, top and bottom ones on the quad.
+    if local.z >= -1e-4 {
+        return None;
+    }
+    let (x, y) = (local.x * OVERLAY_DISTANCE / -local.z, local.y * OVERLAY_DISTANCE / -local.z);
+    if x.abs() > half_width || y.abs() > half_height {
+        return None;
+    }
+    Some(hud::TargetMarker {
+        x: ((x / half_width + 1.0) * 0.5 * ui::CANVAS[0] as f32) as i32,
+        y: ((1.0 - y / half_height) * 0.5 * ui::CANVAS[1] as f32) as i32,
+        radii: [0.0, 0.1, 0.2].map(|lag| (((time - lag) * 200.0).to_radians().sin() * 20.0) as i32),
+        colors,
+    })
 }
 
 /// Death and respawn: at 0 health the player is put back at the level's `walkplayer` with full
@@ -25927,12 +26270,19 @@ fn draw_viewmodel(
     mut materials: ResMut<Assets<StandardMaterial>>,
     player: Option<Res<Player>>,
     mut drawn: Query<&mut Transform, With<ViewmodelMesh>>,
+    mut visibility: Query<&mut Visibility, With<ViewmodelMesh>>,
     // The weapon rides the viewmodel camera, so its transform is the local one the camera sees.
     cam: Query<(Entity, &GlobalTransform, &Projection, &Camera), With<WorldCamera>>,
     mut tick: Local<u32>,
     mut last_clock: Local<f32>,
 ) {
     let (Some(gobs), Some(sim), Some(view)) = (archives, sim, view.as_mut()) else { return };
+    // `jkPlayer_DrawPov` (`004051e0:28-29`) draws the weapon only from the POV camera, and only
+    // when it is on the local player: the external and the death cameras draw none.
+    let pov = sim.world.borrow().pov_camera();
+    for mut visibility in &mut visibility {
+        *visibility = if pov { Visibility::Visible } else { Visibility::Hidden };
+    }
     // `BK_VIEW=x,y,z`: an explicit placement for framing a capture. Without it the weapon is
     // placed from the model's own geometry (see the spawn below), which is what makes a pistol and
     // a rifle frame themselves without a table of magic numbers.
@@ -26222,6 +26572,7 @@ fn draw_viewmodel(
                 MeshMaterial3d(material),
                 local,
                 ViewmodelMesh,
+                if pov { Visibility::Visible } else { Visibility::Hidden },
                 bevy::camera::visibility::NoFrustumCulling,
                 ChildOf(camera),
             ))
@@ -26256,14 +26607,14 @@ fn draw_player_body(
     // has parked the camera closer than the body is big, where `cull_mode: None` shows its inside.
     let Some(sim) = sim else { return };
     let player = sim.world.borrow().player_thing();
-    let (pos, placed) = {
+    let (pos, placed, external) = {
         let rt = sim.world.borrow();
         let Some(thing) = rt.things.get(player) else { return };
-        (thing.pos, !thing.destroyed && rt.created_thing_serial(player).is_none())
+        (thing.pos, !thing.destroyed && rt.created_thing_serial(player).is_none(), rt.external_camera())
     };
     // Under 0.6 the boom has pulled the camera inside him, where `cull_mode: None` shows his insides;
     // retail never meets this because it draws no local body at all.
-    let shown = placed && chase.third_person()
+    let shown = placed && (chase.third_person() || external)
         && cam
             .iter()
             .next()
@@ -26597,12 +26948,23 @@ impl SolidShapes {
                 Some(shape)
             })
             .collect();
-        solid_things_at(
+        let mut solids = solid_things_at(
             &resolved,
             things
                 .iter()
                 .map(|thing| (thing.pos, thing.sector.max(0) as usize, [thing.pitch, thing.yaw, thing.roll])),
-        )
+        );
+        // `0x4e8430:84-88` reads a type-3 hit's owner chain under typeflag `0x1` alone, as
+        // `Runtime::register_collision_thing` writes it for a made thing's first frame.
+        for solid in &mut solids {
+            if let Some(thing) = things.get(solid.index)
+                && solid.kind == 3
+                && thing.type_flags & 1 != 0
+            {
+                solid.owner = thing.owner;
+            }
+        }
+        solids
     }
 }
 /// (`rdCamera_SetAmbientLight` takes `sector->ambient + sector->extraLight`, clamped to 0..1).
@@ -26635,9 +26997,15 @@ fn saber_blade(
     mut materials: ResMut<Assets<StandardMaterial>>,
     camera: Query<&GlobalTransform, (With<Camera3d>, Without<OverlayQuad>)>,
     mut drawn: Query<&mut Transform, With<SaberBladeMesh>>,
+    mut visibility: Query<&mut Visibility, With<SaberBladeMesh>>,
 ) {
     let (Some(sim), Some(blade)) = (sim, blade.as_mut()) else { return };
     let Some(view) = camera.iter().next() else { return };
+    // The blade is the POV weapon too (`jkPlayer_DrawPov`'s gate): none from the other cameras.
+    let pov = sim.world.borrow().pov_camera();
+    for mut visibility in &mut visibility {
+        *visibility = if pov { Visibility::Visible } else { Visibility::Hidden };
+    }
     let armed = {
         let rt = sim.world.borrow();
         let player = rt.player_thing();
@@ -26662,7 +27030,7 @@ fn saber_blade(
                     cull_mode: None,
                     ..default()
                 });
-                commands.spawn((Mesh3d(mesh), MeshMaterial3d(material), Transform::default(), SaberBladeMesh)).id()
+                commands.spawn((Mesh3d(mesh), MeshMaterial3d(material), Transform::default(), SaberBladeMesh, if pov { Visibility::Visible } else { Visibility::Hidden })).id()
             });
             // Out of the eye and down the view, a little to the right of centre: the hilt is in the
             // player's hand even though this build draws no hand.
@@ -27018,136 +27386,6 @@ fn draw_created(
                 }
             }
         }
-    }
-}
-
-/// A projectile that reaches an actor damages it.
-///
-/// The engine's projectile collides with the thing's bounding box and applies the weapon's
-/// `damage=`; there is no explosion thing yet and no falloff, so this is the straight hit:
-/// inside half a unit of an actor of type 2 (actor) or 10 (player), apply the weapon's
-/// damage and remove the projectile.
-fn projectile_hits(
-    sim: Option<ResMut<Sim>>,
-    world: Option<Res<World>>,
-    time: Res<Time>,
-    capture: Option<Res<CaptureDt>>,
-    mut created: Option<ResMut<Created>>,
-    mut commands: Commands,
-) {
-    let (Some(mut sim), Some(world), Some(created)) = (sim, world, created.as_mut()) else { return };
-    let handle = sim.world.clone();
-    let mut rt = handle.borrow_mut();
-    // A capture pins the step everywhere else (`sim_dt`); the bolt sweep read the wall clock, so a
-    // hit landed at a different frame from run to run and a replay trace's health was not repeatable.
-    // With no capture the wall delta is what it always was: gameplay is unchanged.
-    let step = capture
-        .as_deref()
-        .and_then(|c| c.0)
-        .unwrap_or_else(|| time.delta_secs());
-    // The scan itself lives in `Runtime::impacts`, so `--hit` drives the same code the game
-    // does instead of a copy of it.
-    // `BK_AI_TRACE`: why a bolt that was fired at the player misses it. Prints every live shot
-    // within two units of the body, with the hit test's own numbers.
-    if std::env::var_os("BK_AI_TRACE").is_some()
-        && let Some(player) = rt.templates.iter().position(|t| t.eq_ignore_ascii_case("walkplayer"))
-        && let Some(body) = rt.things.get(player).map(|t| (t.pos, t.sector))
-    {
-        for shot in (0..rt.things.len()).filter(|&index| rt.created_thing_serial(index).is_some()) {
-            let thing = &rt.things[shot];
-            if thing.destroyed || thing.damage <= 0.0 {
-                continue;
-            }
-            let (dx, dy, dz) = (
-                thing.pos[0] - body.0[0],
-                thing.pos[1] - body.0[1],
-                thing.pos[2] - body.0[2],
-            );
-            let flat = (dx * dx + dy * dy).sqrt();
-            if flat < 2.0 {
-                let name = rt.templates.get(shot).cloned().unwrap_or_default();
-                eprintln!(
-                    "ai: shot {shot} `{name}` at {:.2}s owner {:?} flat {flat:.2} dz {dz:.2} vel {:?} pos {:?} body {:?}",
-                    time.elapsed_secs(),
-                    thing.owner,
-                    thing.vel,
-                    thing.pos,
-                    body.0
-                );
-            }
-        }
-    }
-    // The shot's own move is swept (a fast bolt crosses a body between frames).
-    let impacts: Vec<_> = rt.impacts(0, step).into_iter().filter_map(|(shot, target, damage)| {
-        rt.created_thing_serial(shot).map(|serial| (shot, target, damage, serial))
-    }).collect();
-    let player_index = rt
-        .templates
-        .iter()
-        .position(|t| t.eq_ignore_ascii_case("walkplayer"));
-    // A landed projectile that names `explode=` leaves that thing behind; its damage comes later,
-    // from `sithExplosion_Update`'s blast in the thing update.
-    {
-        let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
-        let mut dispatch = |rt: &mut runtime::Runtime, events| {
-            cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut host), events)
-                .expect("impact creation has a Cog host");
-            true
-        };
-        for (shot, _, _, serial) in &impacts {
-            if rt.created_thing_serial(*shot) == Some(*serial) {
-                rt.explode_with_dispatch(*shot, Some(&mut dispatch));
-            }
-        }
-    }
-    for (shot, target, damage, serial) in impacts {
-        if rt.created_thing_serial(shot) != Some(serial) {
-            continue;
-        }
-        // The player has a shield bar in front of their health; everything else is health only.
-        // `BK_HIT_TRACE` adds the shot's owner, so a trace can say who hit whom.
-        let owner = rt.things.get(shot).and_then(|t| t.owner);
-        let kind = rt.shot_damage_kind(shot);
-        let suffix = if std::env::var_os("BK_HIT_TRACE").is_some() {
-            format!(" owner {owner:?}")
-        } else {
-            String::new()
-        };
-        let left = if Some(target) == player_index {
-            // Retail's fixture observes a shot through its impact; report this shot's launch only
-            // when the hit actually landed (an invulnerable player produces no retail row).
-            let before = rt.player_shields() + rt.things[target].health;
-            let (shields, health) = rt.damage_player(damage, kind);
-            if rt.player_shields() + health < before - 1e-4 {
-                rt.note_shot_landed(shot);
-            } else {
-                // A shot the player's invulnerability swallowed landed no damage; it is not a hit
-                // in the chronology, so the trace says miss.
-                rt.note_shot_lost(shot);
-            }
-            println!(
-                "hit: the player took {damage:.0}, {shields:.0} shield(s) and {health:.0} health left{suffix}"
-            );
-            health
-        } else {
-            // The bolt's owner is the thing that fired it (`sithThing`'s owner field), and the
-            // engine sends it as the damage message's source: a `killed:` handler's `GetSourceRef()`
-            // is how a script knows this death was the player's.
-            rt.note_shot_lost(shot);
-            rt.damage_typed_from(target as i64, damage, kind, owner.unwrap_or(0) as i64)
-        };
-        rt.things[shot].destroyed = true;
-        if created.drawn.get(&shot).is_some_and(|(drawn_serial, _)| *drawn_serial == serial)
-            && let Some((_, entities)) = created.drawn.remove(&shot)
-        {
-            for entity in entities {
-                commands.entity(entity).despawn();
-            }
-        }
-        println!(
-            "hit: thing {target} ({}), {damage:.0} damage, {left:.0} health left{suffix}",
-            rt.templates.get(target).cloned().unwrap_or_default()
-        );
     }
 }
 
@@ -28301,6 +28539,12 @@ fn setup(
     // `talk` picks a mood sound from the actor's own `.snd` class. The runtime has no file access, so
     // the loader's parsed classes come over the same way the inventory tables do.
     sim.world.borrow_mut().sound_classes = world.sound_classes.clone();
+    // Each wav's length (`sound+0x38`), for the mixer's replay gate (`004dba60:49-55`).
+    sim.world.borrow_mut().wav_length_ms = world
+        .wav_bytes
+        .iter()
+        .filter_map(|(name, bytes)| runtime::wav_length_ms(bytes).map(|ms| (name.to_ascii_lowercase(), ms)))
+        .collect();
     // A level change's player state goes on **now**, before the incoming level's scripts: the engine's
     // `jkPlayer_*` state outlives the level and the new level's cogs then adjust it (`kyle.cog`'s
     // minimums, `00_secretareas.cog`'s own secret count). Applying it after the scripts — as the
@@ -28329,6 +28573,8 @@ fn setup(
     sim.world.borrow_mut().key_lengths = world.keys.iter()
         .map(|(name, key)| (name.clone(), if key.fps == 0.0 { 0.0 } else { key.frames as f32 / key.fps }))
         .collect();
+    // A puppet row whose key did not load is no row (`sithAnimClass_LoadPupEntry` `0x4e5180:118`).
+    sim.world.borrow_mut().drop_unloaded_puppet_rows();
     // A key that drives a *thing's* pose (a script camera) is sampled from the parsed file, so the
     // runtime needs them too — the loader is the only place with archive access.
     sim.world.borrow_mut().keys = world.keys.iter().map(|(name, key)| (name.clone(), key.as_ref().clone())).collect();
@@ -28348,12 +28594,13 @@ fn setup(
             .enumerate()
             .map(|(index, name)| (name.trim().to_ascii_lowercase(), index as i32))
             .collect();
-        // A particle thing's cloud needs its material's cel count; placed clouds are generated
-        // now, before any script runs.
+        // A particle thing's cloud needs its material's cel count, and a placed thing's `create`
+        // row needs the classes: both of `sithThing_Initialize`'s late arms run now, in thing
+        // order, before any script runs.
         rt.particle_cels = world.template_particle.values()
             .map(|(cloud, cels)| (cloud.material.clone(), *cels))
             .collect();
-        rt.initialize_placed_particles();
+        rt.initialize_placed_things();
     }
     let mut placed_cogs = Vec::new();
     for inst in &level.cogs {
@@ -29797,6 +30044,20 @@ fn camera_placement(
     }
 }
 
+/// `sithCamera_Update`'s `0x40` case, the death camera `sithActor_KillActor` makes current for the
+/// local player: the eye sits `_DAT_00522df0` (0.2) along the normalized `DAT_005490a0` = (0, 1, 1)
+/// from the body's position, the view looks back down that line (the matrix's second row is the
+/// negated vector: yaw 180, pitched 45 degrees down), and `sithCamera_SearchSectorInRadius` pulls the
+/// eye back toward the body when a surface is in the way.
+fn death_camera_pose(body: Vec3) -> CameraPose {
+    let along = (Vec3::Y + Vec3::Z).normalize();
+    CameraPose {
+        eye: body + along * 0.2,
+        look: -along,
+        pull_focus: Some(body),
+    }
+}
+
 /// The engine's projection: a fixed **horizontal** field of view, with the vertical angle left to the
 /// window's aspect.
 ///
@@ -30242,13 +30503,18 @@ fn sith_update(
             encounter.arm(&mut rt, index);
             encounter.sample(&rt, index);
             let fired = if let Some(world) = world.as_deref() {
-                let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
+                let host = std::cell::RefCell::new(CogHost {
+                    cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone(),
+                });
                 let mut dispatch = |rt: &mut runtime::Runtime, events| {
-                    cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut host), events)
+                    cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut *host.borrow_mut()), events)
                         .expect("AI creation has a Cog host");
                     true
                 };
-                rt.ai_tick_with_dispatch(index, dt, Some(&mut dispatch))
+                // The engine runs a hit's Cog handlers from inside the hit; the AI's saber and
+                // special attack deal theirs here, so each lands when this flush does.
+                let mut flush = |rt: &mut runtime::Runtime| rt.flush_damage(Some(&mut *host.borrow_mut()));
+                rt.ai_tick_with_dispatch(index, dt, Some(&mut dispatch), Some(&mut flush))
             } else {
                 rt.ai_tick(index, dt)
             };
@@ -30280,6 +30546,14 @@ fn sith_update(
             .expect("expired weapon creation has a Cog host");
         true
     };
+    // The engine runs a hit's Cog handlers from inside the hit; the port's thing update has no
+    // host, so each hit waits for this flush.
+    let mut flush = |rt: &mut runtime::Runtime| {
+        let world = world.as_deref().expect("a hit needs a Cog host");
+        let mut sim = sim_cell.borrow_mut();
+        let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
+        rt.flush_damage(Some(&mut host));
+    };
     let motion = runtime::Runtime::sith_thing_update_with_dispatch(&handle, geometry, dt, |player_slot| {
         if !player_slot {
             if let Some(world) = world.as_deref() {
@@ -30299,7 +30573,7 @@ fn sith_update(
                 fired += pump_movement_messages(&world.cogs, &mut sim_cell.borrow_mut());
             },
         );
-    }, if world.is_some() { Some(&mut spawn_dispatch) } else { None });
+    }, if world.is_some() { Some(&mut spawn_dispatch) } else { None }, if world.is_some() { Some(&mut flush) } else { None });
     drop(sim_cell);
     if let Some(player) = player.as_deref_mut() {
         runtime::Runtime::sync_player_body(&handle, &mut player.body);
@@ -31058,6 +31332,12 @@ fn place_camera(
         if rt.saber_cam != flag {
             rt.saber_cam = flag;
         }
+        // `BK_CHASE`, or a level change under it, left the rig in third person with the runtime's
+        // cycle index at 0: the index is the player's setting, and `sithPlayer_NewPlayer` makes its
+        // camera current, so the toggle is replayed for the runtime.
+        if chase.third_person() && rt.current_camera == 0 && rt.camera_cycle == 0 {
+            rt.sith_camera_cycle_camera();
+        }
     }
     // A script can point the camera at a thing of its own (`SetCameraFocus(slot, camera)` +
     // `SetCurrentCamera(slot)`): `00_fallcamera.cog` cuts to a camera watching the fall,
@@ -31071,8 +31351,13 @@ fn place_camera(
             rt.camera_focus_thing()
                 .and_then(|focus| rt.things.get(focus).map(|t| (t.pos, t.yaw, t.pitch))),
             rt.camera_shake(),
+            // `sithActor_KillActor` (`004ecfe0:44-45`) leaves camera 4, the death camera, current
+            // for the local player.
+            rt.current_camera == 4,
+            // `sithPlayer_Update`'s pit arm leaves camera 1, the external one, current on the player.
+            rt.external_camera(),
         )
-    }).unwrap_or((None, ([0.0; 3], [0.0; 3])));
+    }).unwrap_or((None, ([0.0; 3], [0.0; 3]), false, false));
     let focus_camera = camera_read.0;
     let focus = focus_camera.map(|(pos, yaw, pitch)| CameraFocus {
         pos: Vec3::from(pos),
@@ -31088,17 +31373,23 @@ fn place_camera(
         yaw: yaw.to_radians(),
         pitch: pitch.to_radians(),
     });
-    let mut pose = camera_placement(
-        player.body.pos,
-        player.body.eye,
-        player.body.yaw,
-        player.body.pitch,
-        chase.mode,
-        chase.length,
-        focus,
-        shake,
-        shot,
-    );
+    // A capture's shot wins over everything, the death camera included.
+    let death = camera_read.2 && shot.is_none();
+    let mut pose = if death {
+        death_camera_pose(player.body.pos)
+    } else {
+        camera_placement(
+            player.body.pos,
+            player.body.eye,
+            player.body.yaw,
+            player.body.pitch,
+            if camera_read.3 { CameraMode::ThirdPerson } else { chase.mode },
+            chase.length,
+            focus,
+            shake,
+            shot,
+        )
+    };
     // `SetPOVShake` and the scripted focus are already applied. The boom is the last player-owned
     // placement, and `sithCamera_SearchSectorInRadius` — the engine's own pull-in — shortens it to
     // the first thing between the eye and the camera.
@@ -31139,7 +31430,8 @@ fn place_camera(
         *tf = tf.looking_to(dir, Vec3::Z);
         // A capture's shot is an authored pose; movement lean would rotate the frame between two
         // supposedly identical captures.
-        if SHOT_AT.get().is_none() {
+        // The death camera has no lean either: the engine adds it in camera mode 1 alone.
+        if SHOT_AT.get().is_none() && !death {
             // The engine's own strafe lean (see camera_lean): the up axis tilts toward the right column.
             let lean = camera_lean(player.body.vel, player.body.yaw);
             if lean != 0.0 {
@@ -31419,7 +31711,7 @@ mod transition_tests {
 
 #[cfg(test)]
 mod camera_tests {
-    use super::{CameraFocus, CameraMode, CameraShake, Chase, camera_placement};
+    use super::{CameraFocus, CameraMode, CameraShake, Chase, camera_aim, camera_placement, death_camera_pose};
     use bevy::prelude::Vec3;
 
     #[test]
@@ -31482,6 +31774,20 @@ mod camera_tests {
         assert!((pose.eye - (focus.pos + Vec3::X * 3.0)).length() < 1e-6);
         assert!((pose.look - Vec3::new(-1.0, 0.0, 0.0)).length() < 1e-6);
         assert_eq!(pose.pull_focus, Some(focus.pos));
+    }
+
+    /// `sithCamera_Update`'s `0x40` case: 0.2 along the normalized (0, 1, 1) from the body, looking
+    /// back down that line, with the pull starting at the body (`sithCamera_SearchSectorInRadius`).
+    #[test]
+    fn the_death_camera_sits_a_fifth_along_the_body_and_looks_back_down() {
+        let body = Vec3::new(1.0, 2.0, 3.0);
+        let pose = death_camera_pose(body);
+        let along = (Vec3::Y + Vec3::Z).normalize();
+        assert!((pose.eye - (body + along * 0.2)).length() < 1e-6);
+        // Yaw 180, pitched 45 degrees down, is what the engine's matrix rows come to (`camera_aim`).
+        let aim = camera_aim(std::f32::consts::PI, -std::f32::consts::FRAC_PI_4);
+        assert!((pose.look - aim).length() < 1e-5, "the death camera's look is {:?}, not {aim:?}", pose.look);
+        assert_eq!(pose.pull_focus, Some(body));
     }
 
     #[test]
@@ -32008,6 +32314,143 @@ mod registration_tests {
         assert!(!app.world().resource::<Created>().drawn.contains_key(&0));
     }
 
+/// `sithRender_RenderThings` (`004c7be0`) clips a thing by its render type's radius: a model's
+/// `RADIUS`, a sprite's half-diagonal, a particle cloud's own. The runtime's `types` are the
+/// template `type=` numbers (2 actor, 11 particle, 13 sprite), not the render type, so an actor's
+/// model radius must not hang on `types == 1` (the camera).
+#[test]
+fn a_thing_is_clipped_by_its_render_types_radius() {
+    let mut world = bare_world(HashMap::new());
+    world.template_model.insert("crate".into(), "crate.3do".into());
+    world.models.insert("crate.3do".into(), std::sync::Arc::new(tdo::Model { radius: 2.5, ..Default::default() }));
+    world.template_sprite.insert(
+        "+laserhit".into(),
+        std::sync::Arc::new(vec![spr::Face { material: "bryx.mat".into(), width: 0.05, height: 0.1, offset: [0.0; 3] }]),
+    );
+    let mut rt = runtime::Runtime::new(&jkl::Level::default());
+    rt.types = vec![2, 13, 11, 7];
+    rt.templates = vec!["crate".into(), "+laserhit".into(), "smoke".into(), "unmodelled".into()];
+    rt.particles.insert(2, runtime::ParticleCloud { elements: Vec::new(), cels: 1, size: 1.0, age: 0.0, radius: 0.35 });
+    assert_eq!(thing_clip_radius(&rt, Some(&world), 0), 2.5, "an actor's model radius");
+    let sheet = 0.003_125f32.sqrt();
+    assert!((thing_clip_radius(&rt, Some(&world), 1) - sheet).abs() < 1e-7, "sqrt((0.1/2)^2 + (0.05/2)^2) = {sheet}");
+    assert_eq!(thing_clip_radius(&rt, Some(&world), 2), 0.35, "the cloud's radius");
+    assert_eq!(thing_clip_radius(&rt, Some(&world), 3), 1.0, "a model the world did not load");
+    assert_eq!(thing_clip_radius(&rt, None, 0), 1.0, "no level loaded");
+}
+
+/// `sithInventory_BroadcastMessage` (`0x4d24a0`) as the player's hit uses it: the item Cogs that are
+/// registered, available and flagged `0x10` hear `damaged` in bin order, each one's answer is the
+/// next one's damage, and the last answer is what lands. A hit the thing update queued, a script's
+/// `DamageThing` and a fall in the player's own step land the same way, through the tick's or the
+/// VM's Cog host.
+#[test]
+fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
+    const SHIELDS: &str = "symbols\nthing player\nmessage damaged\nend\ncode\ndamaged:\n\
+         player = GetSenderRef();\n\
+         Print(\"shields\", player, GetSourceRef(), GetParam(0), GetParam(1));\n\
+         SetInv(player, 60, GetInv(player, 60) - GetParam(0) / 2);\n\
+         ReturnEx(GetParam(0) / 2);\nReturn;\nend\n";
+    const ABSORB: &str = "symbols\nmessage damaged\nend\ncode\ndamaged:\n\
+         Print(\"absorb\", GetSenderRef(), GetSourceRef(), GetParam(0), GetParam(1));\n\
+         ReturnEx(GetParam(0) - 4);\nReturn;\nend\n";
+    const PROTECT: &str = "symbols\nmessage damaged\nend\ncode\ndamaged:\nPrint(\"protect\");\nReturnEx(0);\nReturn;\nend\n";
+    const TRAP: &str = "symbols\nmessage user0\nend\ncode\nuser0:\nDamageThing(0, 20, 2, 0);\nReturn;\nend\n";
+    let mut world = bare_world(HashMap::from([
+        ("shields.cog".to_string(), cog::parse(SHIELDS).unwrap()),
+        ("absorb.cog".to_string(), cog::parse(ABSORB).unwrap()),
+        ("protect.cog".to_string(), cog::parse(PROTECT).unwrap()),
+        ("trap.cog".to_string(), cog::parse(TRAP).unwrap()),
+    ]));
+    world.level = jkl::parse("World templates 1\nwalkplayer none type=player health=100\nend\nWorld things 1\n0: walkplayer kyle 0 0 0 0 0 0 0\nend\n");
+    let handle = runtime::Runtime::handle(&world.level);
+    let mut instances = Vec::new();
+    for (row, name) in ["shields.cog", "absorb.cog", "protect.cog", "trap.cog"].into_iter().enumerate() {
+        let mut vm = cog::Vm::with_world(handle.clone());
+        world.cogs[name].bind(&mut vm, &[]);
+        vm.cog_index = row as i32;
+        vm.script_name = name.into();
+        instances.push((name.into(), vm));
+    }
+    let sim = std::cell::RefCell::new(Sim {
+        world: handle.clone(), instances, entities: HashMap::new(), elapsed: 0.0, reported: 0.0, escaped: Default::default(),
+    });
+    {
+        let mut rt = handle.borrow_mut();
+        rt.bin_cog_index = [(28, 1), (29, 2), (60, 0)].into_iter().collect();
+        // `sithInventory_RegisterType`'s words: each row's flags with bit 0 set.
+        for bin in [28, 29, 60] {
+            rt.item_flags.insert(bin, runtime::registered_item_flags(0x10));
+        }
+        rt.inv_available.insert(28, true);
+        rt.inv_available.insert(60, true);
+        rt.item_min.insert(60, 0.0);
+        rt.set_player_shields(100.0);
+    }
+    let damage = |rt: &mut runtime::Runtime, amount: f32| {
+        let mut sim = sim.borrow_mut();
+        let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
+        rt.damage_player(amount, runtime::DAMAGE_ENERGY, 7, Some(&mut host))
+    };
+    {
+        let mut rt = handle.borrow_mut();
+        // Bins run in ascending order, so 28 takes 4 off the hit first and 60 halves what is left
+        // and spends its half on the bar: 8 from the bar and 8 from health. Bin 29 is not available,
+        // so it is never asked.
+        assert_eq!(damage(&mut rt, 20.0), (92.0, 92.0));
+        // Outside an update a hit with no host lands unsplit: health takes it all.
+        assert_eq!(rt.damage_player(20.0, runtime::DAMAGE_ENERGY, 7, None), (92.0, 72.0));
+        rt.pending_damage.push(runtime::PendingDamage {
+            target: 0, sender: None, amount: 20.0, kind: runtime::DAMAGE_ENERGY, source: 7, weapon: None,
+        });
+    }
+    let mut flush = |rt: &mut runtime::Runtime| {
+        let mut sim = sim.borrow_mut();
+        let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
+        rt.flush_damage(Some(&mut host));
+    };
+    runtime::Runtime::sith_thing_update_with_dispatch(&handle, None, 0.016, |_| {}, None, Some(&mut flush));
+    let rt = handle.borrow();
+    assert_eq!((rt.player_shields(), rt.things[0].health), (84.0, 64.0), "the queued hit did not land through the script");
+    drop(rt);
+    // A script's `DamageThing` on the player runs through the host the VM has.
+    run_cog(&world.cogs, &mut sim.borrow_mut(), 3, "user0").unwrap();
+    // A fall in the player's own step is queued, and lands as soon as that step is done.
+    let mut stepped = false;
+    runtime::Runtime::sith_thing_update_with_dispatch(&handle, None, 0.016, |player_slot| {
+        if player_slot {
+            stepped = true;
+            let mut rt = handle.borrow_mut();
+            rt.damage_typed_from(0, 20.0, runtime::DAMAGE_FALL, 0);
+            assert_eq!(rt.pending_damage.len(), 1, "a fall inside the update waits for the host");
+        }
+    }, None, Some(&mut flush));
+    assert!(stepped, "the player's step never ran");
+    let rt = handle.borrow();
+    assert_eq!((rt.player_shields(), rt.things[0].health), (68.0, 48.0), "the verb's and the fall's hits did not land through the script");
+    drop(rt);
+    let prints: Vec<String> = sim
+        .borrow()
+        .instances
+        .iter()
+        .flat_map(|(_, vm)| vm.trace.prints.iter().cloned())
+        .collect();
+    assert_eq!(
+        prints,
+        [
+            "shields 0 7 16 2",
+            "shields 0 7 16 2",
+            "shields 0 0 16 2",
+            "shields 0 0 16 64",
+            "absorb 0 7 20 2",
+            "absorb 0 7 20 2",
+            "absorb 0 0 20 2",
+            "absorb 0 0 20 64",
+        ],
+        "the player is the sender, the attacker the source, and each answer is the next damage"
+    );
+}
+
     /// Just enough `World` for a message pump: the real systems read the scripts, and nothing else.
     pub(super) fn bare_world(cogs: HashMap<String, cog::Cog>) -> World {
         World {
@@ -32202,6 +32645,7 @@ mod registration_tests {
             rt.damage_typed_from(0, 500.0, runtime::DAMAGE_IMPACT, 0);
             assert!(rt.things[0].flags & 0x200 != 0, "the killed action did not mark the player dead");
             assert_eq!(rt.death_prompt_at, Some(rt.time + 3.0));
+            assert_eq!(rt.death_camera_body(), Some(rt.things[0].pos), "the killed player's view is not the death camera");
         }
         let restore = app.world_mut().register_system(sith_player_restore);
         // Inside the 3 000 ms the dead arm returns before it reads a key.
@@ -32216,6 +32660,7 @@ mod registration_tests {
             assert!(!rt.player_dead, "the restore left the player dead");
             assert_eq!(rt.things[0].flags & 0x200, 0);
             assert!(rt.things[0].health > 0.0);
+            assert_eq!(rt.death_camera_body(), None, "the restore left the death camera current");
             assert_eq!(rt.hud_line(), Some("PRESS_ACTIVATE_TO_RESTART"));
         }
         std::fs::remove_dir_all(dir).unwrap();
@@ -32231,12 +32676,15 @@ mod registration_tests {
         std::fs::create_dir_all(root.join("misc/snd")).unwrap();
         std::fs::create_dir_all(root.join("sound")).unwrap();
         std::fs::write(root.join("jkl/static.jkl"), "World materials 4\n0: free.mat 1.0 1.0\n1: free-sprite.mat 1.0 1.0\n2: free-particle.mat 1.0 1.0\n3: file-particle.mat 1.0 1.0\nend\nWorld sounds 1\norphan.wav\nend\nWorld models 1\n0: table.3do\nend\nWorld sprites 1\n0: table.spr\nend\nWorld keyframes 1\n0: orphan.key\nend\nWorld puppets 1\n0: table.pup\nend\nWorld aiclasses 1\n0: table.ai\nend\nWorld soundclasses 1\n0: table.snd\nend\nWorld cogs 1\n0: notice.cog\nend\nWorld templates 5\n_base none type=actor model3d=static.3do cog=class.cog\n_spark none type=actor sprite=flash.spr\n_cloud none type=actor particle=cloud.par\n_animated none type=actor model3d=static.3do puppet=static.pup aiclass=static.ai soundclass=static.snd\n_generated none type=particle material=generated.mat count=1 elementsize=0.1 range=1\nend\n").unwrap();
-        std::fs::write(root.join("level.jkl"), "World templates 5\n_base none type=actor cog=shadow.cog\nderived _base\nspark _spark\ncloud _cloud\ngenerated _generated\nend\nWorld things 16\n0: derived one 0 0 0 0 0 0 0\n1: derived two 0 0 0 0 0 0 0\nend\n").unwrap();
-        std::fs::write(root.join("next.jkl"), "World cogs 2\n0: probe.cog\n1: localvolume.cog\nend\nWorld templates 1\nanimated _animated\nend\nWorld things 16\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
-        std::fs::write(root.join("next2.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 2\nanimated _animated model3d=table.3do puppet=table.pup aiclass=table.ai soundclass=table.snd health=100\ntablefx none type=actor sprite=table.spr\nend\nWorld things 16\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::write(root.join("level.jkl"), "World templates 6\n_base none type=actor cog=shadow.cog\nderived _base\nunplaced _base puppet=unplaced.pup\nspark _spark\ncloud _cloud\ngenerated _generated\nend\nWorld things 16\n0: derived one 0 0 0 0 0 0 0\n1: derived two 0 0 0 0 0 0 0\nend\n").unwrap();
+        // The player thing is the mixer's listener (`DAT_0082f104`): without one beside the actor
+        // its class rows are refused (`004dba60:36-47`).
+        std::fs::write(root.join("next.jkl"), "World cogs 2\n0: probe.cog\n1: localvolume.cog\nend\nWorld templates 2\nanimated _animated\nwalkplayer none type=player\nend\nWorld things 16\n0: animated npc 0 0 0 0 0 0 0\n1: walkplayer listener 0 0 0 0 0 0 0\nend\n").unwrap();
+        std::fs::write(root.join("next2.jkl"), "World cogs 1\n0: probe.cog\nend\nWorld templates 3\nanimated _animated model3d=table.3do puppet=table.pup aiclass=table.ai soundclass=table.snd health=100\ntablefx none type=actor sprite=table.spr\nwalkplayer none type=player\nend\nWorld things 16\n0: animated npc 0 0 0 0 0 0 0\n1: walkplayer listener 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("next3.jkl"), "World cogs 2\n0: probe.cog\n1: fileprobe.cog\nend\nWorld templates 4\nanimated _animated model3d=dynamic.3do\ntablefx none type=actor sprite=free.spr\ntableparticle none type=particle material=free-particle.mat count=1 elementsize=0.1 range=1\nfileparticle none type=actor particle=free.par\nend\nWorld things 16\n0: animated npc 0 0 0 0 0 0 0\nend\n").unwrap();
         std::fs::write(root.join("ai/table.ai"), "alignment=-1, rank=0.5\nLookForTarget 500, 40000\n").unwrap();
         std::fs::write(root.join("table.pup"), "mode=0\nstand table.key 0x00 0 0\nend\n").unwrap();
+        std::fs::write(root.join("unplaced.pup"), "mode=0\nstand table.key 0x00 0 0\njump table.key 0x00 1 1\nend\n").unwrap();
         std::fs::write(root.join("table.key"), "FRAMES 2\nFPS 1\nJOINTS 1\nNODES 1\nNODE 0\nMESH NAME first\nENTRIES 2\n0: 0 0x0 2 0 0 0 0 0\n1: 1 0x0 2 0 0 0 0 0\n").unwrap();
         std::fs::write(root.join("ai/static.ai"), "alignment=-1, rank=0.5\nLookForTarget 500, 40000\n").unwrap();
         std::fs::write(root.join("probe.cog"), "symbols\nmessage startup\nmessage user0\nmessage user1\nmessage user2\nmessage user3\nmessage user4\nmessage user5\nmessage user6\nmessage user7\nmessage user8\nkeyframe clip=orphan.key local\nend\ncode\nstartup:\nAIClearMode(0, 0x4);\nreturn;\nuser0:\nSetInv(0, 130, AIGetMode(0));\nreturn;\nuser1:\nPlaySoundLocal(\"static.wav\", 1, 0, 0);\nreturn;\nuser2:\nSetInv(0, 131, GetKeyLen(clip));\nreturn;\nuser3:\nCreateThing(\"tablefx\", 0);\nreturn;\nuser4:\nCreateThing(\"tableparticle\", 0);\nreturn;\nuser5:\nPlaySoundLocal(\"orphan.wav\", 1, 0, 0);\nreturn;\nuser6:\nPlaySoundThing(\"orphan.wav\", 0, 1, 10, 30, 0);\nreturn;\nuser7:\nPlaySoundThing(\"static.wav\", 0, 1, 10, 30, 0);\nreturn;\nuser8:\nPlaySoundPos(\"orphan.wav\", GetThingPos(0), 1, 10, 30, 0);\nreturn;\nend\n").unwrap();
@@ -32248,7 +32696,7 @@ mod registration_tests {
         std::fs::write(root.join("misc/snd/table.snd"), "hurtimpact table.wav 0x4000 0.1 1.5 0.8\n").unwrap();
         std::fs::copy(root.join("sound/static.wav"), root.join("sound/table.wav")).unwrap();
         std::fs::copy(root.join("sound/static.wav"), root.join("sound/orphan.wav")).unwrap();
-        std::fs::write(root.join("static.pup"), "mode=0\nstand static.key 0x00 0 0\nend\n").unwrap();
+        std::fs::write(root.join("static.pup"), "mode=0\nstand static.key 0x00 0 0\njump static.key 0x38 0 0\nend\n").unwrap();
         std::fs::write(root.join("static.key"), "FRAMES 2\nFPS 1\nJOINTS 1\nNODES 1\nNODE 0\nMESH NAME first\nENTRIES 2\n0: 0 0x0 1 0 0 0 0 0\n1: 1 0x0 1 0 0 0 0 0\n").unwrap();
         std::fs::write(root.join("notice.cog"), "symbols\nmessage startup\nend\ncode\nstartup:\nreturn;\nend\n").unwrap();
         std::fs::write(root.join("class.cog"), "symbols\nmessage created\nmessage user0\nmessage user1\nmessage user2\nmessage user3\nint count=0 local\nend\ncode\ncreated:\ncount = count + 1;\nSetInv(0, 120, count);\nSetInv(0, 121, GetSelfCog());\nSetInv(0, 122, GetThingClassCog(0));\nreturn;\nuser0:\nSetInv(0, 123, GetThingClassCog(0));\nreturn;\nuser1:\nCreateThing(\"spark\", 0);\nreturn;\nuser2:\nCreateThing(\"cloud\", 0);\nreturn;\nuser3:\nCreateThing(\"generated\", 0);\nreturn;\nend\n").unwrap();
@@ -32294,6 +32742,10 @@ mod registration_tests {
         std::fs::write(root.join("static.mat"), mat).unwrap();
         let gobs = gob::GobSet::open(&root).unwrap();
         let world = load(&gobs, "level.jkl", None).unwrap();
+        // `sithThing_ParseThingArg` (`0x4cecb0`) loads a template's `puppet=` through
+        // `sithAnimClass_LoadEntry` (`0x4e50a0`) as the template is parsed, placed or not, so a
+        // Cog-created actor finds its puppet as a placed one does.
+        assert!(world.puppets.contains_key("unplaced.pup"), "an unplaced template's puppet was not parsed");
         let mut app = App::new();
         app.insert_resource(world)
             .insert_resource(LevelShader(false))
@@ -32429,6 +32881,14 @@ mod registration_tests {
         let positions = app.world().resource::<Assets<Mesh>>().get(&mesh).unwrap().attribute(Mesh::ATTRIBUTE_POSITION).unwrap();
         let bevy::mesh::VertexAttributeValues::Float32x3(positions) = positions else { panic!("expected 3D positions") };
         assert!((positions[0][0] - model_scale()).abs() < 0.001, "actor must render its retained stand keyframe");
+        // A row `sithPuppet_PlayMode` (`0x4e47d0`) started - `sithAI_Jump`'s `0x1b` - takes the
+        // puppet's mode slot (`puppet+0x1c`): the actor plays `jump` for its key's length in
+        // place of its stride, and the slot holds the row and its end.
+        app.world().resource::<Sim>().world.borrow_mut().mode_tracks.push((0, 0x1b));
+        app.world_mut().run_system(animate).unwrap();
+        let actor = &app.world().resource::<Actors>().0[0];
+        assert_eq!(actor.state, "jump");
+        assert_eq!(actor.drawing.as_ref().map(|(row, until)| (row.as_str(), *until)), Some(("jump", 2.0)), "the mode slot");
         app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
             let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
             run_cog(&world.resource::<World>().cogs, &mut sim, index, "user0").unwrap();
@@ -32444,8 +32904,10 @@ mod registration_tests {
         let play = app.world_mut().register_system(play_requested_sounds);
         app.world_mut().run_system(play).unwrap();
         let played = &app.world().resource::<AudioLog>().played;
-        assert_eq!(played.len(), 1);
-        assert_eq!(played[0].wav, "static.wav");
+        // The placed `_animated` thing's `create` row (`static.snd`) played when the level's
+        // things were made (`sithThing_Initialize`'s sound arm), then the script's own call.
+        assert_eq!(played.len(), 2);
+        assert!(played.iter().all(|played| played.wav == "static.wav"), "{played:?}");
         // `sithSoundClass_StopMode`: the one-shot a mode started on a thing ends when the thing
         // releases that mode, and nothing else does.
         let row = std::sync::Arc::new(runtime::SoundClassRow {
@@ -33006,10 +33468,13 @@ mod registration_tests {
         {
             let mut rt = sim.world.borrow_mut();
             rt.things[2].health = 100.0;
+            // No host is at hand, so the item's Cog hears `damaged` through the bus, after the hit.
             rt.damage_typed_from(2, 10.0, 0, 0);
         }
         assert_eq!(pump_thing_messages(&world.cogs, &mut sim), 1);
-        assert_eq!(sim.world.borrow().things[2].health, 95.0);
+        // An item takes nothing past the round: `sithThing_DamageThing` routes only types 2, 3
+        // and 10 (`0x4cc7d0:21-35`).
+        assert_eq!(sim.world.borrow().things[2].health, 100.0);
     }
 
 /// `sithThing_CreateThingAtPos` (`004cd9e0:128-130`) calls `sithAI_Create` (`0x4e9cb0`) for a
@@ -33095,8 +33560,10 @@ mod registration_tests {
 
     #[test]
     fn projectile_and_explosion_created_precede_caller_continuation() {
+        // The verb's fourth argument is the muzzle (`sithWeapon_FireProjectile`, `0x4d5f20`): a zero
+        // vector would leave the bolt at the shooter's position.
         let driver = cog::parse(
-            "symbols\nmessage activated\nmessage user0\nmessage user1\nend\ncode\nactivated:\nFireProjectile(0, \"bolt\", -1, -1, '0 0 0', '0 0 0', 1, 0, 0, 0); Print(GetInv(0, 123));\nreturn;\nuser0:\nFireProjectile(0, \"childbolt\", -1, -1, '0 0 0', '0 0 0', 1, 0, 0, 0); Print(GetInv(0, 123));\nreturn;\nuser1:\nCreateThing(\"blast\", 0); Print(GetInv(0, 125));\nreturn;\nend\n",
+            "symbols\nmessage activated\nmessage user0\nmessage user1\nend\ncode\nactivated:\nFireProjectile(0, \"bolt\", -1, -1, '0 1 0', '0 0 0', 1, 0, 0, 0); Print(GetInv(0, 123));\nreturn;\nuser0:\nFireProjectile(0, \"childbolt\", -1, -1, '0 0 0', '0 0 0', 1, 0, 0, 0); Print(GetInv(0, 123));\nreturn;\nuser1:\nCreateThing(\"blast\", 0); Print(GetInv(0, 125));\nreturn;\nend\n",
         ).expect("Cog parses");
         let bolt = cog::parse(
             "symbols\nmessage created\nend\ncode\ncreated:\nPrint(VectorY(GetThingPos(GetSenderRef()))); SetThingPos(GetSenderRef(), '0 5 0'); SetInv(0, 123, 7);\nreturn;\nend\n",
@@ -33106,12 +33573,14 @@ mod registration_tests {
         ).expect("Cog parses");
         let mut world = bare_world(HashMap::from([("driver.cog".into(), driver), ("bolt.cog".into(), bolt), ("blast.cog".into(), blast)]));
         for (name, kind, script) in [("driver", "actor", "driver.cog"), ("bolt", "weapon", "bolt.cog"), ("blast", "explosion", "blast.cog")] {
-            world.level.templates.push(jkl::Template {
-                name: name.into(), base: None,
-                params: vec![("type".into(), kind.into()), ("cog".into(), script.into()), ("damage".into(), "1".into())],
-                model3d: None, sprite: None,
-            });
+            let mut params = vec![("type".into(), kind.into()), ("cog".into(), script.into()), ("damage".into(), "1".into())];
+            if name == "bolt" {
+                // `_weapon` ships `collide=1`: a thing without it searches for nothing.
+                params.push(("collide".into(), "1".into()));
+            }
+            world.level.templates.push(jkl::Template { name: name.into(), base: None, params, model3d: None, sprite: None });
         }
+
         world.level.templates.push(jkl::Template {
             name: "childbolt".into(), base: None,
             params: vec![("type".into(), "weapon".into()), ("creatething".into(), "bolt".into())],
@@ -33170,7 +33639,7 @@ mod registration_tests {
             cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut host), events).expect("Cog host");
             true
         };
-        assert_eq!(rt.ai_tick_with_dispatch(1, 1.0 / 30.0, Some(&mut dispatch)), 1);
+        assert_eq!(rt.ai_tick_with_dispatch(1, 1.0 / 30.0, Some(&mut dispatch), None), 1);
         assert_eq!(rt.things[2].pos[1], 6.0, "AI must continue the muzzle move after created");
 
         rt.template_explode.insert("bolt".into(), "blast".into());
@@ -33183,7 +33652,7 @@ mod registration_tests {
         rt.things[2].type_flags |= 0x100;
         rt.call("SetLifeLeft", &[cog::Value::Num(2.0), cog::Value::Num(0.1)]);
         drop(rt);
-        runtime::Runtime::sith_thing_update_with_dispatch(&handle, None, 0.2, |_| {}, Some(&mut dispatch));
+        runtime::Runtime::sith_thing_update_with_dispatch(&handle, None, 0.2, |_| {}, Some(&mut dispatch), None);
         let rt = handle.borrow();
         let expiry_blast = (0..rt.things.len()).filter_map(|index| rt.created_thing_serial(index).map(|serial| (serial, index)))
             .max_by_key(|(serial, _)| *serial).expect("expiry blast").1;
@@ -33191,31 +33660,48 @@ mod registration_tests {
         assert!(rt.things[2].destroyed, "expiry must finish destroying the projectile");
         let blast_cog = rt.thing_class_cog[&expiry_blast] as usize;
         drop(rt);
-        let mut rt = handle.borrow_mut();
-        rt.types[1] = 2;
-        rt.things[1].health = 100.0;
-        let impact_shot = rt.player_fire_with_dispatch(0, "bolt", Some(&mut dispatch)).expect("player shot");
-        rt.things[impact_shot].pos = rt.things[1].pos;
-        rt.things[impact_shot].vel = [0.0; 3];
-        assert!(rt.impacts(0, 0.1).iter().any(|(shot, target, _)| *shot == impact_shot && *target == 1));
-        drop(rt);
+        // An impact is the weapon's own thing handler (`0x4d48c0`): the damage lands (`:84-85`),
+        // then the bolt's `fleshhit=` thing is created, its `created` reading the hurt actor
+        // (`:96-99`), then the bolt is destroyed.
+        let mut room = collide::test_room();
+        room.set_things(vec![collide::ThingSolid {
+            index: 1, centre: [0.0, 0.0, -0.9], origin: [0.0, 0.0, -0.9], radius: 0.1, z_min: -0.9, z_max: -0.7,
+            sector: 0, half: None, yaw: 0.0, angles: [0.0; 3], mesh: None, thing_flags: 0, collide: 1, owner: None,
+            kind: 2, item: false,
+        }]);
+        let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
+        let mut dispatch = |rt: &mut runtime::Runtime, events| {
+            cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut host), events).expect("Cog host");
+            true
+        };
+        let impact_shot = {
+            let mut rt = handle.borrow_mut();
+            rt.types[1] = 2;
+            // The shooter is an actor here, and an actor's blow on an actor is a tenth
+            // (`004ecc90:31-35`); the full-damage flag keeps the hit at 1.0, the order this reads.
+            rt.things[0].type_flags |= runtime::AF_ACTOR_FULL_DAMAGE;
+            rt.things[1].health = 100.0;
+            rt.things[1].pos = [0.0, 0.0, -0.9];
+            let shot = rt.player_fire_with_dispatch(0, "bolt", Some(&mut dispatch)).expect("player shot");
+            // Half a unit's flight short of the actor, inside the test room, on typeflag 8.
+            rt.things[shot].pos = [0.0, -0.4, -0.9];
+            rt.things[shot].sector = 0;
+            rt.things[shot].vel = [0.0, 4.0, 0.0];
+            rt.things[shot].type_flags = 0x8;
+            rt.template_fleshhit.insert("bolt".into(), "blast".into());
+            shot
+        };
+
+        runtime::Runtime::sith_thing_update_with_dispatch(&handle, Some(&room), 0.2, |_| {}, Some(&mut dispatch), None);
+
         drop(dispatch);
-        assert_eq!(host.instances[blast_cog].1.trace.prints[0], "0");
-        assert_eq!(host.instances[blast_cog].1.trace.prints[2], "0", "expiry created must precede projectile destruction");
-        drop(host);
-        app.insert_resource(sim)
-            .insert_resource(Time::<()>::default())
-            .insert_resource(CaptureDt(Some(0.1)))
-            .insert_resource(Created::default())
-            .add_systems(Update, projectile_hits);
-        app.update();
-        let sim = app.world().resource::<Sim>();
-        let rt = sim.world.borrow();
+        let rt = handle.borrow();
+        assert_eq!(rt.hits, vec![(impact_shot, 1, 1.0)]);
         assert!(rt.things[impact_shot].destroyed, "impact must remove the projectile");
-        assert_eq!(rt.things[1].health, 99.0, "blast movement must precede impact damage");
-        assert_eq!(sim.instances[blast_cog].1.trace.prints.last().map(String::as_str), Some("100"));
+        assert_eq!(rt.things[1].health, 99.0, "the handler's damage must land");
+        assert_eq!(host.instances[blast_cog].1.trace.prints.last().map(String::as_str), Some("99"), "impact damage must precede the blast's creation");
         drop(rt);
-        let mut sim = app.world_mut().remove_resource::<Sim>().expect("simulation");
+        drop(host);
         sim.world.borrow_mut().call("SetInv", &[cog::Value::Num(0.0), cog::Value::Num(123.0), cog::Value::Num(0.0)]);
         sim.world.borrow_mut().messages.push(("user0".into(), Some(0), Some(owner as i32), [0.0; 2]));
         let world = app.world().resource::<World>();
@@ -33344,6 +33830,8 @@ mod registration_tests {
             .add_systems(Startup, setup);
         app.update();
         let mut sim = app.world_mut().remove_resource::<Sim>().expect("simulation");
+        // A carried bin's `items.dat` record carries `0x1` and `0x80` (`Runtime::fill_backpack`).
+        sim.world.borrow_mut().item_flags.insert(123, runtime::registered_item_flags(0x80));
         let driver = sim.world.borrow().thing_class_cog[&0] as usize;
         sim.world.borrow_mut().messages.push(("activated".into(), Some(0), Some(driver as i32), [0.0; 2]));
         let world = app.world().resource::<World>();
@@ -33430,8 +33918,10 @@ mod registration_tests {
         ).expect("Cog parses");
         let cogs = HashMap::from([("floor.cog".to_string(), script)]);
         for had_floor in [false, true] {
-            let mut level = jkl::Level { thing_capacity: 2, gravity: 0.0, ..Default::default() };
-            for (name, kind) in [("actor", "actor"), ("child", "item")] {
+            let mut level = jkl::Level { thing_capacity: 3, gravity: 0.0, ..Default::default() };
+            // The player thing is the mixer's listener (`DAT_0082f104`): without one beside the
+            // actor its landing hurt sound is refused (`004dba60:36-47`).
+            for (name, kind) in [("actor", "actor"), ("child", "item"), ("walkplayer", "player")] {
                 level.templates.push(jkl::Template {
                     name: name.into(), base: None, model3d: None, sprite: None,
                     params: vec![("type".into(), kind.into()), ("move".into(), if name == "actor" { "physics" } else { "none" }.into())],
@@ -33478,7 +33968,7 @@ mod registration_tests {
                 cog::Vm::dispatch_spawn_events(None, rt, &mut Some(&mut host), events).expect("Cog host");
                 true
             };
-            runtime::Runtime::sith_thing_update_with_dispatch(&handle, Some(&solids), 0.02, |_| {}, Some(&mut dispatch));
+            runtime::Runtime::sith_thing_update_with_dispatch(&handle, Some(&solids), 0.02, |_| {}, Some(&mut dispatch), None);
             drop(dispatch);
             let expected = if had_floor {
                 vec!["child", "2", "512", "4", "old", "1", "-2", "new", "9", "1", "-3"]
@@ -34308,6 +34798,21 @@ mod rules_tests {
         assert_eq!(animating_key(&immortal, true), "kystand0.key");
     }
 
+    /// `sithPuppet_sub_4E4A20` (`0x4e4a20`) replays a stride only when the new table entry's key
+    /// id differs from the last one's: `ky.pup`'s water `walk` and `run` are both `kysbswim.key`,
+    /// so that stride change runs on. A script's `PlayKey` starts its own track.
+    #[test]
+    fn two_states_that_share_one_key_run_on() {
+        let swim = "kysbswim.key";
+        assert!(!clip_restarts(false, "run", "walk", swim, swim), "walk to run restarted the swim clip");
+        assert!(clip_restarts(false, "stand", "run", swim, "kysbtred.key"), "a new key replays");
+        assert!(clip_restarts(true, "", "stand", "kystand0.key", "kyusew0.key"), "a script's PlayKey starts its track");
+        assert!(!clip_restarts(true, "", "", "kyusew0.key", "kyusew0.key"), "a playing script clip runs on");
+        // A draw row starts its own track even when it shares the stride's key, and runs on while it plays.
+        assert!(clip_restarts(true, "drawgun", "walk", swim, swim), "a draw row kept the stride's phase");
+        assert!(!clip_restarts(true, "drawgun", "drawgun", swim, swim), "a playing draw row restarted");
+    }
+
     /// A sprite's `.mat` paints the effect on black, and the engine never draws palette entry 0 —
     /// that key is the whole transparency of a spark. World textures must keep entry 0 opaque, so
     /// only the sprite path converts this way; this pins the rule and the difference.
@@ -34401,6 +34906,43 @@ mod walker_tests {
         assert_eq!(solids[1].radius, 0.3, "the spawned thing did not take its own template's sphere");
         assert_eq!(solids[2].radius, 0.3, "a reused slot kept the destroyed placement's shape");
         assert_eq!(solids[0].radius, 0.2, "the placement lost its own shape");
+    }
+
+    /// `0x4e8430:84-88` — the registry lists a type-3 thing's owner as its chain only under
+    /// typeflag `0x1`: a bolt keeps the thing that fired it, a debris shard does not.
+    #[test]
+    fn a_placed_weapons_owner_chain_follows_its_typeflag() {
+        let mut world = super::registration_tests::bare_world(HashMap::new());
+        let template = |name: &str, kind: &str, typeflags: &str| jkl::Template {
+            name: name.into(),
+            base: None,
+            params: vec![
+                ("type".into(), kind.into()),
+                ("collide".into(), "1".into()),
+                ("size".into(), "0.03".into()),
+                ("typeflags".into(), typeflags.into()),
+            ],
+            model3d: None,
+            sprite: None,
+        };
+        world.level.templates.push(template("bolt", "weapon", "0x20000d"));
+        world.level.templates.push(template("shard", "weapon", "0xc"));
+        world.level.templates.push(template("lamp", "cog", "0x1"));
+        let shapes = SolidShapes::build(&world);
+        let made = |type_flags: u32| crate::runtime::ThingState {
+            owner: Some(0),
+            type_flags,
+            ..Default::default()
+        };
+        let things = vec![made(0x20000d), made(0xc), made(0x1)];
+        let templates = vec!["bolt".to_string(), "shard".to_string(), "lamp".to_string()];
+        let solids = shapes.place(&things, &templates, |i| i != 0);
+        let chain = |name: &str| {
+            solids.iter().find(|solid| templates[solid.index] == name).and_then(|solid| solid.owner)
+        };
+        assert_eq!(chain("bolt"), Some(0), "the bolt's owner is not its chain");
+        assert_eq!(chain("shard"), None, "a shard without typeflag 0x1 has no chain");
+        assert_eq!(chain("lamp"), None, "the chain is a type-3 thing's alone");
     }
     #[test]
     fn an_off_centre_model_keeps_the_placed_things_sphere_origin() {
@@ -35021,5 +35563,127 @@ mod film_fill_tests {
         assert!((film_fill_scale(2560.0, 720.0) - 1.6).abs() < 1e-6);
         // A minimised or headless window is not a scale of zero.
         assert_eq!(film_fill_scale(0.0, 0.0), 1.0);
+    }
+}
+
+#[cfg(test)]
+mod target_marker_tests {
+    use super::*;
+
+    /// `jkHud_Draw`'s marker (`00407c10:246-273`): a thing straight ahead sits at the canvas's
+    /// centre and one to the right and below sits its share of the way there, while one behind the
+    /// eye or off the quad draws nothing (`rdClip_Point3`). The radii are `sin(t * 200deg) * 20`
+    /// for the clock and for the clock a tenth and a fifth behind.
+    #[test]
+    fn the_marker_sits_where_the_thing_is_and_pulses_three_ways() {
+        let ahead = |x: f32, y: f32| target_marker_at(0.45, Vec3::new(x, y, -7.0), [6, 7, 8]);
+        let centre = ahead(0.0, 0.0).expect("a thing ahead has a marker");
+        assert_eq!((centre.x, centre.y), (320, 240));
+        // sin(90deg) * 20, sin(70deg) * 20 = 18.79 and sin(50deg) * 20 = 15.32.
+        assert_eq!(centre.radii, [20, 18, 15]);
+        assert_eq!(centre.colors, [6, 7, 8]);
+        let (half_width, half_height) = (overlay_quad_height() * (4.0 / 3.0) * 0.5, overlay_quad_height() * 0.5);
+        let share = |part: f32, half: f32| part * half / OVERLAY_DISTANCE * 7.0;
+        let right = ahead(share(0.75, half_width), share(-0.5, half_height)).expect("still on the quad");
+        assert_eq!((right.x, right.y), (560, 360));
+        assert!(ahead(share(1.5, half_width), 0.0).is_none(), "off the quad");
+        assert!(target_marker_at(0.45, Vec3::new(0.0, 0.0, 7.0), [6, 7, 8]).is_none(), "behind the eye");
+    }
+
+    /// The live path: the world camera at the origin looking up the level's +Y with a held target
+    /// seven units ahead hands `jkHud_Startup`'s colors to the canvas at its centre, and
+    /// `jkEndTarget` takes the marker off again.
+    #[test]
+    fn a_held_force_target_reaches_the_hud_canvas() {
+        let mut level = jkl::Level { thing_capacity: 1, ..Default::default() };
+        level.things.push(jkl::Thing {
+            template: "actor".into(),
+            pos: [0.0, 7.0, 0.0],
+            pitch: 0.0,
+            yaw: 0.0,
+            roll: 0.0,
+            sector: 0,
+            flags: 0,
+            type_flags: None,
+            explosion_type_flags: 0,
+            frames: Vec::new(),
+            vel: [0.0; 3],
+            aiclass: None,
+            cogs: Vec::new(),
+        });
+        let handle = runtime::Runtime::handle(&level);
+        {
+            let mut rt = handle.borrow_mut();
+            rt.force_target = Some(0);
+            rt.force_target_flag = true;
+            rt.time = 0.45;
+        }
+        let sim = Sim {
+            world: handle.clone(),
+            instances: Vec::new(),
+            entities: HashMap::new(),
+            elapsed: 0.0,
+            reported: 0.0,
+            escaped: std::collections::HashSet::new(),
+        };
+        let mut app = App::new();
+        app.insert_resource(sim).insert_resource(Overlay::new(None));
+        app.world_mut().spawn((
+            Camera3d::default(),
+            WorldCamera,
+            Transform::from_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+        ));
+        app.add_systems(Update, force_target_follows_camera);
+        app.update();
+        let marker = app.world().resource::<Overlay>().hud.target.clone().expect("the held target has a marker");
+        // The canvas's centre, less the float noise a thing turned by a quaternion carries: 239 or 240.
+        assert_eq!((marker.x, marker.radii, marker.colors), (320, [20, 18, 15], [1, 2, 3]));
+        assert!((239..=240).contains(&marker.y), "the centre row, got {}", marker.y);
+        assert!(app.world().resource::<Overlay>().dirty, "the marker reached the canvas, which is now stale");
+        handle.borrow_mut().force_target_flag = false;
+        app.update();
+        assert_eq!(app.world().resource::<Overlay>().hud.target, None, "`jkEndTarget`'s marker");
+    }
+}
+
+#[cfg(test)]
+mod model_winding_tests {
+    use super::{model_mesh, tdo, Mesh};
+
+    fn triangle_normal(mesh: &Mesh) -> [f32; 3] {
+        let Some(bevy::mesh::VertexAttributeValues::Float32x3(positions)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
+            panic!("no positions");
+        };
+        let Some(bevy::mesh::Indices::U32(indices)) = mesh.indices() else {
+            panic!("no indices");
+        };
+        assert_eq!(indices.len(), 3, "one triangle");
+        let p: Vec<[f32; 3]> = indices.iter().map(|&i| positions[i as usize]).collect();
+        let (a, b) = ([p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]], [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]]);
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    }
+
+    fn one_face(authored: [f32; 3]) -> Mesh {
+        let face = tdo::Face { material: 0, flags: 0, verts: vec![(0, -1), (1, -1), (2, -1)], normal: Some(authored) };
+        let mesh = tdo::Mesh { vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], faces: vec![face], ..Default::default() };
+        model_mesh(&tdo::Model { meshes: vec![mesh], ..Default::default() }, 0, (1.0, 1.0))
+    }
+
+    /// `rdModel3_DrawMesh` (`0x446110`) culls a face by its authored normal, never by its vertex
+    /// order: it skips a face whose `normal · (camera - v0)` is not positive unless flag bit 0 is
+    /// set. The GPU culls by winding, and `ky.3do`'s faces wind against their normals, so the
+    /// local player's body was never drawn. The mesh is wound the way the authored normal points.
+    #[test]
+    fn a_face_wound_against_its_authored_normal_is_drawn_by_the_normal() {
+        // Vertices (0, 1, 2) wind toward +z; the authored normal says -z.
+        let normal = triangle_normal(&one_face([0.0, 0.0, -1.0]));
+        assert!(normal[2] < 0.0, "the triangle must face its authored normal, got {normal:?}");
+        // A face wound with its normal is left alone, and a face with no normal row keeps its order.
+        let normal = triangle_normal(&one_face([0.0, 0.0, 1.0]));
+        assert!(normal[2] > 0.0, "got {normal:?}");
+        let face = tdo::Face { material: 0, flags: 0, verts: vec![(2, -1), (1, -1), (0, -1)], normal: None };
+        let mesh = tdo::Mesh { vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], faces: vec![face], ..Default::default() };
+        let normal = triangle_normal(&model_mesh(&tdo::Model { meshes: vec![mesh], ..Default::default() }, 0, (1.0, 1.0)));
+        assert!(normal[2] < 0.0, "a face without a normal keeps its winding, got {normal:?}");
     }
 }

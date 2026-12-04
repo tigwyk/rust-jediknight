@@ -73,8 +73,9 @@ pub struct ThingSolid {
     /// The engine's thing type (`+0xc`; `_decor` is `type=cog` = 7, so furniture is 7), for the
     /// `0x2000` type gate and the pair matrix.
     pub kind: u32,
-    /// The owner thing (`+0x80`) a spawned weapon remembers; placed things have none. The
-    /// owner-chain exclusion (`0x4e8430:79-88`) compares these.
+    /// The owner chain of a type-3 hit (`0x4e8430:84-88`): its owner (`+0x80`) when its typeflags
+    /// carry `0x1`, else `None`; placed things have none. A weapon thing skips a mover that shares
+    /// its owner or is its owner.
     pub owner: Option<usize>,
     /// Type 5 (`item`): the (5,10) pair handler `0x4fbe10` always returns 0 — a walker meets an
     /// item's volume, records the contact and passes through; items never stop a move.
@@ -968,7 +969,7 @@ impl CollisionSearch {
         }
     }
 
-    fn push(&mut self, record: CollisionRecord) {
+    pub(crate) fn push(&mut self, record: CollisionRecord) {
         if self.count != self.records.len() {
             self.records[self.count] = Some(record);
             self.count += 1;
@@ -1053,20 +1054,30 @@ fn pair_handler_present(mover: u32, hit: u32) -> bool {
 /// The mover-half gates of `0x4e8430:76-95` (a `mover != 0` search only):
 /// - `:77-78` the pair-handler cell (`mover*12 + hit`) must be non-zero, and neither thing may
 ///   carry thingflag `0x200`;
-/// - `:79-88` the weapon/owner chain: a type-3 mover (or hit) with the `+0x130` weapon bit skips
-///   a hit that shares its owner (`+0x80`) and master (`+0x84`). Every ported mover is the
-///   type-10 walker (no owner) and placed things have none, so the `+0x84`/`+0x74` comparison
-///   never sees a non-zero word — the owner equality below is the whole chain for shipped data;
+/// - `:79-83` the mover's weapon/owner chain and `:84-88` the hit's: a type-3 side whose typeflags
+///   carry `0x1` and that has an owner (`+0x80`) skips a counterpart that shares its owner or that
+///   is its owner. `mover_index` is the mover's own thing, its search's first exclusion. The hit's
+///   flag is read where the registry lists it (`ThingSolid::owner`). shortcut: the serial words
+///   (`+0x84` against the other side's `+0x74`), which tell a reused slot from the owner itself, are
+///   not kept, nor is the mover's own flag, so a weapon mover without `0x1` (debris) skips its
+///   owner where the engine's admits it;
 /// - `:89-94` the attach exclusion: a mover attached (`+0x34 & 6`) to this very thing is skipped
 ///   when its attach flags carry `8` or the search carries `0x40`.
-fn mover_thing_admitted(mover: &MoveState, hit: &ThingSolid, flags: u32) -> bool {
+fn mover_thing_admitted(mover: &MoveState, hit: &ThingSolid, flags: u32, mover_index: Option<usize>) -> bool {
     if !pair_handler_present(mover.kind, hit.kind) {
         return false;
     }
     if mover.flags & 0x200 != 0 || hit.thing_flags & 0x200 != 0 {
         return false;
     }
-    if (mover.kind == 3 || hit.kind == 3) && mover.owner.is_some() && mover.owner == hit.owner {
+    if mover.kind == 3
+        && mover.owner.is_some_and(|owner| Some(owner) == hit.owner || owner == hit.index)
+    {
+        return false;
+    }
+    if hit.kind == 3
+        && hit.owner.is_some_and(|owner| Some(owner) == mover.owner || Some(owner) == mover_index)
+    {
         return false;
     }
     if mover.attach_flags & 6 != 0
@@ -1864,7 +1875,7 @@ impl LevelGeometry {
                 continue;
             }
             if let Some(mover) = mover
-                && !mover_thing_admitted(mover, thing, flags)
+                && !mover_thing_admitted(mover, thing, flags, excluded[0])
             {
                 continue;
             }
@@ -2308,7 +2319,7 @@ impl LevelGeometry {
 
     /// `sithThing_AttachThingToSurface` (0x4cde80:31-42): store the authored plane, not the
     /// sphere contact normal or a normal flipped according to the body's pose.
-    fn surface_attach(&self, hit: Sweep) -> Option<Attach> {
+    pub(crate) fn surface_attach(&self, hit: Sweep) -> Option<Attach> {
         let (normal, point) = if let Some(face) = self.face_of.get(&hit.surface).and_then(|i| self.faces.get(*i))
             .or_else(|| self.floor_of.get(&hit.surface).and_then(|i| self.floors.get(*i)))
             .or_else(|| self.wall_of.get(&hit.surface).and_then(|i| self.walls.get(*i)))
@@ -2324,12 +2335,38 @@ impl LevelGeometry {
         Some(Attach { normal: normal.map(|v| -v), point, surface: Some(hit.surface), thing: None, friction })
     }
 
-    fn set_floor_attach(state: &mut MoveState, attach: Attach, flags: u32) {
+    pub(crate) fn set_floor_attach(state: &mut MoveState, attach: Attach, flags: u32) {
         if state.attach.is_none_or(|old| old.surface != attach.surface || old.thing != attach.thing) {
             state.attach_flags = flags;
             state.phys_flags &= !0x100;
         }
         state.attach = Some(attach);
+    }
+
+    /// `SearchForThingCollisions`' gates, test and push (`0x4e8430:25-109`) for one thing the
+    /// registry does not list — the port's local player, whose body the walker owns. The sphere arm
+    /// only: the `walkplayer` is `collide=1`.
+    pub(crate) fn search_unlisted_thing(
+        &self, mover: &MoveState, thing: &ThingSolid, at: [f32; 3], dir: [f32; 3], left: f32,
+        radius: f32, sector: usize, flags: u32, search: &mut CollisionSearch,
+    ) {
+        if flags & 8 != 0 && thing.thing_flags & 0x80 == 0 {
+            return;
+        }
+        if flags & 0x10 != 0 && thing.thing_flags & 0x40 == 0 {
+            return;
+        }
+        if thing.collide == 0 || thing.thing_flags & 0x80002 != 0 || flags & 0x2000 != 0 {
+            return;
+        }
+        if !mover_thing_admitted(mover, thing, flags, None) {
+            return;
+        }
+        if let Some(hit) = Self::check_sphere_thing_intersection(thing, &[], at, dir, left, radius, sector, flags) {
+            search.push(CollisionRecord::Solid(hit));
+        }
+
+
     }
 
     /// One physics step of a body: `sithPhysics_UpdateThing`'s routing (`0x4f5900:22-34`) — the
@@ -3634,6 +3671,38 @@ mod tests {
         assert!(mover_contacts(&solids, &mover, 0).is_empty(), "same owner, no contact");
         mover.owner = Some(8);
         assert_eq!(mover_contacts(&solids, &mover, 0).len(), 1, "a stranger's thing still meets the bolt");
+    }
+
+    /// `0x4e8430:84-88` — the hit's chain: a weapon thing under typeflag `0x1` skips a mover that
+    /// shares its owner or is its owner, so the search records no contact between the walker and
+    /// the weapon it fired. Without the flag there is no chain and the search records it.
+    #[test]
+    fn the_hits_chain_skips_the_mover_that_owns_the_weapon() {
+        let solids = boxed();
+        let mut hit = gate_thing(3, 0);
+        hit.owner = Some(9);
+        solids.set_things(vec![hit]);
+        // Whether one walker-shaped mover records the weapon: `own` is its thing, excluded as the
+        // live search excludes the player's, and `owner` a thing that made it.
+        let contacts = |own: Option<usize>, owner: Option<usize>| {
+            let mut search = CollisionSearch::new();
+            if let Some(own) = own {
+                search.exclude_thing(own);
+            }
+            let mut mover = walker();
+            mover.owner = owner;
+            solids.search_for_collisions(
+                0, Some(&mover), [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1.0, 0.065,
+                Gates::default(), 0, &mut search,
+            );
+            search.pop().is_some()
+        };
+        assert!(!contacts(Some(9), None), "the walker's own weapon was recorded");
+        assert!(contacts(Some(8), None), "a stranger's body meets the weapon");
+        assert!(contacts(None, None), "an anonymous body meets the weapon");
+        assert!(!contacts(Some(8), Some(9)), "a mover the same owner made meets its own side's weapon");
+        solids.set_things(vec![gate_thing(3, 0)]);
+        assert!(contacts(Some(9), None), "a weapon without the flag stops its owner too");
     }
 
     /// `0x4e8430:89-94` — a mover attached to the very thing is skipped while its attach flags

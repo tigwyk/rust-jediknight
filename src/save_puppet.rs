@@ -119,6 +119,8 @@ pub(crate) fn restore(rt: &mut Runtime, data: &[u8]) {
     rt.key_base.clear();
     rt.armed_mode = state.armed;
     rt.movement_mode = state.movement;
+    // The next stride of each thing writes its entry and stamps the fidget clock afresh.
+    rt.puppet_idle.clear();
     rt.restored_animation = state.animation.clone();
     rt.render_animation = state.animation;
 }

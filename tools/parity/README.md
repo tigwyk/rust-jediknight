@@ -356,6 +356,13 @@ pwsh -NoProfile -File tools/parity/route-gate.ps1 -Perturb   # ... and prove a p
 pwsh -NoProfile -File tools/parity/route-gate.ps1 -Manifest tools/parity/routes/level2-manifest.tsv
 ```
 
+The route gate and the audio gate find the executable through `cargo metadata`
+(`target_directory\release\bevi-knight.exe`) and refuse two kinds of wrong build before the first
+replay: one older than the newest file under `src/` or `Cargo.toml`/`Cargo.lock` (`stale build`),
+and one compiled from another tree (`foreign build`): `--build-id` prints the executable's own
+`CARGO_MANIFEST_DIR`, fixed at compile time, because a checkout sharing cargo's target directory
+can write a newer executable of its own. Each gate prints the path it replays and its build time.
+
 Files:
 
 | Path | What it is |
