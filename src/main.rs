@@ -11132,6 +11132,8 @@ fn main() {
         // was reached with (the engine lags one opening behind its guard) and stops recursing when
         // the guard value is at the floor (`0x52315c` = 0.0). Eleven 0.1 s steps are more than the
         // task's strict 1000 ms, so they run it exactly once.
+        // The event's strength: `sithWeapon_FireProjectile`'s (`0x40800000`), kind 1.
+        let strength = runtime::AI_AWARE_FIRE;
         let connected = rt
             .sector_adjoins
             .iter()
@@ -11139,16 +11141,16 @@ fn main() {
             .flat_map(|(room, links)| {
                 links
                     .iter()
-                    .filter(|(_, cost)| *cost < runtime::AI_AWARE_SHOT)
+                    .filter(|(_, cost)| *cost < strength)
                     .map(move |(next, cost)| (room as i32, *next, *cost))
             })
             .next()
-            .expect("no opening costs less than a shot's awareness budget");
+            .expect("no opening costs less than the event's awareness budget");
         let (from, to, cost) = connected;
-        assert!(cost < runtime::AI_AWARE_SHOT, "an adjoin costs more than a shot is worth");
-        rt.sith_ai_awareness_create_transmitting_event(from, [1.0, 2.0, 3.0], 1, runtime::AI_AWARE_SHOT, Some(0));
+        assert!(cost < strength, "an adjoin costs more than the event is worth");
+        rt.sith_ai_awareness_create_transmitting_event(from, [1.0, 2.0, 3.0], 1, strength, Some(0));
         // A weaker event of the same kind in the same tick does not replace the stronger one.
-        rt.sith_ai_awareness_create_transmitting_event(from, [9.0, 9.0, 9.0], 1, runtime::AI_AWARE_SHOT * 0.5, Some(0));
+        rt.sith_ai_awareness_create_transmitting_event(from, [9.0, 9.0, 9.0], 1, strength * 0.5, Some(0));
         // Different kinds are separate slots, and the listener reads kind 2 before 1 and 0.
         rt.sith_ai_awareness_create_transmitting_event(from, [7.0, 7.0, 7.0], 0, runtime::AI_AWARE_KILL, Some(0));
         // An event at the floor is not stored (`0.0 < 0.0` is false) and crosses no opening at all.
@@ -11160,12 +11162,12 @@ fn main() {
         let from_block = block(&rt, from).expect("the event was not recorded in its own sector");
         assert_eq!(
             (from_block.strength[1], from_block.pos[1], from_block.source[1]),
-            (runtime::AI_AWARE_SHOT, [1.0, 2.0, 3.0], Some(0)),
+            (strength, [1.0, 2.0, 3.0], Some(0)),
             "a weaker event replaced the stronger one in the same kind"
         );
         assert_eq!(
             block(&rt, to).map(|block| block.strength[1]),
-            Some(runtime::AI_AWARE_SHOT),
+            Some(strength),
             "the event did not cross the adjoin into sector {to}"
         );
         assert_eq!(from_block.strength[0], runtime::AI_AWARE_KILL, "kind 0 was not kept in its own slot");
@@ -11177,7 +11179,7 @@ fn main() {
         }
         println!(
             "adjoins: awareness sector {from} -> {to} costs {cost:.2} (a shot carries {}, the floor is {}); an event at the floor crosses no opening, a weaker event cannot displace a kind's slot, and kind 2 answers before 1",
-            runtime::AI_AWARE_SHOT,
+            strength,
             runtime::AI_AWARE_FLOOR
         );
         // The cull reads the other bit: `ClearAdjoinFlags(surface, 1)` — `16a_crowadjoin.cog`'s
@@ -20255,6 +20257,7 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
                     min: entry.min_radius,
                     max: entry.max_radius,
                     volume: entry.max_volume,
+                    flags: entry.playflags,
                 }));
             if initial_static && is_static {
                 let retained = std::sync::Arc::get_mut(&mut static_assets).unwrap();
@@ -28579,28 +28582,17 @@ fn setup(
         rt.ai_classes = world.ai_classes.clone().into_iter().collect();
         for (index, thing) in level.things.iter().enumerate() {
             // A placement's own `aiclass=` is what the engine loads (level 1's door powerdroid
-            // overrides its template); the template chain is only the fallback.
-            let class = thing
+            // overrides its template); the template chain is only the fallback. The placed thing
+            // goes through the same create as a Cog-made one (`sithThing_Initialize`, `0x4cd100`):
+            // the mode word `0x1004`, and the home anchor and facing at the placed pose, which is
+            // why the create runs now, while the level's things are still where they spawned.
+            // Retail's own `aistatus` at load prints the same `Flags=0x1004` for `gonkroam.ai` and
+            // `rydefault.ai` alike.
+            let aiclass = thing
                 .aiclass
                 .as_deref()
                 .or_else(|| level.template_param(&thing.template, "aiclass"));
-            if let Some(class) = class
-                && let Some(raw) = world.ai_classes.get(&class.to_ascii_lowercase())
-            {
-                rt.ai.insert(index, ai::parse(raw));
-                // `sithAI_Create` (`0x4e9cb0`) writes `ai+8 = 0x1004` for every placed class actor:
-                // the awake bit `0x4` `sensedanger` requires, plus the one-shot latch `0x1000`.
-                // Retail's own `aistatus` at load prints the same `Flags=0x1004` for `gonkroam.ai`
-                // and `rydefault.ai` alike.
-                let prior = rt.ai_flags.get(&index).copied().unwrap_or(0);
-                rt.ai_flags.insert(index, prior | 0x1004);
-                // `returnhome` walks the actor back to its own anchor (`ai + 0x93`), which is the
-                // placed position: record it now, while the level's things are still where they spawned.
-                let (home, yaw) = (rt.things[index].pos, rt.things[index].yaw.to_radians());
-                rt.ai_home.insert(index, home);
-                rt.ai_home_look.insert(index, [-yaw.sin(), yaw.cos(), 0.0]);
-                attached += 1;
-            }
+            attached += rt.sith_ai_create(index, aiclass) as usize;
         }
         if attached > 0 {
             println!("ai: {attached} actors with an instinct class");
@@ -32463,6 +32455,7 @@ mod registration_tests {
             min: 0.0,
             max: 0.0,
             volume: 1.0,
+            flags: 0,
         });
         app.world_mut().resource_scope(|_, mut sim: Mut<Sim>| {
             let mut rt = sim.world.borrow_mut();
@@ -33019,6 +33012,87 @@ mod registration_tests {
         assert_eq!(sim.world.borrow().things[2].health, 95.0);
     }
 
+/// `sithThing_CreateThingAtPos` (`004cd9e0:128-130`) calls `sithAI_Create` (`0x4e9cb0`) for a
+/// thing whose control type (`thing+0x14`) is 2, before the `created` message (`:144-146`); the
+/// create gives a thing with a class pointer an AI block and writes `ai+8 = 0x1004`
+/// (`004e9cb0_sithAI_Create.c:45`). The `AISetClass` verb (`0x501490`) writes `thing+0x274`, `ai+4`
+/// and `ai+0x18c` only (`005014c2`-`005014ce`) and leaves the mode word alone; with no AI block it
+/// returns at `005014c0`. A probe Cog reads the word through `AIGetMode` in its `created` handler,
+/// then after a save and restore.
+    #[test]
+    fn created_actor_starts_at_0x1004_and_aisetclass_keeps_the_mode_word() {
+        let driver = cog::parse(
+            "symbols\nmessage activated\nend\ncode\nactivated:\nCreateThing(\"enemy\", 0); CreateThing(\"plain\", 0); AISetClass(0, \"probe.ai\"); Print(AIGetMode(0));\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let probe = cog::parse(
+            "symbols\nmessage created\nend\ncode\ncreated:\nPrint(AIGetMode(GetSenderRef())); AISetClass(GetSenderRef(), \"other.ai\"); Print(AIGetMode(GetSenderRef())); AISetMode(GetSenderRef(), 0x200); AISetClass(GetSenderRef(), \"probe.ai\"); Print(AIGetMode(GetSenderRef()));\nreturn;\nend\n",
+        ).expect("Cog parses");
+        let plain = cog::parse("symbols\nmessage created\nend\ncode\ncreated:\nPrint(AIGetMode(GetSenderRef()));\nreturn;\nend\n").expect("Cog parses");
+        let mut world = bare_world(HashMap::from([("driver.cog".into(), driver), ("probe.cog".into(), probe), ("plain.cog".into(), plain)]));
+        for (name, kind, script, extra) in [
+            ("driver", "actor", "driver.cog", vec![]),
+            ("enemy", "actor", "probe.cog", vec![("move".into(), "physics".into()), ("aiclass".into(), "probe.ai".into())]),
+            ("plain", "actor", "plain.cog", vec![("move".into(), "physics".into())]),
+        ] {
+            let mut params = vec![("type".into(), kind.into()), ("cog".into(), script.into())];
+            params.extend(extra);
+            world.level.templates.push(jkl::Template { name: name.into(), base: None, params, model3d: None, sprite: None });
+        }
+        world.level.things.push(jkl::Thing {
+            template: "driver".into(), pos: [0.0; 3], pitch: 0.0, yaw: 0.0, roll: 0.0,
+            sector: 0, flags: 0, type_flags: None, explosion_type_flags: 0,
+            frames: Vec::new(), vel: [0.0; 3], aiclass: None, cogs: Vec::new(),
+        });
+        world.ai_classes.insert("probe.ai".into(), "alignment=-1.0\nJump 2, 3\n".into());
+        world.ai_classes.insert("other.ai".into(), "alignment=-1.0\nSearch 2, 3\n".into());
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(LevelShader(false))
+            .insert_resource(FadeTest(false))
+            .insert_resource(Overview { overview: false, capture: false })
+            .insert_resource(Near(None))
+            .insert_resource(Stand(None))
+            .insert_resource(Look(0.0))
+            .insert_resource(Deliver(false))
+            .insert_resource(AiDisabled(false))
+            .insert_resource(Ambience::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<level_mat::LevelMaterial>::default())
+            .insert_resource(Assets::<Image>::default())
+            .insert_resource(Assets::<AudioSource>::default())
+            .add_systems(Startup, setup);
+        app.update();
+        let mut sim = app.world_mut().remove_resource::<Sim>().expect("simulation");
+        let driver = sim.world.borrow().thing_class_cog[&0] as usize;
+        let world = app.world().resource::<World>();
+        sim.world.borrow_mut().messages.push(("activated".into(), Some(0), Some(driver as i32), [0.0; 2]));
+        assert_eq!(pump_cog_messages(&world.cogs, &mut sim), 1);
+        let mode = |rt: &runtime::Runtime, thing: usize| rt.ai_flags.get(&thing).copied().unwrap_or(0);
+        {
+            let rt = sim.world.borrow();
+            assert_eq!(mode(&rt, 1), 0x1204, "the last AISetClass must keep the 0x200 AISetMode wrote over 0x1004");
+            assert!(rt.ai.get(&1).is_some_and(|class| class.instincts[0].name == "Jump"), "the class must be probe.ai again");
+            assert!(!rt.ai.contains_key(&0), "AISetClass on a thing without an AI block must do nothing");
+            assert!(!rt.ai.contains_key(&2), "a template without an aiclass gets no AI block");
+            assert_eq!(mode(&rt, 2), 0, "and no mode word");
+        }
+        let save = sim.world.borrow().snapshot();
+        {
+            let mut rt = sim.world.borrow_mut();
+            rt.ai_flags.insert(1, 0);
+            rt.ai.remove(&1);
+            rt.restore(&save);
+            assert_eq!(mode(&rt, 1), 0x1204, "the save must carry the mode word");
+            assert!(rt.ai.get(&1).is_some_and(|class| class.instincts[0].name == "Jump"));
+        }
+        assert_eq!(sim.instances[driver].1.trace.prints, vec!["0"]);
+        let probe = sim.world.borrow().thing_class_cog[&1] as usize;
+        assert_eq!(sim.instances[probe].1.trace.prints, vec!["4100", "4100", "4612"]);
+        let plain = sim.world.borrow().thing_class_cog[&2] as usize;
+        assert_eq!(sim.instances[plain].1.trace.prints, vec!["0"]);
+    }
+
     #[test]
     fn projectile_and_explosion_created_precede_caller_continuation() {
         let driver = cog::parse(
@@ -33391,7 +33465,7 @@ mod registration_tests {
                 rt.template_soundclass.insert("actor".into(), "actor.snd".into());
                 let row = runtime::SoundClassRow {
                     wav: "hurt.wav".into(), class: "actor.snd".into(), event: "landhurt".into(),
-                    min: 0.0, max: 1.0, volume: 1.0,
+                    min: 0.0, max: 1.0, volume: 1.0, flags: 0,
                 };
                 rt.sound_classes.entry("actor.snd".into()).or_default()
                     .insert("landhurt".into(), vec![std::sync::Arc::new(row)]);

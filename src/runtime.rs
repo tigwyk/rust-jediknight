@@ -401,6 +401,9 @@ pub struct SoundClassRow {
     pub min: f32,
     pub max: f32,
     pub volume: f32,
+    /// The row's `playflags` word (`sithSoundClass_LoadEntry` `004e67d0` stores it at entry `+4`):
+    /// `sithSoundClass_PlayModeEntry` reads its `0x40`, `0x400` and `0x800` bits.
+    pub flags: u32,
 }
 
 /// One sound a script asked for.
@@ -1898,20 +1901,20 @@ pub struct AwarenessBlock {
 /// from `JK.EXE`'s `.rdata`; the port carried an invented `0.00277` until the read), so the guard is
 /// "any positive strength crosses, a spent one does not".
 pub const AI_AWARE_FLOOR: f32 = 0.0;
-/// The strength a fired shot's event carries: `sithWeapon_WeaponFire` (`0x4d44f0`) creates it with
-/// `0x40800000` = 4.0. `sithActor_KillActor` uses 5.0 and `sithWeapon_DestroyWeapon` 2.0; the port
-/// raises the firing one, which is what a fight is mostly made of.
-/// `sithWeapon_WeaponFire`'s and `sithWeapon_FireProjectile`'s strength (`0x40800000`), kind 1.
-pub const AI_AWARE_SHOT: f32 = 2.0;
 /// `sithActor_KillActor`'s strength (`0x40a00000`), kind 0.
 pub const AI_AWARE_KILL: f32 = 5.0;
 /// `sithExplosion_MakeBlast`'s strength (`0x40400000`), kind 1.
 pub const AI_AWARE_BLAST: f32 = 3.0;
+/// `sithWeapon_WeaponFire`'s and `sithWeapon_FireProjectile`'s strength (`0x40800000` = 4.0), kind 1,
+/// raised only when the call's sound handle is non-zero. `sithWeapon_WeaponFireProjectile` passes
+/// the same word as its named sound's maximum radius (`004d45a0:81`), which is why that sound's
+/// event is 4.0 × `AI_AWARE_SOUND_SCALE`.
+pub const AI_AWARE_FIRE: f32 = 4.0;
 /// `sithWeapon_Update`'s strength while the weapon keeps firing (`0x40000000` = 2.0), kind 2 — the
 /// kind `listen` scans first.
 pub const AI_AWARE_WEAPON: f32 = 2.0;
-/// `sithSoundMixer_PlaySoundThing`'s scale (`_DAT_00522f80` = 0.6, `.rdata`): a sound's awareness
-/// strength is its volume times this.
+/// `sithSoundMixer_PlaySoundThing`'s scale (`_DAT_00522f80` = 0.6, `.rdata`): a thing sound's
+/// awareness strength is the call's **maximum radius** times this, never its volume.
 pub const AI_AWARE_SOUND_SCALE: f32 = 0.6;
 /// The strength `sensedanger` gives the awareness event it raises when an awake actor spots the player:
 /// the handler (`0x50b9b0`) passes `0x40400000` = 3.0, so the same side converges on the fight.
@@ -2226,6 +2229,9 @@ pub struct Runtime {
     /// A template's `move=`: `physics` goods fall and slide, `path` things follow keyframes, and a
     /// projectile flies its own `vel=`. Gravity applies only to the first kind.
     pub template_move: BTreeMap<String, String>,
+    /// A template's `aiclass=` (the template's `+0x274`, which `sithThing_SetThingBasedOn` copies to
+    /// a created thing): what `sithAI_Create` reads.
+    pub template_aiclass: BTreeMap<String, String>,
     /// A template's `collide=` mode, read by `MoveThing` when it selects search flags.
     pub template_collide: BTreeMap<String, u32>,
     /// A template's `physflags=`: a created thing starts with it (the engine copies the template word),
@@ -2823,11 +2829,12 @@ pub struct Runtime {
     /// The engine's `ai + 0x65` look **direction** (`sithAI_SetLookFrame`, `0x4eab80`): the flat
     /// unit vector the body blends its facing toward. Presence tracks the flag `0x8` turn.
     pub ai_look_dir: BTreeMap<usize, [f32; 2]>,
-    /// Each actor's home anchor: where it was placed. `returnhome`'s handler (`0x50bd70`) walks the
-    /// actor back to `ai + 0x93` (`SetMoveThing`) and then turns it there (`SetLookFrame`), so the
-    /// anchor is the thing's spawn position. Set when the instincts are attached to the live runtime.
+    /// Each actor's home anchor: where its AI block was made. `returnhome`'s handler (`0x50bd70`)
+    /// walks the actor back to `ai + 0x93` (`SetMoveThing`) and then turns it there (`SetLookFrame`),
+    /// so the anchor is the thing's position at `sithAI_Create`: its spawn position for a placed
+    /// actor, its creation position for a Cog-made one.
     pub ai_home: BTreeMap<usize, [f32; 3]>,
-    /// The placed look vector `sithAI_Create` copies to `ai + 0x96` (`thing + 0x94`):
+    /// The look vector `sithAI_Create` copies to `ai + 0x96` (`thing + 0x94`) when the block is made:
     /// `returnhome`'s arrival arm looks along it.
     pub ai_home_look: BTreeMap<usize, [f32; 3]>,
     /// When each scripted `AIFlee` ends. The verb (`0x501420`) only sets the fleeing mode; the class's
@@ -3001,6 +3008,10 @@ struct AiAim {
     speed_scale: f32,
     /// `ai + 0x82`: the oriented `fireoffset=` point the bolt is born at.
     origin: [f32; 3],
+    /// `sithAI_FireWeapon` plays the shooter's class row (`004eba10:84`) before its shot; the
+    /// `BlindFire` (`00509b30`) and `turretfire` (`0050a0f0`) calls reach `WeaponFire` directly and
+    /// play none.
+    fire_class_row: bool,
 }
 
 
@@ -3476,6 +3487,14 @@ impl Runtime {
                 .filter_map(|t| {
                     level.template_param(&t.name, "move")
                         .map(|m| (t.name.to_ascii_lowercase(), m.to_string()))
+                })
+                .collect(),
+            template_aiclass: level
+                .templates
+                .iter()
+                .filter_map(|t| {
+                    level.template_param(&t.name, "aiclass")
+                        .map(|c| (t.name.to_ascii_lowercase(), c.to_string()))
                 })
                 .collect(),
             template_phys_flags,
@@ -4240,6 +4259,42 @@ impl Runtime {
         self.initialize_explosion(index, self.things[index].type_flags);
         self.sith_particle_initialize(index);
         self.register_collision_thing(index);
+        let aiclass = self.template_aiclass.get(&self.templates[index].to_ascii_lowercase()).cloned();
+        self.sith_ai_create(index, aiclass.as_deref());
+    }
+
+    /// The text of the `.ai` class a name refers to, as the class table holds it: the table is keyed
+    /// by the file name, and a name without the extension resolves to the same class.
+    fn ai_class_named(&self, name: &str) -> Option<&str> {
+        let name = name.trim().to_ascii_lowercase();
+        self.ai_classes
+            .get(&name)
+            .or_else(|| name.strip_suffix(".ai").and_then(|n| self.ai_classes.get(n)))
+            .map(AsRef::as_ref)
+    }
+
+    /// `sithAI_Create` (`0x4e9cb0`): a thing whose control type (`thing+0x14`, set by the `aiclass=`
+    /// case of `sithThing_ParseThingArg`, `0x4ced86`) is 2 gets an AI block when its class
+    /// (`thing+0x274`) loaded. `sithThing_Initialize` (`0x4cd100:24-26`) calls it for a placed thing
+    /// and `sithThing_CreateThingAtPos` (`004cd9e0:128-130`) for a made one, before the `created`
+    /// message (`004cd9e0:144-146`). The block's mode word is `0x1004`
+    /// (`004e9cb0_sithAI_Create.c:45`): the awake bit `sensedanger` needs plus the one-shot latch
+    /// only the awareness sweep's event 2 clears. Its other seeds read the thing itself: the position
+    /// (`thing+0xb8`) is the home anchor `ai+0x24c` and the look vector (`thing+0x94`) the anchor's
+    /// facing `ai+0x258` (`004e9cb0_sithAI_Create.c:35-41`), which `returnhome` and `roam` read, and
+    /// the movespeed `ai+0x1bc` is 1.5 (`:46`). The move type (`thing+0x10`, `move=`) plays no part.
+    /// Returns whether a block was made.
+    /// shortcut: with no class the engine clears the thing's control type (`thing+0x14`) to 0
+    /// (`004e9cb0:16,30`); the port keeps no control type and leaves the thing as it is.
+    pub(crate) fn sith_ai_create(&mut self, index: usize, aiclass: Option<&str>) -> bool {
+        let Some(raw) = aiclass.and_then(|name| self.ai_class_named(name)) else { return false };
+        self.ai.insert(index, crate::ai::parse(raw));
+        self.ai_flags.insert(index, 0x1004);
+        self.ai_move_speed.insert(index, AI_MOVE_SPEED);
+        let yaw = self.things[index].yaw.to_radians();
+        self.ai_home.insert(index, self.things[index].pos);
+        self.ai_home_look.insert(index, [-yaw.sin(), yaw.cos(), 0.0]);
+        true
     }
 
     fn stage_created(&mut self, index: usize, pos: [f32; 3], sector: i32, angles: [f32; 3]) {
@@ -6315,17 +6370,6 @@ impl Runtime {
     /// `sithPlayerActions_JumpWithVel` (`0x4fc270`), which adds `jumpspeed` straight up. The
     /// 2000 ms lockout and the moving flag close it.
     fn ai_jump_move(&mut self, actor: usize, pos: [f32; 3]) {
-        let template = self
-            .templates
-            .get(actor)
-            .cloned()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let jumpspeed = self
-            .template_jumpspeed
-            .get(&template)
-            .copied()
-            .unwrap_or(1.5);
         self.ai_move_speed.insert(actor, 2.0);
         self.ai_move.insert(actor, pos);
         // `sithPuppet_PlayMode`: no puppet class, or an empty slot for `0x1b` in the thing's
@@ -6343,12 +6387,70 @@ impl Runtime {
         // shortcut: the recorded 0x1b track is not animated (0x4e47d0:34); the hop comes from
         // JumpWithVel only when the puppet has no jump key, as the engine's PlayMode < 0 branch.
         if !has_jump_key {
-            if let Some(thing) = self.things.get_mut(actor) {
-                thing.vel[2] += jumpspeed;
-            }
+            self.sith_player_actions_jump_with_vel(actor, 1.0);
         }
         self.ai_move_lock.insert(actor, self.time + 2.0);
         *self.ai_flags.entry(actor).or_insert(0) |= 0x1;
+    }
+
+    /// `sithPlayerActions_JumpWithVel` (`0x4fc270`): a thing of type 2 or 10 whose typeflag word
+    /// (`thing+0x130`) lacks `0x40000` (`:17-18`) gets `(0, 0, vel)` (`:28-32`, `_DAT_00522b28..30`); `vel` is
+    /// the call's velocity times `thing+0x140`, the template's `jumpspeed=` (`sithActor_ParseArg`'s
+    /// key `0x1a`, `004ed7e0:57-63`; `sithAI_Jump` passes 1.0, `0050ad7d`), times 0.7
+    /// (`_DAT_00523204`) when crouched
+    /// (`physflags & 0x10000`, `:21-23`). A dry thing (`physflags & 0x100000` clear) must be attached
+    /// (`thing+0x34`, `:24-27`): it hops, plays the jump row its floor's flags pick (`:33-63`;
+    /// `thing+0x58` is the attached surface, `sithThing_AttachThingToSurface` `004cde80:39`, and
+    /// `[4]` its flag word, the port's `surface_flags`; the sound-mode table `004e63e0:15-21`
+    /// numbers from 1: `0x24` `jump`, `0x25` `jumpmetal`, `0x26`
+    /// `jumpwater`, `0x27` `jumpearth`) and detaches (`:68`). An underwater one hops and the flag
+    /// clears (`:70-77`). `sithAI_Jump` (`0x4eacf0:19-21`) is the AI's call.
+    fn sith_player_actions_jump_with_vel(&mut self, index: usize, vel: f32) {
+        let Some(t) = self.things.get(index) else { return };
+        let kind = self.types.get(index).copied().unwrap_or(0);
+        if (kind != 2 && kind != 10) || t.type_flags & 0x40000 != 0 {
+            return;
+        }
+        let template = self.templates.get(index).map(|t| t.to_ascii_lowercase()).unwrap_or_default();
+        let mut vel = vel * self.template_jumpspeed.get(&template).copied().unwrap_or(1.5);
+        if t.phys_flags & 0x10000 != 0 {
+            vel *= 0.7;
+        }
+        let seat = t.floor_attach;
+        if t.phys_flags & 0x100000 == 0 {
+            let Some(seat) = seat else { return };
+            self.things[index].vel[2] += vel;
+            // The row by the floor's flag word (`:35-54`): `0x10000` plays `jumpmetal`,
+            // `0x20000` or `0x40000` `jumpwater`, `0x80000` `jumpearth`, any other floor `jump`.
+            // shortcut: a thing face carries no flag word in the port, so it plays `jump` where the
+            // engine reads the face's own (`:55-63`); upgrade when a thing face carries one.
+            let flags = seat.surface.and_then(|s| self.surface_flags.get(s).copied()).unwrap_or(0);
+            let mode = if flags & 0x1f0000 == 0 {
+                "jump"
+            } else if flags & 0x10000 != 0 {
+                "jumpmetal"
+            } else if flags & 0x20000 | flags & 0x40000 != 0 {
+                "jumpwater"
+            } else if flags & 0x80000 != 0 {
+                "jumpearth"
+            } else {
+                "jump"
+            };
+            if let Some(row) = self.chatter_wav(index, mode) {
+                let at = self.things[index].pos;
+                self.queue_sound_class_entry(
+                    index,
+                    row,
+                    at,
+                    1.0,
+                    "sithSoundClass_PlayModeRandom (0x4e6b70) -> sithSoundMixer_PlaySoundThing (0x4dba60)",
+                );
+            }
+            self.sith_thing_detach_thing(index);
+        } else {
+            self.things[index].vel[2] += vel;
+            self.things[index].phys_flags &= !0x100000;
+        }
     }
 
     /// `sithAI_SetLookFrame` (`0x4eab80`): the one way an actor starts turning. The look vector is
@@ -6453,19 +6555,21 @@ impl Runtime {
         self.queue_sound_class_entry(index, wav, at, volume, "sithSoundClass_PlayModeFirstEx (0x4e6af0)");
     }
 
+    /// `sithSoundClass_PlayModeEntry` (`0x4e6cd0`): the row's flags (`[1]`) decide the call. A row
+    /// whose flags carry `0x40` goes to `sithSoundMixer_PlaySoundPos` at the thing's position in its
+    /// sector, a sound that belongs to no thing and has no awareness arm (`004e6cd0:38-41`). Every
+    /// other row goes to `sithSoundMixer_PlaySoundThing` with the row, which hands the row's `[4]`,
+    /// its maximum radius, to the event as `param_5` (`:34-35`); the volume (`[2] × param_3`) never
+    /// reaches the event.
+    /// shortcut: a row carrying `0x400` returns early while its sound plays on any thing, and one
+    /// carrying `0x800` while it plays on this thing (`sithSoundMixer_GetThingSoundIdx` `0x4dc750`,
+    /// `004e6cd0:21-31`). The runtime has no list of the sounds the mixer is playing, so those rows
+    /// are queued again; two shipped rows carry `0x800`, the probe droids' `activate` rows in
+    /// `pb.snd` and `rs.snd`.
     fn queue_sound_class_entry(&mut self, index: usize, row: std::sync::Arc<SoundClassRow>, at: [f32; 3], volume: f32, source: &'static str) {
-        // `sithSoundMixer_PlaySoundThing` (`0x4dba60`) ends with
-        // `CreateTransmittingEvent(sector, pos, 0, volume * _DAT_00522f80, thing)`: a sound played on a
-        // thing is a **kind-0** awareness event at `volume * 0.6` (the constant read out of the EXE's
-        // `.rdata`). That is how a shout or a hurt cry carries through a room.
-        if let Some(sector) = self.things.get(index).map(|t| t.sector) {
-            self.sith_ai_awareness_create_transmitting_event(
-                sector,
-                at,
-                0,
-                (volume * AI_AWARE_SOUND_SCALE).max(0.0),
-                Some(index),
-            );
+        let on_thing = row.flags & 0x40 == 0;
+        if on_thing {
+            self.sith_sound_mixer_thing_awareness(index, row.max, row.flags);
         }
         let channel = self.sound_volume.len();
         self.sound_volume.push(volume);
@@ -6479,8 +6583,50 @@ impl Runtime {
             channel,
             pitch: 1.0,
             source,
-            thing: Some(index),
+            thing: on_thing.then_some(index),
         });
+    }
+
+    /// `sithSoundMixer_PlaySoundThing`'s awareness arm (`0x4dba60`, `004dba60:56-59`): when the
+    /// thing is the player (`DAT_008319a4`) or its `moveType` (`+0x10`) is 2 (`move=path`),
+    /// `CreateTransmittingEvent(thing->sector (+0x5c), thing->position (+0xb8), 0, maxRadius ×
+    /// _DAT_00522f80, thing)`. `PlaySoundPos` (`0x4db880`) and `PlaySound` (`0x4db4f0`) have no
+    /// thing and raise nothing. The listener's cull comes first (`004dba60:36-47`): a call without
+    /// the loop flag (`0x1`) returns when the listener is farther than the call's maximum radius.
+    /// The port's listener is the local player's thing; with none, the engine has no listener
+    /// (`DAT_0082f104`) and plays nothing.
+    /// shortcut: the engine reaches this arm past one more cull, a replay gate (`004dba60:49-55`),
+    /// which the port does not run: for a thing of type 2 or 10, when the flags carry `0x10000` and
+    /// neither `0x100` nor `0x200`, the call returns while the clock (`DAT_00836c14`) is under
+    /// `thing+0x1bc`, then sets `thing+0x1bc` to the clock plus the sound's length, `sound+0x38`
+    /// (`sithSound_Load` `004ef1d0:76-83`: the data size over the rate per millisecond, halved for
+    /// 16-bit and again for stereo). 932 of the 1901 shipped rows carry `0x10000`; the port's rows
+    /// hold no length, so a replay inside the length raises again.
+    fn sith_sound_mixer_thing_awareness(&mut self, thing: usize, max_radius: f32, flags: u32) {
+        let Some(state) = self.things.get(thing) else { return };
+        if flags & 1 == 0 {
+            let Some(listener) = self.local_player().and_then(|p| self.things.get(p).map(|t| t.pos)) else { return };
+            let d = [state.pos[0] - listener[0], state.pos[1] - listener[1], state.pos[2] - listener[2]];
+            if max_radius < (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() {
+                return;
+            }
+        }
+        let path_mover = self
+            .templates
+            .get(thing)
+            .map(|name| name.to_ascii_lowercase())
+            .and_then(|name| self.template_move.get(&name))
+            .is_some_and(|move_type| move_type == "path");
+        if self.local_player() != Some(thing) && !path_mover {
+            return;
+        }
+        self.sith_ai_awareness_create_transmitting_event(
+            state.sector,
+            state.pos,
+            0,
+            max_radius * AI_AWARE_SOUND_SCALE,
+            Some(thing),
+        );
     }
 
     /// `sithSoundClass_StopMode` (`0x4e6ca0`): a thing whose sound class carries the mode releases
@@ -7904,17 +8050,17 @@ impl Runtime {
                     if heardist < dist || (code != 0 && (1.0 <= dist || dot <= 0.5)) {
                         continue;
                     }
-                    heard = Some((pos, record_source, self.time));
+                    heard = Some((pos, record_source, strength));
                     break;
                 }
-                if let Some((pos, record_source, at)) = heard {
-                    // shortcut: the instinct's word takes the hearing time, where the engine stores
-                    // the heard record's strength when it is the greater (`0050a6f0:60-62`, `fVar3`
-                    // from `0050a6f0:78`); the port tests the word against zero only. Upgrade when
-                    // a reader compares the word with a strength.
+                if let Some((pos, record_source, strength)) = heard {
+                    // `0050a6f0:60-62`: `if (word < fVar3) word = fVar3`, `fVar3` the heard kind's
+                    // strength (`0050a6f0:78`). The word's only later read is the events-1/4
+                    // zero test (`0050a6f0:89`); the roll reads the instinct's own weight
+                    // (`param_2 + 0xc`, `0050a6f0:64`).
                     let word = self.ai_inst_word.entry((index, slot)).or_insert(0.0);
-                    if *word < at {
-                        *word = at;
+                    if *word < strength {
+                        *word = strength;
                     }
                     let chance = instinct.weight as f64;
                     if crate::cog::pseudo_random() < chance
@@ -8795,7 +8941,6 @@ impl Runtime {
             });
         }
         let mut fired = 0;
-        let mut shooters: Vec<usize> = Vec::new();
 
         // Every actor with an instinct class: `sithAI_Create` (`0x4e9cb0`) gives a thing an AI
         // block only when its `aiclass=` loaded, and the AI verbs gate on that block.
@@ -9372,7 +9517,9 @@ impl Runtime {
             // `fltArg[7]` for the second weapon, in that order and each only when its argument is
             // non-zero, before `sithAI_FireWeapon` runs (which draws the accuracy gate next).
             // The range, facing and visibility gates themselves are `sithAI_FireWeapon`'s own.
-            let mut fl = 0u32;
+            // `turretfire` reaches `WeaponFire` directly and plays no class row (`FUN_0050a0f0` has
+            // no `sithSoundClass_*` call), like `BlindFire`.
+            let mut fl = if turret_shot { 0x200 } else { 0 };
             let mut mode = 0u32;
             if !turret_shot {
                 if arg(6) != 0.0 && crate::cog::pseudo_random() <= arg(6) as f64 {
@@ -9409,7 +9556,6 @@ impl Runtime {
                     );
                 }
                 if let FireOutcome::Shot(shot) = outcome {
-                    shooters.push(index);
                     // `sithCog_ThingSendMessage(shooter, projectile, 0x24)` — the `fired`
                     // message, delivered with the new thing next frame.
                     self.send_thing_message(index, "fired", [shot as f64, 0.0]);
@@ -9483,20 +9629,6 @@ impl Runtime {
                     thing.ai_wait = delay_ms / 1000.0 * jitter;
                 }
             }
-        }
-
-        // `sithAIAwareness_CreateTransmittingEvent` (`0x4f2a90`) + `ProcessEvent` (`0x4f2c30`):
-        // firing raises an event at the shooter with strength 4.0, and the engine's propagation
-        // carries it through the adjoin graph for the shooter's own side. The record is the
-        // shooter's position, which is what makes reinforcements converge on gunfire.
-        for shooter in shooters {
-            let Some(thing) = self.things.get(shooter) else { continue };
-            let (sector, pos) = (thing.sector, thing.pos);
-            // `sithWeapon_WeaponFire` (`0x4d44f0`) and `FireProjectile` (`0x4d5f20`) raise kind **1**
-            // at strength **2.0** (`0x40800000`) with the weapon/thing as the source. Every shooter
-            // raises it — the player has no `.ai` class, and requiring one meant no actor ever heard
-            // the player's gunfire.
-            self.sith_ai_awareness_create_transmitting_event(sector, pos, 1, AI_AWARE_SHOT, Some(shooter));
         }
         fired
     }
@@ -11077,9 +11209,11 @@ impl Runtime {
 /// inline path (`0x509b30` calls `RandomFireVector` directly).
 ///
 /// `fl` is the engine's `param_7` word extended by port bits: bit `0x8` is the engine's own
-/// skip of the readiness, range, facing and deferral gates; bit `0x100`: the `BlindFire` call,
-/// which reaches `WeaponFire` without `sithAI_FireWeapon`'s first gates (`00509b30:49` calls it
-/// directly), so the thing-flag `0x202` and underwater-actor `0x80000` refusals do not run.
+/// skip of the readiness, range and facing gates; bit `0x100`: the `BlindFire` call, which reaches
+/// `WeaponFire` without `sithAI_FireWeapon`'s first gates (`00509b30:49` calls it directly), so
+/// the thing-flag `0x202` and underwater-actor `0x80000` refusals do not run; bit `0x200`: the
+/// `turretfire` handler's call (`0050a0f0`), which keeps the first gates. Either bit means the
+/// caller plays no class row.
     fn sith_ai_fire_weapon(
         &mut self,
         index: usize,
@@ -11105,8 +11239,8 @@ impl Runtime {
             return FireOutcome::Refused;
         }
         // `sithAI_FireWeapon`'s puppet branch tests the **actor word** (`thing + 0x130`,
-        // `puVar1[0x4c] & 0x20000`), not the thing's own flags — since #90's split that word is
-        // `actor_flags`.
+        // `puVar1[0x4c] & 0x20000`), not the thing's own flags; that word is the thing's
+        // `type_flags`.
         let (yaw, flags) = (t.yaw, t.type_flags);
         let weapon = self
             .templates
@@ -11229,7 +11363,7 @@ impl Runtime {
                 dir = Self::jitter_aim(dir, err);
             }
         }
-        let aim = AiAim { dir, speed_scale, origin: eye };
+        let aim = AiAim { dir, speed_scale, origin: eye, fire_class_row: fl & 0x300 == 0 };
         let shot = match dispatch {
             Some(dispatch) => self.fire_toward(index as i64, &weapon, 0.0, None, Some(target), Some(aim), Some(&mut **dispatch)),
             None => self.fire_toward(index as i64, &weapon, 0.0, None, Some(target), Some(aim), None),
@@ -11407,6 +11541,23 @@ impl Runtime {
                 ],
             }
         };
+        // `sithWeapon_FireProjectile` (`0x4d5f20`, `004d5f20:99-102`) raises kind 1 at strength
+        // `0x40800000` = 4.0 with the firing thing as the source, in its sector (`+0x5c`) at its
+        // position (`+0xb8`), before the projectile spawns — and only when its third argument, the
+        // sound handle, is non-zero. Only the `FireProjectile` verb's path names a sound: the four
+        // callers of `sithWeapon_WeaponFire` (`0x4d44f0`) pass 0 for it — `sithAI_FireWeapon`
+        // (`004eba10:85-86`, `0x4ebd57 push 0`), the blind-fire handler `FUN_00509b30` (`00509b30:49`,
+        // `0x509c7c push 0`) and the turret handler `FUN_0050a0f0` (`0050a0f0:74` and `:144`,
+        // `0x50a2a3` and `0x50a63d push 0`).
+        if sound.is_some_and(|name| !name.trim().is_empty()) {
+            self.sith_ai_awareness_create_transmitting_event(
+                sector,
+                pos,
+                1,
+                AI_AWARE_FIRE,
+                usize::try_from(shooter).ok(),
+            );
+        }
         let index = self.allocate_thing_slot(kind)?;
         if self.encounter_events_enabled {
             self.encounter_events.push(EncounterEvent::Shot {
@@ -11526,24 +11677,49 @@ impl Runtime {
         }
         // `sithWeapon_WeaponFireProjectile` (`0x4d45a0`) plays the sound the caller named through
         // `sithSoundMixer_PlaySoundThing(sound, shooter, 1.0, …)` (`0x4dba60`) — but only when one is
-        // named: `weap_bryar.cog` passes `pistol-1.wav`, while the AI's own shot names none, so an
-        // actor's class `fire1` row stands in (`gr.snd`: `pistol-1.wav` at 1.0–4.0 units).
-        self.queue_shot_sound(shooter, pos, sound);
+        // named: `weap_bryar.cog` passes `pistol-1.wav`. The AI's own shot names none; its sound is
+        // `sithAI_FireWeapon`'s own call, the shooter's class `fire1` row (`gr.snd`: `pistol-1.wav`
+        // at 1.0–4.0 units), which the aim carries as `fire_class_row`.
+        self.queue_shot_sound(shooter, pos, sound, aim.is_some_and(|a| a.fire_class_row));
         Some(index)
     }
 
-    /// The wav a shot plays, queued the way `sithWeapon_WeaponFireProjectile` plays it: on the
-    /// shooter, at volume 1.0, so `play_requested_sounds` applies the class's own fade radius.
-    fn queue_shot_sound(&mut self, shooter: i64, at: [f32; 3], sound: Option<&str>) {
-        let named = sound.map(str::trim).filter(|name| !name.is_empty());
-        let (wav, class_row) = match named {
-            Some(name) => (name.to_ascii_lowercase(), None),
-            None => {
-                let Some(index) = usize::try_from(shooter).ok() else { return };
-                let Some(row) = self.shot_fire_wav(index) else { return };
-                (row.wav.clone(), Some(row))
+    /// The wav a shot plays, on the shooter at volume 1.0, so `play_requested_sounds` applies the
+    /// class's own fade radius. A named sound is `sithWeapon_WeaponFireProjectile`'s call
+    /// (`004d45a0:80-81`): `PlaySoundThing(sound, shooter, 1.0, 1.0, 4.0, 0x180)`, whose event is
+    /// 4.0 × 0.6 for the player or a path mover (`004dba60:56`). An unnamed one on `sithAI_FireWeapon`'s
+    /// own shot (`fire_class_row`) is the class row the function plays through
+    /// `sithSoundClass_PlayModeRandom(thing, 0x47 + mode)` (`004eba10:84`) before `sithWeapon_WeaponFire`
+    /// names no sound (`:85-86`): the row takes the class seam, `sithSoundClass_PlayModeEntry`
+    /// (`004e6cd0:34-35`), and its event at `row[4] × 0.6`, which a physics actor's loses at the
+    /// `thing+0x10` gate and a `move=path` shooter's raises. Every other unnamed shot — the player's
+    /// own weapon fire, a scripted `FireProjectile` that names no sound, `BlindFire`'s — keeps a plain
+    /// request, which raises nothing. The trace's `source` label is the one the frozen audio schedule
+    /// carries for these rows.
+    fn queue_shot_sound(&mut self, shooter: i64, at: [f32; 3], sound: Option<&str>, fire_class_row: bool) {
+        const SOURCE: &str = "sithWeapon_WeaponFireProjectile (0x4d45a0) -> sithSoundMixer_PlaySoundThing (0x4dba60)";
+        let shooter_index = usize::try_from(shooter).ok();
+        if let Some(name) = sound.map(str::trim).filter(|name| !name.is_empty()) {
+            if let Some(index) = shooter_index {
+                self.sith_sound_mixer_thing_awareness(index, AI_AWARE_FIRE, 0x180);
             }
-        };
+            self.push_shot_sound(name.to_ascii_lowercase(), None, at, SOURCE, shooter_index);
+            return;
+        }
+        let Some(row) = shooter_index.and_then(|index| self.shot_fire_wav(index)) else { return };
+        // shortcut: an unnamed shot that is not `sithAI_FireWeapon`'s own plays the shooter's
+        // `fire1` row as a plain request where the engine plays nothing: `FireProjectile`'s own
+        // call names no sound (`004d5f20:103` passes the verb's, `:87` passes 0), and `BlindFire`
+        // (`00509b30`) and `turretfire` (`0050a0f0`) call `WeaponFire` with no sound and no row.
+        // The frozen audio schedule carries these rows; upgrade when the schedule is re-derived.
+        match shooter_index.filter(|index| fire_class_row && self.ai.contains_key(index)) {
+            Some(index) => self.queue_sound_class_entry(index, row, at, 1.0, SOURCE),
+            None => self.push_shot_sound(row.wav.clone(), Some(row), at, SOURCE, shooter_index),
+        }
+    }
+
+    /// A shot's request on a new channel: volume 1.0, at the shot's position, on the shooter.
+    fn push_shot_sound(&mut self, wav: String, class_row: Option<std::sync::Arc<SoundClassRow>>, at: [f32; 3], source: &'static str, thing: Option<usize>) {
         let channel = self.sound_volume.len();
         self.sound_volume.push(1.0);
         self.sound_pitch.push(1.0);
@@ -11555,8 +11731,8 @@ impl Runtime {
             class_row,
             channel,
             pitch: 1.0,
-            source: "sithWeapon_WeaponFireProjectile (0x4d45a0) -> sithSoundMixer_PlaySoundThing (0x4dba60)",
-            thing: usize::try_from(shooter).ok(),
+            source,
+            thing,
         });
     }
 
@@ -14793,20 +14969,24 @@ impl Runtime {
                 }
                 Value::Nil
             }
-            // `AISetClass(actor, class)`: the argument is the `.ai` file name the cog bound
-            // (`ai picup_ai=picup.ai`), so the actor's instincts are replaced wholesale.
+            // `AISetClass(actor, class)` (`0x501490`): the argument is the `.ai` file name the cog bound
+            // (`ai picup_ai=picup.ai`). The verb requires the thing's control type to be 2
+            // (`005014b2 cmp [eax+0x14], 2`) and an AI block (`thing+0x278 != 0`,
+            // `005014b8-005014c0`): it writes `thing+0x274`, `ai+4` and `ai+0x18c` = the class's
+            // instinct count (`005014c2-005014ce`) and never touches the mode word `ai+8`. Without a
+            // block it does nothing; it does not create one. The port drops the control-type test
+            // because an AI block implies it: `sith_ai_create` makes the block, and the control type
+            // is what gates the create.
             "aisetclass" => {
                 let name = match args.get(1) {
                     Some(Value::Str(s)) => s.trim().to_ascii_lowercase(),
                     _ => String::new(),
                 };
-                let raw = self
-                    .ai_classes
-                    .get(&name)
-                    .or_else(|| name.strip_suffix(".ai").and_then(|n| self.ai_classes.get(n)))
-                    .cloned();
-                if let (Ok(actor), Some(raw)) = (usize::try_from(idx(0)), raw) {
-                    self.ai.insert(actor, crate::ai::parse(&raw));
+                let raw = self.ai_class_named(&name).map(str::to_string);
+                if let (Ok(actor), Some(raw)) = (usize::try_from(idx(0)), raw)
+                    && let Some(class) = self.ai.get_mut(&actor)
+                {
+                    *class = crate::ai::parse(&raw);
                 }
                 Value::Nil
             }
@@ -16566,9 +16746,22 @@ impl Runtime {
                     let source = match lower.as_str() {
                         "playsoundlocal" => "cog PlaySoundLocal -> sithSoundMixer_PlaySound (0x4db4f0)",
                         "playsoundpos" => "cog PlaySoundPos -> sithSoundMixer_PlaySoundPos (0x4db880)",
-                        "playsound" => "cog PlaySound -> sithSoundMixer_PlaySoundThing (0x4dba60)",
+                        "playsound" => "cog PlaySound -> sithSoundMixer_PlaySound (0x4db4f0)",
                         _ => "cog PlaySoundThing -> sithSoundMixer_PlaySoundThing (0x4dba60)",
                     };
+                    // `sithCogFunctionSound_PlaySoundThing` (`0x4ff1b0`) reaches
+                    // `sithSoundMixer_PlaySoundThing` (`0x4ff2d3`), the only path that raises the
+                    // event, only when its flags carry `0x80` (`004ff2b9 test bl,0x80`,
+                    // `004ff2bc je 0x4ff2dd`); the loop flag does not spare the event
+                    // (`004dba60:56` precedes the channel). Without the bit the verb calls
+                    // `sithSoundMixer_PlaySoundPos(&thing->pos, thing->sector, …, flags | 0x40)`
+                    // (`004ff2dd`-`004ff2fc`), which has no thing and raises nothing.
+                    if lower.contains("thing")
+                        && flags & 0x80 != 0
+                        && let Some(thing) = usize::try_from(idx(1)).ok().filter(|t| *t < self.things.len())
+                    {
+                        self.sith_sound_mixer_thing_awareness(thing, max_radius, flags as u32);
+                    }
                     if flags & 0x1 != 0 {
                         // The engine's ambient installs re-issue the same request every 0.5 s; the
                         // mixer holds one loop per name and place, so refresh instead of stacking.
@@ -17155,8 +17348,16 @@ mod tests {
 
     fn sound_row(wav: &str, volume: f32) -> std::sync::Arc<SoundClassRow> {
         std::sync::Arc::new(SoundClassRow {
-            wav: wav.into(), class: String::new(), event: String::new(), min: 0.0, max: 0.0, volume,
+            wav: wav.into(), class: String::new(), event: String::new(), min: 0.0, max: 0.0, volume, flags: 0,
         })
+    }
+
+    /// The newest awareness record, as the tests read it: its sector, position, kind, strength and
+    /// source thing.
+    fn last_event(rt: &Runtime) -> Option<(i32, [f32; 3], u8, f32, Option<usize>)> {
+        rt.awareness_queue
+            .last()
+            .map(|e| (e.sector, e.pos, e.kind, e.strength, e.source))
     }
 
     /// `sithThing_EnterSector` (`0x4cd2c0`) messages a sector only when the sector carries
@@ -18209,6 +18410,9 @@ mod tests {
         // drag (`ApplyDrag` 0x4f5d50, elided — see `update_attached_thing_physics`'s doc), and
         // the tail gate caps it at 2.0; the projected move carries none of it.
         assert!((-2.0..2e-3).contains(&falling.things[0].vel[2]), "the landed actor kept a downward velocity {}", falling.things[0].vel[2]);
+        // The mover seats a landed body: `JumpWithVel`'s dry-thing gate (`004fc270:24-27`) reads
+        // that seat.
+        assert!(falling.things[0].floor_attach.is_some(), "a landed actor has no floor seat");
 
         // The mass gate (`0x4f6270` reads `+0x204`): the same body with no mass floats.
         let mut floating = runtime([0.0, 0.0, 0.5], 0.0);
@@ -18224,6 +18428,7 @@ mod tests {
         }
         assert_eq!(standing.things[0].pos[2], 0.07, "a standing actor sank onto its floor");
         assert_eq!(standing.things[0].vel[2], 0.0, "a standing actor kept a vertical velocity");
+        assert!(standing.things[0].floor_attach.is_some(), "a standing actor has no floor seat");
     }
 
     /// A type-3 gravity good keeps its origin on the plane, while an actor rests one radius above.
@@ -20850,6 +21055,42 @@ mod tests {
         assert_eq!(quiet.things[1].yaw, 0.0, "an actor without `randomturn` turned");
     }
 
+    /// `sithAI_Create` (`004e9cb0_sithAI_Create.c:35-41`) copies the new actor's position
+    /// (`thing + 0xb8`) into its home anchor (`ai + 0x24c`) and its look vector (`thing + 0x94`)
+    /// into the anchor's facing (`ai + 0x258`), beside the mode word (`:45`) and the movespeed
+    /// `ai + 0x1bc` = 1.5 (`:46`). A Cog's `CreateThingAtPos` reaches the same create a placed
+    /// thing does (`004cd9e0:128-130`), so a Cog-created actor carries the anchor `returnhome`
+    /// and `roam` read.
+    #[test]
+    fn a_cog_created_actor_is_anchored_where_it_was_created() {
+        let mut rt = door_runtime();
+        rt.template_types.insert("cogactor".into(), 2);
+        rt.template_aiclass.insert("cogactor".into(), "probe.ai".into());
+        rt.ai_classes.insert("probe.ai".into(), "alignment=-1.0\nJump 2, 3\n".into());
+        add_spawn_slots(&mut rt, 1);
+        let created = rt.call(
+            "CreateThingAtPos",
+            &[
+                super::Value::Str("cogactor".into()),
+                super::Value::Num(7.0),
+                super::Value::Vec([3.0, 4.0, 5.0]),
+                super::Value::Vec([0.0, 90.0, 0.0]),
+            ],
+        )
+        .num();
+        assert_ne!(created, -1.0, "the actor was not created");
+        let actor = created as usize;
+        assert_eq!(rt.ai_home.get(&actor), Some(&[3.0, 4.0, 5.0]), "the anchor is not the creation position");
+        // A yaw of 90 degrees turns the forward axis onto -x, the engine's yaw basis (`forward_of_yaw`).
+        let look = rt.ai_home_look.get(&actor).copied().expect("no anchor facing");
+        assert!(
+            (look[0] + 1.0).abs() < 1e-6 && look[1].abs() < 1e-6 && look[2] == 0.0,
+            "the anchor facing is not the creation angles': {look:?}"
+        );
+        assert_eq!(rt.ai_move_speed.get(&actor), Some(&1.5), "the movespeed seed");
+        assert_eq!(rt.ai_flags.get(&actor), Some(&0x1004), "the mode word");
+    }
+
     /// `roam` (`0x50b830`): an awake, not-searching actor turns its look vector by a random yaw
     /// and orders a move (`SetMoveThing(1.0)`) to a point up to `fltArg[1]` from its **home**,
     /// re-armed at `intArg[0]`. The body then walks there through its velocity.
@@ -21034,36 +21275,58 @@ mod tests {
         );
     }
 
-    /// The awareness record is keyed by **event kind**, not by alignment: `CreateTransmittingEvent`'s
-    /// third argument is a 0..2 slot (`0x4f2c30`), and every call site passes 0, 1 or 2 — the engine
-    /// has no notion of a light-side shot. The port keyed the record by the shooter's alignment, so a
-    /// shot could never reach an actor of the other side (and a shot by the player, who carries no
-    /// `.ai` class at all, raised no event: enemies never heard gunfire).
+    /// `sithWeapon_FireProjectile` (`0x4d5f20`), which the Cog verb `FireProjectile` (`0x507650`)
+    /// reaches, raises kind 1 at `0x40800000` = 4.0 with the firing thing as the source, in that
+    /// thing's sector (`+0x5c`) and at its position (`+0xb8`), only when its third argument — the
+    /// verb's popped sound handle — is non-zero (`004d5f20:99-102`). The port raised nothing here
+    /// and 2.0 for every AI shooter instead.
     #[test]
-    fn a_shot_raises_an_awareness_record_across_alignments_with_its_source() {
+    fn fire_projectile_queues_a_kind_1_event_only_with_a_sound() {
         let mut rt = door_runtime();
-        let base = rt.things[0].clone();
-        let mut player = base.clone();
-        player.pos = [-9.0, 0.0, 0.0]; // out of sight: the shot, not the body, is what the actor hears
-        let mut listener = base.clone();
-        listener.pos = [0.0, 0.0, 0.0]; // sector 7, alignment 1.0 (light)
-        let mut shooter = base.clone();
-        shooter.pos = [-1.2, 0.0, 0.0]; // the same room, behind the listener (out of its 90-degree view)
-        rt.things = vec![player, listener, shooter];
-        rt.templates = vec!["walkplayer".into(), "tuskan".into(), "door".into()];
-        rt.types = vec![10, 2, 0];
-        rt.template_speed.insert("tuskan".into(), 1.0);
-        rt.sector_adjoins = vec![Vec::new(); 8];
-        rt.ai.insert(
-            1,
-            crate::ai::parse(
-                "alignment=1.0, rank=0.5, fov=90, sightdist=2.0, heardist=4.0\n\nListen 1.0\nFollow 0.5, 0.1\n",
-            ),
+        let mut player = rt.things[0].clone();
+        player.pos = [-1.2, 0.04, 0.5];
+        player.sector = 7;
+        rt.things = vec![player];
+        rt.template_vel.insert("+ebolt".into(), [0.0, 6.0, 0.0]);
+        rt.template_damage.insert("+ebolt".into(), 12.0);
+        add_spawn_slots(&mut rt, 1);
+        let event = super::AwarenessEvent {
+            sector: 7,
+            source: Some(0),
+            pos: [-1.2, 0.04, 0.5],
+            kind: 1,
+            strength: 4.0,
+        };
+        let sound = super::AwarenessEvent {
+            sector: 7,
+            source: Some(0),
+            pos: [-1.2, 0.04, 0.5],
+            kind: 0,
+            strength: 2.4,
+        };
+
+        let shot = rt.call(
+            "FireProjectile",
+            &[
+                super::Value::Num(0.0),
+                super::Value::Str("+ebolt".into()),
+                super::Value::Str("laser03.wav".into()),
+            ],
         );
-        rt.sith_ai_awareness_create_transmitting_event(7, [-1.2, 0.0, 0.0], 1, super::AI_AWARE_SHOT, Some(2));
-        run_awareness_tick(&mut rt);
-        let block = rt.awareness_blocks.get(&7).expect("no record");
-        assert_eq!((block.strength[1], block.source[1]), (super::AI_AWARE_SHOT, Some(2)), "the event did not keep its source thing");
+        assert_ne!(shot.num(), -1.0, "the verb's shot did not spawn");
+        // The shooter is the player, so the named sound also raises its kind-0 event at 4.0 × 0.6
+        // (#169, `004dba60:56-59`); the verb's own event is the kind-1 one.
+        assert_eq!(rt.awareness_queue, vec![event, sound], "the scripted shot raised no kind-1 event at 4.0");
+
+        // No sound handle: no event, though the shot still spawns.
+        rt.awareness_queue.clear();
+        add_spawn_slots(&mut rt, 1);
+        let shot = rt.call(
+            "FireProjectile",
+            &[super::Value::Num(0.0), super::Value::Str("+ebolt".into())],
+        );
+        assert_ne!(shot.num(), -1.0, "the verb's silent shot did not spawn");
+        assert!(rt.awareness_queue.is_empty(), "a shot without a sound handle raised an event");
     }
 
     /// `sithWeapon_WeaponFireProjectile` (`0x4d45a0`) plays the sound the caller named through
@@ -21079,6 +21342,7 @@ mod tests {
         rt.things = vec![base, gunner];
         rt.templates = vec!["walkplayer".into(), "greedo".into()];
         rt.types = vec![10, 2];
+        rt.ai.insert(1, crate::ai::parse("alignment=-1.0\n"));
         rt.template_soundclass.insert("greedo".into(), "gr.snd".into());
         rt.sound_classes.insert(
             "gr.snd".into(),
@@ -21107,6 +21371,217 @@ mod tests {
         );
         assert_eq!(rt.sounds.len(), 1, "the script's named shot sound was dropped");
         assert_eq!(rt.sounds[0].name, "laser03.wav");
+        // The named call is `PlaySoundThing(sound, shooter, 1.0, 1.0, 4.0, 0x180)` (`004d45a0:81`):
+        // 4.0 × 0.6 = 2.4, and only for the player or a path mover (`004dba60:56`). The gunner is a
+        // physics actor and raises no kind-0 event; its scripted shot still raises #168's kind 1 at
+        // 4.0. Its class `fire1` row is `sithAI_FireWeapon`'s own call (`004eba10:84`), and the same
+        // `thing+0x10` gate stops that one.
+        assert!(
+            !rt.awareness_queue.is_empty() && rt.awareness_queue.iter().all(|e| e.kind == 1),
+            "a physics actor's named sound raised an event"
+        );
+        add_spawn_slots(&mut rt, 1);
+        rt.call(
+            "FireProjectile",
+            &[
+                super::Value::Num(0.0),
+                super::Value::Str("+ebolt".into()),
+                super::Value::Str("laser03.wav".into()),
+            ],
+        );
+        assert_eq!(last_event(&rt), Some((7, [0.0, 0.0, 0.0], 0, 2.4, Some(0))), "the player's named shot");
+    }
+
+    /// `sithAI_FireWeapon` (`004eba10`) plays the shooter's class row through
+    /// `sithSoundClass_PlayModeRandom(thing, 0x47 + mode)` (`:84`) before `sithWeapon_WeaponFire`
+    /// names no sound (`:85-86`), so the row takes `sithSoundClass_PlayModeEntry` (`004e6cd0:34-35`)
+    /// and `sithSoundMixer_PlaySoundThing`: its event is kind 0 at `row[4] × 0.6` in the shooter's
+    /// sector at its position, for a `move=path` shooter only (`004dba60:56`). A physics actor's row
+    /// raises none. A shot that is not `sithAI_FireWeapon`'s own raises none either: the player's
+    /// weapon fire, a scripted `FireProjectile` that names no sound, and `BlindFire`'s call
+    /// (`00509b30`), which plays no row.
+    #[test]
+    fn an_ai_fire_row_raises_the_class_seams_event_for_a_path_mover() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut mover = base.clone();
+        mover.pos = [3.0, 4.0, 5.0];
+        mover.sector = 7;
+        let mut actor = base.clone();
+        actor.pos = [7.0, 8.0, 9.0];
+        actor.sector = 7;
+        rt.things = vec![base, mover, actor];
+        // The listener within the row's reach: the cull (`004dba60:36-47`) spares the event.
+        rt.things[0].pos = [3.0, 4.0, 4.0];
+        rt.templates = vec!["walkplayer".into(), "turret".into(), "greedo".into()];
+        rt.types = vec![10, 2, 2];
+        rt.template_move.insert("turret".into(), "path".into());
+        rt.template_move.insert("greedo".into(), "physics".into());
+        for (index, template) in ["turret", "greedo"].iter().enumerate() {
+            rt.template_soundclass.insert((*template).into(), "gr.snd".into());
+            rt.template_weapon.insert((*template).into(), "+ebolt".into());
+            rt.ai.insert(index + 1, crate::ai::parse("alignment=-1.0\n"));
+        }
+        rt.sound_classes.insert(
+            "gr.snd".into(),
+            std::collections::BTreeMap::from([("fire1".to_string(), vec![sound_row("pistol-1.wav", 1.0)])]),
+        );
+        let row = std::sync::Arc::make_mut(&mut rt.sound_classes.get_mut("gr.snd").unwrap().get_mut("fire1").unwrap()[0]);
+        row.max = 4.0;
+        rt.template_vel.insert("+ebolt".into(), [0.0, 6.0, 0.0]);
+        rt.template_damage.insert("+ebolt".into(), 12.0);
+        add_spawn_slots(&mut rt, 5);
+        // `sithAI_FireWeapon` with its readiness, range and facing gates skipped (`fl & 8`).
+        let fire = |rt: &mut Runtime, index: usize, fl: u32| {
+            rt.sith_ai_fire_weapon(index, 0, [0.0, 2.0, 0.0], 0.0, 9.0, 0.0, 0.0, 0, fl, Some(1.0), &mut None)
+        };
+        assert!(matches!(fire(&mut rt, 1, 8), FireOutcome::Shot(_)), "the path mover's shot did not spawn");
+        assert_eq!(last_event(&rt), Some((7, [3.0, 4.0, 5.0], 0, 2.4, Some(1))), "the path mover's class row: 4.0 × 0.6");
+        rt.awareness_queue.clear();
+        assert!(matches!(fire(&mut rt, 2, 8), FireOutcome::Shot(_)), "the actor's shot did not spawn");
+        assert_eq!(last_event(&rt), None, "a physics actor's class row raised an event");
+        // A scripted `FireProjectile` that names no sound is `sithWeapon_WeaponFireProjectile`'s
+        // call alone: the row stays a plain request.
+        assert!(rt.fire_spread(1, "+ebolt", 0.0).is_some(), "the scripted shot did not spawn");
+        assert_eq!(last_event(&rt), None, "a scripted shot raised a kind-0 event");
+        // `BlindFire` reaches `WeaponFire` directly and plays no row.
+        assert!(matches!(fire(&mut rt, 1, 0x108), FireOutcome::Shot(_)), "the blind shot did not spawn");
+        assert_eq!(last_event(&rt), None, "a blind shot raised a kind-0 event");
+        // The player's own fire names no sound on this path; its class row stays a plain request.
+        rt.template_soundclass.insert("walkplayer".into(), "gr.snd".into());
+        assert!(rt.player_fire(0, "+ebolt").is_some(), "the player's shot did not spawn");
+        assert_eq!(last_event(&rt), None, "the player's own fire raised a kind-0 event");
+        assert_eq!(rt.sounds.len(), 5, "each shot did not play its row");
+        assert!(
+            rt.sounds.iter().all(|s| s.source == "sithWeapon_WeaponFireProjectile (0x4d45a0) -> sithSoundMixer_PlaySoundThing (0x4dba60)"),
+            "the audio schedule's source label changed"
+        );
+    }
+
+    /// `sithSoundMixer_PlaySoundThing` (`004dba60:56-59`) raises kind 0 at `maxRadius × 0.6`
+    /// (`_DAT_00522f80`), in the thing's sector at the thing's position, sourced to the thing, and
+    /// only when the thing is the player (`DAT_008319a4`) or its `moveType` (`+0x10`) is 2
+    /// (`move=path`). The Cog verb `PlaySoundThing` (`0x4ff1b0`, `0x4ff2d3`) reaches it with the
+    /// call's radii when its flags carry `0x80`: a negative max reads 2.5, so that call is a 1.5
+    /// event; `PlaySoundPos` (`0x4ff400`, `0x4ff520` -> `0x4db880`) and `PlaySoundLocal` (`0x4ff5b0`,
+    /// `0x4ff669` -> `0x4db4f0`) play without a thing and raise none.
+    #[test]
+    fn a_thing_sound_raises_awareness_only_for_the_player_or_a_path_mover() {
+        let mut rt = door_runtime();
+        let player = rt.player_thing();
+        rt.things[player].pos = [1.0, 2.0, 3.0];
+        // The player, the shipped scripts' radii (`-1, -1`): `0x4ff254` reads a negative max as
+        // `_DAT_00523220` = 2.5, so 2.5 × 0.6 = 1.5.
+        rt.call("PlaySoundThing", &[super::Value::Str("shot.wav".into()), super::Value::Num(player as f64), super::Value::Num(1.0), super::Value::Num(-1.0), super::Value::Num(-1.0), super::Value::Num(0x80 as f64)]);
+        assert_eq!(last_event(&rt), Some((7, [1.0, 2.0, 3.0], 0, 1.5, Some(player))), "the player's sound");
+        assert_eq!(rt.sounds.len(), 1, "the sound itself was not requested");
+        // A `move=path` thing: the call's max radius, scaled by `_DAT_0052321c` (0.1): 40 × 0.1 × 0.6 = 2.4.
+        let mover = rt.things.len();
+        let base = rt.things[player].clone();
+        rt.things.push(ThingState { pos: [4.0, 5.0, 6.0], sector: 7, ..base.clone() });
+        rt.templates.push("elevator".into());
+        rt.types.push(5);
+        rt.template_move.insert("elevator".into(), "path".into());
+        rt.awareness_queue.clear();
+        // The listener beside the mover: a sound 5.2 units off at radius 4 would be culled.
+        rt.things[player].pos = [4.0, 5.0, 5.0];
+        rt.call(
+            "PlaySoundThing",
+            &[
+                super::Value::Str("shot.wav".into()),
+                super::Value::Num(mover as f64),
+                super::Value::Num(0.25),
+                super::Value::Num(10.0),
+                super::Value::Num(40.0),
+                super::Value::Num(0x80 as f64),
+            ],
+        );
+        assert_eq!(last_event(&rt), Some((7, [4.0, 5.0, 6.0], 0, 2.4, Some(mover))), "the path mover's sound at a quarter volume");
+        // A `move=none` thing and physics actors (Cog-created or placed alike: the engine tests
+        // only `+0x10`) queue nothing. Strength never sees the volume (1.5 here would be 0.9).
+        for template in ["camera", "greedo", "cogactor"] {
+            let other = rt.things.len();
+            rt.things.push(ThingState { pos: [9.0, 9.0, 9.0], sector: 7, ..base.clone() });
+            rt.templates.push(template.into());
+            rt.types.push(2);
+            rt.template_move.insert(template.into(), match template { "camera" => "none", _ => "physics" }.into());
+            rt.awareness_queue.clear();
+            rt.call("PlaySoundThing", &[super::Value::Str("shot.wav".into()), super::Value::Num(other as f64), super::Value::Num(1.5), super::Value::Num(-1.0), super::Value::Num(-1.0), super::Value::Num(0x80 as f64)]);
+            assert_eq!(last_event(&rt), None, "{template}'s sound raised an event");
+        }
+        // No thing: none.
+        rt.awareness_queue.clear();
+        rt.call("PlaySoundPos", &[super::Value::Str("shot.wav".into()), super::Value::Vec([1.0, 2.0, 3.0])]);
+        rt.call("PlaySoundLocal", &[super::Value::Str("shot.wav".into())]);
+        assert!(rt.awareness_queue.is_empty(), "a sound without a thing raised an event");
+    }
+
+    /// `sithCogFunctionSound_PlaySoundThing` (`0x4ff1b0`) reaches `sithSoundMixer_PlaySoundThing`
+    /// only when its flags carry `0x80` (`004ff2b9 test bl,0x80`, `004ff2bc je 0x4ff2dd`). Without
+    /// the bit the verb calls `sithSoundMixer_PlaySoundPos` at the thing's position with `flags |
+    /// 0x40` (`004ff2dd`-`004ff2fc`), which has no awareness arm. 97 of the 272 shipped calls in
+    /// `Res2.gob` lack the bit (`00_doorkey.cog`: `PlaySoundThing(key_snd, player, 1.0, -1, -1, 0)`).
+    #[test]
+    fn a_thing_sound_without_flag_0x80_raises_no_event() {
+        let mut rt = door_runtime();
+        let player = rt.player_thing();
+        rt.things[player].pos = [1.0, 2.0, 3.0];
+        for flags in [0u32, 0x40, 0x10100] {
+            rt.awareness_queue.clear();
+            rt.call(
+                "PlaySoundThing",
+                &[
+                    super::Value::Str("shot.wav".into()),
+                    super::Value::Num(player as f64),
+                    super::Value::Num(1.0),
+                    super::Value::Num(-1.0),
+                    super::Value::Num(-1.0),
+                    super::Value::Num(flags as f64),
+                ],
+            );
+            assert_eq!(last_event(&rt), None, "flags {flags:#x}: the call raised an event");
+        }
+        // The sound itself is still requested, at the thing's position.
+        assert_eq!(rt.sounds.len(), 3, "a call without the bit was not requested");
+        assert_eq!(rt.sounds[2].pos, Some([1.0, 2.0, 3.0]));
+    }
+
+    /// `sithSoundMixer_PlaySoundThing` (`004dba60:36-47`): a call without the loop flag (`0x1`)
+    /// returns when the listener is farther than the call's maximum radius, so it raises no event.
+    #[test]
+    fn a_sound_beyond_the_listeners_reach_raises_no_event() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut player = base.clone();
+        player.pos = [0.0, 0.0, 0.0];
+        let mut mover = base.clone();
+        mover.pos = [10.0, 0.0, 0.0];
+        mover.sector = 7;
+        rt.things = vec![player, mover];
+        rt.templates = vec!["walkplayer".into(), "turret".into()];
+        rt.types = vec![10, 2];
+        rt.template_move.insert("turret".into(), "path".into());
+        let play = |rt: &mut Runtime, max_radius: f64, flags: u32| {
+            rt.call(
+                "PlaySoundThing",
+                &[
+                    super::Value::Str("shot.wav".into()),
+                    super::Value::Num(1.0),
+                    super::Value::Num(1.0),
+                    super::Value::Num(-1.0),
+                    super::Value::Num(max_radius),
+                    super::Value::Num(flags as f64),
+                ],
+            );
+        };
+        // The verb scales both radii by 0.1 (`004ff239`, `004ff260`): 40 is 4 units, 200 is 20.
+        play(&mut rt, 40.0, 0x80);
+        assert_eq!(last_event(&rt), None, "a sound 10 units from the listener raised an event at radius 4");
+        play(&mut rt, 200.0, 0x80);
+        assert_eq!(last_event(&rt), Some((7, [10.0, 0.0, 0.0], 0, 20.0 * 0.6, Some(1))), "within the radius");
+        rt.awareness_queue.clear();
+        play(&mut rt, 40.0, 0x81);
+        assert_eq!(last_event(&rt), Some((7, [10.0, 0.0, 0.0], 0, 4.0 * 0.6, Some(1))), "the loop flag spares the cull");
     }
 
     /// `FUN_0050aa80`'s find is a **broadcast**: the branch clears the actor's awake bit, sets the
@@ -21358,6 +21833,15 @@ mod tests {
         let mut actor = base.clone();
         actor.pos = [0.0, 0.0, 0.0];
         actor.yaw = 180.0;
+        // Seated on the floor by its `sithThing_Initialize` (`FindFloor(thing, 1)`): a dry,
+        // free actor gets no hop (`004fc270:25-27`).
+        actor.floor_attach = Some(crate::collide::Attach {
+            normal: [0.0, 0.0, 1.0],
+            point: [0.0, 0.0, 0.0],
+            surface: Some(1),
+            thing: None,
+            friction: 1.0,
+        });
         let mut player = base.clone();
         // The target stands clear of the leap point: a body may not step into another body's
         // cylinder, so a target *on* the leap point would be refused before the jump is read.
@@ -21427,6 +21911,14 @@ mod tests {
             let mut actor = base.clone();
             actor.pos = [0.0, 0.0, 0.0];
             actor.yaw = 180.0;
+            // `sithThing_Initialize` seats a placed actor on its floor; a dry, free one gets no hop.
+            actor.floor_attach = Some(crate::collide::Attach {
+                normal: [0.0, 0.0, 1.0],
+                point: [0.0, 0.0, 0.0],
+                surface: None,
+                thing: None,
+                friction: 1.0,
+            });
             let mut player = base.clone();
             player.pos = [6.0, 0.0, 0.0];
             rt.things = vec![player, actor];
@@ -21477,6 +21969,95 @@ mod tests {
         rt.template_jump_keys.clear();
         assert!(rt.emit_ai_event(1, 0x400, None));
         assert!((rt.things[1].vel[2] - 1.5).abs() < 1e-5, "vel {:?}", rt.things[1].vel);
+    }
+
+    /// `sithPlayerActions_JumpWithVel` (`0x4fc270`): only a thing of type 2 or 10 whose typeflag word
+    /// (`thing+0x130`) lacks `0x40000` hops (`:17-18`); the velocity is the call's times the thing's
+    /// jump speed (`thing+0x140`, the template's `jumpspeed=`, `004ed7e0:57-63`), times 0.7 (`_DAT_00523204`) when
+    /// crouched (`physflags & 0x10000`, `:21-23`). A dry thing (`physflags & 0x100000` clear) must be
+    /// attached (`:24-27`): it hops, plays the jump row its floor's flags pick (`:33-63`) and detaches
+    /// (`:68`); an underwater one hops and the flag clears (`:70-77`).
+    #[test]
+    fn jump_with_vel_runs_the_engines_type_typeflag_and_physics_gates() {
+        fn actor_rt(kind: i32, type_flags: u32, phys_flags: u32, attached: bool, surface_flags: u32) -> Runtime {
+            let mut rt = door_runtime();
+            let base = rt.things[0].clone();
+            let mut actor = base.clone();
+            actor.pos = [0.0, 0.0, 0.0];
+            actor.type_flags = type_flags;
+            actor.phys_flags = phys_flags;
+            if attached {
+                actor.floor_attach = Some(crate::collide::Attach {
+                    normal: [0.0, 0.0, 1.0],
+                    point: [0.0, 0.0, 0.0],
+                    surface: Some(0),
+                    thing: None,
+                    friction: 1.0,
+                });
+            }
+            rt.things = vec![base, actor];
+            rt.templates = vec!["walkplayer".into(), "greedo".into()];
+            rt.types = vec![10, kind];
+            rt.template_jumpspeed.insert("greedo".into(), 1.5);
+            rt.template_soundclass.insert("greedo".into(), "gr.snd".into());
+            rt.sound_classes.insert(
+                "gr.snd".into(),
+                std::collections::BTreeMap::from([
+                    ("jump".to_string(), vec![sound_row("jump-1.wav", 1.0)]),
+                    ("jumpmetal".to_string(), vec![sound_row("jumpmetal-1.wav", 1.0)]),
+                    ("jumpwater".to_string(), vec![sound_row("jumpwater-1.wav", 1.0)]),
+                    ("jumpearth".to_string(), vec![sound_row("jumpearth-1.wav", 1.0)]),
+                ]),
+            );
+            rt.surface_flags = vec![surface_flags; 4];
+            rt
+        }
+        let hop = |rt: &mut Runtime| rt.sith_player_actions_jump_with_vel(1, 1.0);
+        let last_wav = |rt: &Runtime| rt.sounds.last().map(|s| s.name.to_ascii_lowercase());
+        // An attached, dry actor: the hop, the `jump` row of a plain floor, and the detach.
+        let mut rt = actor_rt(2, 0, 0, true, 0);
+        hop(&mut rt);
+        assert!((rt.things[1].vel[2] - 1.5).abs() < 1e-5, "vel {:?}", rt.things[1].vel);
+        assert!(rt.things[1].floor_attach.is_none(), "the actor stayed attached");
+        assert_eq!(last_wav(&rt).as_deref(), Some("jump-1.wav"));
+        // A metal floor (`0x10000`) plays `jumpmetal`.
+        let mut rt = actor_rt(2, 0, 0, true, 0x10000);
+        hop(&mut rt);
+        assert_eq!(last_wav(&rt).as_deref(), Some("jumpmetal-1.wav"));
+        // A floor with only `0x100000` set is inside the `0x1f0000` mask but carries none of the
+        // four bits the ladder reads, so it plays `jump` (`:41`); `0x80000` alone plays `jumpearth`.
+        let mut rt = actor_rt(2, 0, 0, true, 0x100000);
+        hop(&mut rt);
+        assert_eq!(last_wav(&rt).as_deref(), Some("jump-1.wav"), "a 0x100000-only floor");
+        let mut rt = actor_rt(2, 0, 0, true, 0x80000);
+        hop(&mut rt);
+        assert_eq!(last_wav(&rt).as_deref(), Some("jumpearth-1.wav"), "a 0x80000 floor");
+        let mut rt = actor_rt(2, 0, 0, true, 0x20000);
+        hop(&mut rt);
+        assert_eq!(last_wav(&rt).as_deref(), Some("jumpwater-1.wav"), "a 0x20000 floor");
+        // Crouched (`0x10000`): 0.7 times.
+        let mut rt = actor_rt(2, 0, 0x10000, true, 0);
+        hop(&mut rt);
+        assert!((rt.things[1].vel[2] - 1.05).abs() < 1e-5, "vel {:?}", rt.things[1].vel);
+        // A dry actor in the air gets nothing.
+        let mut rt = actor_rt(2, 0, 0, false, 0);
+        hop(&mut rt);
+        assert_eq!(rt.things[1].vel[2], 0.0, "vel {:?}", rt.things[1].vel);
+        assert!(rt.sounds.is_empty(), "a free actor played a row");
+        // An underwater one hops and the flag clears.
+        let mut rt = actor_rt(2, 0, 0x100000, false, 0);
+        hop(&mut rt);
+        assert!((rt.things[1].vel[2] - 1.5).abs() < 1e-5, "vel {:?}", rt.things[1].vel);
+        assert_eq!(rt.things[1].phys_flags & 0x100000, 0, "the underwater flag stayed");
+        // The type gate (2 or 10) and the typeflag gate (`0x40000`).
+        let mut rt = actor_rt(5, 0, 0, true, 0);
+        hop(&mut rt);
+        assert_eq!(rt.things[1].vel[2], 0.0, "vel {:?}", rt.things[1].vel);
+        assert!(rt.things[1].floor_attach.is_some() && rt.sounds.is_empty(), "a gated hop ran");
+        let mut rt = actor_rt(2, 0x40000, 0, true, 0);
+        hop(&mut rt);
+        assert_eq!(rt.things[1].vel[2], 0.0, "vel {:?}", rt.things[1].vel);
+        assert!(rt.things[1].floor_attach.is_some() && rt.sounds.is_empty(), "a gated hop ran");
     }
 
     /// The leap point is tested with the engine's walkability helper (`FUN_004eb4b0`), not with a
@@ -21647,6 +22228,69 @@ mod tests {
             rt.ai_tick(0, 1.0 / 30.0);
         }
         assert!(rt.sounds.is_empty(), "a 0.0 chance still talked");
+    }
+
+    /// A class sound (`sithSoundClass_PlayModeRandom` `0x4e6b70` -> `PlayModeEntry` `0x4e6cd0` at
+    /// volume 1.0 -> `PlaySoundThing` `0x4dba60`) is a kind-0 event at `row[4] × 0.6`: a row with a
+    /// 2.5 maximum radius gives 1.5 whatever its volume. Only the player (`DAT_008319a4`) and a
+    /// `move=path` thing raise it (`004dba60:56`); a physics actor's own chatter raises none.
+    #[test]
+    fn a_class_sound_is_an_event_at_its_max_radius_for_the_player_or_a_path_mover() {
+        let mut rt = door_runtime();
+        let player = rt.player_thing();
+        rt.things[player].pos = [1.0, 2.0, 3.0];
+        let base = rt.things[player].clone();
+        let mover = rt.things.len();
+        rt.things.push(ThingState { pos: [4.0, 5.0, 6.0], ..base.clone() });
+        let actor = rt.things.len();
+        rt.things.push(ThingState { pos: [7.0, 8.0, 9.0], ..base.clone() });
+        rt.templates = vec!["walkplayer".into(), "elevator".into(), "greedo".into()];
+        rt.types = vec![10, 5, 2];
+        rt.template_move.insert("elevator".into(), "path".into());
+        rt.template_move.insert("greedo".into(), "physics".into());
+        for template in ["walkplayer", "elevator", "greedo"] {
+            rt.template_soundclass.insert(template.into(), "test.snd".into());
+        }
+        rt.sound_classes.insert(
+            "test.snd".into(),
+            std::collections::BTreeMap::from([("happy".to_string(), vec![sound_row("happy1.wav", 0.1)])]),
+        );
+        let row = std::sync::Arc::make_mut(&mut rt.sound_classes.get_mut("test.snd").unwrap().get_mut("happy").unwrap()[0]);
+        row.max = 2.5;
+        rt.queue_mode_sound(player, "happy", [50.0, 50.0, 50.0]);
+        assert_eq!(last_event(&rt), Some((7, [1.0, 2.0, 3.0], 0, 1.5, Some(player))), "the player's class sound");
+        rt.awareness_queue.clear();
+        // The listener beside the mover: a sound 5.2 units off at radius 2.5 would be culled.
+        rt.things[player].pos = [4.0, 5.0, 5.0];
+        rt.queue_mode_sound(mover, "happy", [50.0, 50.0, 50.0]);
+        assert_eq!(last_event(&rt), Some((7, [4.0, 5.0, 6.0], 0, 1.5, Some(mover))), "the path mover's class sound");
+        rt.awareness_queue.clear();
+        rt.queue_mode_sound(actor, "happy", [50.0, 50.0, 50.0]);
+        assert!(rt.awareness_queue.is_empty(), "a physics actor's class sound raised an event");
+        assert_eq!(rt.sounds.len(), 3, "each sound was still requested");
+    }
+
+    /// `sithSoundClass_PlayModeEntry` (`004e6cd0:39-42`): a row whose flags carry `0x40` is played
+    /// through `sithSoundMixer_PlaySoundPos` at the thing's position and in its sector, so the sound
+    /// belongs to no thing and the call has no awareness arm. No shipped row carries the bit.
+    #[test]
+    fn a_class_sound_row_with_flag_0x40_raises_no_event() {
+        let mut rt = door_runtime();
+        let player = rt.player_thing();
+        rt.things[player].pos = [1.0, 2.0, 3.0];
+        rt.template_soundclass.insert("walkplayer".into(), "test.snd".into());
+        rt.sound_classes.insert(
+            "test.snd".into(),
+            std::collections::BTreeMap::from([("happy".to_string(), vec![sound_row("happy1.wav", 1.0)])]),
+        );
+        let row = std::sync::Arc::make_mut(&mut rt.sound_classes.get_mut("test.snd").unwrap().get_mut("happy").unwrap()[0]);
+        row.max = 2.5;
+        row.flags = 0x40;
+        rt.queue_mode_sound(player, "happy", [50.0, 50.0, 50.0]);
+        assert!(last_event(&rt).is_none(), "a 0x40 row raised an event");
+        assert_eq!(rt.sounds.len(), 1, "the 0x40 row's sound was not requested");
+        assert_eq!(rt.sounds[0].pos, Some([50.0, 50.0, 50.0]));
+        assert_eq!(rt.sounds[0].thing, None, "a 0x40 row's sound was attached to the thing");
     }
 
     /// `sensedanger` (`0x50b9b0`, 14 classes): an **awake** actor (`AISetMode(..., 0x4)`, which the
@@ -23768,43 +24412,72 @@ mod tests {
     /// turret must not walk either.
     #[test]
     fn a_turret_fires_and_does_not_walk() {
-        let mut rt = door_runtime();
-        let base = rt.things[0].clone();
-        let mut actor = base.clone();
-        actor.pos = [0.0, 0.0, 0.0];
-        actor.yaw = 0.0;
-        let mut player = base.clone();
-        player.pos = [2.0, 0.0, 0.0];
-        rt.things = vec![player, actor];
-        rt.templates = vec!["walkplayer".into(), "turret".into()];
-        rt.types = vec![10, 2];
-        add_spawn_slots(&mut rt, 16);
-        // Even at a walking speed a turret must not move.
-        rt.template_speed.insert("turret".into(), 1.0);
-        rt.template_weapon.insert("turret".into(), "blaster".into());
-        rt.ai.insert(
-            1,
-            crate::ai::parse(
-                "alignment=-1.0, rank=0.5, fov=360, sightdist=5.0, heardist=2.0\n\n\
-                 TurretFire 750.0, 75.0, 160.0, 160.0, 5.0, 0.20, 500.0, 10000.0, 0.0\n",
-            ),
-        );
-        // Acquisition is a separate roll (`sithAI_CanDetectSightThing`) with the engine's one-per-second
-        // cadence; this test is about the TurretFire path, so start it already engaged.
-        rt.ai_detected.insert(1);
-        rt.ai_flags.insert(1, 0x232); // the word acquisition writes: engaged and searching
-        rt.sector_adjoins = vec![Vec::new(); 8];
+        let turret_runtime = |path_mover: bool| {
+            let mut rt = door_runtime();
+            let base = rt.things[0].clone();
+            let mut actor = base.clone();
+            actor.pos = [0.0, 0.0, 0.0];
+            actor.yaw = 0.0;
+            let mut player = base.clone();
+            player.pos = [2.0, 0.0, 0.0];
+            rt.things = vec![player, actor];
+            rt.templates = vec!["walkplayer".into(), "turret".into()];
+            rt.types = vec![10, 2];
+            add_spawn_slots(&mut rt, 16);
+            // Even at a walking speed a turret must not move.
+            rt.template_speed.insert("turret".into(), 1.0);
+            rt.template_weapon.insert("turret".into(), "blaster".into());
+            if path_mover {
+                // A path mover with a class row: a shot through the class seam would raise kind 0.
+                rt.template_move.insert("turret".into(), "path".into());
+                rt.template_soundclass.insert("turret".into(), "gr.snd".into());
+                rt.sound_classes.insert(
+                    "gr.snd".into(),
+                    std::collections::BTreeMap::from([("fire1".to_string(), vec![sound_row("pistol-1.wav", 1.0)])]),
+                );
+            }
+            rt.ai.insert(
+                1,
+                crate::ai::parse(
+                    "alignment=-1.0, rank=0.5, fov=360, sightdist=5.0, heardist=2.0\n\n\
+                     TurretFire 750.0, 75.0, 160.0, 160.0, 5.0, 0.20, 500.0, 10000.0, 0.0\n",
+                ),
+            );
+            // Acquisition is a separate roll (`sithAI_CanDetectSightThing`) with the engine's one-per-second
+            // cadence; this test is about the TurretFire path, so start it already engaged.
+            rt.ai_detected.insert(1);
+            rt.ai_flags.insert(1, 0x232); // the word acquisition writes: engaged and searching
+            rt.sector_adjoins = vec![Vec::new(); 8];
+            rt
+        };
+        let tick = |rt: &mut Runtime| {
+            for _ in 0..30 {
+                rt.time += 1.0 / 30.0;
+                rt.ai_tick(0, 1.0 / 30.0);
+            }
+        };
+        let mut rt = turret_runtime(false);
         let emplaced = rt.things[1].pos;
-        for _ in 0..30 {
-            rt.time += 1.0 / 30.0;
-            rt.ai_tick(0, 1.0 / 30.0);
-        }
+        tick(&mut rt);
         assert!(rt.shots_fired > 0, "the turret never fired");
         assert_eq!(rt.things[1].pos, emplaced, "the turret walked");
-        // The shot raises kind 1; kind 2 belongs to a flagged weapon's own update.
+        // `sithWeapon_WeaponFire` (`0x4d44f0`) raises kind 1 only on a non-zero fifth argument, and
+        // every AI caller passes 0 (`0x50a2a3` for the turret): the shot queues no awareness event.
         assert!(
-            rt.awareness_queue.iter().any(|event| event.kind == 1),
-            "firing queued no kind-1 awareness event"
+            rt.awareness_queue.is_empty(),
+            "a turret shot raised an awareness event: {:?}",
+            rt.awareness_queue
+        );
+        // The handler calls `WeaponFire` directly and plays no class row (`FUN_0050a0f0` has no
+        // `sithSoundClass_*` call), so its shot takes no class seam and raises no kind-0 event
+        // either, for a path mover with a row too.
+        let mut rt = turret_runtime(true);
+        tick(&mut rt);
+        assert!(rt.shots_fired > 0, "the path-mover turret never fired");
+        assert!(
+            rt.awareness_queue.is_empty(),
+            "a path-mover turret shot raised an awareness event: {:?}",
+            rt.awareness_queue
         );
     }
 
@@ -24161,6 +24834,38 @@ mod tests {
         assert!(shot.vel[0].abs() < 1e-3, "the shot left off the +Y axis: {:?}", shot.vel);
     }
 
+    /// `sithWeapon_WeaponFire` (`0x4d44f0`) raises kind 1 only when its fifth argument, a sound
+    /// handle, is non-zero, and `sithAI_FireWeapon` (`0x4eba10`) passes 0: an actor's own shot
+    /// queues no awareness event. The port raised one at 2.0 for every shooter.
+    #[test]
+    fn an_actors_primary_fire_queues_no_awareness_event() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut actor = base.clone();
+        actor.pos = [0.0, 0.0, 0.0];
+        actor.yaw = 0.0;
+        let mut player = base.clone();
+        player.pos = [0.0, 1.5, 0.0];
+        rt.things = vec![player, actor];
+        rt.templates = vec!["walkplayer".into(), "reeyeesgun".into()];
+        rt.types = vec![10, 2];
+        rt.template_weapon.insert("reeyeesgun".into(), "blaster".into());
+        rt.template_vel.insert("blaster".into(), [0.0, 8.0, 0.0]);
+        rt.template_damage.insert("blaster".into(), 10.0);
+        rt.ai_flags.insert(1, 0x232);
+        rt.ai.insert(
+            1,
+            crate::ai::parse(
+                "alignment=-1.0, rank=0.5, fov=180, sightdist=5.0\n\n\
+                 PrimaryFire 750.0, 0.8, 4.0, 0.0, 0.0, 500.0, 0.0, 0.0, 1.0, 0.0\n",
+            ),
+        );
+        add_spawn_slots(&mut rt, 1);
+        rt.ai_detected.insert(1);
+        assert_eq!(rt.ai_tick(0, 1.0 / 60.0), 1, "the actor did not fire");
+        assert!(rt.awareness_queue.is_empty(), "an AI shot raised an awareness event: {:?}", rt.awareness_queue);
+    }
+
     /// `sithAICmd_PrimaryFire` (`0x509e40`) ends the fight on a target that is dead (`0x200`) or
     /// disabled (`0x2`): no shot, the `flee` sound and the victory track (`0x25`) when a shot was
     /// still owed (`0x400`), the burst counter back at its start, and the word
@@ -24418,6 +25123,7 @@ mod tests {
                     min: 0.0,
                     max: 0.0,
                     volume: 1.0,
+                    flags: 0,
                 })],
             )]),
         );
@@ -25325,6 +26031,7 @@ mod tests {
                     min: 0.0,
                     max: 0.0,
                     volume: 1.0,
+                    flags: 0,
                 })],
             )]),
         );
@@ -25593,6 +26300,38 @@ mod tests {
         run_awareness_tick(&mut deaf);
         assert!(deaf.ai_move.get(&1).is_none(), "a zero-chance class walked at a sound");
         assert_eq!(deaf.ai_look_dir.get(&1), Some(&[1.0, 0.0]), "a failed roll did not turn at the sound");
+    }
+
+    /// `listen` (`0x50a6f0`), event 2: the instinct word is `max(word, strength)` (`0050a6f0:60-62`,
+    /// `fVar3` the heard kind's strength, `0050a6f0:78`). A weaker record leaves it, a stronger one
+    /// raises it.
+    #[test]
+    fn listen_keeps_the_greater_strength_in_its_word() {
+        let mut rt = door_runtime();
+        let mut actor = rt.things[0].clone();
+        actor.pos = [0.0, 0.0, 0.0];
+        actor.sector = 7;
+        let mut player = rt.things[0].clone();
+        player.pos = [-9.0, 0.0, 0.0];
+        rt.things = vec![player, actor];
+        rt.templates = vec!["walkplayer".into(), "tuskan".into()];
+        rt.types = vec![10, 2];
+        rt.ai.insert(
+            1,
+            crate::ai::parse("alignment=-1.0, rank=0.5, sightdist=2.0, heardist=4.0\n\nListen 1.00, 3.0\n"),
+        );
+        rt.ai_flags.insert(1, 0x4); // awake
+        rt.sector_adjoins = vec![Vec::new(); 8];
+        rt.time = 7.5; // not a strength: a stored clock would read 7.5 or 0
+
+        let hear = |rt: &mut Runtime, strength: f32| {
+            rt.sith_ai_awareness_create_transmitting_event(7, [1.5, 0.0, 0.0], 2, strength, None);
+            run_awareness_tick(rt);
+            rt.ai_inst_word.get(&(1, 0)).copied()
+        };
+        assert_eq!(hear(&mut rt, 4.0), Some(4.0), "0 < 4: the word takes the strength");
+        assert_eq!(hear(&mut rt, 2.0), Some(4.0), "4 < 2 is false: a weaker record leaves the word");
+        assert_eq!(hear(&mut rt, 6.0), Some(6.0), "4 < 6: a stronger record raises the word");
     }
 
     /// `withdraw` (`0x50b150`): the alert bit and a live target walk the body away — the view
