@@ -10397,3 +10397,65 @@ the three traces are byte-identical to `32e084e`'s.
 
 Roadmap row 157 names the two producers in place of "firing raises an event", and row 210's
 remainder cell lists the ported producers, their tests and the four declared differences.
+
+## `JumpWithVel`'s gates and the listener's cull are ported (#165, row 210)
+
+Two small remainders, each transliterated red first on `spec/165-jump-gates-listener-cull`, cut
+from `spec/164-awareness-producers` at `508c241`.
+
+**`sithPlayerActions_JumpWithVel` (`0x4fc270`).** The port added `jumpspeed` straight up for any
+actor whose puppet has no jump row. The engine gates the hop: a thing of type 2 or 10 whose
+typeflag word (`thing+0x130`) lacks `0x40000` (`:17-18`); the velocity is the call's times
+`thing+0x140`, the template's `jumpspeed=` (`004ed7e0:57-63`; `sithAI_Jump`
+passes 1.0, `0050ad7d`, and so does the player's jump key, `004d8c7f`), times 0.7
+(`_DAT_00523204`) when crouched (`physflags & 0x10000`, `:20-23`). A dry thing (`physflags &
+0x100000` clear) must be attached (`thing+0x34`, `:25-27`): a free one gets nothing; an attached
+one gets `(0, 0, vel)` (`_DAT_00522b28..30`), plays the jump row its floor's flags pick (`:33-63`)
+and detaches (`:68`). An underwater one gets the hop and the flag clears (`:70-77`). The row
+follows the engine's sound-mode table, which numbers its names from 1 (`004e63e0:15-21`):
+`0x24` is `jump`, `0x25` `jumpmetal` (a `0x10000` floor), `0x26` `jumpwater` (`0x20000` or
+`0x40000`), `0x27` `jumpearth` (`0x80000`). A first reading of that table from 0 was one name off
+and is corrected here. The port's thing faces carry no surface flags, so a jump from one plays
+`jump` where the engine reads the face's own flags (`:55-63`); that is a `shortcut:` at the site
+and an entry on row 207. `sith_player_actions_jump_with_vel` is the function and `ai_jump_move`
+calls it; `jump_with_vel_runs_the_engines_type_typeflag_and_physics_gates` holds every gate, red
+first (the actor stayed attached and a free actor hopped). The two earlier jump tests now seat
+their actor on a floor, as `sithThing_Initialize` does for a placed one; without the seat they had
+pinned a hop the engine refuses.
+
+**The listener's cull (`004dba60:36-47`).** `sithSoundMixer_PlaySoundThing` returns, before its
+awareness arm, when a call without the loop flag (`0x1`) has the listener farther than the call's
+maximum radius (`rdVector_Normalize3QuickAcc` answers the distance, `:44`). `sith_sound_mixer_thing_awareness`
+now takes the call's flags and runs the cull at every seam: the verb's, a class row's and the shot's
+(`0x180`). The port's listener is the local player's thing; with none the engine has no listener
+(`DAT_0082f104`) and raises nothing. `a_sound_beyond_the_listeners_reach_raises_no_event` holds it,
+red first (a sound ten units off raised an event at radius 0.5): at radius 4 nothing is raised, at
+radius 20 the event stands at `20 × 0.6`, and the loop flag spares the cull. The verb scales both
+radii by 0.1 (`004ff239`, `004ff260`), which the test's arguments carry. Three of #169's tests had
+pinned the unculled behaviour with the listener five to seven units from a mover of radius 2.5 to
+4; they now place it beside the mover. Row 210's declared differences are three again: the
+`0x10000` replay gate, the `0x400`/`0x800` early return and the plain `fire1` row of an unnamed
+shot.
+
+**Checks.** `cargo test --release` passes 596 tests. The headless battery passes (`--force jump`,
+`--force speed`, `--force healing`, `--weapons`, `--items`, `--save`, `--use-item`, `--pickup`,
+`--ai`). The route gate reads 85 mismatches in 1204 compared fields; the audio gate exits 0 with
+its one known line (tick 180, `01cantinaband02.wav`); the three replay traces are byte-identical
+to `508c241`'s.
+
+Two readings the first cut left open are settled from the engine. `thing+0x140` is the template's
+`jumpspeed=`: the thing-key table at `0x549234` numbers its names from 1, `jumpspeed` is key `0x1a`,
+and `sithActor_ParseArg` stores that key at `param_2[0x50]` (`004ed7e0:57-63`). `thing+0x58` is the
+attached surface (`sithThing_AttachThingToSurface` `004cde80:39`), and the jump's `[4]` is its flag
+word at `+0x10`, the same word the landing rows read (`:67-86`), so the port's `surface_flags`
+serves the floor branch without a shortcut; only the thing-face branch keeps one. The mover seats a
+landed and a standing actor, which `an_actor_off_its_floor_falls_to_the_contact_and_stops` now
+asserts, so a live AI jump passes the dry-thing gate. The `sithAI_FireWeapon` comment that called the
+`+0x130` word `actor_flags` names it as the thing's `type_flags`, which the code reads.
+
+The row ladder's last arm was corrected red first. A floor inside the `0x1f0000` mask with none of
+`0x10000`, `0x20000`, `0x40000` or `0x80000` set (`0x100000` alone, for example) plays `jump`:
+`004fc270:41` adds 3 only when `0x80000` is set. The first cut sent every such floor to `jumpearth`.
+The test now holds `jump`, `jumpearth` and `jumpwater` for the `0x100000`, `0x80000` and `0x20000`
+floors. After it the suite, the battery and both gates read the same, and the three traces are
+byte-identical.
