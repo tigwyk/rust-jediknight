@@ -11853,3 +11853,70 @@ read 10 drifts (7 hits, settled 89.2 and 21.7). The player now ends the encounte
 retail holds it to 6.1 s, and the other gunner walks at 4.6 s where retail never moves it. Every
 port run went through a watcher that enumerates the process's top-level windows and polls the
 pointer's clip rect: 0 screen windows and 0 clip changes in all of them.
+
+## The AI reads the player's body, where the engine's thing is (#166)
+
+The door encounter's gunners missed where retail's never do: the headless capture of `4e688dc`
+landed 9 of the port's shots and lost 8. The aim was wrong by a fixed amount. `sithAI_sub_4EAD60`
+(`0x4ead60`) copies the target's `thing + 0xb8`, `+0xbc` and `+0xc0` to `ai + 0x1d4`, and
+`sithAI_CheckSightThing` (`0x4eb090`) builds its line from that copy (`param_3[0x2e]..[0x30]`), its
+reach being that length less the target's radius (`param_3[0xc]`). With the line clear the same
+function writes the three words to `ai + 0x1f8`, the point `BlindFire` later aims at, and
+`sithAI_FireWeapon` aims at them too. For the player those words are the body's centre. The port's
+walker publishes the local player at its eye, `PLAYER_EYE` (0.037) above the centre
+(`Runtime::publish_player`), and the AI read `things[player].pos` for all of them: every gunner shot
+passed that far over the centre, and the scatter the accuracy roll adds sent part of them over the
+head at the door's range.
+
+`Runtime::ai_thing_pos` answers the words the engine reads: a thing's own position, and for the
+local player its pose less `player_eye`. The view refresh's source, `check_sight_thing`'s target,
+the fire target and the position it remembers, `follow`'s destination, `dodge`'s attacker, the
+awareness handlers' look frame and reach step, the `flee` and `withdraw` targets, the
+puppet-deferred shot and `AISetMoveThing`'s destination read through it. The sound listener keeps
+the published pose: the ear is at the camera.
+
+`the_ai_reads_the_players_body_not_its_eye` holds the point and its effect on the reach: at a sight
+distance of 0.39 an actor 0.5 below the body sees the player (`0.5 - 2 * 0.065 = 0.37 <= 0.39`) and
+an actor 0.5 above the eye does not (`0.537 - 0.13 = 0.407`). Six tests had pinned the eye and now
+name the body: the remembered point of `an_awake_sensedanger_actor_alerts_when_it_sees_the_player`,
+`an_event_raised_during_the_sweep_is_discarded` and
+`an_in_sight_fire_attempt_refreshes_the_remembered_position`, the clean line of
+`a_perfectly_accurate_actor_shoots_a_clean_line`, the second weapon's speed in
+`a_fire2_roll_switches_to_the_second_weapon` (its line now points a little down, so the weapons are
+told apart by 2.0 against 4.0), and the rail of `the_scan_casts_from_the_models_eye_point`
+(0.505..0.565, which the eye ray crosses at 0.519).
+`the_fire_range_is_the_eye_distance_less_the_targets_radius` places the body an eye below the pose,
+where its 1.5 says it is.
+
+Readings: 627 tests; `--force jump`, `--force speed`, `--force healing`, `--weapons`, `--items`,
+`--save`, `--use-item` and `--pickup` pass; the route gate reads 0 failures (1 204 fields within
+0.000001; retail drift 2 of 342 fields, as before). The encounter gate, grading the headless capture
+(`BK_HEADLESS=1`, `BK_EXIT_FRAMES=300`), reads 9 drifts, 0 failures: shots retail 13 against the
+port's 12 with 6 misses, hits 13 against 12, the first hit at 433 ms against retail's 300 ms, the
+settled health 34.4 against 22.3, and an actor yaw 44.7 degrees out. Still open there: the first
+hit is late, the cadence lags to 2 s by the ninth hit, the fist Ree-Yees walks from 1.0 s where
+retail holds it to 6.1 s, and the other gunner walks at 4.6 s where retail never moves it.
+
+The audio gate's two port oracles move with the aim and are refreshed from the gate's own runs: the
+trace's 600 ms windows (`level1-audio-port.tsv`) and the one-shot schedule
+(`level1-audio-schedule.tsv`, 15 events to 16). `kbodyhit01.wav` first lands at tick 214 (3.567 s)
+where it landed at 284, which is the window retail's own trace carries it in (its tick-216 row); the
+Ree-Yees' first `trprsht1.wav` stays at tick 239. A build of `4e688dc` in a detached worktree
+replayed the same route for the comparison: the state fields of its trace equal this build's and
+four of its sound windows differ. The gate reads 1 drift, 0 failures: tick 180's
+`01cantinaband02.wav` at 0.600 against retail's 0.300.
+
+That corrects the section before this one. Its audio reading named the same 0.600 against the
+committed 0.500, and the gate's command stops at that oracle (`FAIL the replay does not match the
+committed audio fixture`), so `4e688dc`'s gate was red, not within a tolerance: the walk's stops had
+moved the listener and the oracle stayed. The oracle reads 0.600 now.
+
+Every port run of this section went through a watcher that lists the top-level windows the port's
+processes own and polls the pointer's clip rect. A `BK_HEADLESS=1` run owns three kinds: winit's
+thread event target (`Winit Thread Event Target`, 16 x 16 at the origin, with `WS_EX_TRANSPARENT`,
+`WS_EX_NOACTIVATE` and `WS_EX_NOREDIRECTIONBITMAP`, so it paints nothing and takes no focus), a
+hidden `Default IME` window and a hidden `temp_d3d_window`. No window with a surface appeared in
+any sample, and the clip rect stayed the whole virtual screen. The first watcher used here read
+`Process.MainWindowHandle`, which counts that event target, and so called the route and audio gates
+windowed; a run started on a private desktop (`CreateDesktopW`) named the three classes without
+showing anything.

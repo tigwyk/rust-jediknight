@@ -4,10 +4,10 @@ tick	t_s	music	music_end	music_loop	music_vol	ambient	ambient_vol	sounds
 72	1.2000	12	13	1	0.000	01cantinaband02.wav	0.300	
 108	1.8000	12	13	1	0.000	01cantinaband02.wav	0.400	
 144	2.4000	12	13	1	0.000	01cantinaband02.wav	0.400	
-180	3.0000	12	13	1	0.000	01cantinaband02.wav	0.500	
-216	3.6000	12	13	1	0.000	00techamb03.wav	0.200	landbasic01.wav@0.750
+180	3.0000	12	13	1	0.000	01cantinaband02.wav	0.600	
+216	3.6000	12	13	1	0.000	00techamb03.wav	0.200	landbasic01.wav@0.750 kbodyhit01.wav@0.487
 252	4.2000	12	13	1	0.000	00techamb03.wav	0.200	trprsht1.wav@0.750 kbodyhit01.wav@0.487
-288	4.8000	12	13	1	0.000	00techamb03.wav	0.200	trprsht1.wav@0.750 trprsht1.wav@0.750 kbodyhit01.wav@0.487 kbodyhit01.wav@0.487
+288	4.8000	12	13	1	0.000	00techamb03.wav	0.200	trprsht1.wav@0.750 trprsht1.wav@0.750 kbodyhit01.wav@0.487
 324	5.4000	12	13	1	0.000	00techamb03.wav	0.200	trprsht1.wav@0.750
 360	6.0000	12	13	1	0.000	-	-	landbasic01.wav@0.750
 396	6.6000	12	13	1	0.000	-	-	
@@ -16,6 +16,6 @@ tick	t_s	music	music_end	music_loop	music_vol	ambient	ambient_vol	sounds
 504	8.4000	12	13	1	0.000	-	-	
 540	9.0000	12	13	1	0.000	-	-	landbasic01.wav@0.750
 576	9.6000	12	13	1	0.000	-	-	
-612	10.2000	12	13	1	0.000	-	-	
+612	10.2000	12	13	1	0.000	-	-	trprsht1.wav@0.750 kbodyhit01.wav@0.487
 648	10.8000	12	13	1	0.000	-	-	
-684	11.4000	12	13	1	0.000	-	-	kbodyhit01.wav@0.380 trprsht1.wav@0.529 kbodyhit01.wav@0.381
+684	11.4000	12	13	1	0.000	-	-	trprsht1.wav@0.750 kbodyhit01.wav@0.487
