@@ -15088,7 +15088,10 @@ impl Runtime {
     /// The chronology then says hit or miss for every shot; retail's fixture can only see impacts,
     /// so these rows have no counterpart and the gate does not pair them.
     pub fn note_shot_lost(&mut self, shot: usize) {
-        if !self.encounter_events_enabled {
+        // The handler damages the player and destroys the weapon in one contact (`0x4d48c0:82-87`,
+        // then `:143-170`), and the player's hit waits for the tick's Cog host: the flush that
+        // lands it tells the chronology ([`Self::flush_damage`]).
+        if !self.encounter_events_enabled || self.pending_damage.iter().any(|hit| hit.weapon == Some(shot)) {
             return;
         }
         let Some((t, target)) = self.encounter_shot_time.remove(&shot) else { return };
@@ -20909,6 +20912,40 @@ mod tests {
             other => panic!("expected a miss, got {other:?}"),
         }
         assert!(rt.encounter_shot_time.is_empty(), "a resolved shot is not reported twice");
+    }
+
+    /// A bolt's contact with the player queues the hit for the tick's Cog host and destroys the
+    /// bolt at once (`0x4d48c0:82-87`, then `:143-170`). The chronology must not read the bolt's
+    /// own destruction as a miss: the flush that lands the hit reports the shot.
+    #[test]
+    fn a_shot_whose_hit_waits_for_the_host_is_not_a_miss_when_the_bolt_dies() {
+        let mut rt = door_runtime();
+        add_spawn_slots(&mut rt, 2);
+        let bolt = "+bryarbolt".to_string();
+        rt.template_types.insert(bolt.clone(), 3);
+        rt.template_vel.insert(bolt.clone(), [0.0, 4.0, 0.0]);
+        rt.template_damage.insert(bolt.clone(), 12.0);
+        rt.encounter_events_enabled = true;
+        // A cog-linked player: its hit waits for the flush a thing update's caller brings.
+        rt.things[0].flags |= 0x400;
+        rt.flush_at_hand = true;
+        rt.time = 4.0;
+        let shot = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None, None, None).expect("projectile");
+        rt.sith_thing_damage_thing(0, shot, 12.0, 0);
+        assert_eq!(rt.pending_damage.len(), 1, "the player's hit waits for the host");
+        rt.note_shot_lost(shot);
+        assert!(rt.encounter_shot_time.contains_key(&shot), "the waiting shot was reported lost");
+        // The callers clear the flag before their flush, as the thing update and the player's step do.
+        rt.flush_at_hand = false;
+        rt.flush_damage(None);
+        assert!(
+            matches!(
+                rt.encounter_events.last(),
+                Some(EncounterEvent::ShotLanded { t, target, .. }) if (t - 4.0).abs() < 1e-5 && *target == Some(9)
+            ),
+            "the landed shot was not reported: {:?}",
+            rt.encounter_events
+        );
     }
 
     /// The chronology's `Miss` is driven by the runtime, not only the reporting helper: a projectile

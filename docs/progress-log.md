@@ -11786,3 +11786,70 @@ Readings: 624 tests; `--cel`, `--pull`, `--mana`, `--force jump`, `--force speed
 `--fire +bryarbolt`, `--episodes`, `--tour` and `--audit` pass; the route gate reads 0 failures
 (1 204 fields within 0.000001; retail drift 2 of 342 fields, as before); the audio gate reads 1
 drift (tick 180), 0 failures. No window was used.
+
+## The walker takes the engine's attached static drag, and the encounter reports landed shots again (#166)
+
+The door encounter's standing player drifted off its pose. Retail's body keeps `(1.4001, 9.7001)`
+through its first hits and ends `(1.3975, 9.7195)` after thirteen; the port's had reached
+`(1.4026, 9.7865)` after seven and left the gunner's line. The impulse itself was the engine's
+arithmetic, read from `sithThing_DamageThing` (`0x4cc7d0`): a head-on `_weapon` (4 u/s, mass 5,
+neither body with physflag `0x20`) on `walkplayer` (mass 150) hands the player
+`4 × 0.5 × 0.5 × 2 × 5 × 150 / 155 / 150` = 0.0645 u/s, and the port's handler produced it. What
+the walker lacked was the arm that disposes of that speed. `sithPhysics_UpdateAttachedThingPhysics`
+(`0x4f7430:180-208`) runs `sithPhysics_ApplyDrag` (`0x4f5d50`) on an attached body: with no thrust
+of its own, on a floor whose friction clamps above 0.8 (`0x5231c8`), outside a thrust sector
+(sector flag 8), the drag's static term is `staticdrag × friction` (`walkplayer`: 0.3 × 1.0), and
+`sithPhysics_ApplyDrag` zeroes a velocity slower than it. A body `sithPhysics_ApplyForce` just
+pushed (physflag `0x8000`) skips that step's drag and drops the flag there; the unattached arm
+(`0x4f6270`) leaves the flag set. So retail's player moves one 0.02 s step per hit, 0.0013 units,
+and stops, while the port's `integrate_walk` had only the walk's own drag, under which 0.0645 u/s
+coasts 0.02 units and a later hit's oblique 0.06 u/s coasts 0.019.
+
+`integrate_walk` takes the arm as `AttachedDrag` (`stop`, `pushed`) and applies it in `walk_step`
+per sub-step, measuring the whole velocity against the stop, the walker's vertical speed included.
+`step_player` reads `staticdrag` from the player's template, the friction from its attach and
+physflag `0x8000` from its thing, and clears the flag once a step has run. A pushed frame
+integrates each step inside the sweep, after the step before it has moved: its first step moves at
+the pushed speed and its second is already stopped, so pre-integrating the frame, as the walk
+does, would stop a two-step frame before its first step (the first draft did, and moved the pushed
+body 0.94 of a step). The non-pushed walk is unchanged, and so is `Solids::apply_attached_drag`,
+which keeps the arm for bodies without thrust of their own; its doc and the roadmap's
+`slanted-floor sliding` row no longer name the player as a remainder.
+
+`step_player_stops_a_standing_body_under_the_static_drag` lands a body on a floor at friction 1.0
+with `walkplayer`'s `staticdrag` 0.3 and holds a 0.1 u/s drift stopped on the step that adopts it,
+the 0.0645 u/s impulse with physflag `0x8000` moving the body exactly `0.0645 × 0.02` in three
+seconds at 30 fps and leaving the flag clear, and the same impulse under the walk's thrust still
+accelerating.
+
+The route's committed port oracle moves with the walk's stops, as it did for #104's attached drag:
+13 rows, the seven walking rows of the prefix by at most 0.0425 units and the last leg's stop
+0.0834 units short of the old one, which is the coast the static drag removes (a 0.285 u/s
+velocity decaying at 0.936 a step sums to 0.0834). A same-build A/B against `e5db52b` shows those
+37 fields and no others, and the retail prefix reads as before: 2 of its 342 fields beyond the
+fixture's 1.70 (ticks 36 and 72, sector), the port's summed distance to retail over the prefix rows
+7.49 at `e5db52b` and 7.52 now. The oracle is refreshed from the gate's own double run; level 2's
+oracle does not move.
+
+Grading the encounter against the committed retail fixture found the chronology broken since the
+weapon handlers were ported (`acb0ff6`): the port wrote no `shot` row and reported every landed
+shot as a `miss` at its launch time. The thing handler damages the player and destroys the weapon
+in one contact (`0x4d48c0:82-87`, then `:143-170`), the player's hit waits for the tick's Cog
+host, and `note_shot_lost` ran from the weapon's destruction before the flush could land the hit.
+`note_shot_lost` now leaves a shot alone while a hit of its own waits, so the flush reports the
+landing; `a_shot_whose_hit_waits_for_the_host_is_not_a_miss_when_the_bolt_dies` holds it.
+
+Readings: 626 tests; `--force jump`, `--force speed`, `--force healing`, `--weapons`, `--items`,
+`--save`, `--use-item` and `--pickup` pass; the route gate reads 0 failures (1 204 fields within
+0.000001; retail drift 2 of 342 fields, as before), level 2's 147 fields within 0.000001; the
+audio gate reads 1 drift (tick 180, expected 0.500, trace 0.600; 0.400 before the walk's stops
+moved), 0 failures. The encounter gate, grading a headless capture's trace, reads 8 drifts, 0
+failures: shots retail 13 against the port's 9 (8 misses: the gunner's 4 and the other gunner's 4),
+hits 13 against 9, the per-hit damage and the settled shields within tolerance, the settled health
+67.4 against 22.3, and an actor yaw 43.7 degrees out. The same grading on `e5db52b`'s behaviour
+read 10 drifts (7 hits, settled 89.2 and 21.7). The player now ends the encounter at
+`(1.3988, 9.7076)`. Still open there: the port's first shot leaves at 400 ms against retail's
+300 ms hit, its cadence lags to 2.9 s by the ninth hit, the fist Ree-Yees walks from 1.0 s where
+retail holds it to 6.1 s, and the other gunner walks at 4.6 s where retail never moves it. Every
+port run went through a watcher that enumerates the process's top-level windows and polls the
+pointer's clip rect: 0 screen windows and 0 clip changes in all of them.
