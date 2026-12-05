@@ -1855,6 +1855,22 @@ pub struct SaberInfo {
     pub saber_sparks: String,
 }
 
+/// `jkSaber_Enable`'s (`0x40bfc0`) record for one player's swing: the damage, the ray's reach
+/// and the third word `jkEnableSaber` passes, with the six surfaces and six things the sweep
+/// has taken and the time of its last spark.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaberRecord {
+    pub damage: f32,
+    pub dist: f32,
+    pub third: f32,
+    /// `+0x1a4`: set by `jkSaber_Enable`, cleared by `jkSaber_Disable` (`0x40c020`).
+    pub active: bool,
+    /// `+0x1f0`: the engine time of the last spark thing; the next waits 200 ms.
+    pub last_spark_ms: u32,
+    pub surfaces: Vec<i64>,
+    pub things: Vec<usize>,
+}
+
 #[derive(Clone)]
 pub struct SectorState {
     /// `SetSectorThrust(sector, vector)`: the force the sector applies.
@@ -3231,6 +3247,10 @@ pub struct Runtime {
     pub saber: BTreeMap<usize, SaberInfo>,
     /// Seconds until the next swing, so holding the button is not a machine gun of blades.
     pub saber_wait: f32,
+    /// `jkEnableSaber(player, damage, dist, third)`, by player.
+    pub saber_record: BTreeMap<usize, SaberRecord>,
+    /// Each template's `[joint 3, joint 4]` nodes (`Level::saber_nodes`): the blades' hilts.
+    pub saber_nodes: BTreeMap<String, [i32; 2]>,
     /// The armed inventory bin (`SITHBIN_*`), which is how the engine names a weapon or a
     /// force power.
     pub cur_bin: i32,
@@ -3842,6 +3862,7 @@ impl Runtime {
             template_puppet: level.templates.iter().filter(|t| level.template_param(&t.name, "puppet").is_some())
                 .map(|t| t.name.to_ascii_lowercase()).collect(),
             puppet_tables: level.puppet_tables(),
+            saber_nodes: level.saber_nodes(),
             thing_class_cog: BTreeMap::new(),
             template_class_cog: std::collections::HashMap::new(),
             static_cog_start: None,
@@ -4287,6 +4308,7 @@ impl Runtime {
             weapon: None,
             saber: BTreeMap::new(),
             saber_wait: 0.0,
+            saber_record: BTreeMap::new(),
             cur_bin: 0,
             default_weapon: level
                 .template_param("walkplayer", "weapon")
@@ -17914,14 +17936,30 @@ impl Runtime {
                     .unwrap_or(0.0);
                 Value::Num(thrust as f64)
             }
-            // The saber's own camera and enable flags: the saber camera is a view this build has no
-            // renderer for, and `jkDisableSaber` turns the blade off.
+            // `jkSaber_Enable` (`0x40bfc0`): damage, reach and the third word go in the record,
+            // which goes active with both hit lists empty. `jkSaber_Disable` (`0x40c020`) clears
+            // active. The blade's own flags draw it; this build draws on the enabled switch.
             "jkenablesaber" => {
                 self.saber_enabled = true;
+                self.saber_record.insert(
+                    ti(0),
+                    SaberRecord {
+                        damage: args.get(1).map_or(0.0, |v| v.num()) as f32,
+                        dist: args.get(2).map_or(0.0, |v| v.num()) as f32,
+                        third: args.get(3).map_or(0.0, |v| v.num()) as f32,
+                        active: true,
+                        last_spark_ms: 0,
+                        surfaces: Vec::new(),
+                        things: Vec::new(),
+                    },
+                );
                 Value::Nil
             }
             "jkdisablesaber" => {
                 self.saber_enabled = false;
+                if let Some(record) = self.saber_record.get_mut(&ti(0)) {
+                    record.active = false;
+                }
                 Value::Nil
             }
             "jkgetsabercam" => Value::Num(self.saber_cam as f64),
@@ -24422,6 +24460,44 @@ mod tests {
         }
         assert!((12..=13).contains(&ended.unwrap_or(0)), "the fade ran {ended:?} steps");
         assert!(rt.key_tracks[&1].get(&0).is_none(), "the faded track is gone");
+    }
+
+    /// `sithAnimClass_LoadPupEntry` (`0x4e5180`) stores each `joints` line's node at
+    /// `0x1040 + 4 * joint`, so the blade's hilt is joint 3's node and a joint the puppet does
+    /// not name is -1. `jkEnableSaber` (`0x40bfc0`) fills the swing's record with both hit lists
+    /// empty; `jkDisableSaber` (`0x40c020`) clears its active word.
+    #[test]
+    fn the_saber_record_and_hilt_nodes_come_from_the_verbs_and_the_puppet() {
+        let mut level = Level::default();
+        level.templates.push(crate::jkl::Template {
+            name: "tuskan".into(),
+            base: None,
+            params: vec![("puppet".into(), "walker.pup".into())],
+            model3d: None,
+            sprite: None,
+        });
+        level.puppets.insert(
+            "walker.pup".into(),
+            std::sync::Arc::new(crate::pup::parse("stand\twalker.key\t0\t0\t0\njoints\n0=15\n3=12\nend\n")),
+        );
+        assert_eq!(level.saber_nodes()["tuskan"], [12, -1]);
+
+        let mut rt = door_runtime();
+        let swing = |damage: f64, dist: f64, third: f64| {
+            [Value::Num(0.0), Value::Num(damage), Value::Num(dist), Value::Num(third)]
+        };
+        rt.call("jkEnableSaber", &swing(50.0, 0.15, 0.25));
+        fn record(rt: &Runtime) -> SaberRecord { rt.saber_record[&0].clone() }
+        assert_eq!(record(&rt), SaberRecord {
+            damage: 50.0, dist: 0.15, third: 0.25, active: true, last_spark_ms: 0,
+            surfaces: Vec::new(), things: Vec::new(),
+        });
+        // The next swing starts both hit lists over.
+        rt.saber_record.get_mut(&0).unwrap().surfaces.push(3);
+        rt.call("jkEnableSaber", &swing(160.0, 0.3, 1.2));
+        let again = record(&rt);
+        rt.call("jkDisableSaber", &[Value::Num(0.0)]);
+        assert!(!record(&rt).active, "jkDisableSaber cleared the active word");
     }
 
     /// `sithPuppet_PlayMode` (`0x4e47d0:17-21`) finds the row at `mode + block * 0x2b + 2`, the

@@ -305,6 +305,24 @@ impl Level {
             .collect()
     }
 
+/// Each template's saber hilt nodes `[joint 3, joint 4]`, or -1 where the puppet names none.
+/// `sithAnimClass_LoadPupEntry` (`0x4e5180`) stores every `joints` line's node at
+/// `0x1040 + 4 * joint`; `jkSaber_UpdateLength` (`0x40b6d0:63-66`) sweeps `+0x104c` (joint 3,
+/// `ky.pup`'s "primary weapon fire") and, for a `0x10` double blade, `+0x1050` (joint 4).
+pub fn saber_nodes(&self) -> std::collections::BTreeMap<String, [i32; 2]> {
+    self.templates
+        .iter()
+        .filter_map(|t| {
+            let name = self.template_param(&t.name, "puppet")?.to_ascii_lowercase();
+            let puppet = self.puppets.get(&name)?;
+            let node = |joint: u8| {
+                puppet.joints.iter().find(|(j, _)| *j == joint).map_or(-1, |(_, n)| i32::from(*n))
+            };
+            Some((t.name.to_ascii_lowercase(), [node(3), node(4)]))
+        })
+        .collect()
+}
+
     /// A numeric template parameter, following the same chain.
     pub fn template_f32(&self, name: &str, key: &str) -> Option<f32> {
         self.template_param(name, key).and_then(|v| v.parse().ok())
