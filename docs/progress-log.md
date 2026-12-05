@@ -12509,9 +12509,11 @@ when bit 1 is clear, which is the port's own reading of the word.
 Two globals of the engine gate are not read: `DAT_00832628 == 0` and `DAT_008ee670 != 0`.
 
 Held by the shot-dodge tests, whose fixture now carries the actor's collision volume in the test
-room's one sector (the sweep meets an actor only through its volume): the control dodges, a
-type-7 thing on the line cancels the event, and a shot at 0.5 units a second sweeps 1.5 and
-never reaches the actor at 2.
+room's one sector (the sweep meets an actor only through its volume): the control's sweep finds
+the actor, a shot at 0.5 units a second sweeps 1.5 and never reaches the actor at 2 while one at
+0.8 sweeps 2.4 and does, and a type-7 thing on the line is the popped record and cancels the
+event. The 5.0 clamp is not held: the room's walls sit at 2. Handed the event by hand, the actor
+still does not dodge past that thing, which is the dodge arm's own sight line.
 
 Readings: 639 tests pass. The encounter gate reads 0 drifts and 0 failures, the route gate
 passes its committed oracle with 2 mismatches against the retail prefix, and the audio gate

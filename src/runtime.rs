@@ -25510,10 +25510,14 @@ mod tests {
         // Too far for the class's sight.
         assert!(!fires(shot_dodge_runtime(0x200, 90.0, 0x20440d, 0.5)));
         // The pre-sweep reaches the lesser of 5.0 and the shot's speed times 3.0: a shot at 0.5
-        // units a second sweeps 1.5 and never meets the actor at 2.
+        // units a second sweeps 1.5 and never meets the actor at 2; one at 0.8 sweeps 2.4 and
+        // does. (The room's walls sit at 2, so the 5.0 clamp itself is not held here.)
         let mut slow = shot_dodge_runtime(0x200, 90.0, 0x20440d, 5.0);
         slow.template_vel.insert("+bryarbolt".into(), [0.0, 0.5, 0.0]);
         assert!(!fires(slow), "a slow shot's pre-sweep reached past speed * 3.0");
+        let mut brisk = shot_dodge_runtime(0x200, 90.0, 0x20440d, 5.0);
+        brisk.template_vel.insert("+bryarbolt".into(), [0.0, 0.8, 0.0]);
+        assert!(fires(brisk), "a 0.8 units-a-second shot never reached the actor at 2");
         // A projectile without the engine's typeflag bit: no pre-sweep, so no event at all.
         assert!(!fires(shot_dodge_runtime(0x200, 180.0, 0x440d, 5.0)));
         // A non-player shooter: the pre-sweep is player-only in `WeaponFireProjectile`.
@@ -25523,14 +25527,16 @@ mod tests {
         assert!(!rt.ai_move.contains_key(&1), "an actor's own shot made somebody dodge");
     }
 
-    /// `dodge`'s event-`0x1000` arm (`0x50b360`) runs `sithAI_CheckSightThing` from the actor's body
-    /// to the projectile thing. A type-7 thing on the shot's line comes first in the player's
-    /// pre-sweep, which pops one record and raises no event on a thing that is not an actor, so
-    /// the actor never hears of the shot. The control is the same room without the body.
+    /// Two rules on one line. The player's pre-sweep pops one record and raises no event on a
+    /// thing that is not an actor, so a type-7 thing between the muzzle and the actor cancels
+    /// the event. And `dodge`'s event-`0x1000` arm (`0x50b360`) runs `sithAI_CheckSightThing`
+    /// from the actor's body to the projectile: handed the event anyway, the actor still does
+    /// not dodge a shot it cannot see. The control is the same room without the body.
     #[test]
     fn a_shot_dodge_needs_a_clear_line_to_the_projectile() {
         let mut clear = shot_dodge_runtime(0x200, 90.0, 0x20440d, 5.0);
-        assert!(clear.fire(0, "+bryarbolt").is_some(), "the shot did not spawn");
+        let bolt = clear.fire(0, "+bryarbolt").expect("the shot did not spawn");
+        assert_eq!(clear.sith_weapon_presweep_actor(bolt), Some(1), "the pre-sweep did not find the actor");
         assert!(clear.ai_move.contains_key(&1), "the control dodged nothing in an empty room");
 
         let mut blocked = shot_dodge_runtime(0x200, 90.0, 0x20440d, 5.0);
@@ -25565,7 +25571,11 @@ mod tests {
             item: false,
         }]);
         blocked.solids = Some(room);
-        assert!(blocked.fire(0, "+bryarbolt").is_some(), "the shot did not spawn");
+        let bolt = blocked.fire(0, "+bryarbolt").expect("the shot did not spawn");
+        assert_eq!(blocked.sith_weapon_presweep_actor(bolt), None, "the pre-sweep raised an event on the cog");
+        assert!(!blocked.ai_move.contains_key(&1), "the pre-sweep let the actor dodge");
+        // The event by hand: only the arm's own sight line can refuse it now.
+        blocked.emit_ai_event(1, 0x1000, Some(bolt));
         assert!(!blocked.ai_move.contains_key(&1), "the actor dodged a shot it cannot see");
     }
 
