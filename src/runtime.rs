@@ -16954,19 +16954,8 @@ impl Runtime {
                 self.view_at += 1;
                 Value::Num(index as f64)
             }
-            // `HasLOS(from, to)`: a straight line with nothing solid between. The collider is the
-            // same one the walker uses, so a doorway is a clear line and a wall is not.
-            "haslos" => {
-                let (a, b) = match (self.things.get(ti(0)), self.things.get(ti(1))) {
-                    (Some(a), Some(b)) => (a.pos, b.pos),
-                    _ => return Value::Num(0.0),
-                };
-                let clear = match self.solids.as_ref() {
-                    Some(solids) => !solids.segment_blocked(a, b),
-                    None => true,
-                };
-                Value::Num(if clear { 1.0 } else { 0.0 })
-            }
+            // `HasLOS(from, to)` (`0x505060`, `param_3` 0): the engine's `sithCollision_HasLOS`.
+            "haslos" => Value::Num(f64::from(self.sith_collision_has_los(ti(0), ti(1), false))),
             // `ThingViewDot(from, to)`: cos of the angle between `from`'s facing and the line to `to`.
             // The scripts keep the largest, which is the thing most centred in the view.
             "thingviewdot" => {
@@ -30259,6 +30248,57 @@ mod tests {
         rt.solids = Some(std::sync::Arc::new(solids));
         assert_eq!(rt.check_sight_thing(1, [0.0, 0.0, 0.0], 0, fovcos, 5.0), 3);
     }
+
+/// The `HasLOS` verb (`0x505060`) is `sithCollision_HasLOS` (`0x4e7500`): the nearest record of
+/// the `0x2122` search decides. A clear line answers 1, a wall or another thing between answers
+/// 0, and a missing thing answers 0 (`00505060:14`).
+#[test]
+fn haslos_answers_by_the_nearest_record() {
+    let mut rt = door_runtime();
+    let mut actor = rt.things[0].clone();
+    actor.pos = [0.0, 0.0, 0.0];
+    actor.sector = 0;
+    let mut player = rt.things[0].clone();
+    player.pos = [0.0, 5.0, 0.0];
+    player.sector = 0;
+    rt.things = vec![player, actor];
+    rt.types = vec![10, 2, 0];
+    rt.solids = Some(std::sync::Arc::new(crate::collide::test_room()));
+    let look = |rt: &mut Runtime| rt.call("HasLOS", &[crate::cog::Value::Num(1.0), crate::cog::Value::Num(0.0)]).num();
+    assert_eq!(look(&mut rt), 1.0, "a clear line hid the player");
+    assert_eq!(
+        rt.call("HasLOS", &[crate::cog::Value::Num(1.0), crate::cog::Value::Num(9.0)]).num(),
+        0.0,
+        "a missing thing answered 1"
+    );
+    // A cog thing between the two hides the player.
+    rt.solids.as_ref().unwrap().set_things(vec![crate::collide::ThingSolid {
+        index: 2,
+        centre: [0.0, 1.5, 0.0],
+        origin: [0.0, 1.5, 0.0],
+        radius: 0.2,
+        z_min: -0.2,
+        z_max: 0.2,
+        sector: 0,
+        half: None,
+        yaw: 0.0,
+        angles: [0.0; 3],
+        mesh: None,
+        thing_flags: 0,
+        collide: 1,
+        owner: None,
+        kind: 7,
+        item: false,
+    }]);
+    assert_eq!(look(&mut rt), 0.0, "a cog thing in the line did not hide the player");
+    // A wall between the two.
+    rt.solids = Some(std::sync::Arc::new(crate::collide::test_room_walled(
+        [0.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        vec![[-1.0, 1.0, -1.0], [1.0, 1.0, -1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0]],
+    )));
+    assert_eq!(look(&mut rt), 0.0, "a wall did not hide the player");
+}
 
     /// The walker publishes the local player at its eye, where the engine's thing is the body
     /// (`thing + 0xb8`, which `sithAI_sub_4EAD60` `0x4ead60` and `sithAI_CheckSightThing` `0x4eb090`

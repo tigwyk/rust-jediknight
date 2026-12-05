@@ -12383,3 +12383,26 @@ oracle (43 rows, 1 204 fields), with 2 mismatches against the retail prefix and 
 fields against the full retail trace, as before. The audio gate passes with its one drift (tick 180
 `01cantinaband02.wav`) and no fixture moved: both routes' sound events are the same 16 at the same
 ticks, so neither replay has a shot at a target out of view. The windowed encounter gate was not run.
+
+## The `HasLOS` verb is `sithCollision_HasLOS` (#156, row 207)
+
+The verb (`0x505060`, `param_3` 0) answered with the collider's wall-only `segment_blocked`,
+standing in for a sight line. The engine's `sithCollision_HasLOS` (`0x4e7500`) was already
+ported for `sithExplosion_MakeBlast` (`Runtime::sith_collision_has_los`): the search runs from
+`from`'s position toward `to`'s with flags `0x2122` and no mover, and the nearest record decides.
+A record without bit `0x1` of its type - a surface, or an adjoin crossing - leaves the loop and
+answers 0 (`004e7618-004e7628`; `break` falls through `local_10 = 0`, and only an empty stack
+jumps past it). A thing that is the target answers 1, the source is looked past, any other thing
+answers 0. `sithAI_CheckSightThing` (`0x4eb090`) reads the same bit: `while ((*pbVar8 & 1) != 0)`
+wraps the `thing[3]` read, and falling out of it answers 3.
+
+The verb now calls that function, so a cog thing between the two hides the player, where the old
+stand-in saw through it. A missing thing still answers 0 (`00505060:14`).
+
+Held by `haslos_answers_by_the_nearest_record`: a clear line, a missing thing, a type-7 thing
+between, and a wall between.
+
+Readings: 637 tests pass and 11 headless checks exit 0. The route gate passes its committed
+oracle (43 rows, 1 204 fields) with 2 mismatches against the retail prefix, and the audio gate
+passes with its one drift (tick 180 `01cantinaband02.wav`); no fixture moved. The windowed
+encounter gate was not run.
