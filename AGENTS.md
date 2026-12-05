@@ -23,8 +23,12 @@ to end, and only in the three headless gates.
   gets no feedback from a gate, and a clean gate says nothing about it.
 - A trace difference says that two runs differ, not why. It never selects a fix, and a constant or
   a branch changed to shrink it is a fit. Find the cause in the code, then let the gate confirm.
-- A fixture is refreshed only from a capture the user made. A fixture refreshed from the port's
-  own output grades the port against itself (#106 is what that costs).
+- Two kinds of fixture live under `tools/parity/`, and they follow different rules. A retail
+  fixture (`*-retail.tsv`) is never regenerated from the port; only the user captures it, and a
+  port-refreshed one grades the port against itself (#106 is what that costs). A port oracle
+  (`*-port.tsv`, the committed expected replay) is regenerated only in the same change as the
+  behaviour that moved it, with the engine function and address that justify each moved field
+  named in the progress log.
 - Do not widen the capture tooling. A harness defect is fixed when it blocks a gate, and named in
   the progress log; a new harness waits until the unported mechanics list is much shorter.
 - The remaining route gap against the full retail trace is a backlog: explain a field by reading
