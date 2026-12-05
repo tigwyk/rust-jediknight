@@ -12456,3 +12456,37 @@ one, so the last cadence sample at 9 900 ms lands) and restores whatever the cal
 the variable unset the gate reads 0 drifts and 0 failures. `the_door_encounter_starts_from_the_captured_a_i_phase`
 now asserts the seeded fire target, and a capture target the runtime cannot resolve (no local
 player) is named on stderr instead of seeding nothing in silence.
+
+## Two AI sight lines run through `CheckSightThing` (#184, row 207)
+
+Two handlers used the collider's wall-only `segment_blocked` where the engine runs
+`sithAI_CheckSightThing` (`0x4eb090`, the port's `check_sight_thing`), so a thing between the two
+points did not block and the water rules were not applied.
+
+`sensedanger` (`0x50b9b0`), event-2 arm: the engine runs `sithAI_CheckSightThing(actor,
+actor->pos, source, -1.0, class heardist)` - no cone, the class's hear distance - and alerts
+unless the code is 1 or 3. The port's own range test and wall check are replaced by that call.
+Held by `sensedanger_does_not_alert_to_a_source_behind_a_thing`: the control alerts, and a
+type-7 thing between the actor and the source keeps it unalerted.
+
+`dodge` (`0x50b360`), event-`0x1000` arm: the engine runs the same test from the actor's body to
+the projectile thing under the class's cone and sight distance, and dodges only on code 0. The
+handler now takes the projectile's thing index instead of a position. Held by
+`a_shot_dodge_needs_a_clear_line_to_the_projectile`.
+
+Two things a test of that sweep needs, learned the long way: the pop loop classifies a hit by the
+**runtime** type of the thing the record names, so a blocking body must be a real slot with a
+type of 2 or 7, not only a collider volume; and `shot_dodge_runtime` leaves one free slot, which
+`fire` gives the bolt, so a thing pushed after it must be followed by another
+`add_spawn_slots` or the bolt overwrites it. The awareness sweep skips sector 0, so a fixture in
+the one-sector test room raises the task's event itself.
+
+Left as named: `first_actor_on_path` stands in for the weapon's own player pre-sweep
+(`sithWeapon_WeaponFireProjectile`, `0x4d45a0`: `SearchForCollisions` with flags 2, one pop, a
+thing record whose thing is of type 2). That is a weapon function, not a sight line, and porting
+it needs the engine's flag bits read first.
+
+Readings: 639 tests pass. The encounter gate reads 0 drifts and 0 failures, the route gate passes
+its committed oracle with 2 mismatches against the retail prefix, and the audio gate passes with
+its one drift (tick 180 `01cantinaband02.wav`). No fixture moved: neither replay has a shot at a
+source behind a thing.
