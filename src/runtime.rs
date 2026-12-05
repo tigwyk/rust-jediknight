@@ -10367,9 +10367,6 @@ impl Runtime {
                 // The renderer plays a puppet's `fire` track off `last_shot`: the engine's
                 // `sithPuppet_UpdateThingMove` picks the action track while the actor shoots.
                 self.last_shot.insert(index, self.time);
-                // #92: the engine's fire path sets a **look frame** (`sithAI_SetLookFrame`), never
-                // the yaw — the body blends onto the target while the bolt flies at the AI's aim.
-                self.ai_set_look_frame(index, shooting_at);
             } else {
                 // `sithAICmd_PrimaryFire`'s failed attempt (`0x509e40`): `sithAI_FireWeapon`
                 // answered 0, and the code its refresh left (`ai + 0x1f4`) says why. 2, only out of
@@ -27719,6 +27716,41 @@ mod tests {
         let shot = rt.things.last().expect("a projectile");
         assert!(shot.vel[1] > 0.0, "the shot left off the +Y axis: {:?}", shot.vel);
         assert!(shot.vel[0].abs() < 1e-3, "the shot left off the +Y axis: {:?}", shot.vel);
+    }
+
+    /// `sithAICmd_PrimaryFire` (`0x509e40`) sets its look frame on the failure path only (`:88`). A
+    /// fired shot (`:61-74`) sets the `0x400` bit and the burst clocks and returns, so the body keeps
+    /// the look frame it had.
+    #[test]
+    fn a_fired_shot_keeps_the_look_frame_the_body_had() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut actor = base.clone();
+        actor.pos = [0.0, 0.0, 0.0];
+        actor.yaw = 0.0; // engine forward is +Y
+        let mut player = base.clone();
+        player.pos = [0.0, 1.5, 0.0];
+        rt.things = vec![player, actor];
+        rt.templates = vec!["walkplayer".into(), "reeyeesgun".into()];
+        rt.types = vec![10, 2];
+        rt.template_move.insert("walkplayer".into(), "physics".into());
+        rt.template_weapon.insert("reeyeesgun".into(), "blaster".into());
+        rt.template_vel.insert("blaster".into(), [0.0, 8.0, 0.0]);
+        rt.template_damage.insert("blaster".into(), 10.0);
+        rt.ai_flags.insert(1, 0x232);
+        rt.ai_engage(1, 0);
+        rt.ai.insert(
+            1,
+            crate::ai::parse(
+                "alignment=-1.0, rank=0.5, fov=180, sightdist=5.0\n\n\
+                 PrimaryFire 750.0, 0.8, 4.0, 0.0, 0.0, 500.0, 0.0, 0.0, 1.0, 0.0\n",
+            ),
+        );
+        add_spawn_slots(&mut rt, 1);
+        rt.ai_set_look_frame(1, [1.0, 0.0, 0.0]); // an order to face +X
+        assert_eq!(rt.ai_tick(0, 1.0 / 60.0), 1, "the actor did not fire");
+        assert_eq!(rt.ai_flags.get(&1), Some(&0x63a), "the shot did not set 0x400");
+        assert_eq!(rt.ai_look_dir.get(&1), Some(&[1.0, 0.0]), "the shot set a look frame");
     }
 
     /// `sithAI_InstinctUpdate` (`0x4e9e90`) dispatches on the registry words alone, and

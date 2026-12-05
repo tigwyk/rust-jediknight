@@ -12359,3 +12359,27 @@ now, under the blind shot's 0.80 cone limit, so the reach test answers 2 and `sh
 from tick 250 to 504. The detect roll and the accuracy gate draw from one `rand()` stream, so every
 such change moves the later draws with it. The route plays 16 one-shots (18 before). The windowed
 encounter gate was not run.
+
+## A fired shot sets no look frame (#181, row 207)
+
+`sithAICmd_PrimaryFire` (`0x509e40`) sets its look frame on the failure path only. When
+`sithAI_FireWeapon` answers fired, the success branch (`decomp/00509e40_FUN_00509e40.c:61-74`) sets
+the mode bit `0x400`, runs the burst counter and returns; the handler's one `sithAI_SetLookFrame`
+call (`FUN_004eab80`) is at `:88`, after the refreshed code picks the aim point or the lead point.
+`sithAI_FireWeapon` (`0x4eba10`) calls the setter nowhere: across `decomp/` its callers are `follow`,
+`circlestrafe`, `lobfire`, `primaryfire`, `listen`, `flee`, `randomturn`, `0x50b830` and `0x50bd70`.
+
+The port's committed arm set a look frame at the shot's point after every shot, under a comment that
+the engine's fire path sets one. The call and the comment are gone. `last_shot`, the `fired`
+message, the `0x400` bit and the pitch stay. What changes in play: a body keeps the look frame it
+had when its shot leaves, so one whose target's line has gone no longer turns onto the last shot's
+point; a target in view is still faced by the pass's facing rule.
+
+Held by `a_fired_shot_keeps_the_look_frame_the_body_had`: an actor ordered to face +X fires at a
+player straight ahead and the order stands.
+
+Readings: 636 tests pass and the 13 headless checks exit 0. The route gate passes its committed
+oracle (43 rows, 1 204 fields), with 2 mismatches against the retail prefix and 82 of 360 compared
+fields against the full retail trace, as before. The audio gate passes with its one drift (tick 180
+`01cantinaband02.wav`) and no fixture moved: both routes' sound events are the same 16 at the same
+ticks, so neither replay has a shot at a target out of view. The windowed encounter gate was not run.
