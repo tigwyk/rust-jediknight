@@ -3001,18 +3001,9 @@ pub struct Runtime {
     /// `sithAI_sub_4EAF40`'s separate watched-target position and clock (`ai[0x8f..0x92]`).
     pub ai_watched_seen: BTreeMap<usize, [f32; 3]>,
     pub ai_watched_seen_at: BTreeMap<usize, f32>,
-    /// Actors that have **registered** the player: `sithAI_CanDetectSightThing` (`0x4ec140`) is a
-    /// probability roll and the engine re-rolls it while refreshing a target; the port rolls it on
-    /// acquisition and then keeps the deterministic sight test (ledger).
-    pub ai_detected: std::collections::BTreeSet<usize>,
     /// The inventory a created `+backpack` thing carries (`sithInventory_CreateBackpack`,
     /// `0x4d2740`), keyed by that thing.
     pub backpack: BTreeMap<usize, Vec<(i32, f32)>>,
-    /// When each actor may next roll its sight detection. The engine rolls once per **instinct pass**
-    /// (`sithAI_InstinctUpdate` sets the instinct's own `next` to `now + 1000` before calling it), so a
-    /// 50 % chance at 2 units takes seconds to latch there. Rolling every frame latched it in one or
-    /// two frames and made every gunner see the player the instant the level loaded.
-    pub ai_detect_at: std::collections::BTreeMap<usize, f32>,
     /// The scheduler's per-instinct instance state (`ai + 0x10`, stride `0x18`): each instinct's
     /// own `next` clock, in class-file order. `sithAI_InstinctUpdate` (`0x4e9e90`) arms a due
     /// instinct at `now + 1000 ms` **before** calling its handler, and a handler may re-arm itself
@@ -3089,6 +3080,13 @@ pub struct Runtime {
     /// the actor watches (`ai + 0x85`, or its own move position), the last sight code, and the
     /// tick it was refreshed. The last-known position itself stays in `ai_watched_seen`.
     pub ai_view: BTreeMap<usize, AiView>,
+    /// `sithAI_sub_4EAD60`'s record (`ai + 0x1e4..0x1f4`): the direction and distance to the fire
+    /// target (`ai + 0x1d0`, `Runtime::ai_fire_target`), the last sight code - the one
+    /// `PrimaryFire`, `turretfire`, `forcepowers` and `saberfighting` read (`ai + 0x1f4`) - and
+    /// the tick it was refreshed. The aim point it copies (`ai + 0x1d4`) is `Runtime::ai_aim_point`;
+    /// the last-known position and clock it writes (`ai + 0x1f8`, `ai + 0x204`) are `ai_last_seen`'s.
+    pub ai_fire_view: BTreeMap<usize, AiView>,
+    pub ai_aim_point: BTreeMap<usize, [f32; 3]>,
     /// The per-instinct float slot at `instinct + 8` — the word the engine's handlers keep state
     /// in: `follow`'s searching latch (1.0), `circlestrafe`'s direction (±1.0), `listen`'s
     /// newest-heard time and `flee`'s flee-start clock.
@@ -3125,9 +3123,10 @@ pub struct Runtime {
     /// cost is the adjoin's own `dist` float — the only per-portal number a level carries, and the
     /// field `004f2c30_sithAIAwareness_ProcessEvent.c` reads through the adjoin link.
     pub sector_adjoins: Vec<Vec<(i32, f32)>>,
-    /// `AISetFireTarget(actor, thing)`: what an actor shoots at, when a script names one instead of
-    /// leaving it to its instincts (`00_AITurnCoat.cog` turns an actor on a victim, `06_drama.cog`
-    /// stages a shooting). Absent means "the player", which is what `ai_tick` does by default.
+    /// The fire target `ai + 0x1d0`: the thing the actor shoots at. `AISetFireTarget` writes it
+    /// from a script (`00_AITurnCoat.cog` turns an actor on a victim, `06_drama.cog` stages a
+    /// shooting), `lookfortarget`'s scan the player and `listen` the actor it heard. `PrimaryFire`
+    /// returns at once without one, and `sithAI_sub_4EAD60` tests its line.
     pub ai_fire_target: BTreeMap<usize, usize>,
     /// `AIFlee(actor, from)`: the actor runs *away* from that thing and stops shooting.
     pub ai_flee: BTreeMap<usize, usize>,
@@ -4169,9 +4168,7 @@ impl Runtime {
             ai_last_seen_at: BTreeMap::new(),
             ai_watched_seen: BTreeMap::new(),
             ai_watched_seen_at: BTreeMap::new(),
-            ai_detected: std::collections::BTreeSet::new(),
             backpack: BTreeMap::new(),
-            ai_detect_at: std::collections::BTreeMap::new(),
             ai_inst: BTreeMap::new(),
             ai_next_due: BTreeMap::new(),
             ai_disabled_global: false,
@@ -4190,6 +4187,8 @@ impl Runtime {
             ai_flee_until: BTreeMap::new(),
             ai_withdraw: BTreeMap::new(),
             ai_view: BTreeMap::new(),
+            ai_fire_view: BTreeMap::new(),
+            ai_aim_point: BTreeMap::new(),
             ai_inst_word: BTreeMap::new(),
             ai_move_thing: BTreeMap::new(),
             ai_hitrun: BTreeMap::new(),
@@ -4761,6 +4760,8 @@ impl Runtime {
     fn clear_thing_slot(&mut self, index: usize) {
         self.sith_ai_free(index);
         self.ai_view.remove(&index);
+        self.ai_fire_view.remove(&index);
+        self.ai_aim_point.remove(&index);
         self.ai_move_thing.remove(&index);
         self.ai_inst_word.retain(|(thing, _), _| *thing != index);
         self.life_left.remove(&index);
@@ -5681,8 +5682,6 @@ impl Runtime {
         self.ai_last_seen_at.remove(&i);
         self.ai_watched_seen.remove(&i);
         self.ai_watched_seen_at.remove(&i);
-        self.ai_detected.remove(&i);
-        self.ai_detect_at.remove(&i);
         self.ai_inst.remove(&i);
         self.ai_next_due.remove(&i);
         self.ai_turret_down.remove(&i);
@@ -5702,6 +5701,8 @@ impl Runtime {
         self.ai_hitrun.remove(&i);
         self.ai_randomturn.remove(&i);
         self.ai_fire_target.remove(&i);
+        self.ai_fire_view.remove(&i);
+        self.ai_aim_point.remove(&i);
         self.ai_flee.remove(&i);
         self.ai_deferred_fire.remove(&i);
         self.ai_fire_lock.remove(&i);
@@ -8018,20 +8019,26 @@ impl Runtime {
             }
             // `lookfortarget` (`0x50aa80`, accept `0x204`): see `sithAICmd_LookForTarget`.
             "lookfortarget" => self.sith_ai_cmd_look_for_target(index, slot, instinct, player, ctx),
-            // `sensedanger` (`0x50b9b0`, accept 4 reject 0x800): the scheduler branch looks the
-            // player over once a second while awake and not yet alerted — with **no** random roll:
-            // the handler's only gate past the mode word is `fltArg[1] != 0` (the class line's
-            // second number; `0.00`, most shipped lines, disables it). A sighted player alerts:
-            // `flags & ~4 | 0x800`, the fear sound, a kind-1 awareness event at 3.0, and the
-            // player in the target slot.
+            // `sensedanger` (`0x50b9b0`, accept 4 reject `0x800`): the scheduler branch looks the
+            // player over once a second while searching and not yet alerted — with **no** random
+            // roll of its own: the handler's only gate past the mode word is `fltArg[1] != 0` (the
+            // class line's second number; `0.00`, most shipped lines, disables it). It names the
+            // player as the fire target (`ai + 0x74`) and runs the fire target's refresh
+            // (`FUN_004ead60`), whose detect roll is the engine's; a visible player alerts:
+            // `flags & ~4 | 0x800`, the fear sound, a kind-1 awareness event at 3.0, and the player
+            // as the thing it withdraws from (`ai + 0x1c0`).
             "sensedanger" => {
                 let enabled = instinct.args.first().copied().unwrap_or(0.0);
-                if enabled == 0.0 || self.player_dead || !ctx.sighted {
+                if enabled == 0.0 || self.player_dead {
+                    return false;
+                }
+                self.ai_fire_target.insert(index, player);
+                self.sith_ai_sub_4ead60(index);
+                if !self.fire_target_sight(index).1 {
                     return false;
                 }
                 let flags = self.ai_flags.get(&index).copied().unwrap_or(0);
                 self.ai_flags.insert(index, (flags & !0x4) | 0x800);
-                self.remember(index, ctx.target, "sensedanger");
                 if self
                     .ai
                     .get(&index)
@@ -8167,16 +8174,17 @@ impl Runtime {
     /// target-search toggle (`sithCommand_DebugMode` case 6), never set in play; the port has no
     /// console, so it reads clear.
     ///
-    /// **A** (`0x200` clear, `0x4` set) — the scan. Re-arm at `now + arg0` and take the player
-    /// into the target slot (`ai + 0x74`) first; if the player is not `0x202`-flagged, refresh
-    /// sight: `check_sight_thing` (`0x4eb090`) is the whole sight test and the detect roll rides
-    /// the same refresh (`CanDetectSightThing` inside `sub_4EAD60`). Visible: the word becomes
-    /// `(flags & !4) | 0x232`, the `alert` spot sound (`PlayModeRandom 0x4c` in the soundclass
-    /// mode table, base `0x54b408`), the kind-0 awareness broadcast at strength 3.0
-    /// (`0x40400000`), the player into the fire-target slot (`ai + 0x85`), return 1. The
-    /// `PlayModeFirst(thing, 2)` puppet track on a find has no port puppet to play. Not visible
-    /// and `arg0 == _DAT_00523294` (0.0, read from the shipped image): the engine rewrites the
-    /// class argument to 500, so the next scan comes in half a second.
+    /// **A** (`0x200` clear, `0x4` set) — the scan. Re-arm at `now + arg0`, name the player as the
+    /// fire target (`ai + 0x74`) and, if the player is not `0x202`-flagged, refresh its line:
+    /// `sithAI_sub_4EAD60` (`0x4ead60`, `Runtime::sith_ai_sub_4ead60`) is the whole sight test,
+    /// from the fire point, and its detect roll rides the same call, on every refresh whose last
+    /// code was not visible. Visible: the word becomes `(flags & !4) | 0x232`, the `alert` spot
+    /// sound (`PlayModeRandom 0x4c` in the soundclass mode table, base `0x54b408`), the kind-0
+    /// awareness broadcast at strength 3.0 (`0x40400000`), the player as the move target too
+    /// (`param_1[0x85] = param_1[0x74]`), return 1. The `PlayModeFirst(thing, 2)` puppet track on
+    /// a find has no port puppet to play. Not visible and `arg0 == _DAT_00523294` (0.0, read from
+    /// the shipped image): the engine rewrites the class argument to 500, so the next scan comes
+    /// in half a second.
     ///
     /// **B** (`0x200` set) — the memory-decay wake: `arg1 != 0 && last_seen + arg1 < now` writes
     /// `(flags & 0xfffff9dd) | 4` and levels the head (`SetHeadPYR` with the zero vector at
@@ -8187,7 +8195,7 @@ impl Runtime {
         slot: usize,
         instinct: &crate::ai::Instinct,
         player: usize,
-        ctx: &AiCtx,
+        _ctx: &AiCtx,
     ) -> bool {
         if std::env::var_os("BK_NO_SCAN").is_some() {
             return false;
@@ -8198,6 +8206,10 @@ impl Runtime {
                 return false;
             }
             self.ai_rearm(index, slot, self.time + instinct.weight / 1000.0);
+            // `param_1[0x74] = DAT_008319a4` (`0x50aa80`): the scan names the player as the fire
+            // target before it looks, so the fire instincts have a target the moment the word lets
+            // them run.
+            self.ai_fire_target.insert(index, player);
             if !self
                 .things
                 .get(player)
@@ -8205,36 +8217,33 @@ impl Runtime {
             {
                 return false;
             }
-            let Some(class) = self.ai.get(&index).cloned() else {
+            if self.ai.get(&index).is_none() {
                 return false;
-            };
-            let sight =
-                self.check_sight_thing(index, ctx.eye, player, class.fovcos(), class.sightdist);
+            }
+            self.sith_ai_sub_4ead60(index);
+            let sight = self.ai_fire_view.get(&index).map_or(3, |view| view.sight);
+            let from = self.things.get(index).map_or([0.0; 3], |t| t.pos);
+            let template = self.templates.get(index).cloned().unwrap_or_default();
             if std::env::var("BK_AI_TRACE").is_ok_and(|v| v == "2") {
                 eprintln!(
-                    "ai: {index} `{}` scan at {:.2} s sight {sight} flags {flags:#x}",
-                    ctx.template, self.time
+                    "ai: {index} `{template}` scan at {:.2} s sight {sight} flags {flags:#x}",
+                    self.time
                 );
             }
-            // `sub_4EAD60` rolls the detect chance only when the target was **not** already
-            // visible (`if (local_4 != 0)`); a held target is never lost to a bad roll.
-            if sight == 0 && (!self.ai_detected.contains(&index) || self.can_detect(index, player)) {
-                self.ai_detected.insert(index);
-                self.remember(index, ctx.target, "lookfortarget");
+            if sight == 0 {
                 self.ai_flags
                     .insert(index, (flags & 0xffff_fffb) | 0x232);
-                self.queue_mode_sound(index, "alert", ctx.from);
+                self.queue_mode_sound(index, "alert", from);
                 if let Some(sector) = self.things.get(player).map(|t| t.sector) {
-                    self.sith_ai_awareness_create_transmitting_event(sector, ctx.from, 0, AI_AWARE_SIGHT, Some(player));
+                    self.sith_ai_awareness_create_transmitting_event(sector, from, 0, AI_AWARE_SIGHT, Some(player));
                 }
-                self.ai_fire_target.insert(index, player);
                 // `param_1[0x85] = param_1[0x74]` (`0x50aa80`): the find also names the player
                 // as the move target, the slot `follow`, `circlestrafe` and the view refresh read.
                 self.ai_move_thing.insert(index, player);
                 if std::env::var_os("BK_AI_TRACE").is_some() {
                     eprintln!(
-                        "ai: {index} `{}` LookForTarget finds the body at {:?}",
-                        ctx.template, ctx.target
+                        "ai: {index} `{template}` LookForTarget finds the body at {:?}",
+                        self.ai_aim_point.get(&index)
                     );
                 }
                 return true;
@@ -8382,6 +8391,80 @@ impl Runtime {
                 self.ai_view.insert(index, AiView { dir, dist, sight, at: self.time });
             }
         }
+    }
+
+    /// `sithAI_sub_4EAD60` (`0x4ead60`): refresh, once per tick, the fire target's line — the
+    /// target `ai + 0x1d0` names (`Runtime::ai_fire_target`). Its callers are the engine's:
+    /// `lookfortarget`'s scan, `sensedanger`, `turretfire` and `sithAI_FireWeapon`, so between two
+    /// calls the record is the engine's stale one. The line starts at the fire point, the one AI
+    /// line in the engine that does not start at the body, under the class's cone and sight
+    /// distance (`sithAI_CheckSightThing`, `0x4eb090`). With a target its position is copied to the
+    /// aim point (`ai + 0x1d4`), and when the last code was not visible, or the target or the actor
+    /// carries the cloak-ish typeflags (`0x80`, `0x800`), the `CanDetectSightThing` roll
+    /// (`0x4ec140`) decides: a clear line that passes, or needs no roll, writes the last-known
+    /// position and clock (`ai + 0x1f8`, `ai + 0x204`); one that fails answers 3. Without a target
+    /// the line is `sithAI_sub_4EB300`'s to the last aim point. The engine stamps `ai + 0x1e0` with
+    /// the render frame; the port stamps the tick.
+    fn sith_ai_sub_4ead60(&mut self, index: usize) {
+        if self.ai_fire_view.get(&index).is_some_and(|view| view.at == self.time) {
+            return;
+        }
+        let Some(class) = self.ai.get(&index).cloned() else { return };
+        let eye = self.sith_ai_fire_point(index);
+        let unseen = self.ai_fire_view.get(&index).is_some_and(|view| view.sight != 0);
+        let target = self.ai_fire_target.get(&index).copied();
+        let Some((target, tpos)) = target.and_then(|target| self.ai_thing_pos(target).map(|tpos| (target, tpos))) else {
+            let goal = self.ai_aim_point.get(&index).copied().unwrap_or([0.0; 3]);
+            let (sight, dir, dist) =
+                self.sith_ai_sub_4eb300(index, eye, goal, class.sightdist, class.fovcos(), 0.0);
+            self.ai_fire_view.insert(index, AiView { dir, dist, sight, at: self.time });
+            if sight == 0 {
+                self.remember(index, goal, "sight");
+            }
+            return;
+        };
+        let rolls = unseen
+            || self.things.get(target).is_some_and(|t| t.type_flags & 0x80 != 0)
+            || self.things.get(index).is_some_and(|t| t.type_flags & 0x800 != 0);
+        self.ai_aim_point.insert(index, tpos);
+        let mut sight = self.check_sight_thing(index, eye, target, class.fovcos(), class.sightdist) as u32;
+        let d = [tpos[0] - eye[0], tpos[1] - eye[1], tpos[2] - eye[2]];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        let dir = if len > 0.0 { [d[0] / len, d[1] / len, d[2] / len] } else { [0.0; 3] };
+        if sight == 0 {
+            if rolls && !self.can_detect(index, target) {
+                sight = 3;
+            } else {
+                self.remember(index, tpos, "sight");
+            }
+        }
+        let dist = (len - self.thing_radius(target)).max(0.0);
+        self.ai_fire_view.insert(index, AiView { dir, dist, sight, at: self.time });
+    }
+
+    /// The fire target's sight as a handler reads it (`ai + 0x1f4`): the last refresh's code, zero
+    /// until one ran, as the engine's zeroed block is, and whether that is a visible line to a named
+    /// target.
+    fn fire_target_sight(&self, index: usize) -> (u32, bool) {
+        let code = self.ai_fire_view.get(&index).map_or(0, |view| view.sight);
+        (code, self.ai_fire_target.contains_key(&index) && code == 0)
+    }
+
+    /// What `lookfortarget`'s find leaves on an actor, written without the scan or its roll: the
+    /// target in the fire-target slot, the refresh's visible record and the last-known position.
+    /// The `--ai` check and the tests start an actor from here.
+    pub fn ai_engage(&mut self, index: usize, target: usize) {
+        let Some(tpos) = self.ai_thing_pos(target) else { return };
+        let eye = self.sith_ai_fire_point(index);
+        let d = [tpos[0] - eye[0], tpos[1] - eye[1], tpos[2] - eye[2]];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        let dir = if len > 0.0 { [d[0] / len, d[1] / len, d[2] / len] } else { [0.0; 3] };
+        let dist = (len - self.thing_radius(target)).max(0.0);
+        self.ai_fire_target.insert(index, target);
+        self.ai_aim_point.insert(index, tpos);
+        // No tick on the record: the first real refresh is not the one this stands for.
+        self.ai_fire_view.insert(index, AiView { dir, dist, sight: 0, at: f32::NEG_INFINITY });
+        self.remember(index, tpos, "engage");
     }
 
     /// `follow` (`0x5093f0`, the scheduler's event-0 arm): re-armed at `now + 1000` up front, the
@@ -8855,9 +8938,7 @@ impl Runtime {
             from,
             yaw: self.things.get(index).map(|t| t.yaw).unwrap_or(0.0),
             sector: self.things.get(index).map(|t| t.sector).unwrap_or(-1),
-            eye: self.sith_ai_fire_point(index),
             target: self.ai_last_seen.get(&index).copied().unwrap_or(from),
-            sighted: false,
             health: self.things.get(index).map(|t| t.health).unwrap_or(0.0),
             template: self.templates.get(index).cloned().unwrap_or_default(),
         }
@@ -8940,7 +9021,7 @@ impl Runtime {
             self.ai_flags.insert(index, (flags & 0xffff_f9dd) | 0x4);
             return true;
         }
-        let refused = !ctx.sighted || {
+        let refused = {
             let accuracy = self.ai.get(&index).map(|c| c.accuracy);
             let mode = u32::from(
                 crate::cog::pseudo_random() < instinct.args.get(4).copied().unwrap_or(0.0) as f64,
@@ -9648,9 +9729,8 @@ impl Runtime {
     /// origin. An actor whose shot the engine had not scheduled (`fire_ms` 0 or -1) keeps whatever
     /// wait it had: the capture says nothing is pending, and inventing a shot would be a guess.
     ///
-    /// `next_pass_ms` lands on `ai_detect_at`, the port's own instinct-pass clock: the engine's
-    /// `sithAI_InstinctUpdate` refreshes sight inside a pass, which is why the port already rolls the
-    /// sight test on that clock instead of every frame.
+    /// `next_pass_ms` lands on the slot's whole-AI deadline (`ai + 0x190`), which holds the
+    /// instinct pass, the scan included, until it comes due.
     ///
     /// A captured deadline of 0 is **due now**, not "never": `sithAI_Process` calls
     /// `sithAI_InstinctUpdate` when `instance + 0x190 <= now`, and the update always writes a fresh
@@ -9693,7 +9773,6 @@ impl Runtime {
             }
             self.ai_next_due
                 .insert(*index, due(phase.next_pass_ms, self.time));
-            self.ai_detect_at.insert(*index, due(phase.next_pass_ms, self.time));
         }
     }
 
@@ -9793,11 +9872,6 @@ impl Runtime {
             thing.ai_wait = (thing.ai_wait - dt).max(0.0);
             let ready = thing.ai_wait <= 0.0;
             let (from, yaw, health) = (thing.pos, thing.yaw, thing.health);
-            // The sight eye is `sithAI_sub_4EAD60`'s (`0x4ead60`) `ai + 0x208`: the fire point, the
-            // thing's position plus its orient over the template's `fireoffset=`. The port's own
-            // eye, one radius and 0.01 above the body, had no engine source: every other AI line in
-            // the engine starts at the bare position.
-            let eye = self.sith_ai_fire_point(index);
             let mut want_yaw = yaw;
             let look = self.ai_look.get(&index).copied();
             // `AISetLookPos` is a standing turn: it decides facing whenever the legs are not carrying
@@ -9805,99 +9879,41 @@ impl Runtime {
             let look_yaw = look.map(|l| {
                 (-(l[0] - from[0])).atan2(l[1] - from[1]).to_degrees()
             });
-            // No instinct class means no sight and no instincts: a class-less actor still walks a
-            // destination a script gave it, but it never spots the player on its own.
-            // Sight is `sithAI_CheckSightThing` (`0x4eb090`, `Runtime::check_sight_thing`) from
-            // the fire point, as `sithAI_sub_4EAD60` calls it: the engine's one test covers the
-            // range (the target's radius removed twice), the class's sideways-component cone, and
-            // the collision ray — where the port's old pair tested `Ai::sees` from the body origin
-            // and only then the two segment tests.
-            // The mode word gates it as `sithAI_InstinctUpdate` (`0x4e9e90`) gates the instincts
-            // that read it: `lookfortarget` and `sensedanger` accept `0x204`, awake or engaged, so
-            // a script's `AIClearMode(actor, 0x606)` switches the sight off until `AISetMode(actor,
+            // No instinct class means no instincts: a class-less actor still walks a destination a
+            // script gave it, but it never spots the player on its own.
+            // Sight is `sithAI_sub_4EAD60`'s record (`0x4ead60`, `Runtime::sith_ai_sub_4ead60`): the
+            // code the fire target's last refresh answered, read here as the engine's handlers read
+            // `ai + 0x1f4` — zero until a refresh has run, as the engine's zeroed block is, and stale
+            // between two, since only the scan, `sensedanger`, the shot and the turret call it. The
+            // port's own per-tick line test and its one-per-second acquisition roll, which stood
+            // between an actor and its scan, are gone: `lookfortarget`'s handler is the scan.
+            // The mode word gates it as `sithAI_InstinctUpdate` (`0x4e9e90`) gates the instincts that
+            // read it: `lookfortarget` and `sensedanger` accept `0x204`, awake or engaged, so a
+            // script's `AIClearMode(actor, 0x606)` switches the sight off until `AISetMode(actor,
             // 0x4)` — level 1's `01_initialry.cog` does exactly that to the intro Ry — and only a
             // class that carries `LookForTarget` (`0x50aa80`) acquires a target.
             let mode = self.ai_flags.get(&index).copied().unwrap_or(0);
             let ai_on = mode & 0x204 != 0;
-            let looks = ai.as_ref().is_some_and(|class| class.instinct("LookForTarget").is_some());
-            // The code itself is kept: `sithAICmd_PrimaryFire`'s failed attempt reads it (`ai + 0x1f4`).
-            let sight_code = ai
-                .as_ref()
-                .map_or(3, |ai| self.check_sight_thing(index, eye, player, ai.fovcos(), ai.sightdist));
-            let sighted = ai_on && sight_code == 0;
-            // `sithAI_CanDetectSightThing` (`0x4ec140`): a clear line is not the same as noticing. The
-            // engine rolls its detection chance whenever it refreshes a target; the port rolls it when
-            // the actor first registers the player and keeps the deterministic line test afterwards, so
-            // an actor cannot lose a target it has already engaged (ledger). A target inside two units
-            // (or one with `thingflags & 0x4`) passes at 1.0, so this only delays ranged acquisition.
-            let mut sighted = sighted;
-            if sighted && looks && !self.ai_detected.contains(&index) {
-                // One roll per instinct pass, not per frame: the engine's `sithAI_InstinctUpdate`
-                // (`0x4e9e90`) arms each instinct's own clock at `now + 1000` before calling it, and
-                // the sight refresh lives inside an instinct. A per-frame roll turned a 50 % chance
-                // into "sees you immediately", which is what made level 3's tuskens fire inside a
-                // second while retail's series records no damage at all.
-                let due = self
-                    .ai_detect_at
-                    .get(&index)
-                    .copied()
-                    .unwrap_or(f32::NEG_INFINITY);
-                if self.time >= due {
-                    self.ai_detect_at.insert(index, self.time + 1.0);
-                    if self.can_detect(index, player) {
-                        self.ai_detected.insert(index);
-                        self.remember(index, target, "sight");
-                        // `param_1[0x85] = param_1[0x74]` (`0x50aa80`): the find names the player
-                        // as the move target too.
-                        self.ai_move_thing.insert(index, player);
-                        // `FUN_0050aa80`'s branch A — the engine's acquisition path — writes
-                        // `(flags & 0xffff_fffb) | 0x232` (clear awake, set engaged/searching) and
-                        // broadcasts `CreateTransmittingEvent(player->sector, actor->pos, kind 0,
-                        // 3.0, player)`. The engaged bit makes it once per acquisition, not per frame.
-                        let old = self.ai_flags.get(&index).copied().unwrap_or(0);
-                        if old & 0x200 == 0 {
-                            self.ai_flags.insert(index, (old & 0xffff_fffb) | 0x232);
-                            if let Some(sector) = self.things.get(player).map(|t| t.sector) {
-                                self.sith_ai_awareness_create_transmitting_event(
-                                    sector,
-                                    from,
-                                    0,
-                                    AI_AWARE_SIGHT,
-                                    Some(player),
-                                );
-                            }
-                            // The handler returns 1 on that write, so the pass breaks into
-                            // `sithAI_EmitEvent(ai, 0x100, old word)`: the fire instincts' event
-                            // arms run there, and `PrimaryFire`'s draws the weapon and arms the
-                            // first shot.
-                            let _ = self.emit_ai_event_from(index, 0x100, None, old);
-                        }
-                    } else {
-                        sighted = false;
-                    }
-                } else {
-                    sighted = false;
-                }
-            }
-            // An acquisition's `0x100` cascade may have armed the shot clock (`PrimaryFire`'s event
-            // arm): the readiness read at the top of the loop is the one from before it.
-            let ready = ready && self.things.get(index).is_some_and(|t| t.ai_wait <= 0.0);
-            // `sithAI_Process` -> `sithAI_InstinctUpdate`: the instinct pass runs after the sight
-            // preamble (its handlers read the same eye/sight facts) and before the frame's motion
-            // half — the engine's own order (decisions in the scheduler, motion in `sithAI_Tick`).
+            // `sithAI_Process` -> `sithAI_InstinctUpdate`: the instinct pass runs here, the scan and
+            // the fire target's refresh with it, and before the frame's motion half — the engine's
+            // own order (decisions in the scheduler, motion in `sithAI_Tick`).
             let ctx = AiCtx {
                 from,
                 yaw,
                 sector: self.things.get(index).map(|t| t.sector).unwrap_or(-1),
-                eye,
                 target,
-                sighted,
                 health,
                 template: ai_template.clone(),
             };
             if ai.is_some() {
                 self.ai_process(index, player, &ctx, &mut dispatch, &mut fired);
             }
+            // The scan's acquisition raises the `0x100` cascade, whose `PrimaryFire` arm draws the
+            // weapon and arms the first shot, and its refresh is the record the rest of this pass
+            // reads: the readiness and the sight from above are the ones from before it.
+            let ready = ready && self.things.get(index).is_some_and(|t| t.ai_wait <= 0.0);
+            let sighted = self.fire_target_sight(index).1;
+            let sighted = ai_on && sighted;
             // `forcepowers` (`0x40ff40`): the handler's own clock is `fltArg[0]`; while the target is
             // visible (`ai + 0x1f4 == 0`) and the ability cooldown (`ai + 0x288`) has passed, it
             // rolls one number against the class line's three chances and sends `user0` (id 27) to
@@ -10004,14 +10020,16 @@ impl Runtime {
                     (cos * sy - sin * sx) / range
                 );
             }
-            // `AISetFireTarget`: what this actor shoots at, when a script names it. That replaces the
-            // player as the thing it has in sight — `00_AITurnCoat.cog` turns an actor on a victim —
-            // so it is computed here, before the out-of-sight early return below.
-            let aim = self
-                .ai_fire_target
-                .get(&index)
-                .and_then(|t| self.ai_thing_pos(*t))
-                .filter(|at| self.solids.as_ref().is_none_or(|s| !s.segment_blocked(from, *at)));
+            // `AISetFireTarget`: what this actor shoots at, when a script names it instead of the
+            // player — `00_AITurnCoat.cog` turns an actor on a victim, `listen` names the actor it
+            // heard. Its line is the engine's own, `sithAI_sub_4EAD60`'s from the fire point,
+            // answered by the shot's refresh inside `sith_ai_fire_weapon` and by the scan's; the
+            // port's `segment_blocked` from the body is gone. A named target is named whatever the
+            // last refresh said, so it is computed here, before the out-of-sight early return below.
+            let aim = match self.ai_fire_target.get(&index).copied() {
+                Some(thing) if thing != player => self.ai_thing_pos(thing),
+                _ => None,
+            };
             // The withdraw mode's own bookkeeping: **the mode ends when the remembered target is
             // gone or its deadline passes** (`FUN_0050b150` clears on `ai[0x70] == 0`; `hitandrun`'s
             // break-off has a real deadline). A destroyed thing is a null pointer in the engine: it
@@ -10058,10 +10076,12 @@ impl Runtime {
             let scripted = (self.ai_flags.get(&index).copied().unwrap_or(0) & 0x1 != 0)
                 .then(|| self.ai_move.get(&index).copied())
                 .flatten();
-            let engaged = self.ai_detected.contains(&index);
+            let engaged = self.ai_fire_target.contains_key(&index);
             let remembered = self.ai_last_seen.contains_key(&index);
-            if scripted.is_none() && !(sighted && engaged) && aim.is_none() && !remembered && fleeing.is_none() {
-                // Out of sight and nothing remembered: the actor stands where it is, turning to a
+            // An actor with a fire target always reaches its instincts, as the engine's registry
+            // dispatch does: the record's code can be stale, and the shot's own refresh moves it.
+            if scripted.is_none() && !engaged && aim.is_none() && !remembered && fleeing.is_none() {
+                // Nothing to act on: the actor stands where it is, turning to a
                 // scripted look target — or, with `randomturn`, to the direction its scheduler slot
                 // last picked (`0x50b700`: a random direction every class interval).
                 let idle_yaw = look_yaw.or_else(|| self.ai_randomturn.get(&index).copied());
@@ -10086,8 +10106,7 @@ impl Runtime {
             // puppet plays it), the burst counter starts over, and the word drops `0x622` for the
             // searching bit `4`. `LobFire` (`0x509cd0`) runs the same arm without the counter;
             // `BlindFire` only checks for a target.
-            if (sighted && engaged || remembered || aim.is_some())
-                && ai.as_ref().is_some_and(|class| class.instinct("PrimaryFire").is_some())
+            if engaged && ai.as_ref().is_some_and(|class| class.instinct("PrimaryFire").is_some())
             {
                 let (accept, reject, _) = Self::instinct_registry("PrimaryFire");
                 let flags = self.ai_flags.get(&index).copied().unwrap_or(0);
@@ -10118,15 +10137,29 @@ impl Runtime {
                 thing.ai_target = scripted;
             }
             // `sithActor_UpdateAimJoints`: a registered target wins the facing; without one a
-            // scripted look stands. A bare line of sight is not a target (round 307).
-            if sighted && engaged {
-                want_yaw = (-(target[0] - from[0])).atan2(target[1] - from[1]).to_degrees();
+            // scripted look stands. A bare line of sight is not a target (round 307). The line is
+            // the engine's test from the fire point, read for the facing alone: the fire target's
+            // record moves only where the engine's callers move it.
+            let sighted_target = self
+                .ai_fire_target
+                .get(&index)
+                .copied()
+                .filter(|_| ai_on)
+                .and_then(|thing| {
+                    let class = ai.as_ref()?;
+                    let eye = self.sith_ai_fire_point(index);
+                    (self.check_sight_thing(index, eye, thing, class.fovcos(), class.sightdist) == 0)
+                        .then(|| self.ai_thing_pos(thing))
+                        .flatten()
+                });
+            if let Some(at) = sighted_target {
+                want_yaw = (-(at[0] - from[0])).atan2(at[1] - from[1]).to_degrees();
             } else if let Some(yaw) = look_yaw {
                 want_yaw = yaw;
             }
             // The instinct that fires. An actor whose class has no `PrimaryFire` never
-            // shoots, however close the player is, and a scripted walk does not shoot at what it
-            // cannot see. A scripted fire target replaces the player as what it shoots at.
+            // shoots, however close the player is, and `sithAI_FireWeapon` answers for what the
+            // actor cannot see. A scripted fire target replaces the player as what it shoots at.
             //
             // The numbers are the `.ai` file's own (`sithAICmd_PrimaryFire`):
             //   fltArg[0] shot delay in ms      fltArg[1] minDot   fltArg[2] maxDistToFire
@@ -10145,12 +10178,6 @@ impl Runtime {
                 self.ai_set_look_frame(index, [from[0] + dir[0], from[1] + dir[1], from[2]]);
             }
             let mut shooting_at = aim.unwrap_or(target);
-            // An engine actor has a *target* only once the detection roll registered it
-            // (`sithAI_CheckSightThing` -> `sithAI_CanDetectSightThing`), and `PrimaryFire` fires at
-            // that target. Firing on the bare line test made level 1's `reeyeesbhgun` shoot the player
-            // inside the first second from a view where retail's own series shows no shot at all
-            // (round 307); the shot's awareness event then walked the whole cantina.
-            let can_see = if aim.is_some() { true } else { sighted && engaged };
             // `BK_AI_TRACE=2`: name the gate that stops an in-sight actor from firing. The engine's
             // `sithAICmd_PrimaryFire` has exactly three besides readiness — the instinct itself, its
             // range, and its `minDot` facing test — so one line per refusal is enough to tell an AI
@@ -10173,39 +10200,12 @@ impl Runtime {
                 }
             }
 
-            // `sithAICmd_PrimaryFire`'s failed attempt (`0x509e40`): `sithAI_FireWeapon` answers 0
-            // while the target is out of sight (`ai + 0x1f4`), and the handler then restarts the
-            // burst (`fltArg[8]`), turns the body toward the target's position when it is only out
-            // of the cone (`sithAI_CheckSightThing` code 2), drops the owed-shot bit `0x400` when
-            // there is no line at all (code 3), and calls again in 250 ms. Its accept word `2` is
-            // the target bit acquisition sets. An engaged actor whose target stepped out of its cone
-            // therefore turns to face it; the port's stood where it was.
-            let primary_line = ai.as_ref().and_then(|class| class.instinct("PrimaryFire")).cloned();
-            let (primary_accept, primary_reject, _) = Self::instinct_registry("PrimaryFire");
-            let burst_count = primary_line.as_ref().and_then(|line| line.args.get(7)).copied().unwrap_or(0.0);
-            if ready
-                && !can_see
-                && primary_line.is_some()
-                && mode & primary_accept != 0
-                && mode & primary_reject == 0
-            {
-                match sight_code {
-                    2 => self.ai_set_look_frame(index, target),
-                    3 => {
-                        *self.ai_flags.entry(index).or_insert(0) &= !0x400;
-                    }
-                    _ => {}
-                }
-                if let Some(thing) = self.things.get_mut(index) {
-                    thing.ai_burst = burst_count;
-                    thing.ai_wait = 0.25;
-                }
-                if fire_trace {
-                    eprintln!("ai: {index} `{ai_template}`: primary fire refused, sight code {sight_code}");
-                }
-            }
-            if !ready || !can_see {
-                if fire_trace && can_see {
+            // `sithAICmd_PrimaryFire` (`0x509e40`) calls `sithAI_FireWeapon` when its word lets it
+            // and its clock is due, sight or no sight: the refresh inside answers for the line, and
+            // a refusal takes the handler's failed-attempt arm below. Its accept word `2` is the
+            // target bit acquisition sets, so an actor that has not found the player does not call.
+            if !ready {
+                if fire_trace && sighted {
                     eprintln!("ai: {index} ready {ready} not firing yet");
                 }
                 continue;
@@ -10241,6 +10241,11 @@ impl Runtime {
                 if fire_trace {
                     eprintln!("ai: {index} `{ai_template}` has no {instinct} instinct");
                 }
+                continue;
+            };
+            // `sithAICmd_PrimaryFire` returns at once while the fire target is null, as `turretfire`
+            // does (`0050a0f0`); the thing in the slot is what the shot and its refresh aim at.
+            let Some(target_thing) = self.ai_fire_target.get(&index).copied() else {
                 continue;
             };
             // The parser stores the first number as `weight`; the engine reads the whole list as
@@ -10306,22 +10311,6 @@ impl Runtime {
                 ];
             }
             let (sx, sy) = (shooting_at[0] - from[0], shooting_at[1] - from[1]);
-            // A script that names a fire target is telling the actor to shoot *that*, so it turns to
-            // it first — `00_AITurnCoat.cog` turns an actor on a victim behind it. The engine's
-            // `sithAICmd_PrimaryFire` sets a **look frame**, so the body eases onto the victim
-            // instead of snapping; the facing gate below still reads the pre-turn yaw.
-            if aim.is_some() {
-                self.ai_set_look_frame(index, shooting_at);
-            }
-            // What the shot is aimed at: the scripted `AISetFireTarget` thing when one is named,
-            // otherwise the player. That is the engine's own target, not the aim point.
-            let target_thing = self.ai_fire_target.get(&index).copied().unwrap_or(player);
-            // `sithAI_FireWeapon` runs `sithAI_sub_4EAD60` (`0x4ead60`) first: with the target in
-            // sight it copies the target's position to `ai + 0x1f8` and the time to `ai + 0x81`,
-            // the point `BlindFire` later fires at. The port wrote it at acquisition only.
-            if let Some(at) = self.ai_thing_pos(target_thing) {
-                self.remember(index, at, "sight");
-            }
             // `sithAICmd_PrimaryFire` (`0x509e40`) rolls `fltArg[6]` for the lead flag and
             // `fltArg[7]` for the second weapon, in that order and each only when its argument is
             // non-zero, before `sithAI_FireWeapon` runs (which draws the accuracy gate next).
@@ -10380,15 +10369,34 @@ impl Runtime {
                 // the yaw — the body blends onto the target while the bolt flies at the AI's aim.
                 self.ai_set_look_frame(index, shooting_at);
             } else {
-                // The failed attempt's other turn: an actor in sight of a physics target looks at
-                // where it will be half a second on (`target->pos + vel * 0.5`).
-                if aim.is_none() && sighted && engaged && self.floor_parent_move(target_thing) == 1
-                    && let Some(t) = self.things.get(target_thing)
-                {
-                    self.ai_set_look_frame(
-                        index,
-                        [t.pos[0] + t.vel[0] * 0.5, t.pos[1] + t.vel[1] * 0.5, t.pos[2] + t.vel[2] * 0.5],
-                    );
+                // `sithAICmd_PrimaryFire`'s failed attempt (`0x509e40`): `sithAI_FireWeapon`
+                // answered 0, and the code its refresh left (`ai + 0x1f4`) says why. 2, only out of
+                // the cone, turns the body toward the aim point the refresh copied (`ai + 0x1d4`); 0,
+                // visible but refused by range or facing, looks where a player target will be half a
+                // second on (`target->pos + vel * _DAT_005232a0`); 3, no line, drops the owed-shot
+                // bit `0x400`. An engaged actor whose target stepped out of its cone therefore turns
+                // to face it. The burst restarts and the next call is in 250 ms (`0xfa`).
+                let sight_code = self.ai_fire_view.get(&index).map_or(0, |view| view.sight);
+                if !turret_shot {
+                    if sight_code == 2 {
+                        if let Some(at) = self.ai_aim_point.get(&index).copied() {
+                            self.ai_set_look_frame(index, at);
+                        }
+                    } else if sight_code == 0
+                        && self.floor_parent_move(target_thing) == 1
+                        && let Some(t) = self.things.get(target_thing)
+                    {
+                        self.ai_set_look_frame(
+                            index,
+                            [t.pos[0] + t.vel[0] * 0.5, t.pos[1] + t.vel[1] * 0.5, t.pos[2] + t.vel[2] * 0.5],
+                        );
+                    }
+                    if sight_code == 3 {
+                        *self.ai_flags.entry(index).or_insert(0) &= !0x400;
+                    }
+                    if fire_trace {
+                        eprintln!("ai: {index} `{ai_template}`: primary fire refused, sight code {sight_code}");
+                    }
                 }
                 if let Some(thing) = self.things.get_mut(index) {
                     thing.ai_wait = 0.25;
@@ -12538,8 +12546,8 @@ impl Runtime {
     }
 
     /// `sithAI_FireWeapon` (`0x4eba10`), transliterated. The port's fire block calls this with the
-    /// instinct's own numbers after its readiness and sight gates (the engine's `ai[0x7d] == 0`
-    /// visibility check is the port's `can_see`, and `ai[0xa2]` is `ai_fire_lock`).
+    /// instinct's own numbers after its readiness gate. The sight gate is the engine's own, the code
+    /// `sithAI_sub_4EAD60` refreshes here (`ai[0x7d] == 0`), and `ai[0xa2]` is `ai_fire_lock`.
     ///
     /// The gates, in the engine's order: the lockout, `minD <= ai[0x7c] <= maxD` on the
     /// radius-subtracted 3D eye distance (`CheckSightThing` `0x4eb090` writes
@@ -12601,6 +12609,13 @@ impl Runtime {
         if weapon.is_empty() {
             return FireOutcome::Refused;
         }
+        // `sithAI_sub_4EAD60` runs first (`004eba10`): the fire target's line is refreshed here and
+        // the gates below read its record, the code `ai + 0x1f4` among them. A call that carries
+        // bit `8` skips the gates but still takes the refreshed line, as the engine's deferred shot
+        // does; the `BlindFire` call (bit `0x100`) reaches `WeaponFire` directly and runs neither.
+        if fl & 0x100 == 0 {
+            self.sith_ai_sub_4ead60(index);
+        }
         let eye = self.sith_ai_fire_point(index);
         let d = [target_pos[0] - eye[0], target_pos[1] - eye[1], target_pos[2] - eye[2]];
         let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
@@ -12626,6 +12641,10 @@ impl Runtime {
             .unwrap_or(0.0);
         if fl & 8 == 0 {
             if self.ai_fire_lock.get(&index).is_some_and(|at| *at > self.time) {
+                return FireOutcome::Refused;
+            }
+            // `param_1[0x7d] == 0`: the fire target's last refresh answered visible.
+            if fl & 0x100 == 0 && !self.fire_target_sight(index).1 {
                 return FireOutcome::Refused;
             }
             if dist < min_d || max_d < dist {
@@ -17029,13 +17048,10 @@ impl Runtime {
                 let old = *self.ai_flags.entry(actor).or_insert(0);
                 *self.ai_flags.entry(actor).or_insert(0) |= mode;
                 // `aisetmode(enemy, 0x200)` is how `00_aisleep.cog` wakes an actor; the same write
-                // puts a script-disabled actor back into the AI (`sithCogFunctionAI.c`). The bit is
-                // the engine's *engaged* word (`sithAI_CheckSightThing` writes the same `0x200`), so a
-                // script that starts an enemy engaged must latch the target for it. Four sites in the
-                // 215 shipped cogs use it (`0x202`: `00_aipatrol` x2, `00_aisleep`; `0x200`: `00_aisleep`).
-                if mode & 0x200 != 0 {
-                    self.ai_detected.insert(actor);
-                }
+                // puts a script-disabled actor back into the AI (`sithCogFunctionAI.c`). The engine
+                // sets the word and nothing else: `lookfortarget`'s memory-decay arm makes the actor
+                // search again, and its scan names the target. Four sites in the 215 shipped cogs
+                // use it (`0x202`: `00_aipatrol` x2, `00_aisleep`; `0x200`: `00_aisleep`).
                 if old != (old | mode) {
                     let _ = self.emit_ai_event_from(actor, 0x100, None, old);
                 }
@@ -18660,9 +18676,7 @@ pub struct AiCtx {
     pub from: [f32; 3],
     pub yaw: f32,
     pub sector: i32,
-    pub eye: [f32; 3],
     pub target: [f32; 3],
-    pub sighted: bool,
     pub health: f32,
     pub template: String,
 }
@@ -21040,7 +21054,7 @@ mod tests {
         // tick are `sithAI_FireWeapon`'s accuracy gate (`error` 0.20, class accuracy 0.5) and its
         // jitter cone when the gate passes; the shot delay's jitter draws after them, exactly as
         // the engine's handler writes its cadence after `FireWeapon` returns.
-        rt.ai_detected.insert(1);
+        rt.ai_engage(1, 0);
         rt.time = 1.0;
         rt.seed_capture_phase(
             811_474_043,
@@ -21101,7 +21115,7 @@ mod tests {
         assert_eq!(rt.ai_flags[&2], 4);
         assert!((rt.things[1].ai_wait - 0.104).abs() < 1e-6, "first shot {}", rt.things[1].ai_wait);
         assert!((scan_clock(&rt, 1) - 0.75).abs() < 1e-6, "scan at {}", scan_clock(&rt, 1));
-        assert!((rt.ai_detect_at[&1] - 0.504).abs() < 1e-6);
+        assert!((rt.ai_next_due[&1] - 0.504).abs() < 1e-6);
         assert!((scan_clock(&rt, 2) - 0.729).abs() < 1e-6, "scan at {}", scan_clock(&rt, 2));
         assert!((rt.things[2].ai_wait - 5.0).abs() < 1e-6, "an unscheduled shot was invented");
         // The origin clock is the capture's: the offsets are its milliseconds, not a guess.
@@ -22142,7 +22156,8 @@ mod tests {
         rt.things[0].ai_wait = 1.25;
         rt.things[0].ai_burst = 2.0;
         rt.ai_look.insert(0, [1.0, 2.0, 3.0]);
-        rt.ai_detected.insert(0);
+        rt.ai_aim_point.insert(0, [0.25, 0.5, 0.75]);
+        rt.ai_fire_view.insert(0, AiView { dir: [0.0, 1.0, 0.0], dist: 4.5, sight: 3, at: 41.0 });
         rt.ai_flee.insert(0, 0);
         rt.ai_flee_until.insert(0, 45.0);
         let save = rt.snapshot();
@@ -22163,7 +22178,8 @@ mod tests {
         assert_eq!(fresh.things[0].type_flags, 0x80000008);
         assert_eq!((fresh.things[0].ai_wait, fresh.things[0].ai_burst), (1.25, 2.0));
         assert_eq!(fresh.ai_look.get(&0), Some(&[1.0, 2.0, 3.0]));
-        assert!(fresh.ai_detected.contains(&0));
+        assert_eq!(fresh.ai_fire_view.get(&0).map(|view| (view.sight, view.at)), Some((3, 41.0)));
+        assert_eq!(fresh.ai_aim_point.get(&0), Some(&[0.25, 0.5, 0.75]));
         assert_eq!(fresh.ai_flee.get(&0), Some(&0));
         assert_eq!(fresh.ai_flee_until.get(&0), Some(&45.0));
         assert_eq!(fresh.inv.get(&2).copied(), Some(3.0));
@@ -23055,13 +23071,14 @@ mod tests {
         );
     }
 
-    /// `aisetmode(actor, 0x200)` is the shipped way to place an actor "engaged" (839 call sites in the
-    /// 215 cogs: 209 `0x200`, 630 `0x202`). The bit is the same word `sithAI_CheckSightThing` writes,
-    /// so it must latch the target — otherwise a script-started enemy stands until it rolls sight.
-    /// `PrimaryFire` accepts `2`: the 630 `0x202` sites fire at once, and a bare `0x200` engages
-    /// without searching, so it fires only once `AISetMode(actor, 0x2)` or an acquisition adds the bit.
+    /// `aisetmode(actor, 0x200)` is the shipped wake (`00_aisleep.cog`; the shipped cogs pair every
+    /// `0x202` with an `AISetFireTarget`). The engine's verb sets the word and nothing else: no
+    /// target is named, so `PrimaryFire` (accept 2) does not run on the bare word and returns at
+    /// once on the word with the target bit. `lookfortarget`'s memory-decay arm turns the word to
+    /// searching once `last_seen + arg1` has passed, and the scan that follows names the player and
+    /// finds him.
     #[test]
-    fn a_script_engaging_an_actor_latches_the_target() {
+    fn a_script_engaging_an_actor_waits_for_its_scan() {
         let mut rt = door_runtime();
         let base = rt.things[0].clone();
         let mut actor = base.clone();
@@ -23084,10 +23101,10 @@ mod tests {
                  Follow 0.0, 0.5\n",
             ),
         );
-        assert!(!rt.ai_detected.contains(&1), "the actor was engaged before the script said so");
+        assert!(rt.ai_fire_target.get(&1).is_none(), "the actor had a target before the script ran");
         rt.call("aisetmode", &[Value::Num(1.0), Value::Num(0x200 as f64)]);
         assert_eq!(rt.ai_flags.get(&1).copied(), Some(0x200));
-        assert!(rt.ai_detected.contains(&1), "aisetmode(0x200) did not engage the actor");
+        assert!(rt.ai_fire_target.get(&1).is_none(), "aisetmode(0x200) named a target");
         for _ in 0..30 {
             rt.time += 1.0 / 30.0;
             rt.ai_tick(0, 1.0 / 30.0);
@@ -23099,10 +23116,19 @@ mod tests {
             rt.time += 1.0 / 30.0;
             rt.ai_tick(0, 1.0 / 30.0);
         }
-        assert!(
-            rt.shots_fired > 0,
-            "a script-engaged actor did not fire at a target in sight"
-        );
+        // The target bit lets `PrimaryFire` run, and it returns at once: the word alone names no target.
+        assert_eq!(rt.shots_fired, 0, "a script-engaged actor fired without a target");
+        // Thirty seconds in the memory decay is due (`last_seen` is 0 and `arg1` is 30000): the word
+        // turns to searching, the next scan names the player, and the first clear refresh needs no roll.
+        rt.time = 31.0;
+        let mut acquired = false;
+        for _ in 0..240 {
+            rt.time += 1.0 / 30.0;
+            rt.ai_tick(0, 1.0 / 30.0);
+            acquired |= rt.fire_target_sight(1).1;
+        }
+        assert!(acquired, "the scan never found a target in sight");
+        assert!(rt.shots_fired > 0, "a scanned actor did not fire at a target in sight");
     }
 
     /// `AIFlee` (`0x501420`) sets the fleeing mode, and the class's `Flee` instinct ends it after its
@@ -23941,7 +23967,7 @@ mod tests {
             ),
         );
         rt.ai_flags.insert(1, 0x232); // the word acquisition writes: engaged and searching
-        rt.ai_detected.insert(1);
+        rt.ai_engage(1, 0);
         rt.time = 1.0;
         rt.ai_tick(0, 1.0 / 30.0);
         assert!(rt.shots_fired >= 1, "the scheduler branch did not lob its shot");
@@ -23983,7 +24009,7 @@ mod tests {
             ),
         );
         far.ai_flags.insert(1, 0x2);
-        far.ai_detected.insert(1);
+        far.ai_engage(1, 0);
         far.time = 1.0;
         far.ai_tick(0, 1.0 / 30.0);
         assert_eq!(far.shots_fired, 0, "a refusal still lobbed a shot");
@@ -25525,7 +25551,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        rt.ai_detected.insert(1);
+        rt.ai_engage(1, 0);
         rt.ai_flags.insert(1, 0x4); // awake: the sight preamble's word
         rt.ai_tick(0, 1.0 / 30.0);
         let queued: Vec<_> = rt
@@ -25592,7 +25618,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        rt.ai_detected.insert(1);
+        rt.ai_engage(1, 0);
         rt.ai_flags.insert(1, 0x4); // awake: the sight preamble's word
         let before = rt.things[0].health;
         rt.ai_tick(0, 1.0 / 30.0);
@@ -25674,7 +25700,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        rt.ai_detected.insert(1);
+        rt.ai_engage(1, 0);
         rt.ai_flags.insert(1, 0x4);
         // The shields bin's Cog is the one that hears `damaged`.
         rt.bin_cog_index.insert(60, 0);
@@ -27145,12 +27171,12 @@ mod tests {
         assert!((chance(true) - 1.0).abs() < 1e-5, "a lit saber did not make the body obvious");
     }
 
-    /// The roll is on **acquisition**: an awake actor 8 units away with the player standing still has
-    /// a 0.1 chance a check (the engine's 0.5 for a watcher not yet engaged, the range falloff and the
-    /// still-body term), so it does not snap to the player instantly — but it does acquire, and after
-    /// that the port keeps the deterministic line test (the engine re-rolls on refresh; ledger).
+    /// A searching actor names the player on its first scan, and the first clear refresh needs no
+    /// roll: `sithAI_sub_4EAD60` (`0x4ead60`) rolls only after a code that was not visible, and a
+    /// fresh block stores zero. An awake actor 8 units away acquires at once, and the engine keeps
+    /// the target while the line stays clear.
     #[test]
-    fn a_ranged_actor_acquires_the_player_with_a_roll() {
+    fn a_searching_actor_acquires_the_player_on_its_first_clear_scan() {
         let mut rt = door_runtime();
         let base = rt.things[0].clone();
         let mut actor = base.clone();
@@ -27175,12 +27201,12 @@ mod tests {
             ),
         );
         assert!((rt.detect_chance(1, 0) - 0.1).abs() < 1e-5, "the setup is not a 0.1 roll");
-        assert!(!rt.ai_detected.contains(&1), "the actor detected the player before ticking");
+        assert!(!rt.fire_target_sight(1).1, "the actor had a target before ticking");
         let mut acquired = false;
         for _ in 0..1800 {
             rt.time += 1.0 / 30.0;
             rt.ai_tick(0, 1.0 / 30.0);
-            if rt.ai_detected.contains(&1) {
+            if rt.fire_target_sight(1).1 {
                 acquired = true;
                 break;
             }
@@ -27196,49 +27222,73 @@ mod tests {
         assert!(rt.shots_fired > 0, "a registered actor at point-blank range never fired");
     }
 
-    /// The sight roll runs once per **instinct pass**, not once per frame: `sithAI_InstinctUpdate`
-    /// (`0x4e9e90`) sets each instinct's own clock to `now + 1000` before calling it. Rolling every
-    /// frame latched a 50 % chance in one or two frames, which is why the port's tuskens fired inside
-    /// the first second on level 3 while retail's series recorded no damage at all.
+    /// `sithAI_sub_4EAD60` (`0x4ead60`) rolls `sithAI_CanDetectSightThing` only when the code it
+    /// stored before was not visible (`local_4 = ai[0x7d]`, `if (local_4 != 0)`), and a fresh block
+    /// stores zero: the first clear refresh of a target draws nothing and answers visible.
     #[test]
-    fn sight_detection_rolls_once_a_second_not_once_a_frame() {
+    fn the_first_clear_refresh_of_a_target_needs_no_roll() {
         let mut rt = door_runtime();
         let base = rt.things[0].clone();
         let mut actor = base.clone();
         actor.pos = [0.0, 0.0, 0.0];
-        rt.things = vec![base, actor];
+        let mut player = base.clone();
+        player.pos = [8.0, 0.0, 0.0];
+        rt.things = vec![player, actor];
         rt.templates = vec!["walkplayer".into(), "tuskan".into()];
         rt.types = vec![10, 2];
         rt.template_move.insert("walkplayer".into(), "physics".into());
-        rt.ai_flags.insert(1, 0x4); // awake: the seed's word once the sweep's event 2 cleared the latch
         rt.ai.insert(
             1,
-            crate::ai::parse(
-                "alignment=-1.0, rank=0.5, fov=180, sightdist=20.0\n\n\
-                 LookForTarget 500.0, 30000.0\n\
-                 PrimaryFire 100.0, 0.0, 5.0, 0.0, 0.0, 500.0, 0.0, 0.0, 1.0, 0.0\n\
-                 Follow 0.0, 0.5\n",
-            ),
+            crate::ai::parse("alignment=-1.0, rank=0.5, fov=180, sightdist=20.0\n\nLookForTarget 500.0, 30000.0\n"),
         );
+        crate::cog::set_random_seed(1);
+        let before = crate::cog::random_state();
+        rt.ai_fire_target.insert(1, 0);
+        rt.sith_ai_sub_4ead60(1);
+        assert_eq!(crate::cog::random_state(), before, "the first clear refresh drew a roll");
+        assert!(rt.fire_target_sight(1).1, "the first clear refresh did not answer visible");
+        assert!(rt.ai_last_seen.contains_key(&1), "a visible refresh does not remember the target");
+        assert_eq!(rt.ai_aim_point.get(&1), Some(&rt.ai_thing_pos(0).unwrap()));
+    }
+
+    /// The roll is on a target that **comes back**: after a refresh that answered out of range, a
+    /// clear line is rolled on every refresh until it passes, and each roll is one draw.
+    #[test]
+    fn a_target_that_comes_back_into_view_is_rolled_on_every_refresh() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut actor = base.clone();
+        actor.pos = [0.0, 0.0, 0.0];
+        let mut player = base.clone();
+        player.pos = [30.0, 0.0, 0.0];
+        rt.things = vec![player, actor];
+        rt.templates = vec!["walkplayer".into(), "tuskan".into()];
+        rt.types = vec![10, 2];
+        rt.template_move.insert("walkplayer".into(), "physics".into());
+        rt.ai.insert(
+            1,
+            crate::ai::parse("alignment=-1.0, rank=0.5, fov=180, sightdist=20.0\n\nLookForTarget 500.0, 30000.0\n"),
+        );
+        crate::cog::set_random_seed(1);
+        rt.ai_fire_target.insert(1, 0);
+        let before = crate::cog::random_state();
+        rt.sith_ai_sub_4ead60(1);
+        assert_eq!(rt.ai_fire_view[&1].sight, 1, "a target past sightdist is not out of range");
+        assert_eq!(crate::cog::random_state(), before, "an out-of-range refresh drew a roll");
         rt.things[0].pos = [8.0, 0.0, 0.0];
         assert!((rt.detect_chance(1, 0) - 0.1).abs() < 1e-5, "the setup is not a 0.1 roll");
-        rt.time += 1.0 / 30.0;
-        rt.ai_tick(0, 1.0 / 30.0);
-        if rt.ai_detected.contains(&1) {
-            // The first attempt is immediate — the engine's instincts start at `next = 0` — and it may
-            // succeed. Then there is nothing left to schedule.
-            assert!(rt.ai_detect_at.contains_key(&1));
-            return;
-        }
-        let first = rt.ai_detect_at.get(&1).copied().expect("no attempt was scheduled");
-        assert!((first - (rt.time + 1.0)).abs() < 1e-4, "the first attempt was not armed 1 s out");
-        // Half a second of frames must not roll again; the next attempt is a whole second away.
-        for _ in 0..15 {
+        let mut rolls = 0;
+        for _ in 0..2000 {
             rt.time += 1.0 / 30.0;
-            rt.ai_tick(0, 1.0 / 30.0);
+            let before = crate::cog::random_state();
+            rt.sith_ai_sub_4ead60(1);
+            rolls += usize::from(crate::cog::random_state() != before);
+            if rt.fire_target_sight(1).1 {
+                break;
+            }
         }
-        assert_eq!(rt.ai_detect_at.get(&1).copied(), Some(first), "the roll ran again mid-second");
-        assert!(!rt.ai_detected.contains(&1), "a failed roll still latched the target");
+        assert!(rt.fire_target_sight(1).1, "the target was never acquired at a 0.1 roll");
+        assert!(rolls >= 1, "a target coming back into view was not rolled");
     }
 
     /// `turretfire` (`0x50a0f0`): a turret's class (`turdefault.ai`) carries **no `PrimaryFire`**, so
@@ -27279,7 +27329,7 @@ mod tests {
             );
             // Acquisition is a separate roll (`sithAI_CanDetectSightThing`) with the engine's one-per-second
             // cadence; this test is about the TurretFire path, so start it already engaged.
-            rt.ai_detected.insert(1);
+            rt.ai_engage(1, 0);
             rt.ai_flags.insert(1, 0x232); // the word acquisition writes: engaged and searching
             rt.sector_adjoins = vec![Vec::new(); 8];
             rt
@@ -27343,7 +27393,7 @@ mod tests {
                  TurretFire 750.0, 75.0, 160.0, 160.0, 5.0, 0.20, 500.0, 10000.0, 0.0\n",
             ),
         );
-        rt.ai_detected.insert(1);
+        rt.ai_engage(1, 0);
         rt.ai_flags.insert(1, 0x232); // the word acquisition writes: engaged and searching
         rt.sector_adjoins = vec![Vec::new(); 8];
         // Three seconds: the turret fires on the damaged cadence and is still alive.
@@ -27384,7 +27434,7 @@ mod tests {
                  TurretFire 750.0, 75.0, 160.0, 160.0, 5.0, 0.20, 500.0, 10000.0, 0.0\n",
             ),
         );
-        healthy.ai_detected.insert(1);
+        healthy.ai_engage(1, 0);
         healthy.ai_flags.insert(1, 0x232); // the word acquisition writes: engaged and searching
         for _ in 0..420 {
             healthy.time += 1.0 / 30.0;
@@ -27553,7 +27603,7 @@ mod tests {
         for _ in 0..200 {
             rt.time += 1.0 / 30.0;
             rt.ai_tick(0, 1.0 / 30.0);
-            acquired |= rt.ai_detected.contains(&1);
+            acquired |= rt.fire_target_sight(1).1;
         }
         assert!(!acquired, "a script-disabled actor acquired the player");
         assert_eq!(rt.shots_fired, 0, "a script-disabled actor fired");
@@ -27561,7 +27611,7 @@ mod tests {
         for _ in 0..200 {
             rt.time += 1.0 / 30.0;
             rt.ai_tick(0, 1.0 / 30.0);
-            if rt.ai_detected.contains(&1) {
+            if rt.fire_target_sight(1).1 {
                 acquired = true;
                 break;
             }
@@ -27647,6 +27697,7 @@ mod tests {
         rt.template_vel.insert("blaster".into(), [0.0, 8.0, 0.0]);
         rt.template_damage.insert("blaster".into(), 10.0);
         rt.ai_flags.insert(1, 0x232); // the word acquisition writes: engaged and searching
+        rt.ai_engage(1, 0); // and the find's state: the player in the fire-target slot
         rt.ai.insert(
             1,
             crate::ai::parse(
@@ -27666,6 +27717,46 @@ mod tests {
         let shot = rt.things.last().expect("a projectile");
         assert!(shot.vel[1] > 0.0, "the shot left off the +Y axis: {:?}", shot.vel);
         assert!(shot.vel[0].abs() < 1e-3, "the shot left off the +Y axis: {:?}", shot.vel);
+    }
+
+    /// `sithAI_InstinctUpdate` (`0x4e9e90`) dispatches on the registry words alone, and
+    /// `sithAI_FireWeapon`'s own refresh is what finds a line again. An engaged actor whose record
+    /// still says code 2 and remembers nothing therefore still reaches its shot: the pass's early-out
+    /// used to stop it for good, since nothing else in it would refresh the record.
+    #[test]
+    fn an_engaged_actor_with_a_stale_record_still_reaches_its_shot() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut actor = base.clone();
+        actor.pos = [0.0, 0.0, 0.0];
+        actor.yaw = 0.0;
+        let mut player = base.clone();
+        // Inside 2 units, and moving: the coming-back roll would otherwise be a coin toss (a still
+        // physics target halves it); here it is 1.0.
+        player.pos = [0.0, 1.5, 0.0];
+        player.vel = [0.5, 0.0, 0.0];
+        rt.things = vec![player, actor];
+        rt.templates = vec!["walkplayer".into(), "reeyeesgun".into()];
+        rt.types = vec![10, 2];
+        rt.template_move.insert("walkplayer".into(), "physics".into());
+        rt.template_weapon.insert("reeyeesgun".into(), "blaster".into());
+        rt.template_vel.insert("blaster".into(), [0.0, 8.0, 0.0]);
+        rt.template_damage.insert("blaster".into(), 10.0);
+        rt.ai_flags.insert(1, 0x232);
+        rt.ai.insert(
+            1,
+            crate::ai::parse(
+                "alignment=-1.0, rank=0.5, fov=180, sightdist=5.0\n\n\
+                 PrimaryFire 750.0, 0.8, 4.0, 0.0, 0.0, 500.0, 0.0, 0.0, 1.0, 0.0\n",
+            ),
+        );
+        add_spawn_slots(&mut rt, 1);
+        rt.ai_engage(1, 0);
+        // The record the player's last step out of the cone left.
+        rt.ai_fire_view.get_mut(&1).expect("the engage record").sight = 2;
+        rt.ai_last_seen.remove(&1);
+        assert_eq!(rt.ai_tick(0, 1.0 / 60.0), 1, "the stale record stopped the shot");
+        assert_eq!(rt.fire_target_sight(1).0, 0, "the shot's refresh did not rewrite the record");
     }
 
     /// `sithWeapon_WeaponFire` (`0x4d44f0`) raises kind 1 only when its fifth argument, a sound
@@ -27695,7 +27786,7 @@ mod tests {
             ),
         );
         add_spawn_slots(&mut rt, 1);
-        rt.ai_detected.insert(1);
+        rt.ai_engage(1, 0);
         assert_eq!(rt.ai_tick(0, 1.0 / 60.0), 1, "the actor did not fire");
         assert!(rt.awareness_queue.is_empty(), "an AI shot raised an awareness event: {:?}", rt.awareness_queue);
     }
@@ -27726,6 +27817,7 @@ mod tests {
             ),
         );
         // It remembers the body a unit ahead and still owes it a shot.
+        rt.ai_engage(1, 0); // the dead player is still the actor's fire target
         rt.ai_last_seen.insert(1, [0.0, 1.0, 0.0]);
         rt.ai_flags.insert(1, 0x232 | 0x400);
         add_spawn_slots(&mut rt, 1);
@@ -27754,6 +27846,7 @@ mod tests {
                  PrimaryFire 1500.0, 0.8, 4.0, 0.20, 0.0, 500.0, 0.00, 0.20, 0.00, 0.00\n",
             ),
         );
+        quiet.ai_engage(1, 0);
         quiet.ai_last_seen.insert(1, [0.0, 1.0, 0.0]);
         quiet.ai_flags.insert(1, 0x232);
         assert_eq!(quiet.ai_tick(0, 0.1), 0, "the actor fired at a dead target");
@@ -27809,6 +27902,7 @@ mod tests {
                      PrimaryFire 1500.0, 0.8, 4.0, 0.20, 0.0, 500.0, 0.00, 0.20, 1.00, 400.0\n",
                 ),
             );
+            rt.ai_engage(1, 0); // the find named the player; the shot's refresh answers the line
             rt.ai_last_seen.insert(1, remembered);
             rt.ai_flags.insert(1, 0x232 | 0x400); // engaged, and a shot still owed
             rt.things[1].ai_burst = 3.0;
@@ -27869,7 +27963,7 @@ mod tests {
                  PrimaryFire 750.0, 0.8, 4.0, 0.0, 0.0, 500.0, 0.0, 0.0, 2.0, 400.0\n",
             ),
         );
-        rt.ai_detected.insert(1);
+        rt.ai_engage(1, 0);
         rt.ai_flags.insert(1, 0x232);
         add_spawn_slots(&mut rt, 3);
         // What the event-`0x100` arm leaves: the counter at the line's count.
@@ -27917,7 +28011,7 @@ mod tests {
         rt.ai_flags.insert(1, 0x4); // awake and searching, no target yet
         add_spawn_slots(&mut rt, 1);
         assert_eq!(rt.ai_tick(0, 1.0 / 60.0), 0, "the actor fired on the tick it saw the player");
-        assert!(rt.ai_detected.contains(&1), "the actor did not acquire the player");
+        assert!(rt.fire_target_sight(1).1, "the actor did not acquire the player");
         // `param_1[0x85] = param_1[0x74]`: the find names the player as the move target as well.
         assert_eq!(rt.ai_move_thing.get(&1), Some(&0), "the find named no move target");
         assert_eq!(rt.armed_mode.get(&1), Some(&1), "acquisition did not draw the weapon");
@@ -28420,7 +28514,7 @@ mod tests {
         );
         rt.ai_flags.insert(1, 0x232);
         add_spawn_slots(&mut rt, 1);
-        rt.ai_detected.insert(1);
+        rt.ai_engage(1, 0);
         rt.ai_last_seen.insert(1, [3.0, 0.0, 0.0]);
         flood(&mut rt);
         assert_eq!(rt.ai_tick(0, 2.0), 0, "`PrimaryFire` fired underwater");
@@ -28445,7 +28539,7 @@ mod tests {
         rt.template_weapon.insert("tuskan".into(), "blaster".into());
         rt.ai.insert(1, crate::ai::parse("alignment=-1.0, rank=0.5, fov=180, maxstep=0.3, sightdist=5.0, heardist=3.0\n\nPrimaryFire 1500.0, 0.8, 4.0, 0.20, 0.0, 500.0, 0.00, 0.00, 0.00, 0.00\n"));
         rt.ai_flags.insert(1, 0x232);
-        rt.ai_detected.insert(1);
+        rt.ai_engage(1, 0);
         rt.ai_last_seen.insert(1, [7.0, 7.0, 7.0]);
         rt.ai_last_seen_at.insert(1, -5.0);
         add_spawn_slots(&mut rt, 1);
@@ -29891,9 +29985,9 @@ mod tests {
                      LookForTarget 500.0, 50000.0\n",
                 ),
             );
-            // Awake (the scan's own gate) and `0x200`, which holds `sithAI_CanDetectSightThing`'s
-            // chance at 1.0 — this grades the sight ray, not the random draw.
-            rt.ai_flags.insert(1, 0x204);
+            // Searching (the scan's own gate): the scan runs while the engaged bit is clear, and the
+            // first clear refresh needs no roll — this grades the sight ray, not the random draw.
+            rt.ai_flags.insert(1, 0x4);
             if let Some(offset) = fire_offset {
                 rt.template_fire_offset.insert("greedo".into(), offset);
             }
@@ -30167,7 +30261,7 @@ mod tests {
             )],
         );
         assert_eq!(scan_clock(&rt, 1), 4.2, "a captured 0 scan must be due now");
-        assert_eq!(rt.ai_detect_at[&1], 4.2, "a captured 0 pass must be due now");
+        assert_eq!(rt.ai_next_due[&1], 4.2, "a captured 0 pass must be due now");
         // A captured deadline is relative to the capture's own origin.
         rt.seed_capture_phase(
             1,
@@ -30178,7 +30272,7 @@ mod tests {
             )],
         );
         assert!((scan_clock(&rt, 1) - 4.304).abs() < 1e-4, "the scan waited {}", scan_clock(&rt, 1));
-        assert!((rt.ai_detect_at[&1] - 4.529).abs() < 1e-4, "the pass waited {:?}", rt.ai_detect_at[&1]);
+        assert!((rt.ai_next_due[&1] - 4.529).abs() < 1e-4, "the pass waited {:?}", rt.ai_next_due[&1]);
     }
     /// The #93 fire-chain fixture: an engaged gunner one unit from the player, on the door
     /// runtime, with the weapon's speed pinned so every direction test can read `vel` directly.
@@ -30196,7 +30290,7 @@ mod tests {
         rt.template_weapon.insert("reeyeesgun".into(), "+elaser".into());
         rt.template_vel.insert("+elaser".into(), [0.0, 4.0, 0.0]);
         rt.ai.insert(1, crate::ai::parse(class));
-        rt.ai_detected.insert(1);
+        rt.ai_engage(1, 0);
         rt.ai_flags.insert(1, 0x232); // the word acquisition writes: engaged and searching
         rt.time = 1.0;
         add_spawn_slots(&mut rt, 1);

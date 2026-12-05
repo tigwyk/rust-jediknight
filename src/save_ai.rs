@@ -117,12 +117,13 @@ struct Saved {
     fire_target: BTreeMap<usize, usize>,
     withdraw: BTreeMap<usize, (usize, Option<f32>)>,
     firing: Option<BTreeMap<usize, [f32; 2]>>,
-    scripted: Option<(BTreeMap<usize, [f32; 3]>, BTreeSet<usize>)>,
+    scripted: Option<BTreeMap<usize, [f32; 3]>>,
+    fire_target_view: Option<(BTreeMap<usize, [f32; 3]>, BTreeMap<usize, crate::runtime::AiView>)>,
     flee: Option<(BTreeMap<usize, usize>, BTreeMap<usize, f32>)>,
 }
 
 pub(crate) fn capture(rt: &Runtime) -> Vec<u8> {
-    let mut out = b"AI06".to_vec();
+    let mut out = b"AI07".to_vec();
     let count = rt.things.len();
     map_out(&mut out, &rt.ai, count, class_out);
     map_out(&mut out, &rt.ai_flags, count, |o, v| u32_out(o, *v));
@@ -165,9 +166,14 @@ pub(crate) fn capture(rt: &Runtime) -> Vec<u8> {
         float_out(&mut out, thing.ai_burst);
     }
     map_out(&mut out, &rt.ai_look, count, vec_out);
-    let detected = rt.ai_detected.range(..count);
-    u32_out(&mut out, detected.clone().count() as u32);
-    for &index in detected { u32_out(&mut out, index as u32); }
+    // `sithAI_sub_4EAD60`'s record: the aim point (`ai + 0x1d4`) and the view (`ai + 0x1e4..0x1f4`).
+    map_out(&mut out, &rt.ai_aim_point, count, vec_out);
+    map_out(&mut out, &rt.ai_fire_view, count, |o, view| {
+        vec_out(o, &view.dir);
+        float_out(o, view.dist);
+        u32_out(o, view.sight);
+        float_out(o, view.at);
+    });
     let fleeing = rt.ai_flee.iter().filter(|(actor, target)| **actor < count && **target < count);
     u32_out(&mut out, fleeing.clone().count() as u32);
     for (&actor, &target) in fleeing { u32_out(&mut out, actor as u32); u32_out(&mut out, target as u32); }
@@ -178,7 +184,9 @@ pub(crate) fn capture(rt: &Runtime) -> Vec<u8> {
 fn parse(data: &[u8], thing_count: usize) -> Option<Saved> {
     let mut r = Reader { data, pos: 0 };
     let version = r.take(4)?;
-    if version != b"AI01" && version != b"AI02" && version != b"AI03" && version != b"AI04" && version != b"AI05" && version != b"AI06" { return None; }
+    let known = version == b"AI01" || version == b"AI02" || version == b"AI03" || version == b"AI04"
+        || version == b"AI05" || version == b"AI06" || version == b"AI07";
+    if !known { return None; }
     let classes = map_in(&mut r, thing_count, 36, class_in)?;
     let flags = map_in(&mut r, thing_count, 4, |r| r.u32())?;
     let inst = map_in(&mut r, thing_count, 4, |r| {
@@ -226,21 +234,38 @@ fn parse(data: &[u8], thing_count: usize) -> Option<Saved> {
     } else {
         BTreeMap::new()
     };
-    let firing = if version == b"AI03" || version == b"AI04" || version == b"AI05" || version == b"AI06" {
+    let firing = if version == b"AI03" || version == b"AI04" || version == b"AI05" || version == b"AI06" || version == b"AI07" {
         Some(map_in(&mut r, thing_count, 8, vec_in)?)
     } else {
         None
     };
-    let scripted = if version == b"AI04" || version == b"AI05" || version == b"AI06" {
+    let scripted = if version == b"AI04" || version == b"AI05" || version == b"AI06" || version == b"AI07" {
         let look = map_in(&mut r, thing_count, 12, vec_in)?;
-        let detected = set_in(&mut r, thing_count)?;
-        // AI04 and AI05 carried a second set behind it, the retired `AIClearMode` shortcut's.
-        if version != b"AI06" { set_in(&mut r, thing_count)?; }
-        Some((look, detected))
+        // AI04 to AI06 carried the port's detect latch behind it, a set the engine has none of
+        // (`sithAI_sub_4EAD60`'s record is the latch), and AI04 and AI05 a second one, the retired
+        // `AIClearMode` shortcut's.
+        if version != b"AI07" {
+            set_in(&mut r, thing_count)?;
+            if version != b"AI06" { set_in(&mut r, thing_count)?; }
+        }
+        Some(look)
     } else {
         None
     };
-    let flee = if version == b"AI05" || version == b"AI06" {
+    let fire_target_view = if version == b"AI07" {
+        let aim_point = map_in(&mut r, thing_count, 12, vec_in)?;
+        let views = map_in(&mut r, thing_count, 24, |r| {
+            let dir = vec_in::<3>(r)?;
+            let dist = r.float()?;
+            let sight = r.u32()?;
+            let at = r.float()?;
+            Some(crate::runtime::AiView { dir, dist, sight, at })
+        })?;
+        Some((aim_point, views))
+    } else {
+        None
+    };
+    let flee = if version == b"AI05" || version == b"AI06" || version == b"AI07" {
         let targets = map_in(&mut r, thing_count, 4, |r| {
             let target = r.u32()? as usize;
             (target < thing_count).then_some(target)
@@ -250,7 +275,7 @@ fn parse(data: &[u8], thing_count: usize) -> Option<Saved> {
         None
     };
     if r.pos != data.len() { return None; }
-    Some(Saved { classes, flags, inst, words, next, movement, look, speed, last_seen, last_seen_at, watched_seen, watched_seen_at, lock, home, home_look, move_thing, fire_target, withdraw, firing, scripted, flee })
+    Some(Saved { classes, flags, inst, words, next, movement, look, speed, last_seen, last_seen_at, watched_seen, watched_seen_at, lock, home, home_look, move_thing, fire_target, withdraw, firing, scripted, fire_target_view, flee })
 }
 
 pub(crate) fn validate(data: &[u8], thing_count: usize) -> bool { parse(data, thing_count).is_some() }
@@ -280,9 +305,12 @@ pub(crate) fn restore(rt: &mut Runtime, data: &[u8]) {
             [thing.ai_wait, thing.ai_burst] = firing.get(&index).copied().unwrap_or([0.0; 2]);
         }
     }
-    if let Some((look, detected)) = saved.scripted {
+    if let Some(look) = saved.scripted {
         rt.ai_look = look;
-        rt.ai_detected = detected;
+    }
+    if let Some((aim_point, views)) = saved.fire_target_view {
+        rt.ai_aim_point = aim_point;
+        rt.ai_fire_view = views;
     }
     if let Some((flee, until)) = saved.flee {
         rt.ai_flee = flee;
@@ -322,7 +350,8 @@ mod tests {
         rt.things[0].ai_wait = 1.25;
         rt.things[0].ai_burst = 2.0;
         rt.ai_look.insert(0, [7.0, 8.0, 9.0]);
-        rt.ai_detected.insert(0);
+        rt.ai_aim_point.insert(0, [2.0, 3.0, 4.0]);
+        rt.ai_fire_view.insert(0, crate::runtime::AiView { dir: [0.0, 1.0, 0.0], dist: 6.5, sight: 3, at: 7.5 });
         rt.ai_flee.insert(0, 1);
         rt.ai_flee_until.insert(0, 13.5);
         let bytes = capture(&rt);
@@ -348,7 +377,8 @@ mod tests {
         rt.things[0].ai_burst = 0.0;
         rt.things[1].ai_wait = 9.0;
         rt.ai_look.clear();
-        rt.ai_detected.clear();
+        rt.ai_aim_point.clear();
+        rt.ai_fire_view.clear();
         rt.ai_flee.insert(1, 0);
         rt.ai_flee_until.insert(1, 99.0);
         rt.ai_flags.insert(1, 99);
@@ -377,7 +407,11 @@ mod tests {
         assert_eq!((rt.things[0].ai_wait, rt.things[0].ai_burst), (1.25, 2.0));
         assert_eq!(rt.things[1].ai_wait, 0.0);
         assert_eq!(rt.ai_look.get(&0), Some(&[7.0, 8.0, 9.0]));
-        assert_eq!(rt.ai_detected, BTreeSet::from([0]));
+        assert_eq!(rt.ai_aim_point.get(&0), Some(&[2.0, 3.0, 4.0]));
+        assert_eq!(
+            rt.ai_fire_view.get(&0).map(|view| (view.dir, view.dist, view.sight, view.at)),
+            Some(([0.0, 1.0, 0.0], 6.5, 3, 7.5))
+        );
         assert_eq!(rt.ai_flee.get(&0), Some(&1));
         assert_eq!(rt.ai_flee_until.get(&0), Some(&13.5));
         assert!(!rt.ai_flee.contains_key(&1));
@@ -389,7 +423,7 @@ mod tests {
         let mut rt = Runtime::new(&crate::jkl::Level::default());
         rt.things.resize_with(2, ThingState::default);
         let mut bytes = capture(&rt);
-        bytes.truncate(bytes.len() - 24);
+        bytes.truncate(bytes.len() - 28);
         bytes[..4].copy_from_slice(b"AI01");
         rt.ai_withdraw.insert(0, (1, None));
         assert!(validate(&bytes, 2));
@@ -403,7 +437,7 @@ mod tests {
         rt.things.resize_with(2, ThingState::default);
         rt.ai_withdraw.insert(0, (1, None));
         let mut bytes = capture(&rt);
-        bytes.truncate(bytes.len() - 20);
+        bytes.truncate(bytes.len() - 24);
         bytes[..4].copy_from_slice(b"AI02");
         rt.ai_withdraw.clear();
         rt.things[0].ai_wait = 1.5;
@@ -419,7 +453,7 @@ mod tests {
         rt.things.push(ThingState::default());
         rt.things[0].ai_wait = 1.25;
         let mut bytes = capture(&rt);
-        bytes.truncate(bytes.len() - 16);
+        bytes.truncate(bytes.len() - 20);
         bytes[..4].copy_from_slice(b"AI03");
         rt.things[0].ai_wait = 0.0;
         rt.ai_look.insert(0, [1.0, 2.0, 3.0]);
@@ -434,9 +468,9 @@ mod tests {
         let mut rt = Runtime::new(&crate::jkl::Level::default());
         rt.things.resize_with(2, ThingState::default);
         let mut bytes = capture(&rt);
-        bytes.truncate(bytes.len() - 8);
-        // AI04 still carried the second set behind the scripted look.
-        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.truncate(bytes.len() - 16);
+        // AI04 still carried the detect latch behind the scripted look, and a second set after it.
+        bytes.extend_from_slice(&[0; 8]);
         bytes[..4].copy_from_slice(b"AI04");
         rt.ai_flee.insert(0, 1);
         rt.ai_flee_until.insert(0, 4.0);
