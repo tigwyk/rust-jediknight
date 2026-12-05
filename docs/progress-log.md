@@ -11854,6 +11854,74 @@ retail holds it to 6.1 s, and the other gunner walks at 4.6 s where retail never
 port run went through a watcher that enumerates the process's top-level windows and polls the
 pointer's clip rect: 0 screen windows and 0 clip changes in all of them.
 
+## The scroll records: `SlideWall`'s turn, the sky's records and the offsets the tick walks (#156, row 208)
+
+`SlideWall` and the sky verbs had kept the port's own model after the surface records were ported:
+the verb stored a per-surface rate, and the renderer drew `rate * time` for a wall and for the sky
+alike. The engine has a record for each, and this change ports them from the disassembly of
+`JK.EXE` (`decomp/` has none of them): the verbs `LAB_00500220` (`SlideWall` and its
+`SlideSurface` spelling), `LAB_00500090` (`SlideHorizonSky`) and `LAB_00500970`
+(`SlideCeilingSky`), `sithSurface_SlideWall` (`0x4efb20`), `sithSurface_SlideHorizonSky`
+(`0x4efff0`), the scroll arm of `sithSurface_Tick` (`0x4f0630`, `004f06e2-004f0789`),
+`sithSurface_ScrollSky` (`0x4f0bc0`) and the free of `sithSurface_StopAnim` (`0x4efa10`).
+
+`sithSurface_SlideWall` reads the surface's first corner and the first corner after it at least
+`1e-4` away (`_DAT_005230e0`), takes the unit edge as the texture's `u` and `normal × edge` as its
+`v`, and takes the world vector's two products with them as `(px, py)`. The edge's texture vertices
+give the texture's turn, `atan(dv / du)` in degrees with the 90, 180 and 270 cases by sign
+(`rdMath_SinCos`'s internal precision), and the turn maps `(px, py)` to `(px cos - py sin, px sin +
+py cos)`. The record's speeds are that pair negated and scaled by a width read from the surface
+flags: 160 with `0x20`, else 640 with `0x10`, else 40 with `0x40`, else 320. The record is
+allocated with the flags `0x120000` and word 1 the surface, keeps the vector itself at `+0x50`,
+which `sithSurface_DetachThing` (`0x4f0a30`) answers as the carry of a body standing on the
+surface, and the surface's `0x800` flag is set. The verb has already scaled the vector by `scale *
+0.1` (`_DAT_0052323c`) and answers the record's handle, or -1 when `ArgsGetVector` fails, when the
+surface has no corners or when no record is free.
+
+`sithSurface_SlideHorizonSky(speed)` allocates a record with the pair as its speeds, under
+`0x900000` for the horizon sky (`0x200`) and `0x1100000` for the ceiling sky (`0x400`).
+`SlideHorizonSky(x, y)` hands it `(y, x)`, and `SlideCeilingSky(x, y)` does the same with the
+ceiling's flags.
+
+The tick's scroll arm adds a record's speeds times the frame delta to its surface's offset
+(`+0x3c`, `+0x40`) or, through `sithSurface_ScrollSky`, to the one world-wide offset of its sky
+kind (`world + 0xe8`, `+0xf0`), and every sixteenth update frame (`DAT_008ee640 & 0xf`) takes
+`fmod` 1024 of it (`0x523118`). The offsets are therefore sums of per-tick products, not a rate
+times the clock, and the port keeps that: `SurfaceState::offset` and `Runtime::sky_offset` replace
+the per-surface `slide` rate and the `sky_scroll` speeds, and `SurfaceLook::of` reads them from the
+runtime alone, so `SurfaceScene::new` no longer takes the level. `sithSurface_StopAnim` ends a
+wall's record by clearing the surface's `0x800` flag and zeroing the record's speeds and vector
+before the free, so `StopAnim` on a conveyor also stops carrying bodies. `SlideWall` accepts a
+vector written as a string, which the headless checks pass, as well as a vector value.
+
+Where the engine walks its corners round for ever when they all lie on the first, the port answers
+-1 after one lap (marked `shortcut:`).
+
+`slide_wall_turns_its_vector_into_texels_and_carries_a_body_along_it` holds a floor's record to
+`(0, 1, 0)` for a +y vector at scale 10 and to `(0, -320)` texels a second with none of the three
+width flags, the tick's offset after sixty steps to the same, and `StopAnim` to the cleared flag,
+the zeroed carry and an offset that then stays.
+`slide_wall_turns_by_the_first_edge_and_scales_by_the_width_flags` holds the turn (the same vector
+moves `u` at `+320` on a texture whose `v` runs along the edge, and splits to 226.27 on one
+turned 45 degrees) and the width (`0x20` gives 160).
+`slide_wall_without_a_vector_or_corners_answers_minus_one` holds both refusals and that neither
+leaves a record. `the_sky_scrolls_by_its_records_and_the_offset_verbs_read_it` holds the sky
+records' flags and pairs, `SetCeilingSkyOffset`, the tick's walk and the `Get*SkyOffset` reads.
+`step_player_carries_a_body_on_a_scrolling_surface` now makes its record through `SlideWall`.
+
+The `--scroll` check makes the record through the verb with the surface's own first edge as the
+vector. A world vector is turned by the surface's plane: a +y vector scrolled the check's surface,
+whose normal is along y, by nothing. The check holds the record's vector to that edge, the offset
+after one second to the record's speeds, and the mesh UVs to differ from the same look with that
+one offset put back to zero; its sky half holds the ceiling's offset to the header's plus
+`SlideCeilingSky(0.5, 0)`'s pair. On level 1 the check's surface 0 records `[0.6247, 0, -0.7809]` a
+second, speeds `[-201.32, -248.73]` texels a second and, after one second, that same offset.
+
+Readings: 628 tests; `--scroll`, `--cel`, `--force jump`, `--force speed`, `--force healing`,
+`--weapons`, `--items`, `--save`, `--use-item` and `--pickup` pass; the route gate reads 0 failures
+(1 204 fields within 0.000001; retail drift 2 of 342 fields, the sector at ticks 36 and 72, as
+before); the audio gate reads 1 drift (tick 180, `01cantinaband02.wav` expected 0.300, trace
+0.500), 0 failures. No window was used.
 ## The AI reads the player's body, where the engine's thing is (#166)
 
 The door encounter's gunners missed where retail's never do: the headless capture of `4e688dc`

@@ -10279,11 +10279,12 @@ fn main() {
     }
 
     if scroll_check {
-        // `SlideWall(surface, vector, scale)`: `sithCogFunctionSurface_SlideWall` scales the vector by
-        // `scale * 0.1` and negates it, and the result is used **twice** — as the texture offset
-        // (`texVertOffset += scrollVector * dt`) and as the velocity of anything standing on the
-        // surface (`sithThing.c`). The conveyor scripts are the shipped case: `00_conveyor.cog`,
-        // `02_cratelift.cog` and `02_cratepuzzle_a.cog` drive ten belts between them.
+        // `SlideWall(surface, vector, scale)` (`LAB_00500220`): the vector scaled by `scale * 0.1`
+        // makes a scroll record. The record turns it into texels a second on the surface's own
+        // texture axes and the tick walks the surface's offset by them; it also keeps the vector,
+        // which `sithSurface_DetachThing` answers as the carry of a body standing on the surface. The
+        // conveyor scripts are the shipped case: `00_conveyor.cog`, `02_cratelift.cog` and
+        // `02_cratepuzzle_a.cog` drive ten belts between them.
         let level = &world.level;
         let geometry = collide::build(level);
         let state = runtime::Runtime::handle(level);
@@ -10294,32 +10295,57 @@ fn main() {
             println!("scroll: this level has no textured surface to scroll");
             return;
         };
-        // Standing on it is what a conveyor does to the player, so the vector is `(0, 1)` at scale 10:
-        // one level unit a second along +y, negated to `(0, -1)`.
+        // The vector is the surface's own first edge at scale 10 - the edge `sithSurface_SlideWall`
+        // turns by - so the record carries a body along it at one level unit a second and scrolls
+        // the texture's u at the width the surface's flags say.
+        let corner = |n: usize| Vec3::from(level.vertices[level.surfaces[index].verts[n].0 as usize]);
+        let first = corner(0);
+        let Some(edge) = (1..level.surfaces[index].verts.len())
+            .map(corner)
+            .find(|other| (*other - first).length() >= 1e-4)
+            .map(|other| (other - first).normalize())
+        else {
+            panic!("surface {index}'s corners all lie on its first");
+        };
         let mut rt = state.borrow_mut();
-        rt.call(
+        let handle = rt.call(
             "SlideWall",
             &[
                 cog::Value::Num(index as f64),
-                cog::Value::Str("0.0 1.0".to_string()),
+                cog::Value::Str(format!("{} {} {}", edge.x, edge.y, edge.z)),
                 cog::Value::Num(10.0),
             ],
         );
-        let rate = rt.surfaces[index].slide;
-        assert_eq!(rate, [0.0, -1.0, 0.0], "SlideWall did not scale and negate its vector");
+        assert_ne!(handle, cog::Value::Num(-1.0), "SlideWall made no record");
+        let record = rt
+            .surface_anims
+            .iter()
+            .find(|record| record.flags == 0x120000 && record.surface == Some(index))
+            .copied()
+            .expect("no scroll record names the surface");
+        assert!(
+            edge.distance(Vec3::from(record.vec)) < 1e-5,
+            "SlideWall did not keep its vector scaled by `scale * 0.1`: {:?} against the edge {:?}",
+            record.vec,
+            edge.to_array()
+        );
         let epoch = rt.surface_epoch;
         let scrolls = rt.scroll_epoch;
-        // A second of clock must both move the texture and carry a body: the offset from the clock is
-        // `rate * time`, and the walker adds `rate * dt` a frame. The scroll has its **own** epoch, so
-        // the renderer re-lays the scrolling faces and leaves the static batches alone.
+        // A second of clock must move the texture: the tick adds the speeds times `dt` to the
+        // surface's offset. The scroll has its **own** epoch, so the renderer re-lays the scrolling
+        // faces and leaves the static batches alone.
         rt.step(None, 1.0);
         assert!(rt.scroll_epoch > scrolls, "a scrolling surface did not ask for a rebuild");
         assert_eq!(rt.surface_epoch, epoch, "a scroll re-batched the whole level");
-        let time = rt.time;
+        let look = SurfaceLook::of(&rt);
+        assert!(
+            (look.scrolls[index][0] - record.speed[0]).abs() < 1e-2
+                && (look.scrolls[index][1] - record.speed[1]).abs() < 1e-2,
+            "a second walked the offset to {:?}, not the speeds {:?}",
+            look.scrolls[index],
+            record.speed
+        );
         drop(rt);
-        let mut look = SurfaceLook::default();
-        look.scrolls = vec![[0.0; 2]; level.surfaces.len()];
-        look.scrolls[index] = [rate[0] * time, rate[1] * time];
         // The digest of every UV in the batches, sorted first because `batches` is a `HashMap`.
         let uv_hash = |look: &SurfaceLook| -> u64 {
             let built =
@@ -10339,49 +10365,49 @@ fn main() {
             }
             h
         };
-        let before = uv_hash(&SurfaceLook::default());
+        // The same look with this surface's offset put back to zero: only its UVs may differ.
+        let mut still = look.clone();
+        still.scrolls[index] = [0.0; 2];
+        let before = uv_hash(&still);
         let after = uv_hash(&look);
-        assert_ne!(after, before, "the scroll did not reach the mesh UVs");
         println!(
-            "scroll: SlideWall('0 1', 10) on surface {index} records {:?} level units/s; after 1 s the texture is offset {:?} texels, the mesh UVs changed ({before:016x} -> {after:016x}), and a body standing on it is carried {:?} a frame at 60 fps",
-            rate,
-            look.scrolls[index],
-            [rate[0] / 60.0, rate[1] / 60.0]
+            "scroll: SlideWall(<the surface's first edge>, 10) on surface {index} records {:?} a second, texel speeds {:?}, and after 1 s an offset of {:?} texels; the mesh UVs changed ({before:016x} -> {after:016x})",
+            record.vec,
+            record.speed,
+            look.scrolls[index]
         );
+        assert_ne!(after, before, "the scroll did not reach the mesh UVs");
 
-        // The sky is the same mechanism with one world-wide offset per kind: `SlideCeilingSky(x, y)`
-        // is a pair of speeds, and every ceiling-sky face moves by `rate * time`.
+        // The sky is one world-wide offset per kind, which a record walks: `SlideCeilingSky(x, y)`
+        // hands `sithSurface_SlideHorizonSky` the pair `(y, x)`, and the tick adds it to the
+        // ceiling's offset each second.
         let sky_face = level.surfaces.iter().position(|s| s.surfflags & 0xC00 != 0);
         let mut rt = state.borrow_mut();
-        rt.call("SlideCeilingSky", &[cog::Value::Num(0.5), cog::Value::Num(0.0)]);
-        assert_eq!(rt.sky_scroll[1], [0.5, 0.0], "SlideCeilingSky did not record the speed pair");
+        let started = rt.sky_offset[1];
+        let handle = rt.call("SlideCeilingSky", &[cog::Value::Num(0.5), cog::Value::Num(0.0)]);
+        assert_ne!(handle, cog::Value::Num(-1.0), "SlideCeilingSky made no record");
         let epoch = rt.scroll_epoch;
         rt.step(None, 1.0);
         assert!(rt.scroll_epoch > epoch, "a scrolling sky did not ask for a rebuild");
-        let sky_time = rt.time;
         // What the rebuild reads: the header's starting offset plus the script's speed. `SlideHorizonSky`
         // and `SlideCeilingSky` move the plane the header placed, they do not replace it.
-        let slid = SurfaceLook::of(&rt, &level);
+        let slid = SurfaceLook::of(&rt);
         // A copy that starts the planes at zero, which is what the port drew before the header's
         // `Horizon Sky Offset`/`Ceiling Sky Offset` were read: the two must draw differently.
-        let mut unscrolled = SurfaceLook::of(&rt, &level);
+        let mut unscrolled = SurfaceLook::of(&rt);
         unscrolled.sky = [[0.0; 2]; 2];
         drop(rt);
         assert_eq!(
             slid.sky[0],
-            [
-                level.horizon_sky_offset[0].rem_euclid(1024.0),
-                level.horizon_sky_offset[1].rem_euclid(1024.0)
-            ],
+            level.horizon_sky_offset,
             "the horizon sky does not start at the header's own offset"
         );
-        assert_eq!(
+        let walked = [started[0], started[1] + 0.5];
+        assert!(
+            (slid.sky[1][0] - walked[0]).abs() < 1e-4 && (slid.sky[1][1] - walked[1]).abs() < 1e-4,
+            "the ceiling sky is {:?}, not the header's offset plus SlideCeilingSky(0.5, 0)'s pair {:?}",
             slid.sky[1],
-            [
-                (level.ceiling_sky_offset[0] + 0.5 * sky_time).rem_euclid(1024.0),
-                level.ceiling_sky_offset[1].rem_euclid(1024.0)
-            ],
-            "the ceiling sky does not start at the header's offset plus SlideCeilingSky's speed"
+            walked
         );
         println!(
             "scroll: the header starts the horizon sky at {:?} and the ceiling at {:?} texels ({} pixels per rev)",
@@ -10875,7 +10901,7 @@ fn main() {
             // `light` is pure arithmetic over the per-surface and per-sector columns, so any index
             // shows what a face in that sector is drawn with.
             let surface = 0usize;
-            let before = SurfaceLook::of(&rt, &level).light(surface, rt.things[lamp].sector);
+            let before = SurfaceLook::of(&rt).light(surface, rt.things[lamp].sector);
             rt.call(
                 "ThingLight",
                 &[cog::Value::Num(lamp as f64), cog::Value::Num(2.0), cog::Value::Num(0.0)],
@@ -10888,7 +10914,7 @@ fn main() {
                 rt.thing_light_by_sector()[sector] >= 2.0,
                 "the thing's light did not reach its sector"
             );
-            let after = SurfaceLook::of(&rt, &level).light(surface, rt.things[lamp].sector);
+            let after = SurfaceLook::of(&rt).light(surface, rt.things[lamp].sector);
             println!(
                 "cel: ThingLight(thing {lamp}, 2) lifts its sector's drawn light {before:.2} -> {after:.2}"
             );
@@ -10951,7 +10977,7 @@ fn main() {
                         .is_some_and(|f| f.intensities.iter().any(|i| *i < 0.5))
                 })
                 .expect("a face the level baked dark");
-            let before = SurfaceLook::of(&rt, &level);
+            let before = SurfaceLook::of(&rt);
             let mode = rt.call(
                 "GetFaceLightMode",
                 &[cog::Value::Num(dark as f64)],
@@ -10960,7 +10986,7 @@ fn main() {
                 "SetFaceLightMode",
                 &[cog::Value::Num(dark as f64), cog::Value::Num(0.0)],
             );
-            let after = SurfaceLook::of(&rt, &level);
+            let after = SurfaceLook::of(&rt);
             let read = rt.call("GetFaceLightMode", &[cog::Value::Num(dark as f64)]);
             println!(
                 "cel: SetFaceLightMode(surface {dark}, 0) makes it FULLYLIT — GetFaceLightMode {mode:?} -> {read:?}, and the draw stops darkening it ({:?} -> {:?})",
@@ -22408,7 +22434,7 @@ fn rebuild_surfaces(
                 .filter(|(_, mode)| **mode == 0)
                 .map(|(surface, _)| *surface)
                 .collect::<std::collections::BTreeSet<usize>>(),
-            SurfaceScene::new(&rt, &world.level),
+            SurfaceScene::new(&rt),
         )
     };
     if epoch == *seen {

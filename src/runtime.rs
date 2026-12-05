@@ -1034,6 +1034,14 @@ fn explosion_template_typeflags(level: &Level, name: &str) -> u32 {
     flags
 }
 
+/// The corners of every world surface for `sithSurface_SlideWall` (`0x4efb20`), flat: one pool of
+/// positions with their texture vertices, and per surface the shipped normal and its pool range.
+#[derive(Clone, Default)]
+pub struct SurfaceGeo {
+    pub pool: Vec<[f32; 5]>,
+    pub faces: Vec<([f32; 3], u32, u32)>,
+}
+
 /// Per-surface state the wall/cel verbs write: the texture's current cel (`+0x38`), the offset it
 /// has been slid by, the extra light a `SurfaceLightAnim` record writes (`+0x44`), and its centre
 /// for `SurfaceCenter`.
@@ -1041,7 +1049,9 @@ fn explosion_template_typeflags(level: &Level, name: &str) -> u32 {
 pub struct SurfaceState {
     pub center: [f32; 3],
     pub cel: f32,
-    pub slide: [f32; 3],
+    /// `+0x3c` and `+0x40`: the texture offset in texels, which a scrolling surface's record walks
+    /// (`sithSurface_Tick`, `004f06f6-004f0750`) and the renderer draws the texture at.
+    pub offset: [f32; 2],
     pub light: f32,
 }
 
@@ -1054,10 +1064,12 @@ pub struct SurfaceAnim {
     /// Word 0, `idx | (level + 1) << 16`: the handle the verbs answer and `StopAnim` takes. It
     /// outlives the record, since freeing clears only the flags. The level half is this port's 1.
     pub handle: u32,
-    /// `+0x04`. `0x200000` a cel animation and `0x400000` a light ramp; `0x20000` names a world
-    /// surface, `0x10000` a material, `0x40000` a thing and `0x2000000` a sector. `1` loops (a cel
-    /// animation wraps, a ramp turns back), `2` and `4` keep a wrapping animation off cel 0 (and
-    /// cel 1), and `8` ends a non-looping animation on its first cel instead of its last.
+    /// `+0x04`. `0x200000` a cel animation, `0x400000` a light ramp and `0x100000` a scroll — of a
+    /// world surface under `0x20000` (`0x120000`), of the horizon sky under `0x800000` or of the
+    /// ceiling sky under `0x1000000`. `0x20000` names a world surface, `0x10000` a material,
+    /// `0x40000` a thing and `0x2000000` a sector. `1` loops (a cel animation wraps, a ramp turns
+    /// back), `2` and `4` keep a wrapping animation off cel 0 (and cel 1), and `8` ends a
+    /// non-looping animation on its first cel instead of its last.
     pub flags: u32,
     /// `+0x08` with `+0x0c`: the thing a light ramp moves and its signature (`thing + 0x74`). The
     /// tick ends the ramp once the slot is free or holds another thing.
@@ -1071,6 +1083,11 @@ pub struct SurfaceAnim {
     pub surface: Option<usize>,
     /// `+0x18`: the sector.
     pub sector: Option<usize>,
+    /// `+0x1c` and `+0x20`: a scroll's texel speeds. `+0x24` to `+0x2c`: the vector `SlideWall` was
+    /// given, scaled, which `sithSurface_DetachThing` (`0x4f0a30`) reads as the velocity of a body
+    /// standing on the surface.
+    pub speed: [f32; 2],
+    pub vec: [f32; 3],
     /// `+0x30` and `+0x34`: when the next cel is due, and the step, in milliseconds.
     pub next_ms: i32,
     pub step_ms: i32,
@@ -2620,10 +2637,10 @@ pub struct Runtime {
     /// renderer bakes into the mesh the same way. Separate from `geomode_epoch` so a per-frame
     /// animation does not look like a stream of geometry changes.
     pub surface_epoch: u32,
-    /// Bumped **every frame** while anything on the level scrolls. The scroll offset is a pure
-    /// function of the clock (`slide * time`), and the renderer only has to re-lay the scrolling
-    /// batches, so this rides the frame rate instead of sharing `surface_epoch`'s 15 Hz bucket:
-    /// the stale offset was up to 66 ms, it is at most one frame now.
+    /// Bumped **every frame** while a scroll record is live. The records walk the offsets in
+    /// [`Self::surfaces`] and [`Self::sky_offset`] each tick, and the renderer only has to re-lay
+    /// the scrolling batches, so this rides the frame rate instead of sharing `surface_epoch`'s
+    /// 15 Hz bucket: the stale offset was up to 66 ms, it is at most one frame now.
     pub scroll_epoch: u32,
     /// Per surface, how many cels its material holds (`num_texinfo`), where an animation wraps. The
     /// runtime cannot read a `.mat`, so the loader hands this over; absent means 1, i.e. nothing to
@@ -2658,11 +2675,11 @@ pub struct Runtime {
     /// which the ambience system prefers over the level's own (`sithSoundMixer_SetSectorAmbientSound`
     /// writes `sector->hAmbientSound`/`ambientSoundVolume`).
     pub sector_ambient: BTreeMap<i32, (String, f32)>,
-    /// The last 15 Hz bucket a scrolling surface asked the renderer to re-lay its texture in.
-    /// `SlideHorizonSky(x, y)` / `SlideCeilingSky(x, y)`: the rate the sky backdrop moves at, in
-    /// texels a second, for `[horizon, ceiling]`. The engine keeps one world-wide offset per kind
-    /// (`sithWorld.horizonSkyOffset`) and moves it by this vector; the offsets are `rate * time`.
-    pub sky_scroll: [[f32; 2]; 2],
+    /// The sky's texture offset in texels, `[horizon, ceiling]`, as the header's `Horizon Sky Offset`
+    /// and `Ceiling Sky Offset` load it (`world + 0xe8`, `+0xf0`). `SlideHorizonSky` and
+    /// `SlideCeilingSky` make records that walk it (`sithSurface_ScrollSky`, `0x4f0bc0`), and
+    /// `SetHorizonSkyOffset`/`SetCeilingSkyOffset` write it.
+    pub sky_offset: [[f32; 2]; 2],
     /// `sithWeapon_secMountWait`: when the equipped weapon finishes mounting, as an absolute clock time
     /// (the engine stores `wait + gameTime` in a global, not per thing).
     pub mount_wait_until: f32,
@@ -2894,8 +2911,11 @@ pub struct Runtime {
     /// `GEOMETRY_NONE` for a face with no material (`sithSurface.c:225`–`237`). A script's
     /// `SetFaceGeoMode` overrides it in `face_geomode`; `GetFaceGeoMode` reads both.
     pub surface_geomode: Vec<i32>,
-    /// Per-surface state, indexed the way `.jkl` surfaces are: cels, animation, slides.
+    /// Per-surface state, indexed the way `.jkl` surfaces are: cels, animation, scrolls.
     pub surfaces: Vec<SurfaceState>,
+    /// What `sithSurface_SlideWall` (`0x4efb20`) reads of a surface to turn a world vector into
+    /// texels: its shipped normal and its corners with their texture vertices.
+    pub surface_geo: SurfaceGeo,
     /// Each surface's `SITH_SURFACE_*` word as the level ships it. The water bits
     /// (`SITH_SURFACE_WATER` 0x20000 / `VERYDEEPWATER` 0x100000) are what halve the player's move;
     /// `SetSurfaceFlags` is not implemented, so the level's own word is the whole answer.
@@ -4039,9 +4059,31 @@ impl Runtime {
                     } else {
                         [0.0; 3]
                     };
-                    SurfaceState { center, cel: 0.0, slide: [0.0; 3], light: 0.0 }
+                    SurfaceState { center, cel: 0.0, offset: [0.0; 2], light: 0.0 }
                 })
                 .collect(),
+            surface_geo: {
+                let mut pool = Vec::new();
+                let faces = level
+                    .surfaces
+                    .iter()
+                    .map(|surface| {
+                        let start = pool.len() as u32;
+                        pool.extend(surface.verts.iter().filter_map(|&(vertex, texvert)| {
+                            let pos = level.vertices.get(vertex as usize)?;
+                            // A corner without a texture vertex (the parser's -1) reads as (0, 0).
+                            let uv = usize::try_from(texvert)
+                                .ok()
+                                .and_then(|texvert| level.texverts.get(texvert))
+                                .copied()
+                                .unwrap_or([0.0; 2]);
+                            Some([pos[0], pos[1], pos[2], uv[0], uv[1]])
+                        }));
+                        (surface.normal, start, pool.len() as u32)
+                    })
+                    .collect();
+                SurfaceGeo { pool, faces }
+            },
             surface_flags: level.surfaces.iter().map(|s| s.surfflags).collect(),
             surface_touched_ms: BTreeMap::new(),
             sounds: Vec::new(),
@@ -4098,7 +4140,7 @@ impl Runtime {
             sound_fade: BTreeMap::new(),
             sector_ambient: BTreeMap::new(),
             player_respawn_mask: 0,
-            sky_scroll: [[0.0; 2]; 2],
+            sky_offset: [level.horizon_sky_offset, level.ceiling_sky_offset],
             mount_wait_until: 0.0,
             ai: BTreeMap::new(),
             template_weapon: level
@@ -4342,6 +4384,137 @@ impl Runtime {
         Some(record.handle)
     }
 
+    /// `sithSurface_SlideWall` (`0x4efb20`): a surface with corners gets a scroll record (`0x120000`).
+    /// The world vector is turned into texels a second on the surface's own texture axes: the first
+    /// corner and the first corner after it at least `1e-4` away (`_DAT_005230e0`) name the edge the
+    /// texture's u follows, with the normal (`normal × edge`) its v; the edge's texture vertices give
+    /// the texture's turn and the surface flags its width (`0x20` 160, `0x10` 640, `0x40` 40, else
+    /// 320). The speeds are the turned vector's negation; the vector itself is kept for
+    /// `sithSurface_DetachThing`. The surface's scrolling flag (`0x800`) is set. Answers the index.
+    fn sith_surface_slide_wall(&mut self, surface: usize, vec: [f32; 3]) -> Option<usize> {
+        let &(normal, start, end) = self.surface_geo.faces.get(surface)?;
+        let corners = self.surface_geo.pool.get(start as usize..end as usize)?;
+        let first = *corners.first()?;
+        let distance = |other: &[f32; 5]| (0..3).map(|k| (first[k] - other[k]).powi(2)).sum::<f32>().sqrt();
+        // shortcut: the engine walks the corners round for ever when they all lie on the first;
+        // this answers `None` after one lap.
+        let mut i = 1;
+        if corners.get(i).is_none_or(|second| distance(second) < 1e-4) {
+            i = (2..corners.len() + 2).map(|step| step % corners.len()).find(|&i| distance(&corners[i]) >= 1e-4)?;
+        }
+        let second = &corners[i];
+        let unit = |v: [f32; 3]| {
+            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            if len == 0.0 { v } else { v.map(|c| c / len) }
+        };
+        let edge = unit([second[0] - first[0], second[1] - first[1], second[2] - first[2]]);
+        let normal = unit(normal);
+        let cross = [
+            normal[1] * edge[2] - normal[2] * edge[1],
+            normal[2] * edge[0] - normal[0] * edge[2],
+            normal[0] * edge[1] - normal[1] * edge[0],
+        ];
+        let (du, dv) = (second[3] - first[3], second[4] - first[4]);
+        let angle = if du == 0.0 && dv == 0.0 {
+            0.0
+        } else if du == 0.0 {
+            if dv <= 0.0 { -90.0 } else { 90.0 }
+        } else if dv == 0.0 {
+            if du <= 0.0 { 180.0 } else { 0.0 }
+        } else {
+            let mut angle = (dv / du).atan() * 57.295784_f32;
+            if du < 0.0 && 0.0 < dv {
+                angle += 180.0;
+            }
+            if du < 0.0 && dv < 0.0 {
+                angle -= 180.0;
+            }
+            angle
+        };
+        let (sin, cos) = (angle.to_radians().sin(), angle.to_radians().cos());
+        let (px, py) = (
+            vec[0] * edge[0] + vec[1] * edge[1] + vec[2] * edge[2],
+            vec[0] * cross[0] + vec[1] * cross[1] + vec[2] * cross[2],
+        );
+        let flags = self.surface_flags.get(surface).copied().unwrap_or(0);
+        let size = if flags & 0x20 != 0 {
+            160.0
+        } else if flags & 0x10 != 0 {
+            640.0
+        } else if flags & 0x40 != 0 {
+            40.0
+        } else {
+            320.0
+        };
+        let index = self.sith_surface_alloc()?;
+        let record = &mut self.surface_anims[index];
+        record.flags = 0x120000;
+        record.surface = Some(surface);
+        record.vec = vec;
+        record.speed = [-(px * cos - py * sin) * size, -(px * sin + py * cos) * size];
+        if let Some(flags) = self.surface_flags.get_mut(surface) {
+            *flags |= 0x800;
+        }
+        Some(index)
+    }
+
+    /// `sithSurface_SlideHorizonSky` (`0x4efff0`): a record under `0x900000` for the horizon sky
+    /// (`0x200`) or `0x1100000` for the ceiling sky (`0x400`), whose speeds are the pair. Answers
+    /// the index.
+    fn sith_surface_slide_sky(&mut self, ceiling: bool, speed: [f32; 2]) -> Option<usize> {
+        let index = self.sith_surface_alloc()?;
+        let record = &mut self.surface_anims[index];
+        record.flags = if ceiling { 0x1100000 } else { 0x900000 };
+        record.speed = speed;
+        Some(index)
+    }
+
+    /// The tick's scroll arm (`004f06e2-004f0789`): a world surface's offset gains its record's
+    /// speeds times `dt` (`+0x3c`, `+0x40`); the sky kinds go through [`Self::sith_surface_scroll_sky`].
+    /// Both take `fmod` 1024 (`0x523118`) every sixteenth update frame (`DAT_008ee640 & 0xf`).
+    fn sith_surface_scroll_step(&mut self, record: SurfaceAnim, dt: f32) {
+        let wrap = self.update_frame & 0xf == 0;
+        if record.flags & 0x20000 != 0 {
+            let Some(state) = record.surface.and_then(|surface| self.surfaces.get_mut(surface)) else { return };
+            state.offset[0] += record.speed[0] * dt;
+            state.offset[1] += record.speed[1] * dt;
+            if wrap {
+                state.offset[0] %= 1024.0;
+                state.offset[1] %= 1024.0;
+            }
+        } else if record.flags & 0x800000 != 0 {
+            self.sith_surface_scroll_sky(0, record.speed, dt, wrap);
+        } else if record.flags & 0x1000000 != 0 {
+            self.sith_surface_scroll_sky(1, record.speed, dt, wrap);
+        }
+    }
+
+    /// `sithSurface_ScrollSky` (`0x4f0bc0`) for the sky `0x200` (the horizon, index 0) or `0x400`
+    /// (the ceiling, index 1): the offset gains `speed * dt`.
+    fn sith_surface_scroll_sky(&mut self, sky: usize, speed: [f32; 2], dt: f32, wrap: bool) {
+        let offset = &mut self.sky_offset[sky];
+        offset[0] += speed[0] * dt;
+        offset[1] += speed[1] * dt;
+        if wrap {
+            offset[0] %= 1024.0;
+            offset[1] %= 1024.0;
+        }
+    }
+
+    /// `sithSurface_StopAnim` (`0x4efa10`) as the verbs run it: a scrolling world surface's record
+    /// takes the surface's `0x800` flag with it and its speeds and vector are zeroed, then the free.
+    fn sith_surface_stop_anim(&mut self, index: usize) {
+        if self.surface_anims[index].flags & 0x120000 == 0x120000 {
+            if let Some(flags) = self.surface_anims[index].surface.and_then(|surface| self.surface_flags.get_mut(surface)) {
+                *flags &= !0x800;
+            }
+            let record = &mut self.surface_anims[index];
+            record.speed = [0.0; 2];
+            record.vec = [0.0; 3];
+        }
+        self.sith_surface_free(index);
+    }
+
     /// `sithSurface_GetSurfaceAnim` (`0x4efac0`) and `sithSurface_GetRdSurface` (`0x4f09f0`), one
     /// search: the first record in index order that is a world surface's (`0x20000`) and names this
     /// one.
@@ -4408,12 +4581,11 @@ impl Runtime {
     }
 
     /// `sithSurface_Tick` (`0x4f0630`), `sithUpdate`'s slot (`0x4c4c00:34`): the records in index
-    /// order up to the last one in use. A record whose thing is gone ends (`:39-44`). A light ramp
-    /// (`0x400000`) walks every tick; a cel animation (`0x200000`) steps once the clock reaches its
-    /// next due time (`:84-86`). Answers whether the renderer's bake changed.
-    ///
-    /// shortcut: a scrolling wall or sky (`0x100000`) has no record here; `SlideWall` and the sky
-    /// verbs keep the port's own scroll, which [`Self::bump_scroll_epoch`] re-lays.
+    /// order up to the last one in use. A record whose thing is gone ends (`:39-44`). A scroll
+    /// (`0x100000`) walks its offset every tick ([`Self::sith_surface_scroll_step`]), a light ramp
+    /// (`0x400000`) its value, and a cel animation (`0x200000`) steps once the clock reaches its
+    /// next due time (`:84-86`). Answers whether the renderer's bake changed; a scroll's re-lay is
+    /// [`Self::scroll_epoch`]'s.
     fn sith_surface_tick_anims(&mut self, dt: f32) -> bool {
         let now_ms = self.clock_ms();
         let mut redraw = false;
@@ -4427,6 +4599,8 @@ impl Runtime {
                 && (self.types.get(thing) == Some(&0) || self.signature.get(thing) != Some(&record.thing_serial))
             {
                 self.sith_surface_free(index);
+            } else if record.flags & 0x100000 != 0 {
+                self.sith_surface_scroll_step(record, dt);
             } else if record.flags & 0x400000 != 0 {
                 self.sith_surface_light_step(index, dt);
                 redraw = true;
@@ -4507,12 +4681,13 @@ impl Runtime {
         self.surface_anims[index] = record;
     }
 
-    /// A scrolling surface (`SlideWall`) needs its texture re-laid, and only the scrolling batches
-    /// have to be rebuilt for it: the offset is a pure function of the clock (`slide * time`), so
-    /// [`Self::scroll_epoch`] moves with the frame and the renderer re-lays that subset.
+    /// A scrolling surface or sky needs its texture re-laid, and only the scrolling batches have to
+    /// be rebuilt for it: the records walk the offsets each tick, so [`Self::scroll_epoch`] moves
+    /// with the frame while any is live and the renderer re-lays that subset.
     fn bump_scroll_epoch(&mut self) {
-        if !self.surfaces.iter().any(|s| s.slide != [0.0; 3])
-            && self.sky_scroll.iter().all(|rate| *rate == [0.0; 2])
+        if self.surface_anims[..=self.surface_anim_last.max(0) as usize]
+            .iter()
+            .all(|record| record.flags & 0x100000 == 0)
         {
             return;
         }
@@ -6535,6 +6710,7 @@ impl Runtime {
                 | "setwallcel"
                 | "getwallcel"
                 | "slidewall"
+                | "slidesurface"
                 | "surfaceanim"
                 | "getsurfaceanim"
                 | "stopsurfaceanim"
@@ -6551,6 +6727,10 @@ impl Runtime {
                 | "materialanim"
                 | "slidehorizonsky"
                 | "slideceilingsky"
+                | "sethorizonskyoffset"
+                | "gethorizonskyoffset"
+                | "setceilingskyoffset"
+                | "getceilingskyoffset"
                 | "sectorthrust"
                 | "destroything"
                 | "settimerex"
@@ -12012,10 +12192,16 @@ impl Runtime {
 
     /// `sithSurface_DetachThing` (0x4f0a30): the live scroll, only while the surface is scrolling.
     fn surface_scroll(&self, surface: usize) -> [f32; 3] {
-        if self.surface_flags.get(surface).is_some_and(|flags| flags & 0x800 != 0)
-            && let Some(surface) = self.surfaces.get(surface)
-        {
-            return surface.slide;
+        if self.surface_flags.get(surface).is_some_and(|flags| flags & 0x800 != 0) {
+            // The first record that is a world surface's (`0x20000`) and names this one, whatever
+            // its kind: a cel animation's zeros answer before a later scroll's vector.
+            return (0..=self.surface_anim_last)
+                .filter_map(|index| usize::try_from(index).ok())
+                .find(|&index| {
+                    self.surface_anims[index].flags & 0x20000 != 0
+                        && self.surface_anims[index].surface == Some(surface)
+                })
+                .map_or([0.0; 3], |index| self.surface_anims[index].vec);
         }
         [0.0; 3]
     }
@@ -16005,22 +16191,22 @@ impl Runtime {
                 Value::Nil
             }
             "getwallcel" => Value::Num(self.surface(idx(0)).map(|s| s.cel).unwrap_or(0.0) as f64),
-            // `SlideWall(surface, u, v)`: offset the texture, which is how a scrolling
-            // panel or a conveyor is drawn.
-            // `SlideWall(surface, vector, scale)`: `sithCogFunctionSurface_SlideWall` scales the
-            // vector by `scale * 0.1`, negates it, and records it as the surface's scroll vector —
-            // which the engine uses for **two** things: the texture offset, and the velocity of
-            // anything standing on the surface (`sithThing.c` adds `scrollVector * dt` to a thing
-            // attached to a scrolling surface). A conveyor is both at once.
-            "slidewall" => {
-                let vec = args.get(1).map(vec3).unwrap_or([0.0; 3]);
-                let scale = num(2) as f32 * 0.1;
-                if let Some(s) = self.surface_mut(idx(0)) {
-                    s.slide = vec.map(|v| -v * scale);
-                    if let Some(flags) = self.surface_flags.get_mut(idx(0) as usize) { *flags |= 0x800; }
-                    self.surface_epoch += 1;
-                }
-                Value::Nil
+            // `SlideWall(surface, vector, scale)` and its `SlideSurface` spelling (`LAB_00500220`):
+            // the vector scaled by `scale * 0.1` (`_DAT_0052323c`) goes to `sithSurface_SlideWall`,
+            // and the verb answers the record's handle, or -1 without a vector, without corners or
+            // without a free record. The record turns the vector into the texture's speeds and keeps
+            // it as the velocity of a body standing on the surface.
+            "slidewall" | "slidesurface" => {
+                let Some(vector) = args.get(1).filter(|value| matches!(value, Value::Vec(_) | Value::Str(_))) else {
+                    return Value::Num(-1.0);
+                };
+                let vec = vec3(vector).map(|v| v * num(2) as f32 * 0.1);
+                Value::Num(
+                    usize::try_from(idx(0))
+                        .ok()
+                        .and_then(|surface| self.sith_surface_slide_wall(surface, vec))
+                        .map_or(-1.0, |index| f64::from(self.surface_anims[index].handle)),
+                )
             }
             // `SurfaceAnim(surface, fps, flags)` (`FUN_00505fb0`): a rate of 0 or less is the
             // engine's 15 fps, and the verb answers the record's handle (`sithSurface_SurfaceAnim`,
@@ -16039,7 +16225,7 @@ impl Runtime {
             // (`sithSurface_GetRdSurface`, `0x4f09f0`) is freed (`sithSurface_StopAnim`, `0x4efa10`).
             "stopsurfaceanim" => {
                 if let Some(index) = self.sith_surface_get_surface_anim(usize::try_from(idx(0)).ok()) {
-                    self.sith_surface_free(index);
+                    self.sith_surface_stop_anim(index);
                 }
                 Value::Nil
             }
@@ -17022,7 +17208,7 @@ impl Runtime {
             "stopanim" => {
                 let handle = idx(0) as u32;
                 if let Some(index) = self.surface_anims.iter().position(|record| record.flags != 0 && record.handle == handle) {
-                    self.sith_surface_free(index);
+                    self.sith_surface_stop_anim(index);
                 }
                 Value::Nil
             }
@@ -17100,14 +17286,27 @@ impl Runtime {
                     .map(|t| t as f64)
                     .unwrap_or(-1.0),
             ),
-            // `SlideHorizonSky(x, y)` / `SlideCeilingSky(x, y)`: `sithSurface_SlideHorizonSky` keeps
-            // one world-wide offset per sky kind and the update walks it by this vector, so it is a
-            // pair of speeds rather than a per-surface one. `[0]` is the horizon, `[1]` the ceiling.
+            // `SlideHorizonSky(x, y)` / `SlideCeilingSky(x, y)` (`LAB_00500090`, `LAB_00500100`):
+            // the pair handed `sithSurface_SlideHorizonSky` is `(y, x)`, and the verb answers the
+            // record's handle, or -1. The tick walks the sky's offset by it.
             "slidehorizonsky" | "slideceilingsky" => {
-                let kind = usize::from(verb.eq_ignore_ascii_case("slideceilingsky"));
-                self.sky_scroll[kind] = [num(0) as f32, num(1) as f32];
-                self.surface_epoch += 1;
+                let ceiling = verb.eq_ignore_ascii_case("slideceilingsky");
+                let speed = [num(1) as f32, num(0) as f32];
+                Value::Num(self.sith_surface_slide_sky(ceiling, speed).map_or(-1.0, |index| f64::from(self.surface_anims[index].handle)))
+            }
+            // `SetHorizonSkyOffset(vector)` / `SetCeilingSkyOffset(vector)` (`LAB_004fff90`,
+            // `LAB_00500010`): the offset takes the vector's x and y. `GetHorizonSkyOffset()` /
+            // `GetCeilingSkyOffset()` (`LAB_004fffd0`, `LAB_00500050`) answer `(x, y, 0)`.
+            "sethorizonskyoffset" | "setceilingskyoffset" => {
+                let kind = usize::from(verb.eq_ignore_ascii_case("setceilingskyoffset"));
+                let vec = args.first().map(vec3).unwrap_or([0.0; 3]);
+                self.sky_offset[kind] = [vec[0], vec[1]];
                 Value::Nil
+            }
+            "gethorizonskyoffset" | "getceilingskyoffset" => {
+                let kind = usize::from(verb.eq_ignore_ascii_case("getceilingskyoffset"));
+                let [x, y] = self.sky_offset[kind];
+                Value::Vec([x as f64, y as f64, 0.0])
             }
             // `SetPOVShake(posOffset, angleOffset, posDelta, angleDelta)`: the offset the view takes
             // on, and the rate it walks back to zero at (`sithCamera_SetPOVShake`).
@@ -21450,7 +21649,7 @@ mod tests {
     #[test]
     fn an_animated_surface_steps_on_the_clock_and_ends_on_its_last_cel() {
         let mut rt = door_runtime();
-        rt.surfaces.push(SurfaceState { center: [0.0; 3], cel: 0.0, slide: [0.0; 3], light: 0.0 });
+        rt.surfaces.push(SurfaceState { center: [0.0; 3], cel: 0.0, offset: [0.0; 2], light: 0.0 });
         let index = rt.surfaces.len() - 1;
         // The material's cel count comes from the `.mat`; 3 cels here.
         rt.surface_cels = vec![1; index];
@@ -21514,7 +21713,7 @@ mod tests {
 
         // `SurfaceLightAnim(surface, 0.2, 1.0, 0.5)`: `cog_00_forcefield.cog`'s startup ramp,
         // `(1.0 - 0.2) / (0.5 * 0.5)` = 3.2 a second, so 0.1 s lands at 0.52 and 0.25 s at 1.0.
-        rt.surfaces.push(SurfaceState { center: [0.0; 3], cel: 0.0, slide: [0.0; 3], light: 0.0 });
+        rt.surfaces.push(SurfaceState { center: [0.0; 3], cel: 0.0, offset: [0.0; 2], light: 0.0 });
         let surface = rt.surfaces.len() - 1;
         let answer = rt.call(
             "SurfaceLightAnim",
@@ -21582,7 +21781,7 @@ mod tests {
     fn the_new_world_verbs_act_on_the_world() {
         let mut rt = door_runtime();
         // A surface's cel round-trips, and its centre is whatever the level said.
-        rt.surfaces.push(SurfaceState { center: [1.0, 2.0, 3.0], cel: 0.0, slide: [0.0; 3], light: 0.0 });
+        rt.surfaces.push(SurfaceState { center: [1.0, 2.0, 3.0], cel: 0.0, offset: [0.0; 2], light: 0.0 });
         rt.call("SetWallCel", &[Value::Num(0.0), Value::Num(4.0)]);
         assert_eq!(rt.call("GetWallCel", &[Value::Num(0.0)]), Value::Num(4.0));
         assert_eq!(rt.call("SurfaceCenter", &[Value::Num(0.0)]), Value::Vec([1.0, 2.0, 3.0]));
@@ -26202,15 +26401,6 @@ mod tests {
         Runtime::new(&level)
     }
 
-    fn slide_surface() -> SurfaceState {
-        SurfaceState {
-            center: [0.0; 3],
-            cel: 0.0,
-            slide: [1.0, 0.0, 0.0],
-            light: 0.0,
-        }
-    }
-
     /// `test_room`'s floor plane carries no surface id; `floor_surface` and the water/carry rules
     /// need one, so this names surface 0 on the same geometry.
     fn floor_room() -> crate::collide::Solids {
@@ -26430,8 +26620,17 @@ mod tests {
     fn step_player_carries_a_body_on_a_scrolling_surface() {
         let solids = floor_room();
         let mut rt = Runtime::new(&Level::default());
-        rt.surfaces.push(slide_surface());
+        rt.surfaces.push(SurfaceState { center: [0.0; 3], cel: 0.0, offset: [0.0; 2], light: 0.0 });
         rt.surface_flags = vec![0x800];
+        // `sithSurface_DetachThing` reads the first record that is a world surface's and names this
+        // one: here a `SlideWall` record's vector.
+        rt.surface_anims[0] = SurfaceAnim {
+            flags: 0x120000,
+            surface: Some(0),
+            vec: [1.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        rt.surface_anim_last = 0;
         let rules = crate::Rules::from_level(&Level::default());
         let base = -1.0 + rules.radius;
         let mut body = walk_body(Vec3::new(0.0, 0.0, base));
@@ -26455,6 +26654,145 @@ mod tests {
             "the conveyor did not carry the body: x {:.3}",
             body.pos.x
         );
+    }
+
+    /// A one-by-one floor in the x-y plane with material 0 on it, its first edge from `(0, 0)` to
+    /// `(1, 0)`: the engine's turn reads that edge's texture vertices, `second_uv` is their's.
+    fn scroll_runtime(surfflags: u32, second_uv: [f32; 2]) -> Runtime {
+        let mut level = Level::default();
+        level.vertices = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+        level.texverts = vec![[0.0, 0.0], second_uv, second_uv, [0.0, 0.0]];
+        level.surfaces.push(crate::jkl::Surface {
+            material: 0,
+            surfflags,
+            geo: 0,
+            adjoin: -1,
+            verts: vec![(0, 0), (1, 1), (2, 2), (3, 3)],
+            intensities: vec![1.0; 4],
+            normal: [0.0, 0.0, 1.0],
+        });
+        Runtime::new(&level)
+    }
+
+    /// `SlideWall(surface, vector, scale)` (`LAB_00500220`) makes the record `sithSurface_SlideWall`
+    /// (`0x4efb20`) builds. On this floor a vector along +y at scale 10 is `(0, 1, 0)` a second on
+    /// the record, the velocity of a body standing on it, and `(0, -320)` texels a second on the
+    /// texture: the negated turned vector times the 320-texel width of a surface with none of
+    /// `0x20`, `0x10` or `0x40`. The tick walks
+    /// the surface's offset by it, and `StopAnim` ends the record, which clears the surface's `0x800`
+    /// flag and its carry velocity while the offset stays where it walked to.
+    #[test]
+    fn slide_wall_turns_its_vector_into_texels_and_carries_a_body_along_it() {
+        let mut rt = scroll_runtime(0, [1.0, 0.0]);
+        let surface = 0usize;
+        let handle = rt.call(
+            "SlideWall",
+            &[Value::Num(surface as f64), Value::Str("0.0 1.0 0.0".into()), Value::Num(10.0)],
+        );
+        let record = rt
+            .surface_anims
+            .iter()
+            .find(|record| record.flags == 0x120000)
+            .copied()
+            .expect("no scroll record");
+        assert_eq!(handle, Value::Num(f64::from(record.handle)));
+        assert_eq!((record.surface, record.vec), (Some(surface), [0.0, 1.0, 0.0]));
+        assert!(
+            record.speed[0].abs() < 1e-4 && (record.speed[1] + 320.0).abs() < 1e-2,
+            "texel speeds {:?}",
+            record.speed
+        );
+        assert_eq!(rt.surface_flags[surface] & 0x800, 0x800);
+        assert_eq!(rt.surface_scroll(surface), [0.0, 1.0, 0.0]);
+        for _ in 0..60 {
+            rt.sith_surface_tick_anims(1.0 / 60.0);
+        }
+        assert!(
+            (rt.surfaces[surface].offset[1] + 320.0).abs() < 0.05,
+            "offset {:?}",
+            rt.surfaces[surface].offset
+        );
+        assert_eq!(rt.call("StopAnim", &[Value::Num(f64::from(record.handle))]), Value::Nil);
+        assert_eq!(rt.surface_flags[surface] & 0x800, 0, "the scrolling flag stayed up");
+        assert_eq!(rt.surface_scroll(surface), [0.0; 3], "the surface still carries a body");
+        let stopped = rt.surfaces[surface].offset;
+        for _ in 0..60 {
+            rt.sith_surface_tick_anims(1.0 / 60.0);
+        }
+        assert_eq!(rt.surfaces[surface].offset, stopped, "the offset walked on after StopAnim");
+    }
+
+    /// The turn is the first edge's texture vertices and the width is the surface flags': the same +y
+    /// vector on a texture whose `v` runs along the edge moves `u` at `+320`, on one turned 45
+    /// degrees it splits evenly, and flag `0x20` halves the width to 160.
+    #[test]
+    fn slide_wall_turns_by_the_first_edge_and_scales_by_the_width_flags() {
+        let speeds = |surfflags, second_uv| {
+            let mut rt = scroll_runtime(surfflags, second_uv);
+            rt.call("SlideWall", &[Value::Num(0.0), Value::Str("0.0 1.0 0.0".into()), Value::Num(10.0)]);
+            rt.surface_anims
+                .iter()
+                .find(|record| record.flags == 0x120000)
+                .copied()
+                .expect("no scroll record")
+                .speed
+        };
+        let turned = speeds(0, [0.0, 1.0]);
+        let split = speeds(0, [1.0, 1.0]);
+        let half = speeds(0x20, [1.0, 0.0]);
+        assert!((turned[0] - 320.0).abs() < 1e-2 && turned[1].abs() < 1e-2, "{turned:?}");
+        assert!((split[0] - 226.27).abs() < 0.5 && (split[1] + 226.27).abs() < 0.5, "{split:?}");
+        assert_eq!(half, [0.0, -160.0]);
+    }
+
+    /// `SlideHorizonSky(x, y)` (`LAB_00500090`) hands the pair `(y, x)` to its record (`0x900000`),
+    /// `SlideCeilingSky(x, y)` (`LAB_00500970`) the same to the ceiling's (`0x1100000`), and the tick
+    /// adds them to the sky's offsets (`sithSurface_ScrollSky`, `0x4f0bc0`), which the offset verbs
+    /// write and read.
+    #[test]
+    fn the_sky_scrolls_by_its_records_and_the_offset_verbs_read_it() {
+        let mut rt = Runtime::new(&Level::default());
+        let handle = rt.call("SlideHorizonSky", &[Value::Num(0.5), Value::Num(0.25)]);
+        assert_eq!(handle, Value::Num(f64::from(rt.surface_anims[0].handle)));
+        assert_eq!((rt.surface_anims[0].flags, rt.surface_anims[0].speed), (0x900000, [0.25, 0.5]));
+        rt.call("SlideCeilingSky", &[Value::Num(0.0), Value::Num(-1.0)]);
+        assert_eq!((rt.surface_anims[1].flags, rt.surface_anims[1].speed), (0x1100000, [-1.0, 0.0]));
+        rt.call("SetCeilingSkyOffset", &[Value::Str("2.0 4.0 9.0".into())]);
+        assert_eq!(
+            (rt.sky_offset, rt.call("GetCeilingSkyOffset", &[])),
+            ([[0.0; 2], [2.0, 4.0]], Value::Vec([2.0, 4.0, 0.0]))
+        );
+        for _ in 0..10 {
+            rt.sith_surface_tick_anims(0.1);
+        }
+        let close = |offsets: [[f32; 2]; 2], want: [[f32; 2]; 2]| {
+            offsets
+                .iter()
+                .flatten()
+                .zip(want.iter().flatten())
+                .all(|(got, want)| (got - want).abs() < 1e-4)
+        };
+        assert!(close(rt.sky_offset, [[0.25, 0.5], [1.0, 4.0]]), "{:?}", rt.sky_offset);
+        let Value::Vec(read) = rt.call("GetHorizonSkyOffset", &[]) else {
+            panic!("GetHorizonSkyOffset did not answer a vector")
+        };
+        assert!((read[0] - 0.25).abs() < 1e-4 && (read[1] - 0.5).abs() < 1e-4 && read[2] == 0.0, "{read:?}");
+    }
+
+    /// `ArgsGetVector`'s failure and a surface without corners both answer -1 (`LAB_00500220`).
+    #[test]
+    fn slide_wall_without_a_vector_or_corners_answers_minus_one() {
+        let mut rt = scroll_runtime(0, [1.0, 0.0]);
+        assert_eq!(
+            rt.call("SlideWall", &[Value::Num(0.0), Value::Num(1.0), Value::Num(10.0)]),
+            Value::Num(-1.0)
+        );
+        rt.surface_geo.pool.clear();
+        assert_eq!(
+            rt.call("SlideWall", &[Value::Num(0.0), Value::Str("0.0 1.0 0.0".into()), Value::Num(10.0)]),
+            Value::Num(-1.0)
+        );
+        assert!(rt.surface_anims.iter().all(|record| record.flags == 0), "a refused SlideWall left a record");
     }
 
     #[test]
@@ -27927,7 +28265,7 @@ mod tests {
         both.surfaces = vec![SurfaceState {
             center: [1.20, 9.70, 6.357],
             cel: 0.0,
-            slide: [0.0; 3],
+            offset: [0.0; 2],
             light: 0.0,
         }];
         both.surface_sector = vec![74];
@@ -28093,7 +28431,7 @@ mod tests {
         let surface = |center: [f32; 3]| SurfaceState {
             center,
             cel: 0.0,
-            slide: [0.0; 3],
+            offset: [0.0; 2],
             light: 0.0,
         };
         let mut near = door_runtime();
@@ -28134,7 +28472,7 @@ mod tests {
         rt.surfaces = vec![SurfaceState {
             center: [-0.1, 0.0, 0.0],
             cel: 0.0,
-            slide: [0.0; 3],
+            offset: [0.0; 2],
             light: 0.0,
         }];
         rt.surface_links = vec![(0, 2, 0)];
@@ -28161,7 +28499,7 @@ mod tests {
             rt.surfaces = vec![SurfaceState {
                 center: [-0.1, 0.0, 0.0],
                 cel: 0.0,
-                slide: [0.0; 3],
+                offset: [0.0; 2],
                 light: 0.0,
             }];
             rt.surface_links = vec![(0, 2, 0)];
@@ -28222,7 +28560,7 @@ mod tests {
         rt.surfaces = vec![SurfaceState {
             center: [-0.1, 0.0, 0.0],
             cel: 0.0,
-            slide: [0.0; 3],
+            offset: [0.0; 2],
             light: 0.0,
         }];
         rt.surface_links = vec![(0, 2, 0)];
