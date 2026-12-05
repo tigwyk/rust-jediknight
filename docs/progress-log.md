@@ -12165,3 +12165,39 @@ Readings: 624 tests; `--ai`, `--hit`, `--die`, `--weapons`, `--items`, `--save`,
 route gate reads 0 failures (1 204 fields within 0.000001; retail drift 2 of 342 fields, as
 before); the audio gate passes its oracle, its one-shot oracle (18 events) and the door oracle and
 fade, and reads 1 retail drift (tick 180, `01cantinaband02.wav`), as before. No window was used.
+
+## The three open branches stack, and the combined tree is gated (#176, #177, #178)
+
+The three open pull requests each appended to this log and edited neighbouring roadmap rows, so
+whichever merged second could not go in after the first. `git merge-tree` put #176 clean against
+`main`, #177 clean against today's `main` but conflicting with #176 in both documents, and #178
+conflicting with `main` already and with #177 in both documents, `src/runtime.rs` and both level-1
+audio fixtures. No combination of the three had been built.
+
+The branches now contain each other. `spec/166-ai-target-position` (#177) carries a merge of
+`spec/156-scroll` (#176), and `spec/156-sight-water` (#178) carries a merge of that result, so the
+three merge into `main` in the order #176, #177, #178 without a conflict, and any other order
+brings the earlier ones along. Resolved by hand, in the merge commits:
+
+- the documents: each side's own roadmap rows (rows 207 and 208 are single long lines, so they were
+  merged token by token against the common base; every edit on both sides is an insertion at a
+  different point) and every appended section of this log, in merge order;
+- `the_scan_casts_from_the_models_eye_point`: #177 lowered the rail to 0.505..0.565, because its
+  eye ray now ends at the player's body, and #178 builds the rail with `test_room_walled`, so the
+  sight sweep reads it. The merged test takes both.
+
+`check_sight_thing` needed no hand resolution and was read whole after the merge: #177's
+`ai_thing_pos` target point feeds #178's sweep, so the cone test, the twice-subtracted distance and
+the search's direction all read the body. The combined schedule carries each change's own events:
+#177's landed shots (body hits at 214 and 610, the rifle shot at 610) and #178's extra shots (the
+pistol shot at 268, the rifle shot at 396, the impact at 415); #178 alone had an impact at 281 and
+a rifle shot at 475 as well, which the combined replay has not. So
+`tools/parity/audiotrace/level1-audio-port.tsv` and `level1-audio-schedule.tsv` are the combined
+replay's output: 20 one-shots.
+
+Readings, both trees built and gated headless in one session. `215b100` (#176 with #177): 631
+tests, 13 headless checks exit 0, the route gate 1 204 fields within 0.000001 with a retail drift
+of 2 of 342, the audio gate passing (16 events, retail drift 1 sample). `d120831` with the
+refreshed fixtures (#178's head): 631 tests, the same 13 checks exit 0, the route gate the same
+two readings, the audio gate passing its oracle, its one-shot oracle (20 events) and the door
+oracle and fade, with a retail drift of 1 sample. The windowed encounter gate was not run.
