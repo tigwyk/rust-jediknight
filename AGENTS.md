@@ -62,6 +62,13 @@ Example: `--live-play` stopped firing after the item Cogs became static. Reading
 That is a 13-second mount wait from a 13-frame key. Two trace runs before that read found the symptom
 but not the cause.
 
+## Picking work when no issue names it
+
+Read `docs/backlog.md`. It ranks what the port still lacks, with the engine function, the shipped script
+that calls it and a size for each item; take the first item rather than listing candidates from memory.
+It was measured with `python tools/parity/verb-coverage.py`, which compares the engine's COG verb tables
+in `decomp/` with the names `src/` dispatches and the calls in the shipped GOB scripts.
+
 ## Before you start an open issue
 
 Read `docs/agents/pitfalls.md`, then the issue's latest handoff comment

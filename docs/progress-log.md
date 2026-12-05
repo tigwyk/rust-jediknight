@@ -12553,3 +12553,53 @@ is wrong only for a reused slot.
 Readings: 640 tests pass. The encounter gate reads 0 drifts and 0 failures, the route gate
 passes its committed oracle with 2 mismatches against the retail prefix, and the audio gate
 passes with its one drift (tick 180 `01cantinaband02.wav`). No fixture moved.
+
+## The backlog: what the port still lacks, measured against the shipped scripts
+
+The roadmap's rows track level 1 and its gates; they were never a list of the game, and after #188
+the tracker held no pickable item. `docs/backlog.md` is that list now, and `AGENTS.md` points at it
+for the question "what is next".
+
+It rests on one measure that can be regenerated: `tools/parity/verb-coverage.py` reads the engine's
+verb tables out of `decomp/` (450 verbs), the names the port routes (297 of them: `Runtime::handles`,
+the interpreter's early routes or its builtins) and every call in the 540 COGs and 35 JKLs inside
+the shipped GOBs, with `#` lines and `//` comments dropped, and marks which scripts a level loads (a
+`.jkl` cog list or `items.dat`'s `cog=` column). The port lacks 153 verbs; shipped scripts call 29
+of those, scripts a level loads 23, and story scripts a level loads 13. Each absent verb answers
+`0.0` and does nothing, with no diagnostic. The tool reads three static sources and runs nothing.
+
+Two counts were taken and are recorded as non-figures: the by-address census (`src/` quotes 722 of
+the 2,401 functions in `decomp/`, missing ports that do not quote the address and counting doc
+comments) and the unnamed functions (519 of 732 are software renderer and CRT startup).
+
+Five read-only subsystem passes produced candidate lists; every item in the backlog's first tier
+was then checked by reading the port's code and the calling script. Three scout findings were wrong
+and are recorded under "Checked and not gaps": a killed actor does become a corpse
+(`sith_actor_destroy_actor`, one update later than the engine), `GetAutoReload` is 0 in the
+engine's own defaults, and `08_spotlight` and `00_breakingglass` are placed by no level. One
+finding is marked unread: the player-look differences.
+
+The list contradicts `docs/gaps.md` section 3 on its face, so that was settled before committing.
+`--cog-check` reads 0 stubbed verb calls on 34 levels, and the reading is right: the gate counts the
+unhandled calls its cold-start run reaches, and `an_unhandled_verb_call_is_counted_as_unimplemented`
+now holds that a reached call is counted. So the run reaches none of the absent verbs' call sites:
+each sits behind a guard that run leaves closed, or past a wait it does not sit out. Two were read:
+`06_brokendoor` reaches `SkipToFrame` only once the door has been opened `numopens` times, and
+`03_paddlepool` reaches `ClearSectorFlags` only once both switches are thrown. The gate's zero keeps
+its meaning, section 3's headline now says what it measures instead of "every verb the shipped
+scripts call", and that test is the only code change.
+
+Top of the list is the player's lightsaber, which `Runtime::saber_swing`'s own comments describe as
+a stand-in; `cog/weap_saber.cog` passes `jkEnableSaber(player, 50, 0.15, 0.25)` and the port
+discards it.
+
+The dispatcher diff that precise routing needed added one finding and closed one. `Runtime::handles`,
+`Runtime::call` and the interpreter agree on every engine verb the scripts call, so no verb is
+claimed and left unanswered; `GetFaceLightMode` (`0x5008a0`) has an arm no route names, and no
+shipped script calls it. And `Runtime::auto_switch` starts at 1 where `sithWeapon_InitDefaults`
+(`0x4d3430`) sets 3: four weapon scripts answer `AutoSelectWeapon(player, 1)` a low priority unless
+bit 2 is set. Both are on the backlog; neither is changed here.
+
+The gate's scope is worth its sentence: `--cog-check` runs the scripts each level places, so the
+weapon, force and item scripts attached through `items.dat` are outside it. That is why the
+`pow_*.cog` call sites are invisible to a green gate even where no guard sits in front of them.
