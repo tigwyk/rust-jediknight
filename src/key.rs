@@ -97,6 +97,21 @@ fn six(tokens: &[&str]) -> Option<[f32; 3]> {
     Some(out)
 }
 
+/// The float `sscanf("%f")` reads: the longest prefix that parses, so `2.5abc` is 2.5.
+fn scan_float(text: &str) -> Option<f32> {
+    (1..=text.len())
+        .rev()
+        .filter(|&end| text.is_char_boundary(end))
+        .find_map(|end| text[..end].parse().ok())
+}
+
+/// The integer `sscanf("%d")` reads: an optional sign then the digit run, so `4.000000` is 4.
+fn scan_int(text: &str) -> Option<i32> {
+    let digits = text.trim_start_matches(['+', '-']).bytes().take_while(u8::is_ascii_digit).count();
+    let end = usize::from(text.starts_with(['+', '-'])) + digits;
+    (digits > 0).then(|| text[..end].parse().ok()).flatten()
+}
+
 /// Parse a `.key` file. Never fails: a malformed file simply yields no nodes, which
 /// the coverage audit reports as undecoded rather than crashing a level sweep.
 pub fn parse(text: &str) -> Key {
@@ -133,8 +148,8 @@ pub fn parse(text: &str) -> Key {
                     }
                     let tokens = numbers(row);
                     let pair = (
-                        tokens.first().and_then(|v| v.parse::<f32>().ok()),
-                        tokens.get(1).and_then(|v| v.parse::<u32>().ok()),
+                        tokens.first().and_then(|v| scan_float(v)),
+                        tokens.get(1).and_then(|v| scan_int(v)).map(|message| message as u32),
                     );
                     let (Some(frame), Some(message)) = pair else {
                         // The loader's failed `%f %d` read aborts the whole key.
@@ -270,5 +285,10 @@ mod tests {
         assert_eq!((key.frames, key.nodes.len(), key.markers.len()), (0, 0, 0), "nine markers did not fail the key");
         let key = parse(&text.replacen("6.000000 5", "x", 1));
         assert_eq!((key.frames, key.nodes.len(), key.markers.len()), (0, 0, 0), "an unreadable marker row did not fail the key");
+        // `sscanf("%f %d")` reads `4.000000` as 4 and `-1` as -1; both load.
+        let key = parse(&text.replacen("6.000000 5", "6.000000 4.000000", 1));
+        assert_eq!(key.markers[1], (6.0, 4), "a float message field loads as its integer prefix");
+        let key = parse(&text.replacen("6.000000 5", "6x -1", 1));
+        assert_eq!(key.markers[1], (6.0, u32::MAX), "a trailing sign and text after the float load");
     }
 }
