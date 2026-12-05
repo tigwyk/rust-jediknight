@@ -6043,7 +6043,7 @@ fn main() {
         // player at the first the class's full test refuses. Level 1's first armed actor stands in an
         // alcove — walls 0.3, 0.65 and 0.97 units away on three sides and one 1.6 units ahead — so the
         // 3-unit spots are all walled and the first clear one is the short one.
-        let eye = rt.ai_eye(actor);
+        let eye = rt.sith_ai_fire_point(actor);
         let around = |offset: (f32, f32)| [at[0] + offset.0, at[1] + offset.1, at[2]];
         let mut spot = None;
         'spots: for distance in [3.0f32, 1.5, 0.75] {

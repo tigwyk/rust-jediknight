@@ -8266,19 +8266,6 @@ impl Runtime {
         false
     }
 
-    /// The eye `sithAI_sub_4EAD60` raises above the body: one template radius plus the engine's
-    /// 0.01 bias — the same point `ai_tick`'s sight preamble casts from.
-    pub(crate) fn ai_eye(&self, index: usize) -> [f32; 3] {
-        let Some(t) = self.things.get(index) else { return [0.0; 3] };
-        let radius = self
-            .templates
-            .get(index)
-            .and_then(|name| self.template_hit.get(&name.to_ascii_lowercase()))
-            .map(|(radius, _)| *radius)
-            .unwrap_or(0.065);
-        [t.pos[0], t.pos[1], t.pos[2] + radius + 0.01]
-    }
-
     /// `sithAI_sub_4EB300` (`0x4eb300`): can the body reach `goal` from `from`? Answers the
     /// engine's code with the direction and distance it reports: past `maxsightdist` is 1; the
     /// cone arm (`param_4 > -1.0`, code 2) when the caller passes a limit; a `0x2102` sweep of
@@ -8564,8 +8551,10 @@ impl Runtime {
         let Some(class) = self.ai.get(&index).cloned() else { return false };
         let Some(pos) = self.things.get(index).map(|t| t.pos) else { return false };
         let Some(tpos) = self.ai_thing_pos(target) else { return false };
-        let eye = self.ai_eye(index);
-        let sight = self.check_sight_thing(index, eye, target, -1.0, class.sightdist);
+        // `0x50b1ca`: `sithAI_CheckSightThing(thing, thing + 0xb8, target, -1.0, class + 0x14, 0)`
+        // — from the bare position, no cone, the class's sight distance. Only `sithAI_sub_4EAD60`
+        // casts from the fire point.
+        let sight = self.check_sight_thing(index, pos, target, -1.0, class.sightdist);
         if sight != 0 {
             self.ai_flags.insert(index, (flags & !0xA00) | 0x4);
             return true;
@@ -8638,10 +8627,10 @@ impl Runtime {
             self.ai_rearm(index, slot, self.time + 5.0);
             let target = target.expect("checked");
             let tpos = self.ai_thing_pos(target).expect("checked");
-            let Some(class) = self.ai.get(&index).cloned() else { return false };
             let Some(pos) = self.things.get(index).map(|t| t.pos) else { return false };
-            let eye = self.ai_eye(index);
-            let sight = self.check_sight_thing(index, eye, target, -1.0, class.sightdist);
+            // `0x50af7e`: from the bare position, no cone, and the range is the line's own first
+            // number (`*(instinct + 0xc)`, `Flee 1.0, ...`: one unit), not the class's sight distance.
+            let sight = self.check_sight_thing(index, pos, target, -1.0, instinct.weight);
             if sight == 0 {
                 if event == 0 {
                     return false;
@@ -8866,7 +8855,7 @@ impl Runtime {
             from,
             yaw: self.things.get(index).map(|t| t.yaw).unwrap_or(0.0),
             sector: self.things.get(index).map(|t| t.sector).unwrap_or(-1),
-            eye: self.ai_eye(index),
+            eye: self.sith_ai_fire_point(index),
             target: self.ai_last_seen.get(&index).copied().unwrap_or(from),
             sighted: false,
             health: self.things.get(index).map(|t| t.health).unwrap_or(0.0),
@@ -9804,20 +9793,11 @@ impl Runtime {
             thing.ai_wait = (thing.ai_wait - dt).max(0.0);
             let ready = thing.ai_wait <= 0.0;
             let (from, yaw, health) = (thing.pos, thing.yaw, thing.health);
-            // `sithAI_sub_4EAD60` builds the sight eye from the thing's model offset, above the
-            // body's origin. An actor standing on a table, a crate or a balcony therefore casts its
-            // sight ray from above that surface, and the ray leaves the solid thing it stands on;
-            // the port's ray started *on* the surface, its leaf was skipped by the solid test, and
-            // level 1's upstairs Greedo saw the player straight through the balcony floor and
-            // turned while retail's actor never moved.
-            let eye = {
-                let radius = self
-                    .template_hit
-                    .get(&ai_template.to_ascii_lowercase())
-                    .map(|(radius, _)| *radius)
-                    .unwrap_or(0.065);
-                [from[0], from[1], from[2] + radius + 0.01]
-            };
+            // The sight eye is `sithAI_sub_4EAD60`'s (`0x4ead60`) `ai + 0x208`: the fire point, the
+            // thing's position plus its orient over the template's `fireoffset=`. The port's own
+            // eye, one radius and 0.01 above the body, had no engine source: every other AI line in
+            // the engine starts at the bare position.
+            let eye = self.sith_ai_fire_point(index);
             let mut want_yaw = yaw;
             let look = self.ai_look.get(&index).copied();
             // `AISetLookPos` is a standing turn: it decides facing whenever the legs are not carrying
@@ -9828,7 +9808,7 @@ impl Runtime {
             // No instinct class means no sight and no instincts: a class-less actor still walks a
             // destination a script gave it, but it never spots the player on its own.
             // Sight is `sithAI_CheckSightThing` (`0x4eb090`, `Runtime::check_sight_thing`) from
-            // the eye `sithAI_sub_4EAD60` raises above the body: the engine's one test covers the
+            // the fire point, as `sithAI_sub_4EAD60` calls it: the engine's one test covers the
             // range (the target's radius removed twice), the class's sideways-component cone, and
             // the collision ray — where the port's old pair tested `Ai::sees` from the body origin
             // and only then the two segment tests.
@@ -12530,11 +12510,14 @@ impl Runtime {
         [unit[0] / len * speed, unit[1] / len * speed, unit[2] / len * speed]
     }
 
-    /// The engine's fire point `ai + 0x82`: `pos + orient * thing[0x17c]`
-    /// (`sithAI_sub_4EAD60` `0x4ead60`). A template without `fireoffset=` transforms the zero
-    /// vector and the bolt leaves the body's origin, as the engine's does; the player's
-    /// one-unit-ahead fallback in `fire_toward` is a player-path stand-in, not this rule.
-    fn sith_ai_fire_point(&self, index: usize) -> [f32; 3] {
+    /// The engine's fire point `ai + 0x208`: `rdMatrix_TransformVector34(ai + 0x208, thing + 0x17c,
+    /// thing + 0x88)` over the thing's orient, then `+ thing + 0xb8` (`sithAI_sub_4EAD60`
+    /// `0x4ead60`). It is also the eye the target refresh casts its sight line from, the one AI
+    /// line in the engine that does not start at the bare position. `thing + 0x17c` is the
+    /// template's `fireoffset=`, so a template without one casts from the body's origin and its
+    /// bolt leaves there too, as the engine's does; the player's one-unit-ahead fallback in
+    /// `fire_toward` is a player-path stand-in, not this rule.
+    pub(crate) fn sith_ai_fire_point(&self, index: usize) -> [f32; 3] {
         let Some(t) = self.things.get(index) else { return [0.0; 3] };
         let offset = self
             .templates
@@ -29287,14 +29270,16 @@ mod tests {
 
     /// `flee` (`0x50aeb0`): event `0x100` with the target visible walks away at speed 2.5 and
     /// looks there; the class's own duration (shipped 1.0 s) ends the mode — the target is
-    /// dropped, `0x200 | 0x800` clear, bit 4 set, the instinct's clock zeroed.
+    /// dropped, `0x200 | 0x800` clear, bit 4 set, the instinct's clock zeroed. The engine's sight
+    /// call (`0x50af7e`) takes its range from the line's own first number, so the target stands
+    /// within `Flee`'s 1.5.
     #[test]
     fn flee_walks_on_its_events_and_expires_on_its_duration() {
         let mut rt = door_runtime();
         let mut actor = rt.things[0].clone();
         actor.pos = [0.0, 0.0, 0.0];
         let mut player = rt.things[0].clone();
-        player.pos = [3.0, 0.0, 0.0];
+        player.pos = [1.5, 0.0, 0.0]; // inside the line's own sight range
         rt.things = vec![player, actor];
         rt.templates = vec!["walkplayer".into(), "tuskan".into()];
         rt.types = vec![10, 2];
@@ -29870,57 +29855,63 @@ mod tests {
         );
     }
 
-    /// `sithAI_sub_4EAD60` builds the sight eye from the thing's model offset above its origin
-    /// (`rdMatrix_TransformVector34` over `thing + 0x17c`), and `sithAI_CheckSightThing` casts from
-    /// that eye. The door encounter's `greedo` 236 stands behind the balcony rail: the origin-to-origin
-    /// line is clear while the eye's line crosses the rail, and retail's actor never acquires the body.
+    /// `sithAI_sub_4EAD60` (`0x4ead60`) casts its sight line from the fire point, `ai + 0x208`:
+    /// `rdMatrix_TransformVector34` of the template's `fireoffset=` (`thing + 0x17c`) through the
+    /// thing's orient, added to its position. A template without `fireoffset=` therefore scans from
+    /// the body's origin, and one with a raised muzzle from above it. The port's own eye, one
+    /// radius and 0.01 above the body, had no engine source.
     #[test]
-    fn the_scan_casts_from_the_models_eye_point() {
-        let mut rt = door_runtime();
-        // A rail between the two at 0.505..0.565 above the floor: the thing-origin ray (z 0.5) passes
-        // under it, the eye ray (z 0.575 -> 0.463, the body an eye below the player's pose) crosses it,
-        // which is the balcony the door gunner stands behind.
-        let solids = crate::collide::test_room_walled(
-            [0.0, 1.0, 0.0],
-            [0.0, 1.0, 0.0],
-            vec![[-1.0, 1.0, 0.505], [1.0, 1.0, 0.505], [1.0, 1.0, 0.565], [-1.0, 1.0, 0.565]],
-        );
-        rt.solids = Some(std::sync::Arc::new(solids));
-        let mut actor = rt.things[0].clone();
-        actor.pos = [0.0, 0.0, 0.5];
-        actor.yaw = 0.0;
-        actor.sector = 0; // the sight sweep starts in the looker's sector
-        let mut player = rt.things[0].clone();
-        player.pos = [0.0, 2.0, 0.5];
-        player.flags = 0x4;
-        rt.things = vec![player, actor];
-        rt.templates = vec!["walkplayer".into(), "greedo".into()];
-        rt.types = vec![10, 2];
-        rt.ai.insert(
-            1,
-            crate::ai::parse(
-                "alignment=-1.0, rank=0.5, fov=200, maxstep=0.6, sightdist=5.0, heardist=2.0, accuracy=0.25\n\n\
-                 LookForTarget 500.0, 50000.0\n",
-            ),
-        );
-        // Awake (the scan's own gate) and `0x200`, which holds `sithAI_CanDetectSightThing`'s chance
-        // at 1.0 — this grades the sight ray, not the random draw.
-        rt.ai_flags.insert(1, 0x204);
+    fn the_scan_casts_from_the_fire_point() {
+        // A rail between the two at 0.505..0.565 above the floor. The line from the body's origin
+        // (z 0.5) to the player's body (z 0.463, an eye below its pose, two units on) is at z 0.4815
+        // where it passes the rail, under it; the line from a muzzle 0.12 up (z 0.62) is at z 0.5415,
+        // inside it.
+        let scan = |fire_offset: Option<[f32; 3]>| {
+            let mut rt = door_runtime();
+            let solids = crate::collide::test_room_walled(
+                [0.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                vec![[-1.0, 1.0, 0.505], [1.0, 1.0, 0.505], [1.0, 1.0, 0.565], [-1.0, 1.0, 0.565]],
+            );
+            rt.solids = Some(std::sync::Arc::new(solids));
+            let mut actor = rt.things[0].clone();
+            actor.pos = [0.0, 0.0, 0.5];
+            actor.yaw = 0.0;
+            actor.sector = 0; // the sight sweep starts in the looker's sector
+            let mut player = rt.things[0].clone();
+            player.pos = [0.0, 2.0, 0.5];
+            player.flags = 0x4;
+            rt.things = vec![player, actor];
+            rt.templates = vec!["walkplayer".into(), "greedo".into()];
+            rt.types = vec![10, 2];
+            rt.ai.insert(
+                1,
+                crate::ai::parse(
+                    "alignment=-1.0, rank=0.5, fov=200, maxstep=0.6, sightdist=5.0, heardist=2.0, accuracy=0.25\n\n\
+                     LookForTarget 500.0, 50000.0\n",
+                ),
+            );
+            // Awake (the scan's own gate) and `0x200`, which holds `sithAI_CanDetectSightThing`'s
+            // chance at 1.0 — this grades the sight ray, not the random draw.
+            rt.ai_flags.insert(1, 0x204);
+            if let Some(offset) = fire_offset {
+                rt.template_fire_offset.insert("greedo".into(), offset);
+            }
+            rt.ai_tick(0, 0.1);
+            rt.ai_last_seen.contains_key(&1)
+        };
+        assert!(scan(None), "a template without `fireoffset=` did not scan from its body's origin");
         assert!(
-            !rt.solids.as_ref().unwrap().segment_blocked([0.0, 0.0, 0.5], [0.0, 2.0, 0.5]),
-            "the fixture must leave the thing-origin line clear"
-        );
-        rt.ai_tick(0, 0.1);
-        assert!(
-            !rt.ai_last_seen.contains_key(&1),
-            "the scan saw through the rail: it cast from the thing origin, not the model's eye"
+            !scan(Some([0.0, 0.0, 0.12])),
+            "the scan saw through the rail: it did not cast from the fire point"
         );
     }
 
     /// The scan's range gate is `sithAI_CheckSightThing`'s **twice** radius-subtracted distance
     /// (`param_5 < dist − r` on a `dist` that already removed `r`): a body stays visible out to
     /// `sightdist + 2·radius` of centre. `Ai::sees` refuses this target (5.05 > 5.0); the scan
-    /// accepts it because the eye→centre length 5.0506 − 2 × 0.065 = 4.92 <= 5.0.
+    /// accepts it because the fire point (the body's origin here) to the player's body is 5.0501
+    /// long, and 5.0501 − 2 × 0.065 = 4.92 <= 5.0.
     #[test]
     fn the_scan_accepts_a_body_edge_inside_sightdist() {
         let mut rt = door_runtime();
@@ -29942,7 +29933,7 @@ mod tests {
         );
         let ai = rt.ai[&1].clone();
         // The plain range test the scan used to apply refuses this body...
-        assert!(!ai.sees([0.0, 0.0, 0.575], 0.0, [0.0, 5.05, 0.5]), "sanity: centre is out of range");
+        assert!(!ai.sees([0.0, 0.0, 0.5], 0.0, [0.0, 5.05, 0.5]), "sanity: centre is out of range");
         rt.ai_flags.insert(1, 0x4); // branch A: awake, searching bit clear (0x200 routes to branch B)
         rt.ai_last_seen.clear();
         rt.ai_tick(0, 0.1);
