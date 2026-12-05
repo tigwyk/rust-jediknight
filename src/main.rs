@@ -26800,6 +26800,7 @@ fn solid_things_at(
                     thing_flags: shape.thing_flags,
                     collide: shape.collide,
                     owner: None,
+                    owner_signature: None,
                 })
             } else {
                 Some(collide::ThingSolid {
@@ -26819,6 +26820,7 @@ fn solid_things_at(
                     thing_flags: shape.thing_flags,
                     collide: shape.collide,
                     owner: None,
+                    owner_signature: None,
                 })
             }
         })
@@ -33752,7 +33754,7 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
         let mut room = collide::test_room();
         room.set_things(vec![collide::ThingSolid {
             index: 1, centre: [0.0, 0.0, -0.9], origin: [0.0, 0.0, -0.9], radius: 0.1, z_min: -0.9, z_max: -0.7,
-            sector: 0, half: None, yaw: 0.0, angles: [0.0; 3], mesh: None, thing_flags: 0, collide: 1, owner: None,
+            sector: 0, half: None, yaw: 0.0, angles: [0.0; 3], mesh: None, thing_flags: 0, collide: 1, owner: None, owner_signature: None,
             kind: 2, item: false,
         }]);
         let mut host = CogHost { cogs: &world.cogs, instances: &mut sim.instances, world: handle.clone() };
@@ -34187,7 +34189,7 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
             let solid = |index: usize, centre: [f32; 3], kind: u32| collide::ThingSolid {
                 index, centre, origin: centre, radius: 0.1, z_min: centre[2] - 0.1, z_max: centre[2] + 0.1,
                 sector: 0, half: None, yaw: 0.0, angles: [0.0; 3], mesh: None, thing_flags: 0, collide: 1,
-                kind, owner: None, item: false,
+                kind, owner: None, owner_signature: None, item: false,
             };
             solids.set_things(vec![solid(0, [-2.0, 0.0, 0.0], 7), solid(1, [-1.3, 0.0, 0.0], 10)]);
             let handle = runtime::Runtime::handle(&level);
@@ -34563,7 +34565,7 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
                 index: 1, centre: [0.4, 0.0, 0.0], origin: [0.4, 0.0, 0.0],
                 sector: 0, radius: 0.1, z_min: -0.1, z_max: 0.1, half: None,
                 yaw: 0.0, angles: [0.0; 3], mesh: None, thing_flags: 0,
-                collide: 1, owner: None, kind: 10, item: false,
+                collide: 1, owner: None, owner_signature: None, kind: 10, item: false,
             }]);
         }
         let handle = runtime::Runtime::handle(&level);
@@ -34641,7 +34643,7 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
             index: 1, centre: [0.5, 0.0, 0.1], origin: [0.5, 0.0, 0.1],
             sector: 0, radius: 0.125, z_min: 0.0, z_max: 0.2, half: None, yaw: 0.0,
             angles: [0.0; 3],
-            mesh: None, thing_flags: 0x400, collide: 1, owner: None, kind: 2, item: false,
+            mesh: None, thing_flags: 0x400, collide: 1, owner: None, owner_signature: None, kind: 2, item: false,
         }]);
         let handle = runtime::Runtime::handle(&level);
         {
@@ -34716,13 +34718,13 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
                     index: 1, centre: [0.5, 0.0, 0.1875], origin: [0.5, 0.0, 0.1875],
                     sector: 0, radius: 0.125, z_min: 0.18, z_max: 0.19, half: None, yaw: 0.0,
                     angles: [0.0; 3],
-                    mesh: None, thing_flags: 0, collide: 1, owner: None, kind: 5, item: true,
+                    mesh: None, thing_flags: 0, collide: 1, owner: None, owner_signature: None, kind: 5, item: true,
                 },
                 collide::ThingSolid {
                     index: 2, centre: blocker, origin: blocker,
                     sector: 0, radius: 0.04, z_min: 0.05, z_max: 0.14, half: None, yaw: 0.0,
                     angles: [0.0; 3],
-                    mesh: None, thing_flags: 0x200, collide: 1, owner: None, kind: 7, item: false,
+                    mesh: None, thing_flags: 0x200, collide: 1, owner: None, owner_signature: None, kind: 7, item: false,
                 },
             ]);
         };
@@ -35227,6 +35229,7 @@ mod walker_tests {
             thing_flags: 0x40,
             collide: 3,
             owner: None,
+            owner_signature: None,
             kind: 7,
             item: false,
         }]);

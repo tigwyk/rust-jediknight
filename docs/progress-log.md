@@ -12518,3 +12518,38 @@ still does not dodge past that thing, which is the dodge arm's own sight line.
 Readings: 639 tests pass. The encounter gate reads 0 drifts and 0 failures, the route gate
 passes its committed oracle with 2 mismatches against the retail prefix, and the audio gate
 passes with its one drift (tick 180 `01cantinaband02.wav`). No fixture moved.
+
+## The collision owner chains run the engine's rule (row 208)
+
+`mover_thing_admitted` compared owners by slot alone, never read the mover's own typeflag, and
+skipped a weapon mover's owner whether or not the weapon carried the exclusion bit.
+
+The engine (`sithCollision_SearchForThingCollisions`, `0x4e8430:79-88`) runs the chain once per
+side: a type-3 side whose typeflags carry `0x1` and that has an owner (`+0x80`) skips the
+counterpart when the counterpart's owner is the same owner, or is the counterpart itself. "The
+same owner" is the same slot **and** the same recorded serial (`+0x84`), which is how a reused
+owner slot reads as a stranger. A weapon without `0x1` (debris) carries no chain.
+
+Three pieces of state carry it: `MoveState::type_flags` (the mover's `thing + 0x130`) and
+`owner_signature`, `ThingSolid::owner_signature` for the hit, and `ThingState::owner_signature`
+on the weapon, written where `fire_toward` builds the shot (the parent's signature, `+0x74`, as
+`sithThing_CreateThingAtPos` copies it) and where `spawn_created` records the creator. The
+fields were added to every literal construction by script and the long lines wrapped by hand;
+the repo is not `rustfmt`-clean, so the formatter was not run over it.
+
+One gap closed on the way: a fired weapon's volume was registered before its owner existed, so
+the hit-side chain never saw a spawned weapon's owner. `spawn_created` registers the volume
+again after the owner is written.
+
+Held by `the_owner_chain_excludes_a_weapons_own_side` (same owner: no contact; the owner's slot
+reused: contact; debris without `0x1`: contact; the owner itself: no contact) and
+`a_fired_weapon_carries_its_owner_and_the_owners_signature` (the thing and its volume both
+carry the chain).
+
+Remainder, named on the row: the engine's "is the counterpart itself" clause also matches the
+recorded serial against the counterpart's own `+0x74`; the port compares the slot there, which
+is wrong only for a reused slot.
+
+Readings: 640 tests pass. The encounter gate reads 0 drifts and 0 failures, the route gate
+passes its committed oracle with 2 mismatches against the retail prefix, and the audio gate
+passes with its one drift (tick 180 `01cantinaband02.wav`). No fixture moved.
