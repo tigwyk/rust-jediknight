@@ -132,12 +132,16 @@ pub fn parse(text: &str) -> Key {
                         continue;
                     }
                     let tokens = numbers(row);
-                    if let (Some(frame), Some(message)) = (
-                        tokens.first().and_then(|v| v.parse().ok()),
-                        tokens.get(1).and_then(|v| v.parse().ok()),
-                    ) {
-                        key.markers.push((frame, message));
-                    }
+                    let pair = (
+                        tokens.first().and_then(|v| v.parse::<f32>().ok()),
+                        tokens.get(1).and_then(|v| v.parse::<u32>().ok()),
+                    );
+                    let (Some(frame), Some(message)) = pair else {
+                        // The loader's failed `%f %d` read aborts the whole key.
+                        key = Key::default();
+                        return key;
+                    };
+                    key.markers.push((frame, message));
                 }
                 continue;
             }
@@ -264,5 +268,7 @@ mod tests {
         assert_eq!(key.nodes.len(), 1, "the nodes after the markers still load");
         let key = parse(&text.replacen("MARKERS 2", "MARKERS 9", 1));
         assert_eq!((key.frames, key.nodes.len(), key.markers.len()), (0, 0, 0), "nine markers did not fail the key");
+        let key = parse(&text.replacen("6.000000 5", "x", 1));
+        assert_eq!((key.frames, key.nodes.len(), key.markers.len()), (0, 0, 0), "an unreadable marker row did not fail the key");
     }
 }
