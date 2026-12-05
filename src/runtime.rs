@@ -24496,6 +24496,11 @@ mod tests {
         rt.saber_record.get_mut(&0).unwrap().surfaces.push(3);
         rt.call("jkEnableSaber", &swing(160.0, 0.3, 1.2));
         let again = record(&rt);
+        assert_eq!(
+            (again.damage, again.dist, again.third, again.surfaces.len()),
+            (160.0, 0.3, 1.2, 0),
+            "the second swing carries its own numbers and empty lists"
+        );
         rt.call("jkDisableSaber", &[Value::Num(0.0)]);
         assert!(!record(&rt).active, "jkDisableSaber cleared the active word");
     }
