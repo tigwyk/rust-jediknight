@@ -720,6 +720,7 @@ FACE NORMALS
             fps: 15.0,
             joints: 2,
             declared_nodes: 2,
+            markers: Vec::new(),
             nodes: vec![
                 crate::key::Node {
                     mesh: "K_B".into(),
