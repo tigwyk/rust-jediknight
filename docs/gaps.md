@@ -85,7 +85,9 @@ both multiplayer-only screens.
 
 **0 stubbed, 0 errors** across the 34 levels (`--cog-check`). That number counts the unhandled calls
 the check's cold-start run reaches; it is not a count of the verbs the shipped scripts call. A verb
-called behind a guard that run leaves closed is not counted. The call sites are listed by
+called behind a guard that run leaves closed is not counted, and the check runs only the scripts a
+level places: the weapon, force and item scripts attached through `items.dat` are outside it
+(`--weapons` is the check that runs those). The call sites are listed by
 `tools/parity/verb-coverage.py`, and the absent ones are ranked in `docs/backlog.md`.
 
 The check runs **every label each script declares**, not just `startup` and its declared `message:`

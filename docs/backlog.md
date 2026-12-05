@@ -6,13 +6,13 @@ hold it with one test, then strike its line here.
 
 ## What the numbers are
 
-Three static sources; nothing was run.
+The table comes from three static sources; the gate run and the unit test named below it are separate.
 
 | Measure | Value | What it covers |
 |---|---|---|
 | Engine COG verbs registered (`sithCogFunction*_Startup`, `jkCog_RegisterVerbs`) | 450 | every verb a script can call |
-| Of those, quoted by name somewhere in `src/` | 299 | a quoted name means dispatched, not correct |
-| Absent from `src/` | 151 | each answers `0.0` and does nothing |
+| Of those, routed by the port (`Runtime::handles`, the interpreter's early routes or its builtins) | 297 | routed means answered, not correct |
+| Absent from the port | 153 | each answers `0.0` and does nothing |
 | Absent and called by a shipped script | 29 | 540 COGs and 35 JKLs in `Res2`, `JK1`, `JK1CTF`, `JK1MP` GOBs |
 | Absent and called by a script a level loads | 23 | placed in a `.jkl` cog list, or attached by `items.dat`'s `cog=` column |
 | Absent and called by a story script a level loads | 13 | the campaign; 2 of those are a debug print and an option read |
@@ -24,8 +24,10 @@ levels. It counts the unhandled calls its cold-start run reaches (`an_unhandled_
 holds that a reached call is counted), so it reaches none of the call sites below: each sits behind a
 guard that run leaves closed, or past a wait it does not sit out. Two were read: `06_brokendoor` reaches
 `SkipToFrame` only once the door has been opened `numopens` times, and `03_paddlepool` reaches
-`ClearSectorFlags` only once both switches are thrown. The gate's zero is true of what the levels execute
-with no player; it says nothing about the call sites.
+`ClearSectorFlags` only once both switches are thrown. The gate also runs only the scripts a level
+places: the weapon, force and item scripts attached through `items.dat` are outside it (`--weapons`
+runs those). The gate's zero is true of what the placed scripts execute with no player; it says
+nothing about the call sites.
 
 Two other counts were taken and are **not** coverage figures. By address, `src/` quotes 722 of the 2,401
 functions in `decomp/`: the search misses ports that do not quote the address (`sithThing_SetSector`) and
@@ -64,13 +66,19 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
    takeable again with it. Size S.
 9. **`SetFaceType`** `0x5006a0` (in `decomp/`) and **`SetSurfaceMat`** `0x500410` (not in `decomp/`) in
    `03_paddlepool`; **`SetThingCollideSize`** `0x505200` (in `decomp/`) in `class_sequencer`. Size S each.
-10. **Force-power selection** (verified). The port has no current-power slot: `use_bin` sends `activated`
+10. **The auto-switch default** (verified). `Runtime::auto_switch` starts at 1; `sithWeapon_InitDefaults`
+    (`0x4d3430`) sets the engine's word to 3, the one `sithWeapon_WriteConf` prints as `autoSwitch`. Four
+    weapon scripts (`weap_concrifle`, `weap_raildet`, `weap_seqcharge`, `weap_thermdet`) answer a low
+    priority to `AutoSelectWeapon(player, 1)` unless bit 2 is set (`if ((selectMode == 1) &&
+    !(GetAutoSwitch() & 2)) ReturnEx(...)`), so the port never auto-selects them that way. Size S, one
+    constant; the getter's body is not in `decomp/`.
+11. **Force-power selection** (verified). The port has no current-power slot: `use_bin` sends `activated`
     at once. All 14 `force_*.cog` handle `selected` by printing the power's name, which never arrives.
     `sithInventory_SelectPower` `0x4d3330`, `SelectPowerPrior` `0x4d1a30`, `SelectPowerFollowing`
     `0x4d1b90`, `GetCurPower` `0x4d1770`. Size M, beside `set_current_weapon`.
-11. **Difficulty** (verified). `sithActor_SetDifficulty` `0x4ecb70` scales health on Easy and Hard; the port
+12. **Difficulty** (verified). `sithActor_SetDifficulty` `0x4ecb70` scales health on Easy and Hard; the port
     is Medium only and `getdifficulty` answers `1`. Size M.
-12. **Player look** (not verified). A subsystem read reports that `sithControl_PlayerLook` (`0x4d8f40`, no
+13. **Player look** (not verified). A subsystem read reports that `sithControl_PlayerLook` (`0x4d8f40`, no
     direct callers) pitches only the head, clamps by the template's head-pitch limits and recentres after a
     key turn, where the port applies mouse delta to body yaw and pitch. Read the control-callback
     registration before porting; the route gate's scripted turns do not cover mouse look.
@@ -108,15 +116,18 @@ port has no netcode, so these are gaps only if multiplayer is wanted.
 
 - `GetAutoReload` (58 calls, every `pow_*.cog`): `sithWeapon_InitDefaults` sets it to 0, so the port's `0.0`
   is the engine's default. Only the option toggle is missing.
+- `GetAutoPickup`: the port starts at 1, the engine's default.
 - A killed actor becoming a corpse: present. `sith_actor_destroy_actor` converts it on the next update; the
   engine does it in `sithActor_KillActor` at once.
 - `PrintFlex` and `PrintVector`: console debug output.
 - Scripts no level loads: `08_spotlight` (`SkipToFrame`), `00_breakingglass` (`GetNumSurfaceVertices`,
   `GetSurfaceNormal`, `GetSurfaceVertexPos`), `vectortest`. They are in `Res2.gob` and placed nowhere.
+- `GetFaceLightMode` (`0x5008a0`): `Runtime::call` answers it and no route names it, so a script's call
+  would answer `0`. No shipped script calls it; the tool lists it last.
 - Software renderer (`rdClip`, `rdActive`, `std3D`), DirectPlay and DSS sync, Win32 and GOB plumbing:
   replaced by Bevy or not needed.
 
 ## Unread
 
-The 122 absent verbs no shipped script calls, the unnamed functions outside the renderer, `sithSound`,
-`sithCamera` and the HUD beyond the subsystem reads above. Item 12's read is the one to distrust most.
+The 124 absent verbs no shipped script calls, the unnamed functions outside the renderer, `sithSound`,
+`sithCamera` and the HUD beyond the subsystem reads above. Item 13's read is the one to distrust most.

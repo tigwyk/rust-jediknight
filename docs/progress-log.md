@@ -12561,12 +12561,12 @@ the tracker held no pickable item. `docs/backlog.md` is that list now, and `AGEN
 for the question "what is next".
 
 It rests on one measure that can be regenerated: `tools/parity/verb-coverage.py` reads the engine's
-verb tables out of `decomp/` (450 verbs), the names `src/` quotes (299 of them) and every call in
-the 540 COGs and 35 JKLs inside the shipped GOBs, with `#` lines and `//` comments dropped, and
-marks which scripts a level loads (a `.jkl` cog list or `items.dat`'s `cog=` column). The port lacks
-151 verbs; shipped scripts call 29 of those, scripts a level loads 23, and story scripts a level
-loads 13. Each absent verb answers `0.0` and does nothing, with no diagnostic. The tool reads three
-static sources and runs nothing.
+verb tables out of `decomp/` (450 verbs), the names the port routes (297 of them: `Runtime::handles`,
+the interpreter's early routes or its builtins) and every call in the 540 COGs and 35 JKLs inside
+the shipped GOBs, with `#` lines and `//` comments dropped, and marks which scripts a level loads (a
+`.jkl` cog list or `items.dat`'s `cog=` column). The port lacks 153 verbs; shipped scripts call 29
+of those, scripts a level loads 23, and story scripts a level loads 13. Each absent verb answers
+`0.0` and does nothing, with no diagnostic. The tool reads three static sources and runs nothing.
 
 Two counts were taken and are recorded as non-figures: the by-address census (`src/` quotes 722 of
 the 2,401 functions in `decomp/`, missing ports that do not quote the address and counting doc
@@ -12592,3 +12592,14 @@ scripts call", and that test is the only code change.
 Top of the list is the player's lightsaber, which `Runtime::saber_swing`'s own comments describe as
 a stand-in; `cog/weap_saber.cog` passes `jkEnableSaber(player, 50, 0.15, 0.25)` and the port
 discards it.
+
+The dispatcher diff that precise routing needed added one finding and closed one. `Runtime::handles`,
+`Runtime::call` and the interpreter agree on every engine verb the scripts call, so no verb is
+claimed and left unanswered; `GetFaceLightMode` (`0x5008a0`) has an arm no route names, and no
+shipped script calls it. And `Runtime::auto_switch` starts at 1 where `sithWeapon_InitDefaults`
+(`0x4d3430`) sets 3: four weapon scripts answer `AutoSelectWeapon(player, 1)` a low priority unless
+bit 2 is set. Both are on the backlog; neither is changed here.
+
+The gate's scope is worth its sentence: `--cog-check` runs the scripts each level places, so the
+weapon, force and item scripts attached through `items.dat` are outside it. That is why the
+`pow_*.cog` call sites are invisible to a green gate even where no guard sits in front of them.
