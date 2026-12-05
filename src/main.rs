@@ -6040,26 +6040,30 @@ fn main() {
         rt.things[actor].pos = at;
         // The engine's own sight test (`sithAI_CheckSightThing`) picks both spots, since the level's
         // geometry decides: the victim at the first direction whose line is clear (no cone), the
-        // player at the first the class's full test refuses.
+        // player at the first the class's full test refuses. Level 1's first armed actor stands in an
+        // alcove — walls 0.3, 0.65 and 0.97 units away on three sides and one 1.6 units ahead — so the
+        // 3-unit spots are all walled and the first clear one is the short one.
         let eye = rt.ai_eye(actor);
         let around = |offset: (f32, f32)| [at[0] + offset.0, at[1] + offset.1, at[2]];
         let mut spot = None;
-        for offset in [
-            (0.0f32, 3.0f32), (3.0, 0.0), (-3.0, 0.0), (0.0, -3.0),
-            (2.2, 2.2), (-2.2, 2.2), (2.2, -2.2), (-2.2, -2.2),
-        ] {
-            rt.things[victim].pos = around(offset);
-            if rt.check_sight_thing(actor, eye, victim, -1.0, parsed.sightdist) == 0 {
-                spot = Some(around(offset));
-                break;
+        'spots: for distance in [3.0f32, 1.5, 0.75] {
+            for (dx, dy) in [
+                (0.0f32, 1.0f32), (1.0, 0.0), (-1.0, 0.0), (0.0, -1.0),
+                (0.7, 0.7), (-0.7, 0.7), (0.7, -0.7), (-0.7, -0.7),
+            ] {
+                let candidate = around((dx * distance, dy * distance));
+                rt.things[victim].pos = candidate;
+                if rt.check_sight_thing(actor, eye, victim, -1.0, parsed.sightdist) == 0 {
+                    spot = Some(candidate);
+                    break 'spots;
+                }
             }
         }
         if spot.is_none() {
-            // Level 3's actor stands in a niche with no clear line to any of these spots, so the
-            // fire-target verb cannot be shown here; the plain fire tests above already ran and the
-            // legs below still do.
+            // No clear spot up to 3 units away: the fire-target verb is not exercised on this
+            // level; the plain fire tests above already ran and the legs below still do.
             println!(
-                "  scripted: this level's actor has no clear line to any spot around {at:?}; AISetFireTarget is evidenced on an actor that can see"
+                "  scripted: this level's actor has no clear line to any spot up to 3 units around {at:?}; AISetFireTarget is not exercised here"
             );
         }
         if let Some(spot) = spot {

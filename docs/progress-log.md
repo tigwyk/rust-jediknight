@@ -12201,3 +12201,20 @@ of 2 of 342, the audio gate passing (16 events, retail drift 1 sample). `d120831
 refreshed fixtures (#178's head): 631 tests, the same 13 checks exit 0, the route gate the same
 two readings, the audio gate passing its oracle, its one-shot oracle (20 events) and the door
 oracle and fade, with a retail drift of 1 sample. The windowed encounter gate was not run.
+
+## `--ai`'s fire-target leg runs on level 1 again (#178)
+
+The sight sweep's commit left the leg skipped on level 1: its eight candidate spots, 3 units out,
+all answered no line, and the section on the sweep says the verb was evidenced on an actor that can
+see. It was not: no gate runs `--ai` on another level. A temporary print in the sight loop named
+the blockers, eight wall surfaces (1321, 1322, 1323, 1327, 1336 and 1348), none a floor and none a
+thing: level 1's first armed actor stands in an alcove with walls 0.3, 0.65 and 0.97 units away on
+three sides and one 1.6 units ahead. The leg now tries 3, 1.5 and 0.75 units in eight directions
+and takes the first spot the engine's test calls clear, which is 1.5 units ahead; the player goes
+where the class's full test refuses. The verb is exercised again: the actor turns to the target and
+fires one shot with the player out of sight. On a level with no clear spot the leg now says the
+verb is not exercised there.
+
+Readings: `--ai` passes headless and 631 tests pass. `--things`, which no gate runs, fails the same
+way on `main` (`4c07c2b`) and on this tree: after `PathMoveResume` the mover goes from x 6.88 back
+to 6.76 ("a resumed path move did not continue toward its frame"). It is not touched here.
