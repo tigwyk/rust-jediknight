@@ -12290,9 +12290,11 @@ slot is written whether or not the line is clear.
 
 Four consequences, each the engine's rule:
 
-- The first clear refresh of a target needs no roll, because a fresh block stores 0. The roll is for
-  a target that comes back: every refresh after a non-visible code rolls, at the scan's cadence and
-  at `PrimaryFire`'s 250 ms retry. The player is type 10 and is in the roll's own list.
+- The first refresh needs no roll, because a fresh block stores 0, and the scan names the player in
+  the slot before it looks, so a searching actor's first refresh already has its target. The roll is
+  for a target that comes back: every refresh after a non-visible code rolls, at the scan's cadence
+  and, once the word lets `PrimaryFire` call, at its 250 ms retry. The player is type 10 and is in
+  the roll's own list.
 - `AISetMode(actor, 0x200)` writes the word only. No target is named, `PrimaryFire` returns at once,
   and the memory-decay arm makes the actor search again so its scan finds. The shipped Cogs pair
   every `0x202` with an `AISetFireTarget` (`JK1.GOB`: `AISetMode`'s second argument is `0x2000` 19
@@ -12305,7 +12307,8 @@ Four consequences, each the engine's rule:
   the aim point, 0 looks where a physics target will be half a second on, 3 drops the owed shot. The
   pass's separate out-of-sight block is gone. The port's facing rule (a registered target wins the
   facing) tests the line itself from the fire point, because the record moves only where the
-  engine's callers move it.
+  engine's callers move it, and it follows the word's `0x2`: a slot the scan filled without a find
+  turns nothing.
 
 Tests: `the_first_clear_refresh_of_a_target_needs_no_roll` replaces
 `sight_detection_rolls_once_a_second_not_once_a_frame`, which pinned the one-per-second roll;
@@ -12324,14 +12327,35 @@ visible, and the player is type 10, so a refresh after that is a roll and the re
 toss. The scripted target's bearing is measured from where the body stands, since the scripted
 `AISetMovePos` of an earlier leg is still pending and carries the actor sideways.
 
-Readings: 633 tests pass and the 13 headless checks exit 0. The route gate passes its committed
-oracle (43 rows, 1 204 fields), with 2 mismatches against the retail prefix as before and 82 against
-the full retail trace (85 before). The audio gate passes with its one drift (tick 180
-`01cantinaband02.wav`, expected 0.300, trace 0.600) after a refresh of `level1-audio-port.tsv` and
-`level1-audio-schedule.tsv`; the door segment matches. What the refresh records: in the audio route
-the first troopers (things 181 and 182) scan first at 3.05 s, thing 182 finds the player at 3.57 s,
-and the first shot leaves at 4.33 s. The fixtures had the player's first body hit by 3.6 s, which is
-also retail's window for it. The difference is a target outside the cone at the first scan (code 2),
-the class's 500 ms scan interval and `PrimaryFire`'s first-shot delay after the find; none of the
-three is the port's to shorten. The route plays 16 one-shots (18 before). The windowed encounter gate
-was not run.
+A review of the change brought three more fixes, each held by a test. The detect roll reads the sight
+test's own distance: the engine passes `sithAI_CheckSightThing`'s output (`ai + 0x7c` from the fire
+point in `sithAI_sub_4EAD60`, `ai + 0x8d` from the body in `sithAI_sub_4EAF40`), the eye-to-target
+length less the target's radius, where `detect_chance` recomputed it body-to-body. `randomturn`
+(`0x50b700`) sets its look frame in the handler, as the engine's does: the pass's idle branch used to
+apply it, and an actor with a fire-target slot never takes that branch
+(`a_scanned_actor_still_turns_on_its_random_turn`). The facing rule follows the word's `0x2`, the bit
+the find writes (`an_actor_that_has_not_found_its_target_does_not_face_it`). One finding is filed,
+not fixed: `sithAICmd_PrimaryFire` sets no look frame on a fired shot (`0x509e40:61-74`; the setter
+is on the failure path at `:88`), and the port's committed arm does (#181).
+
+Readings: 635 tests pass and the 13 headless checks exit 0. The route gate passes its committed
+oracle (43 rows, 1 204 fields), with 2 mismatches against the retail prefix; against the full retail
+trace (`--route-compare` on `level1-route-retail.tsv`) 82 of 360 compared fields differ. The audio
+gate passes with its one drift (tick 180 `01cantinaband02.wav`, expected 0.300, trace 0.600) after a
+refresh of `level1-audio-port.tsv` and `level1-audio-schedule.tsv`; the door segment matches.
+
+What the refresh records, with `BK_AI_TRACE=2` on the audio route's replay: the first troopers
+(things 181 and 182) scan first at 3.05 s, thing 182 finds the player at 3.57 s, and the first shot
+leaves at 4.33 s. Retail's window for the first trooper shot ends at tick 216 (3.6 s), the old
+fixture's at 252 and the new trace's at 288; the player's first body hit sat in retail's and the old
+fixture's tick-216 window and sits in the tick-288 one now. The difference is a target outside the
+cone at the first scan (code 2), the class's 500 ms scan interval and `PrimaryFire`'s first-shot
+delay after the find; none of the three is the port's to shorten. `--audio-compare` against the
+retail fixture reports the one state difference for two traces whose sound events differ, so it does
+not grade the sounds; the committed port oracle does. The follow-up above moved one event more:
+thing 181's blind shot at its find (4.07 s) is gone. The trace shows why: the actor reached its find
+at a facing dot of 1.00 when the facing rule still turned an unfound actor, and reaches it at 0.77
+now, under the blind shot's 0.80 cone limit, so the reach test answers 2 and `shothit02.wav` moves
+from tick 250 to 504. The detect roll and the accuracy gate draw from one `rand()` stream, so every
+such change moves the later draws with it. The route plays 16 one-shots (18 before). The windowed
+encounter gate was not run.
