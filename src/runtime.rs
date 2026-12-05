@@ -14445,12 +14445,15 @@ impl Runtime {
         let Some(sector) = usize::try_from(source.sector).ok().filter(|s| *s < solids.sectors.len()) else {
             return true;
         };
-        let delta = [target.pos[0] - source.pos[0], target.pos[1] - source.pos[1], target.pos[2] - source.pos[2]];
+        // Both ends are the engine's `thing + 0xb8`, the body: `ai_thing_pos` drops the local
+        // player from its published eye.
+        let (Some(at), Some(end)) = (self.ai_thing_pos(from), self.ai_thing_pos(to)) else { return true };
+        let delta = [end[0] - at[0], end[1] - at[1], end[2] - at[2]];
         let dist = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
         let dir = if dist == 0.0 { delta } else { delta.map(|axis| axis / dist) };
         let flags = if any_adjoin { 0x2022 } else { 0x2122 };
         let mut search = crate::collide::CollisionSearch::new();
-        solids.search_for_collisions(sector, None, source.pos, dir, dist, 0.0, self.gates(), flags, &mut search);
+        solids.search_for_collisions(sector, None, at, dir, dist, 0.0, self.gates(), flags, &mut search);
         while let Some(record) = search.pop() {
             let crate::collide::CollisionRecord::Solid(hit) = record else { continue };
             match hit.thing {

@@ -12399,10 +12399,15 @@ wraps the `thing[3]` read, and falling out of it answers 3.
 The verb now calls that function, so a cog thing between the two hides the player, where the old
 stand-in saw through it. A missing thing still answers 0 (`00505060:14`).
 
-Held by `haslos_answers_by_the_nearest_record`: a clear line, a missing thing, a type-7 thing
-between, and a wall between.
+Both ends are the engine's `thing + 0xb8`, the body. The function read the published `pos`,
+which is the local player's eye, so it now takes both ends through `ai_thing_pos`. This moves
+`sithExplosion_MakeBlast`'s line to the player as well: no gate replay changed.
 
-Readings: 637 tests pass and 11 headless checks exit 0. The route gate passes its committed
+Held by `haslos_answers_by_the_nearest_record`: a clear line, a missing thing, a type-7 thing
+between, and a wall between. The body offset itself is held by
+`the_ai_reads_the_players_body_not_its_eye`.
+
+Readings: 637 tests pass and 13 headless checks exit 0. The route gate passes its committed
 oracle (43 rows, 1 204 fields) with 2 mismatches against the retail prefix, and the audio gate
 passes with its one drift (tick 180 `01cantinaband02.wav`); no fixture moved. The windowed
 encounter gate was not run.
