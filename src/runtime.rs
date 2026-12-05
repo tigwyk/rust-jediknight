@@ -538,6 +538,9 @@ pub struct CapturedPhase {
     /// `next_pass_ms`: the instinct scheduler's next pass over this actor — the earliest deadline of
     /// its instincts, so it is the shot for a gunner already firing and the scan otherwise.
     pub next_pass_ms: i64,
+    /// The capture's `target` column is non-zero: the actor holds the local player as its fire
+    /// target (`ai + 0x74`) at the origin.
+    pub target: bool,
 }
 
 /// Whether the door-encounter telemetry is on (`BK_ENCOUNTER_OUT`). A process-wide check: the flag
@@ -8230,8 +8233,14 @@ impl Runtime {
             let template = self.templates.get(index).cloned().unwrap_or_default();
             if std::env::var("BK_AI_TRACE").is_ok_and(|v| v == "2") {
                 eprintln!(
-                    "ai: {index} `{template}` scan at {:.2} s sight {sight} flags {flags:#x}",
-                    self.time
+                    "ai: {index} `{template}` scan at {:.2} s sight {sight} flags {flags:#x} yaw {} fov {} eye {:?} dir {:?} dist {} at {}",
+                    self.time,
+                    self.things.get(index).map(|t| t.yaw).unwrap_or(0.0),
+                    self.ai.get(&index).map(|c| c.fov).unwrap_or(0.0),
+                    self.sith_ai_fire_point(index),
+                    self.ai_fire_view.get(&index).map(|v| v.dir).unwrap_or([0.0; 3]),
+                    self.ai_fire_view.get(&index).map(|v| v.dist).unwrap_or(0.0),
+                    self.ai_fire_view.get(&index).map(|v| v.at).unwrap_or(0.0)
                 );
             }
             if sight == 0 {
@@ -9753,6 +9762,9 @@ impl Runtime {
                 continue;
             }
             self.ai_flags.insert(*index, phase.flags);
+            if phase.target && let Some(player) = self.local_player() {
+                self.ai_fire_target.insert(*index, player);
+            }
             if phase.fire_ms > 0
                 && let Some(body) = self.things.get_mut(*index)
             {
@@ -10085,6 +10097,15 @@ impl Runtime {
             // dispatch does: the record's code can be stale, and the shot's own refresh moves it.
             if scripted.is_none() && !engaged && aim.is_none() && !remembered && fleeing.is_none() {
                 // Nothing to act on: the actor stands where it is, turning to a scripted look target.
+                if std::env::var("BK_AI_TRACE").is_ok_and(|v| v == "2")
+                    && self.ai_flags.get(&index).copied().unwrap_or(0) & 0x2 != 0
+                {
+                    eprintln!(
+                        "ai: {index} word {:#x} accepts PrimaryFire but holds no fire target (time {:.2} s)",
+                        self.ai_flags.get(&index).copied().unwrap_or(0),
+                        self.time
+                    );
+                }
                 if let Some(thing) = self.things.get_mut(index) {
                     thing.ai_target = None;
                 }
@@ -21050,7 +21071,7 @@ mod tests {
         rt.seed_capture_phase(
             811_474_043,
             0,
-            &[(1, CapturedPhase { flags: 0x232, fire_ms: 0, acquire_ms: 0, next_pass_ms: 0 })],
+            &[(1, CapturedPhase { flags: 0x232, fire_ms: 0, acquire_ms: 0, next_pass_ms: 0, target: false })],
         );
         rt.ai_tick(0, 0.1);
         assert_eq!(rt.shots_fired, 1, "the gunner did not fire");
@@ -21096,9 +21117,9 @@ mod tests {
             4200,
             &[
                 // The capture's gunner: already engaged, next shot 104 ms after the origin.
-                (1, CapturedPhase { flags: 1586, fire_ms: 4304, acquire_ms: 4550, next_pass_ms: 4304 }),
+                (1, CapturedPhase { flags: 1586, fire_ms: 4304, acquire_ms: 4550, next_pass_ms: 4304, target: true }),
                 // A door actor only scanning: `acquire_next_ms` 4529, no shot scheduled.
-                (2, CapturedPhase { flags: 4, fire_ms: 0, acquire_ms: 4529, next_pass_ms: 4529 }),
+                (2, CapturedPhase { flags: 4, fire_ms: 0, acquire_ms: 4529, next_pass_ms: 4529, target: false }),
             ],
         );
         assert_eq!(crate::cog::random_state(), 811_474_043, "the capture's own rand() word");
@@ -30401,7 +30422,7 @@ fn haslos_answers_by_the_nearest_record() {
             4200,
             &[(
                 1,
-                CapturedPhase { flags: 4, fire_ms: 0, acquire_ms: 0, next_pass_ms: 0 },
+                CapturedPhase { flags: 4, fire_ms: 0, acquire_ms: 0, next_pass_ms: 0, target: false },
             )],
         );
         assert_eq!(scan_clock(&rt, 1), 4.2, "a captured 0 scan must be due now");
@@ -30412,7 +30433,7 @@ fn haslos_answers_by_the_nearest_record() {
             4200,
             &[(
                 1,
-                CapturedPhase { flags: 4, fire_ms: 0, acquire_ms: 4304, next_pass_ms: 4529 },
+                CapturedPhase { flags: 4, fire_ms: 0, acquire_ms: 4304, next_pass_ms: 4529, target: false },
             )],
         );
         assert!((scan_clock(&rt, 1) - 4.304).abs() < 1e-4, "the scan waited {}", scan_clock(&rt, 1));

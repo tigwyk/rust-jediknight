@@ -12411,3 +12411,42 @@ Readings: 637 tests pass and 13 headless checks exit 0. The route gate passes it
 oracle (43 rows, 1 204 fields) with 2 mismatches against the retail prefix, and the audio gate
 passes with its one drift (tick 180 `01cantinaband02.wav`); no fixture moved. The windowed
 encounter gate was not run.
+
+## The encounter seed carries the fire target (#180, #156, #166)
+
+The encounter gate reads 0 shots and a settled health of 100.0 on every build since #180
+(`e283ebd`). A bisect over the five merges after `9caf886` pins it there; each earlier commit
+reads 13 shots.
+
+The cause is in the capture harness, not the AI. The door encounter starts from the committed
+engine capture's origin block (`tools/parity/engine/route_door.tsv`, the default seed of
+`port-encounter.ps1`). Its `target` column is the fire target's pointer (`ai + 0x74`), and the
+capture shows ten door actors holding the player there, the gunner 154 among them with the word
+1586 (`0x632`). `seed_capture_phase` restored the word and the deadlines but never the target.
+Before #180 the fire block ran for any actor the port's per-tick sight test had marked, so the
+gunner fired without one. #180 removed that test, as it has no engine caller, and made a fire
+target what engages an actor: `sithAICmd_PrimaryFire` (`0x509e40`) returns 0 unless `ai + 0x74`
+is set. With the word's `0x200` bit set the scan takes its memory-decay arm and writes no
+target, so every seeded actor stood engaged by word and unarmed by slot.
+
+`CapturedPhase` now carries `target`, read from the `target` column (a capture without the
+column seeds none), and the seed names the local player as that actor's fire target. The AI code
+is unchanged. `BK_AI_TRACE=2` gained two lines: the scan's cone inputs (yaw, fov, eye, line) and
+an actor whose word accepts `PrimaryFire` but holds no target.
+
+Rejected: swapping the cone to the orientation's row 0. `sithAI_CheckSightThing` reads row 0 as
+the lateral term and row 1 (`0x94`, the vector `sithAI_sub_4EA630` turns the body along) as the
+ahead term, which is the port's `cone_holds` as it stands; the swap let actors facing away pass.
+
+Held by `the_committed_engine_capture_seeds_the_door_encounter_phase` (actors 154 and 151 carry
+the target).
+
+Readings: 637 tests pass. The encounter gate reads 0 drifts and 0 failures (13 shots, 13 hits,
+settled health 22.0 against 22.3) - its first clean run; the best before had one drift. The
+route gate passes its committed oracle and the audio gate its, with the one tick-180 drift; no
+fixture moved. The gate runs headless (`BK_HEADLESS=1`; its log says `mode: headless, no screen
+(capture)`), so "the windowed encounter gate was not run" in earlier sections was a wrong
+excuse: it should run on every AI change.
+
+A leaked `BK_EXIT_FRAMES=300` from the encounter run truncated the route and audio replays to
+9 rows on one pass; they pass with the variable unset.
