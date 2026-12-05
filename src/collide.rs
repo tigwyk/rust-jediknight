@@ -77,6 +77,8 @@ pub struct ThingSolid {
     /// carry `0x1`, else `None`; placed things have none. A weapon thing skips a mover that shares
     /// its owner or is its owner.
     pub owner: Option<usize>,
+    /// The owner's signature (`+0x84`) as the thing recorded it at creation.
+    pub owner_signature: Option<u32>,
     /// Type 5 (`item`): the (5,10) pair handler `0x4fbe10` always returns 0 — a walker meets an
     /// item's volume, records the contact and passes through; items never stop a move.
     pub item: bool,
@@ -995,6 +997,10 @@ pub struct MoveState {
     /// The owner thing (`+0x80`) a spawned weapon remembers; the walker has none. The
     /// owner-chain exclusion of `0x4e8430:79-88` compares it against each hit's owner.
     pub owner: Option<usize>,
+    /// The mover's typeflags (`thing + 0x130`): the owner-chain exclusion reads its bit `0x1`.
+    pub type_flags: u32,
+    /// The owner's signature (`+0x84`) as the mover recorded it at creation.
+    pub owner_signature: Option<u32>,
     /// The water-surface distance `sithPhysics_FindFloor`'s water branch records (`thing+0x48`):
     /// how far up the nearest dry-side crossing sits. `None` is the engine's "no crossing found",
     /// which clears the in-water hold.
@@ -1043,15 +1049,25 @@ fn pair_handler_present(mover: u32, hit: u32) -> bool {
 /// The mover-half gates of `0x4e8430:76-95` (a `mover != 0` search only):
 /// - `:77-78` the pair-handler cell (`mover*12 + hit`) must be non-zero, and neither thing may
 ///   carry thingflag `0x200`;
-/// - `:79-83` the mover's weapon/owner chain and `:84-88` the hit's: a type-3 side whose typeflags
-///   carry `0x1` and that has an owner (`+0x80`) skips a counterpart that shares its owner or that
-///   is its owner. `mover_index` is the mover's own thing, its search's first exclusion. The hit's
-///   flag is read where the registry lists it (`ThingSolid::owner`). shortcut: the serial words
-///   (`+0x84` against the other side's `+0x74`), which tell a reused slot from the owner itself, are
-///   not kept, nor is the mover's own flag, so a weapon mover without `0x1` (debris) skips its
-///   owner where the engine's admits it;
-/// - `:89-94` the attach exclusion: a mover attached (`+0x34 & 6`) to this very thing is skipped
-///   when its attach flags carry `8` or the search carries `0x40`.
+/// - `:79-88` the owner chains, run once per side (the mover's, then the hit's): a type-3 side
+///   whose typeflags carry `0x1` and that has an owner (`+0x80`) skips the counterpart when the
+///   counterpart's owner is the same owner, or is the counterpart itself. "The same owner" is
+///   the same slot **and** the same recorded serial (`+0x84`), which tells a reused owner slot
+///   from the owner. A weapon without `0x1` (debris) carries no exclusion and meets its owner.
+///   `mover_index` is the mover's own thing. shortcut: the engine also matches the recorded
+///   serial against the counterpart's own (`+0x74`) in the "is the counterpart" clause; the
+///   port compares the slot there, which is wrong only for a reused slot.
+fn owner_chain_skips(
+    owner: Option<usize>,
+    owner_signature: Option<u32>,
+    other_owner: Option<usize>,
+    other_owner_signature: Option<u32>,
+    other_index: Option<usize>,
+) -> bool {
+    let Some(owner) = owner else { return false };
+    (other_owner == Some(owner) && owner_signature == other_owner_signature) || other_index == Some(owner)
+}
+
 fn mover_thing_admitted(mover: &MoveState, hit: &ThingSolid, flags: u32, mover_index: Option<usize>) -> bool {
     if !pair_handler_present(mover.kind, hit.kind) {
         return false;
@@ -1059,13 +1075,14 @@ fn mover_thing_admitted(mover: &MoveState, hit: &ThingSolid, flags: u32, mover_i
     if mover.flags & 0x200 != 0 || hit.thing_flags & 0x200 != 0 {
         return false;
     }
-    if mover.kind == 3
-        && mover.owner.is_some_and(|owner| Some(owner) == hit.owner || owner == hit.index)
+    if mover.kind == 3 && mover.type_flags & 1 != 0
+        && owner_chain_skips(mover.owner, mover.owner_signature, hit.owner, hit.owner_signature, Some(hit.index))
     {
         return false;
     }
+    // `ThingSolid::owner` is set only when the hit's typeflags carry `0x1`.
     if hit.kind == 3
-        && hit.owner.is_some_and(|owner| Some(owner) == mover.owner || Some(owner) == mover_index)
+        && owner_chain_skips(hit.owner, hit.owner_signature, mover.owner, mover.owner_signature, mover_index)
     {
         return false;
     }
@@ -1810,7 +1827,8 @@ impl LevelGeometry {
     ) -> ([f32; 3], usize, f32) {
         let mut state = MoveState {
             pos, sector, vel: *vel, remainder: delta, phys_flags: 0x4a4f,
-            kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None,
+            kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0,
+                owner_signature: None,
         };
         let distance = self.move_thing_with(&mut state, delta, radius, 0,
             |state, dir, dist, radius, flags, search| {
@@ -2297,7 +2315,7 @@ impl LevelGeometry {
         let mut state = MoveState {
             pos: *pos, sector: *sector, vel: *vel, remainder: [0.0; 3], phys_flags: 0x4a4f,
             kind: 10, move_type: 1, collide: 1, flags: 0, attach: *attach, attach_flags: 0,
-            water_surface: None, owner: None,
+            water_surface: None, owner: None, type_flags: 0, owner_signature: None,
         };
         let delta = Self::update_thing_physics(&mut state, dt, radius, height, gravity);
         let mut landed = false;
@@ -3447,7 +3465,7 @@ mod tests {
         MoveState {
             pos: [0.0, 0.0, 0.0], sector: 0, vel: [0.0; 3], remainder: [1.0, 0.0, 0.0],
             phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0,
-            attach: None, attach_flags: 0, water_surface: None, owner: None,
+            attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0, owner_signature: None,
         }
     }
 
@@ -3512,6 +3530,7 @@ mod tests {
             thing_flags,
             collide: 1,
             owner: None,
+            owner_signature: None,
             kind,
             item: false,
         }
@@ -3564,19 +3583,39 @@ mod tests {
         assert!(mover_contacts(&solids, &mover, 0).is_empty(), "a 0x200 mover touches nothing");
     }
 
-    /// `0x4e8430:79-88` — a weapon thing skips the hit that shares its owner (`+0x80`).
+    /// `0x4e8430:79-88`, the mover's chain: a weapon mover under typeflag `0x1` skips a hit
+    /// whose owner is its own, where "its own" is the same owner slot with the same recorded
+    /// serial (`+0x84`); a reused slot is a stranger. The mover also skips its owner itself, and
+    /// debris (no `0x1`) carries no chain and meets its owner.
     #[test]
     fn the_owner_chain_excludes_a_weapons_own_side() {
         let solids = boxed();
+        let contacts = |mover: &mut MoveState, hit: &mut ThingSolid| {
+            solids.set_things(vec![hit.clone()]);
+            mover_contacts(&solids, mover, 0).len()
+        };
         let mut hit = gate_thing(7, 0);
         hit.owner = Some(9);
-        solids.set_things(vec![hit]);
+        hit.owner_signature = Some(3);
         let mut mover = walker();
         mover.kind = 3;
+        mover.type_flags = 1;
         mover.owner = Some(9);
-        assert!(mover_contacts(&solids, &mover, 0).is_empty(), "same owner, no contact");
+        mover.owner_signature = Some(3);
+        assert_eq!(contacts(&mut mover, &mut hit), 0, "same owner, no contact");
+        mover.owner_signature = Some(4);
+        assert_eq!(contacts(&mut mover, &mut hit), 1, "the owner's slot was reused: a stranger");
+        // Debris: the same chain without the typeflag is no chain at all.
+        mover.owner_signature = Some(3);
+        mover.type_flags = 0;
+        assert_eq!(contacts(&mut mover, &mut hit), 1, "debris skipped its owner's side");
+        // The owner itself.
+        let mut owner = gate_thing(10, 0);
+        owner.index = 9;
+        mover.type_flags = 1;
+        assert_eq!(contacts(&mut mover, &mut owner), 0, "the weapon met its own owner");
         mover.owner = Some(8);
-        assert_eq!(mover_contacts(&solids, &mover, 0).len(), 1, "a stranger's thing still meets the bolt");
+        assert_eq!(contacts(&mut mover, &mut owner), 1, "a stranger's body still meets the bolt");
     }
 
     /// `0x4e8430:84-88` — the hit's chain: a weapon thing under typeflag `0x1` skips a mover that
@@ -3674,6 +3713,7 @@ mod tests {
             thing_flags: 0,
             collide: 1,
             owner: None,
+            owner_signature: None,
             kind: 7,
             item: false,
         }]);
@@ -3697,6 +3737,7 @@ mod tests {
             thing_flags: 0,
             collide: 1,
             owner: None,
+            owner_signature: None,
             kind: 5,
             item: true,
         }]);
@@ -3803,6 +3844,7 @@ mod tests {
             thing_flags: 0,
             collide: 1,
             owner: None,
+            owner_signature: None,
             kind: 7,
             item: false,
         }]);
@@ -4670,6 +4712,7 @@ mod tests {
             thing_flags: 0,
             collide: 1,
             owner: None,
+            owner_signature: None,
             kind: 7,
             item: false,
         }]);
@@ -4709,6 +4752,7 @@ mod tests {
             thing_flags: 0,
             collide: 3,
             owner: None,
+            owner_signature: None,
             kind: 7,
             item: false,
         };
@@ -4843,6 +4887,7 @@ mod tests {
             thing_flags: 0,
             collide: 1,
             owner: None,
+            owner_signature: None,
             kind: 7,
             item: false,
         }]);
@@ -4921,6 +4966,7 @@ mod tests {
             thing_flags: 0,
             collide: 3,
             owner: None,
+            owner_signature: None,
             kind: 7,
             item: false,
         }]);
@@ -4982,7 +5028,8 @@ mod tests {
             index: 77, centre: [0.0; 3], origin: [0.0; 3], radius: 4.0,
             z_min: -4.0, z_max: 4.0, sector: 0, half: None, yaw: 0.0,
             angles: [0.0; 3],
-            mesh: Some(meshes.into()), thing_flags: 0x40, collide: 3, owner: None, kind: 7, item: false,
+            mesh: Some(meshes.into()), thing_flags: 0x40, collide: 3, owner: None, owner_signature: None,
+                kind: 7, item: false,
         }
     }
 
@@ -5186,7 +5233,7 @@ mod tests {
         MoveState {
             pos, sector: 0, vel: [0.0; 3], remainder: [0.0; 3], phys_flags: 0x4a4f,
             kind, move_type: 1, collide: 1, flags: 0, attach, attach_flags: 0,
-            water_surface: None, owner: None,
+            water_surface: None, owner: None, type_flags: 0, owner_signature: None,
         }
     }
 
@@ -5243,7 +5290,7 @@ mod tests {
                 verts: vec![[0.03, -2.0, -0.1], [2.0, -2.0, -0.1], [2.0, 2.0, -0.1], [0.03, 2.0, -0.1]],
                 surface: usize::MAX,
             }]].into()),
-            thing_flags: 0x40, collide: 3, owner: None, kind: 7, item: false,
+            thing_flags: 0x40, collide: 3, owner: None, owner_signature: None, kind: 7, item: false,
         }]);
         let mut state = floor_state([0.0, 0.0, 0.0], None, 0);
         solids.find_floor(&mut state, 0.065, 0.12, Gates::default(), false);
@@ -5322,7 +5369,8 @@ mod tests {
         let solids = corridor();
         let mut state = MoveState {
             pos: [0.0, -1.0, 0.5], sector: 0, vel: [0.0, 1.0, 0.0], remainder: [0.0; 3],
-            phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None,
+            phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0,
+                owner_signature: None,
         };
         let traveled = solids.move_thing_with(&mut state, [0.0, 4.0, 0.0], 0.1, 0,
             |state, dir, distance, radius, flags, search| {
@@ -5356,7 +5404,8 @@ mod tests {
         let solids = room();
         let mut state = MoveState {
             pos: [0.0, -1.0, 0.5], sector: 0, vel: [0.0, 1.0, 0.0], remainder: [0.0; 3],
-            phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None,
+            phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0,
+                owner_signature: None,
         };
         let mut first = true;
         let traveled = solids.move_thing_with(&mut state, [0.0, 1.0, 0.0], 0.1, 0,
@@ -5394,7 +5443,8 @@ mod tests {
         let solids = corridor();
         let mut state = MoveState {
             pos: [0.0, -1.0, 0.5], sector: 0, vel: [0.0, 1.0, 0.0], remainder: [0.0; 3],
-            phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None,
+            phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0,
+                owner_signature: None,
         };
         let traveled = solids.move_thing_with(&mut state, [0.0, 2.0, 0.0], 0.1, 0,
             |state, dir, distance, radius, flags, search| {
@@ -5423,7 +5473,7 @@ mod tests {
             let mut state = MoveState {
                 pos: [0.0, 0.0, 0.0], sector: 0, vel, remainder: [0.0; 3],
                 phys_flags, kind: 10, move_type: 1, collide: 1, flags: 0,
-                attach, attach_flags, water_surface: None, owner: None,
+                attach, attach_flags, water_surface: None, owner: None, type_flags: 0, owner_signature: None,
             };
             let mut ran = false;
             solids.move_thing_with(&mut state, [0.0, 1.0, 0.0], 0.1, flags,
@@ -5495,7 +5545,8 @@ mod tests {
         let solids = room();
         let mut state = MoveState {
             pos: [0.0, 0.0, -0.94], sector: 0, vel: [0.0; 3], remainder: [0.0; 3],
-            phys_flags: 0, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None,
+            phys_flags: 0, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0,
+                owner_signature: None,
         };
         let prior = Some(Attach { surface: Some(77), ..FLAT });
         state.attach = prior;
@@ -5512,7 +5563,8 @@ mod tests {
     fn a_small_nonzero_folded_crease_still_projects_velocity_and_remainder() {
         let mut state = MoveState {
             pos: [0.0; 3], sector: 0, vel: [-1.0, 0.0, 0.0], remainder: [-1.0, 0.0, 0.0],
-            phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None,
+            phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0,
+                owner_signature: None,
         };
         assert!(Solids::collide_hurt(&mut state, [1.0, 1e-7, 0.0], 0.0, &mut Some([1.0, 0.0, 0.0]), false, |_, _| {}));
         assert_eq!(state.vel, [0.0; 3]);
@@ -5527,7 +5579,8 @@ mod tests {
     fn a_single_face_slide_preserves_the_tangential_component() {
         let mut state = MoveState {
             pos: [0.0; 3], sector: 0, vel: [-1.0, 0.5, 0.0], remainder: [-1.0, 0.5, 0.0],
-            phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None,
+            phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0,
+                owner_signature: None,
         };
         let mut crease = None;
         // A west wall's normal points east, into the room; the body moves north-west into it.
@@ -5547,7 +5600,8 @@ mod tests {
     fn physflag_0x20_bounces_at_restitution_1_9() {
         let mut state = MoveState {
             pos: [0.0; 3], sector: 0, vel: [-1.0, 0.5, 0.0], remainder: [-1.0, 0.0, 0.0],
-            phys_flags: 0x20, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None,
+            phys_flags: 0x20, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0,
+                owner_signature: None,
         };
         assert!(Solids::collide_hurt(&mut state, [1.0, 0.0, 0.0], 0.5, &mut None, false, |_, _| {}));
         assert!((state.vel[0] - 0.9).abs() < 1e-6, "1.9 * 1 - 1 reflected: {}", state.vel[0]);
@@ -5564,7 +5618,8 @@ mod tests {
     fn a_second_face_at_zero_distance_folds_the_crease() {
         let mut state = MoveState {
             pos: [0.0; 3], sector: 0, vel: [0.0; 3], remainder: [-1.0, -1.0, 0.0],
-            phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None,
+            phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0,
+                owner_signature: None,
         };
         let mut crease = None;
         assert!(Solids::collide_hurt(&mut state, [1.0, 0.0, 0.0], 0.25, &mut crease, false, |_, _| {}));
@@ -5595,7 +5650,8 @@ mod tests {
     fn a_second_face_at_nonzero_distance_starts_a_fresh_crease() {
         let mut state = MoveState {
             pos: [0.0; 3], sector: 0, vel: [0.0; 3], remainder: [-1.0, -1.0, 0.0],
-            phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None,
+            phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0,
+                owner_signature: None,
         };
         let mut crease = None;
         assert!(Solids::collide_hurt(&mut state, [1.0, 0.0, 0.0], 0.25, &mut crease, false, |_, _| {}));
@@ -5615,7 +5671,8 @@ mod tests {
     fn an_approach_under_the_engine_epsilon_or_away_is_refused() {
         let mut state = MoveState {
             pos: [0.0; 3], sector: 0, vel: [-1.0, 0.0, 0.0], remainder: [-5e-6, 1.0, 0.0],
-            phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None,
+            phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0,
+                owner_signature: None,
         };
         let mut crease = None;
         assert!(!Solids::collide_hurt(&mut state, [1.0, 0.0, 0.0], 0.5, &mut crease, false, |_, _| {}));
