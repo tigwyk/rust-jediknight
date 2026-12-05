@@ -7408,7 +7408,7 @@ impl Runtime {
         }
         let (Some(from), Some(to)) = (
             self.things.get(actor).map(|t| t.pos),
-            self.things.get(attacker).map(|t| t.pos),
+            self.ai_thing_pos(attacker),
         ) else {
             return false;
         };
@@ -7478,7 +7478,7 @@ impl Runtime {
         };
         let (Some(from), Some(source_pos), Some(heardist)) = (
             self.things.get(actor).map(|t| t.pos),
-            self.things.get(source).map(|t| (t.pos, t.destroyed)).filter(|(_, gone)| !gone).map(|(p, _)| p),
+            self.ai_thing_pos(source).filter(|_| self.things.get(source).is_some_and(|t| !t.destroyed)),
             self.ai.get(&actor).map(|class| class.heardist),
         ) else {
             return false;
@@ -7538,7 +7538,7 @@ impl Runtime {
             .unwrap_or(attacker);
         let (Some(at), Some(target_pos)) = (
             self.things.get(actor).map(|t| t.pos),
-            self.things.get(target).map(|t| t.pos),
+            self.ai_thing_pos(target),
         ) else {
             return false;
         };
@@ -8229,6 +8229,9 @@ impl Runtime {
                     self.sith_ai_awareness_create_transmitting_event(sector, ctx.from, 0, AI_AWARE_SIGHT, Some(player));
                 }
                 self.ai_fire_target.insert(index, player);
+                // `param_1[0x85] = param_1[0x74]` (`0x50aa80`): the find also names the player
+                // as the move target, the slot `follow`, `circlestrafe` and the view refresh read.
+                self.ai_move_thing.insert(index, player);
                 if std::env::var_os("BK_AI_TRACE").is_some() {
                     eprintln!(
                         "ai: {index} `{}` LookForTarget finds the body at {:?}",
@@ -8367,7 +8370,7 @@ impl Runtime {
                 }
             }
             Some(target) => {
-                let Some(tpos) = self.things.get(target).map(|t| t.pos) else { return };
+                let Some(tpos) = self.ai_thing_pos(target) else { return };
                 let mut preset = false;
                 for (who, bit) in [(target, 0x80), (index, 0x800)] {
                     if self.things.get(who).is_some_and(|t| t.type_flags & bit != 0) {
@@ -8398,11 +8401,14 @@ impl Runtime {
     /// `follow` (`0x5093f0`, the scheduler's event-0 arm): re-armed at `now + 1000` up front, the
     /// view refreshed, then one branch per sight code. Codes 1 and 3 (out of range, no line) walk
     /// the last-known position at speed 2.0 under the instinct's own latch
-    /// (`instinct + 8 = 1.0`); 0 and 2 hold a **standoff ring**: the point is the body's position
-    /// plus the view direction scaled by `standoff − <the body's coordinate past the standoff>`
-    /// (the engine reads its own x/y/z, taking y first, then x or z — z when the body's z is not
-    /// zero), the z from the target (a flyer aims 0.02 under it), and `SetMoveThing(point, 1.5)`
-    /// only when `fltArg[3]` is zero or the point passes the reach test at the target.
+    /// (`instinct + 8 = 1.0`); 0 and 2 hold a **standoff ring** around the target, measured on the
+    /// reach distance `ai + 0x234` (the body-to-target length less the target's radius): outside
+    /// `fltArg[1]` the point is the body's position plus the view direction scaled by
+    /// `dist - fltArg[1]`, between `fltArg[1]` and `fltArg[0]` the body stands, inside `fltArg[0]`
+    /// it backs out to that ring by `fltArg[2]` when that is set and by `fltArg[0]` when it is
+    /// not; the z is the target's when the body is a flyer (0.02 under it) or either thing carries
+    /// `0x2000000`, else its own, and `SetMoveThing(point, 1.5)` runs only when `fltArg[3]` is
+    /// set or the point passes the reach test at the target (`005094d2-005095f0`).
     fn sith_ai_cmd_follow(
         &mut self,
         index: usize,
@@ -8410,7 +8416,7 @@ impl Runtime {
         instinct: &crate::ai::Instinct,
     ) -> bool {
         let Some(target) = self.ai_move_thing.get(&index).copied() else { return false };
-        let Some(tpos) = self.things.get(target).map(|t| t.pos) else { return false };
+        let Some(tpos) = self.ai_thing_pos(target) else { return false };
         self.ai_rearm(index, slot, self.time + 1.0);
         self.sith_ai_sub_4eaf40(index);
         let view = self.ai_view.get(&index).copied().unwrap_or_default();
@@ -8428,19 +8434,16 @@ impl Runtime {
         }
         *word = 0.0;
         self.ai_set_look_frame(index, tpos);
-        let (ax, ay, az) = self
-            .things
-            .get(index)
-            .map(|t| (t.pos[0], t.pos[1], t.pos[2]))
-            .unwrap_or((0.0, 0.0, 0.0));
-        let standoff = instinct.args.first().copied().unwrap_or(0.0) as f32;
-        let scale = if ay <= standoff {
-            if ax <= standoff {
-                return false;
-            }
-            if az == 0.0 { standoff - ax } else { standoff - az }
+        let [ax, ay, az] = self.things.get(index).map_or([0.0; 3], |t| t.pos);
+        let reach = (view.dist - self.thing_radius(target)).max(0.0);
+        let standoff = instinct.args.first().copied().unwrap_or(0.0);
+        let scale = if reach > standoff {
+            reach - standoff
+        } else if instinct.weight <= reach {
+            return false;
         } else {
-            standoff - ay
+            let back_off = instinct.args.get(1).copied().unwrap_or(0.0);
+            reach - if back_off == 0.0 { instinct.weight } else { back_off }
         };
         let z = if self.things.get(index).is_some_and(|t| t.phys_flags & 0x2000 != 0) {
             tpos[2] - 0.02 // -_DAT_00523298
@@ -8458,6 +8461,16 @@ impl Runtime {
         }
         self.ai_set_move_thing(index, point, 1.5);
         false
+    }
+
+    /// A thing's radius as the sight checks read it (`sithAI_CheckSightThing`'s `param_3[0xc]`):
+    /// the template's hit radius, else 0.065.
+    fn thing_radius(&self, target: usize) -> f32 {
+        self.templates
+            .get(target)
+            .and_then(|name| self.template_hit.get(&name.to_ascii_lowercase()))
+            .map(|(r, _)| *r)
+            .unwrap_or(0.065)
     }
 
     /// `follow`'s event arms. `0x200` and `0x400` share the sidestep (`0x5093f0:90-116`): gated
@@ -8551,7 +8564,7 @@ impl Runtime {
         self.ai_rearm(index, slot, self.time + interval);
         let Some(class) = self.ai.get(&index).cloned() else { return false };
         let Some(pos) = self.things.get(index).map(|t| t.pos) else { return false };
-        let Some(tpos) = self.things.get(target).map(|t| t.pos) else { return false };
+        let Some(tpos) = self.ai_thing_pos(target) else { return false };
         let eye = self.ai_eye(index);
         let sight = self.check_sight_thing(index, eye, target, -1.0, class.sightdist);
         if sight != 0 {
@@ -8625,7 +8638,7 @@ impl Runtime {
             // `intArg[1]`, which no shipped `Flee` line fills: the engine's own 5000 ms.
             self.ai_rearm(index, slot, self.time + 5.0);
             let target = target.expect("checked");
-            let tpos = self.things.get(target).map(|t| t.pos).expect("checked");
+            let tpos = self.ai_thing_pos(target).expect("checked");
             let Some(class) = self.ai.get(&index).cloned() else { return false };
             let Some(pos) = self.things.get(index).map(|t| t.pos) else { return false };
             let eye = self.ai_eye(index);
@@ -8660,7 +8673,7 @@ impl Runtime {
             }
         }
         if let Some(&target) = self.ai_withdraw.get(&index).map(|(target, _)| target)
-            && let Some(tpos) = self.things.get(target).map(|t| t.pos)
+            && let Some(tpos) = self.ai_thing_pos(target)
         {
             self.ai_set_look_frame(index, tpos);
         }
@@ -8813,14 +8826,14 @@ impl Runtime {
                         self.queue_mode_sound(index, "curious", ctx.from);
                     }
                     let look = record_source
-                        .and_then(|source| self.things.get(source).map(|t| t.pos))
+                        .and_then(|source| self.ai_thing_pos(source))
                         .unwrap_or(pos);
                     self.ai_set_look_frame(index, look);
                 }
             }
             _ => {}
         }
-        if let Some(source) = source && let Some(spos) = self.things.get(source).map(|t| t.pos) {
+        if let Some(source) = source && let Some(spos) = self.ai_thing_pos(source) {
             self.ai_set_look_frame(index, spos);
             let reach = instinct.args.first().copied().unwrap_or(0.0) as f32;
             if self.ai_flags.get(&index).copied().unwrap_or(0) & 0x1 == 0 && reach != 0.0 {
@@ -8837,6 +8850,8 @@ impl Runtime {
                 && matches!(self.types.get(source).copied(), Some(2 | 10))
             {
                 self.ai_fire_target.insert(index, source);
+                // `piVar4[0x85] = iVar1` (`0050a6f0`): the heard actor is the move target too.
+                self.ai_move_thing.insert(index, source);
                 let flags = self.ai_flags.get(&index).copied().unwrap_or(0);
                 self.ai_flags.insert(index, (flags & !0x4) | 0x232);
             }
@@ -9307,10 +9322,11 @@ impl Runtime {
         if !matches!(self.types.get(target).copied(), Some(2) | Some(10)) {
             return 1.0;
         }
+        let body = self.ai_thing_pos(target).unwrap_or(seen.pos);
         let (dx, dy, dz) = (
-            seen.pos[0] - watcher.pos[0],
-            seen.pos[1] - watcher.pos[1],
-            seen.pos[2] - watcher.pos[2],
+            body[0] - watcher.pos[0],
+            body[1] - watcher.pos[1],
+            body[2] - watcher.pos[2],
         );
         let distance = (dx * dx + dy * dy + dz * dz).sqrt();
         let mut chance = 1.0f32;
@@ -9365,6 +9381,20 @@ impl Runtime {
         chance.clamp(DETECT_UNSEEN, 1.0)
     }
 
+    /// A thing's `thing + 0xb8`, the position the AI reads for it (`sithAI_sub_4EAD60` `0x4ead60`,
+    /// `sithAI_CheckSightThing` `0x4eb090`, the movers): the body's own position. The walker
+    /// publishes the local player at its eye ([`Self::publish_player`]), so that one thing answers
+    /// `player_eye` lower, where the engine's thing is. A gunner that aimed at the eye shot 0.037
+    /// above the centre of a 0.06 body, and a fifth of its jittered shots went over it at close range.
+    fn ai_thing_pos(&self, index: usize) -> Option<[f32; 3]> {
+        let pos = self.things.get(index)?.pos;
+        Some(if self.local_player() == Some(index) {
+            [pos[0], pos[1], pos[2] - self.player_eye]
+        } else {
+            pos
+        })
+    }
+
     /// One roll of [`Self::detect_chance`] — `sithAI_CanDetectSightThing`'s `rand/32768` test.
     /// Record that `actor` last had `target` in view, naming the handler that did it under
     /// `BK_AI_TRACE`. The remembered point is what `BlindFire` and the chase walk to, so an insert
@@ -9405,13 +9435,8 @@ impl Runtime {
         sightdist: f32,
     ) -> u8 {
         let Some(t) = self.things.get(target) else { return 3; };
-        let tpos = t.pos;
-        let radius = self
-            .templates
-            .get(target)
-            .and_then(|name| self.template_hit.get(&name.to_ascii_lowercase()))
-            .map(|(r, _)| *r)
-            .unwrap_or(0.065);
+        let tpos = self.ai_thing_pos(target).unwrap_or(t.pos);
+        let radius = self.thing_radius(target);
         let d = [tpos[0] - eye[0], tpos[1] - eye[1], tpos[2] - eye[2]];
         let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
         let dist = (len - radius).max(0.0);
@@ -9647,7 +9672,7 @@ impl Runtime {
         mut dispatch: Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
         mut flush: Option<&mut dyn FnMut(&mut Runtime)>,
     ) -> usize {
-        let Some(target) = self.things.get(player).map(|t| t.pos) else { return 0 };
+        let Some(target) = self.ai_thing_pos(player) else { return 0 };
         self.flush_at_hand = flush.is_some();
         // `BK_AI_ROSTER=1`: what stands near the body and which of them the port has given an AI
         // class. An actor outside `self.ai` is never ticked at all, so this is the first thing to
@@ -9792,6 +9817,9 @@ impl Runtime {
                     if self.can_detect(index, player) {
                         self.ai_detected.insert(index);
                         self.remember(index, target, "sight");
+                        // `param_1[0x85] = param_1[0x74]` (`0x50aa80`): the find names the player
+                        // as the move target too.
+                        self.ai_move_thing.insert(index, player);
                         // `FUN_0050aa80`'s branch A — the engine's acquisition path — writes
                         // `(flags & 0xffff_fffb) | 0x232` (clear awake, set engaged/searching) and
                         // broadcasts `CreateTransmittingEvent(player->sector, actor->pos, kind 0,
@@ -9952,7 +9980,7 @@ impl Runtime {
             let aim = self
                 .ai_fire_target
                 .get(&index)
-                .and_then(|t| self.things.get(*t).map(|t| t.pos))
+                .and_then(|t| self.ai_thing_pos(*t))
                 .filter(|at| self.solids.as_ref().is_none_or(|s| !s.segment_blocked(from, *at)));
             // The withdraw mode's own bookkeeping: **the mode ends when the remembered target is
             // gone or its deadline passes** (`FUN_0050b150` clears on `ai[0x70] == 0`; `hitandrun`'s
@@ -9981,7 +10009,7 @@ impl Runtime {
             let fleeing = self
                 .ai_flee
                 .get(&index)
-                .and_then(|t| self.things.get(*t).map(|t| t.pos))
+                .and_then(|t| self.ai_thing_pos(*t))
                 .or_else(|| {
                     // Only the **`Withdraw` handler** walks the body away: `Retreat` merely writes the
                     // mode and the target into `ai[0x70]`, so a class that ships `Retreat` alone arms a
@@ -9992,7 +10020,7 @@ impl Runtime {
                     }
                     self.ai_withdraw
                         .get(&index)
-                        .and_then(|(from, _)| self.things.get(*from).map(|t| t.pos))
+                        .and_then(|(from, _)| self.ai_thing_pos(*from))
                 });
             // Movement is not decided here: a move order is `sithAI_SetMoveThing` (`0x4eac90`) from a
             // script verb or a ported handler, and `sithAI_Tick`'s move arm (`sith_ai_tick`) pushes
@@ -10103,7 +10131,7 @@ impl Runtime {
             // when the fire track reaches its marker; the port's stand-in is this next pass,
             // before any readiness or sight gate, like the marker itself.
             if let Some((fl, err, mode, dtarget)) = self.ai_deferred_fire.remove(&index)
-                && let Some(dpos) = self.things.get(dtarget).map(|t| t.pos)
+                && let Some(dpos) = self.ai_thing_pos(dtarget)
             {
                 let accuracy = ai.as_ref().map(|c| c.accuracy);
                 if !matches!(
@@ -10261,7 +10289,7 @@ impl Runtime {
             // `sithAI_FireWeapon` runs `sithAI_sub_4EAD60` (`0x4ead60`) first: with the target in
             // sight it copies the target's position to `ai + 0x1f8` and the time to `ai + 0x81`,
             // the point `BlindFire` later fires at. The port wrote it at acquisition only.
-            if let Some(at) = self.things.get(target_thing).map(|t| t.pos) {
+            if let Some(at) = self.ai_thing_pos(target_thing) {
                 self.remember(index, at, "sight");
             }
             // `sithAICmd_PrimaryFire` (`0x509e40`) rolls `fltArg[6]` for the lead flag and
@@ -17100,7 +17128,7 @@ impl Runtime {
                 if self.ai.contains_key(&(actor as usize)) {
                     self.ai_move_thing.insert(actor as usize, destination as usize);
                 }
-                if let Some(at) = self.things.get(destination).map(|t| t.pos) {
+                if let Some(at) = self.ai_thing_pos(destination) {
                     self.ai_set_move_thing_cog(actor, at);
                 }
                 Value::Nil
@@ -24793,7 +24821,7 @@ mod tests {
         assert_eq!(rt.sounds[0].pos, Some([1.0, 0.0, 0.0]));
         assert_eq!(
             rt.ai_last_seen.get(&1).copied(),
-            Some([2.0, 0.0, 0.0]),
+            Some([2.0, 0.0, -crate::PLAYER_EYE]), // the body, an eye below the player's pose
             "the alert did not take the player as its target"
         );
         run_awareness_tick(&mut rt);
@@ -25345,7 +25373,7 @@ mod tests {
         let flags = rt.ai_flags.get(&1).copied().unwrap_or(0);
         assert_ne!(flags & 0x800, 0, "the sweep's event 2 did not run the arm");
         assert_eq!(flags & 0x4, 0, "the arm did not clear the hurt word");
-        assert_eq!(rt.ai_last_seen.get(&1).copied(), Some([2.0, 0.0, 0.0]), "the heard thing did not become the target");
+        assert_eq!(rt.ai_last_seen.get(&1).copied(), Some([2.0, 0.0, -crate::PLAYER_EYE]), "the heard thing did not become the target");
         assert_eq!(rt.awareness_blocks[&7].strength[1], 1.0, "the arm's 4.0 re-broadcast reached the table");
         assert!(rt.awareness_queue.is_empty(), "the arm's re-broadcast survived the task's count = 0");
     }
@@ -27858,6 +27886,8 @@ mod tests {
         add_spawn_slots(&mut rt, 1);
         assert_eq!(rt.ai_tick(0, 1.0 / 60.0), 0, "the actor fired on the tick it saw the player");
         assert!(rt.ai_detected.contains(&1), "the actor did not acquire the player");
+        // `param_1[0x85] = param_1[0x74]`: the find names the player as the move target as well.
+        assert_eq!(rt.ai_move_thing.get(&1), Some(&0), "the find named no move target");
         assert_eq!(rt.armed_mode.get(&1), Some(&1), "acquisition did not draw the weapon");
         assert!(
             (rt.things[1].ai_wait - 0.5).abs() < 1e-6,
@@ -28388,7 +28418,8 @@ mod tests {
         rt.ai_last_seen_at.insert(1, -5.0);
         add_spawn_slots(&mut rt, 1);
         assert_eq!(rt.ai_tick(0, 1.8), 1, "the in-sight shot did not leave");
-        assert_eq!(rt.ai_last_seen.get(&1), Some(&[0.0, 1.5, 0.0]));
+        // The point is the body (`thing + 0xb8`), an eye below the pose the walker publishes.
+        assert_eq!(rt.ai_last_seen.get(&1), Some(&[0.0, 1.5, -crate::PLAYER_EYE]));
         assert_eq!(rt.ai_last_seen_at.get(&1), Some(&rt.time));
     }
 
@@ -29038,16 +29069,19 @@ mod tests {
         assert_eq!(reach([-1.0, 0.0, -0.93], [-1.0, 1.0, -0.93], -0.5), 0, "ahead under a negative limit");
     }
 
-    /// `follow` (`0x5093f0`), the scheduler arm: a **visible** target (sight 0) holds the
-    /// standoff ring — the point sits `standoff − x` along the view direction behind the body,
-    /// the look goes at the target — and a **lost** one (sight 1, out of range) walks the
-    /// last-known position at speed 2.0 under the latch.
+    /// `follow` (`0x5093f0`), the scheduler arm, on the reach distance `ai + 0x234`: a **visible**
+    /// target outside `fltArg[1]` is walked in to that ring (the point is the body's position plus
+    /// the view direction scaled by `dist - fltArg[1]`, and the look goes at the target), one
+    /// between `fltArg[1]` and `fltArg[0]` is held, one inside `fltArg[0]` is backed out to that
+    /// ring, and a **lost** one (sight 1, out of range) walks the last-known position at speed
+    /// 2.0 under the latch.
     #[test]
     fn follow_holds_the_standoff_and_walks_the_last_known_position() {
         let follower = |target_at: [f32; 3]| {
             let mut rt = door_runtime();
             let mut actor = rt.things[0].clone();
-            actor.pos = [2.0, 0.0, 0.0];
+            // The player's body is an eye below its pose: the actor stands level with it.
+            actor.pos = [2.0, 0.0, -crate::PLAYER_EYE];
             let mut player = rt.things[0].clone();
             player.pos = target_at;
             rt.things = vec![player, actor];
@@ -29064,12 +29098,23 @@ mod tests {
         let mut rt = follower([0.0, 0.0, 0.0]);
         rt.ai_tick(0, 1.0 / 30.0);
         let point = rt.ai_move.get(&1).copied().expect("follow ordered no move");
-        // The view direction is toward the target (-1, 0, 0) and the scale is 0.75 - 2 = -1.25,
-        // so the point lands 1.25 **behind** the body: the standoff ring, not the target.
-        assert!((point[0] - 3.25).abs() < 1e-3 && point[1].abs() < 1e-3, "standoff point: {point:?}");
+        // 2 units less the body's 0.065 radius is 1.935 of reach, 1.185 outside the 0.75 ring, and
+        // the point is that ring along the view direction (-1, 0, 0).
+        assert!((point[0] - 0.815).abs() < 1e-3 && point[1].abs() < 1e-3, "standoff point: {point:?}");
         assert_eq!(rt.ai_move_speed.get(&1), Some(&1.5));
         let look = rt.ai_look_dir.get(&1).copied();
         assert_eq!(look, Some([-1.0, 0.0]), "the look did not go at the target: {look:?}");
+
+        // 0.6 away is a reach of 0.535, between the 0.75 and the 0.5 ring: the body stands.
+        let mut held = follower([1.4, 0.0, 0.0]);
+        held.ai_tick(0, 1.0 / 30.0);
+        assert!(held.ai_move.get(&1).is_none(), "a target between the rings ordered a move");
+
+        // 0.55 away is a reach of 0.485, inside the 0.5 ring: the body backs out 0.015 to it.
+        let mut close = follower([1.45, 0.0, 0.0]);
+        close.ai_tick(0, 1.0 / 30.0);
+        let point = close.ai_move.get(&1).copied().expect("the inner ring ordered no move");
+        assert!((point[0] - 2.015).abs() < 1e-3, "back-off point: {point:?}");
 
         // Out of the class's sight range: the last-known position, at speed 2.0, latch set.
         let mut lost = follower([-9.0, 0.0, 0.0]);
@@ -29784,17 +29829,17 @@ mod tests {
     fn the_scan_casts_from_the_models_eye_point() {
         let mut rt = door_runtime();
         let mut solids = crate::collide::test_room();
-        // A rail between the two at 0.52..0.58 above the floor: the thing-origin ray (z 0.5) passes
-        // under it, the eye ray (z 0.575 -> 0.5) crosses it, which is the balcony the door gunner
-        // stands behind.
+        // A rail between the two at 0.505..0.565 above the floor: the thing-origin ray (z 0.5) passes
+        // under it, the eye ray (z 0.575 -> 0.463, the body an eye below the player's pose) crosses it,
+        // which is the balcony the door gunner stands behind.
         solids.walls.push(crate::collide::Face {
             normal: [0.0, -1.0, 0.0],
             point: [0.0, 1.0, 0.0],
             verts: vec![
-                [-1.0, 1.0, 0.52],
-                [1.0, 1.0, 0.52],
-                [1.0, 1.0, 0.58],
-                [-1.0, 1.0, 0.58],
+                [-1.0, 1.0, 0.505],
+                [1.0, 1.0, 0.505],
+                [1.0, 1.0, 0.565],
+                [-1.0, 1.0, 0.565],
             ],
             surface: 9,
         });
@@ -29898,6 +29943,28 @@ mod tests {
         });
         rt.solids = Some(std::sync::Arc::new(solids));
         assert_eq!(rt.check_sight_thing(1, [0.0, 0.0, 0.0], 0, fovcos, 5.0), 3);
+    }
+
+    /// The walker publishes the local player at its eye, where the engine's thing is the body
+    /// (`thing + 0xb8`, which `sithAI_sub_4EAD60` `0x4ead60` and `sithAI_CheckSightThing` `0x4eb090`
+    /// read): the AI's sight line ends a `PLAYER_EYE` lower.
+    #[test]
+    fn the_ai_reads_the_players_body_not_its_eye() {
+        let mut rt = door_runtime();
+        let mut actor = rt.things[0].clone();
+        actor.pos = [0.0, 0.0, 0.0];
+        actor.yaw = 0.0;
+        let mut player = rt.things[0].clone();
+        player.pos = [0.0, 0.0, 0.5 + crate::PLAYER_EYE];
+        rt.things = vec![player, actor];
+        rt.templates = vec!["walkplayer".into(), "greedo".into()];
+        assert_eq!(rt.ai_thing_pos(0), Some([0.0, 0.0, 0.5]), "the local player answers at its body");
+        assert_eq!(rt.ai_thing_pos(1), Some([0.0, 0.0, 0.0]), "any other thing answers where it is");
+        // An actor 0.5 below the body sees it (`0.5 - 2 * 0.065 = 0.37 <= 0.39`); the eye, 0.537 away, would be out of range.
+        assert_eq!(rt.check_sight_thing(1, [0.0, 0.0, 0.0], 0, 0.0, 0.39), 0);
+        // An actor 0.5 above the eye does not: the body is 0.537 away (`0.407 > 0.39`), where the eye alone would be seen.
+        rt.things[0].pos = [0.0, 0.0, -0.5];
+        assert_eq!(rt.check_sight_thing(1, [0.0, 0.0, 0.0], 0, 0.0, 0.39), 1);
     }
 
     /// `sithAI_FirstThingInView`/`sithAI_GetThingsInView` (`0x4eb790`/`0x4ebe80`): the frustum
@@ -30047,12 +30114,12 @@ mod tests {
         let mut rt = fire_chain_runtime(class);
         // 3D distance 1.5 minus the player's 0.065 radius is 1.435: outside a 1.4 `maxDist`,
         // while the old flat 2D distance (1.2) was inside it.
-        rt_things_set_pos(&mut rt, 0, [0.0, 1.2, 0.9]);
+        rt_things_set_pos(&mut rt, 0, [0.0, 1.2, 0.9 + crate::PLAYER_EYE]); // the body at 0.9: an eye below the pose
         rt.ai_tick(0, 0.1);
         assert_eq!(rt.shots_fired, 0, "the 3D eye distance was not the gate");
 
         let mut rt = fire_chain_runtime(class);
-        rt_things_set_pos(&mut rt, 0, [0.0, 1.2, 0.9]);
+        rt_things_set_pos(&mut rt, 0, [0.0, 1.2, 0.9 + crate::PLAYER_EYE]); // the body at 0.9: an eye below the pose
         // The same pose against a 1.44 reach: 1.435 is inside.
         let class = "alignment=-1.0, rank=0.5, fov=360, sightdist=9.0, accuracy=1.0\n\n\
                      PrimaryFire 750.0, 0.0, 1.44, 0.0, 0.0, 500.0, 0.0, 0.0, 0.0, 0.0\n";
@@ -30075,8 +30142,14 @@ mod tests {
         assert_eq!(rt.shots_fired, 1);
         let shot = rt.things.len() - 1;
         let vel = rt.things[shot].vel;
-        assert!((vel[0] - 0.0).abs() < 1e-4 && (vel[1] - 4.0).abs() < 1e-4 && (vel[2] - 0.0).abs() < 1e-4,
-            "accuracy 1.0 still jittered: {vel:?}");
+        // The exact line to the player's body, an eye below the pose the walker publishes.
+        let aim = [0.0, 2.0, -crate::PLAYER_EYE];
+        let len = (aim[1] * aim[1] + aim[2] * aim[2]).sqrt();
+        let clean = [0.0, 4.0 * aim[1] / len, 4.0 * aim[2] / len];
+        assert!(
+            (vel[0] - clean[0]).abs() < 1e-4 && (vel[1] - clean[1]).abs() < 1e-4 && (vel[2] - clean[2]).abs() < 1e-4,
+            "accuracy 1.0 still jittered: {vel:?}"
+        );
     }
 
     /// The lead shot (`p7 & 1`): `sithAI_FireWeapon` leads a target that physics moves (`moveType`
@@ -30250,7 +30323,9 @@ mod tests {
         assert_eq!(rt.shots_fired, 1);
         let shot = rt.things.len() - 1;
         let vel = rt.things[shot].vel;
-        assert!((vel[1] - 2.0).abs() < 1e-4, "the first weapon fired, not weapon2: {vel:?}");
+        // The line aims at the body, slightly down, so the weapons tell by their speed: 2.0, not 4.0.
+        let speed = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).sqrt();
+        assert!((speed - 2.0).abs() < 1e-4, "the first weapon fired, not weapon2: {vel:?}");
     }
 
     fn rt_things_set_pos(rt: &mut Runtime, index: usize, pos: [f32; 3]) {
