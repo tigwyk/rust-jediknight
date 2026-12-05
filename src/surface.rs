@@ -26,8 +26,9 @@ pub(crate) fn is_sky_surface(surface: &jkl::Surface) -> bool {
     surface.surfflags & (SURFFLAG_SKY | SURFFLAG_CEILING_SKY) != 0
 }
 
-/// Whether a surface's **texture** moves without its geometry changing — it has a `SlideWall` rate or
-/// the world-wide sky offset applies to it. Only such faces are re-laid by a scroll-only rebuild.
+/// Whether a surface's **texture** moves without its geometry changing — a scroll record has walked
+/// its own offset, or the world-wide sky offset applies to it. Only such faces are re-laid by a
+/// scroll-only rebuild.
 fn surface_scrolls(look: &SurfaceLook, index: usize, surface: &jkl::Surface) -> bool {
     is_sky_surface(surface) || look.scroll(index, surface.surfflags) != [0.0; 2]
 }
@@ -53,19 +54,19 @@ pub(crate) struct SurfaceLook {
     /// `SetFaceLightMode`: a face whose mode is `RD_LIGHTMODE_FULLYLIT` (0) is drawn at full
     /// brightness whatever the bake says — that is what makes the CTF force fields glow.
     pub(crate) light_modes: Vec<i32>,
-    /// `SlideWall`'s accumulated texel offset per surface — the engine adds `scrollVector * dt` to
-    /// `texVertOffset` and wraps it at 1024, which from the clock is just `rate * time`.
+    /// `SlideWall`'s texel offset per surface (`surface + 0x3c`), which the runtime's scroll record
+    /// walks each tick and every sixteenth frame takes `fmod` 1024.
     pub(crate) scrolls: Vec<[f32; 2]>,
-    /// `SlideHorizonSky`/`SlideCeilingSky`'s world-wide offset, `[horizon, ceiling]`: every sky face
-    /// of that kind moves by it.
+    /// The sky's world-wide texel offset, `[horizon, ceiling]` (`world + 0xe8`, `+0xf0`): every sky
+    /// face of that kind moves by it.
     pub(crate) sky: [[f32; 2]; 2],
 }
 
 impl SurfaceLook {
-    /// Read the live runtime; the vectors are indexed by surface and by sector. `level` supplies the
-    /// header's starting sky offsets (`Horizon Sky Offset`/`Ceiling Sky Offset`), which the plane pass
-    /// begins at; `SlideHorizonSky`/`SlideCeilingSky` then move it by `rate * time`.
-    pub(crate) fn of(rt: &runtime::Runtime, level: &jkl::Level) -> Self {
+    /// Read the live runtime; the vectors are indexed by surface and by sector. The sky's offset is
+    /// the runtime's own: the header's (`Horizon Sky Offset`/`Ceiling Sky Offset`), walked by the
+    /// records `SlideHorizonSky`/`SlideCeilingSky` make.
+    pub(crate) fn of(rt: &runtime::Runtime) -> Self {
         SurfaceLook {
             cels: rt.surfaces.iter().map(|s| s.cel).collect(),
             counts: rt.surface_cels.iter().map(|&c| c as f32).collect(),
@@ -73,30 +74,8 @@ impl SurfaceLook {
             ambient: rt.sector_light_baked.clone(),
             sectors: rt.sectors.iter().map(|s| s.light).collect(),
             materials: rt.material_cel.iter().map(|(&k, &v)| (k, v)).collect(),
-            scrolls: rt
-                .surfaces
-                .iter()
-                .map(|s| {
-                    [
-                        (s.slide[0] * rt.time).rem_euclid(1024.0),
-                        (s.slide[1] * rt.time).rem_euclid(1024.0),
-                    ]
-                })
-                .collect(),
-            sky: [
-                [
-                    (level.horizon_sky_offset[0] + rt.sky_scroll[0][0] * rt.time)
-                        .rem_euclid(1024.0),
-                    (level.horizon_sky_offset[1] + rt.sky_scroll[0][1] * rt.time)
-                        .rem_euclid(1024.0),
-                ],
-                [
-                    (level.ceiling_sky_offset[0] + rt.sky_scroll[1][0] * rt.time)
-                        .rem_euclid(1024.0),
-                    (level.ceiling_sky_offset[1] + rt.sky_scroll[1][1] * rt.time)
-                        .rem_euclid(1024.0),
-                ],
-            ],
+            scrolls: rt.surfaces.iter().map(|s| s.offset).collect(),
+            sky: rt.sky_offset,
             thing_light: rt.thing_light_by_sector(),
             light_modes: (0..rt.surfaces.len())
                 .map(|s| rt.face_light_mode.get(&s).copied().unwrap_or(3))
@@ -161,10 +140,10 @@ pub(crate) struct SurfaceScene {
 }
 
 impl SurfaceScene {
-    /// Snapshot the runtime's surface tables and the level's sky header.
-    pub(crate) fn new(rt: &runtime::Runtime, level: &jkl::Level) -> Self {
+    /// Snapshot the runtime's surface tables.
+    pub(crate) fn new(rt: &runtime::Runtime) -> Self {
         Self {
-            look: SurfaceLook::of(rt, level),
+            look: SurfaceLook::of(rt),
         }
     }
 
@@ -474,7 +453,7 @@ mod tests {
             rt.surface_cels = vec![2];
             rt.material_cel.insert(0, 1.0);
         }
-        let scene = SurfaceScene::new(&world.borrow(), &level);
+        let scene = SurfaceScene::new(&world.borrow());
         let built = scene.build(&level, &geometry, &Default::default(), &Default::default(), false);
 
         assert_eq!(built.batches.len(), 1);
