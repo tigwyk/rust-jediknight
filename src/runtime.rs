@@ -9175,62 +9175,48 @@ impl Runtime {
         false
     }
 
-    /// The nearest actor a shot from `from` along `dir` would sweep into within `range` — the port's
-    /// stand-in for the engine's `sithCollision_SearchForCollisions` in the player-fire pre-sweep. The
-    /// engine collides the shot by its own `movesize` against the actor's body cylinder; this uses the
-    /// actor's own `movesize` radius against the shot's line, with a wall check on the segment.
-    fn first_actor_on_path(&self, from: [f32; 3], dir: [f32; 3], range: f32) -> Option<usize> {
-        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
-        if len < 1e-4 {
-            return None;
-        }
-        let unit = [dir[0] / len, dir[1] / len, dir[2] / len];
-        let mut best: Option<(f32, usize)> = None;
-        for (index, thing) in self.things.iter().enumerate() {
-            if thing.destroyed || self.types.get(index).copied() != Some(2) {
-                continue;
-            }
-            let d = [
-                thing.pos[0] - from[0],
-                thing.pos[1] - from[1],
-                thing.pos[2] - from[2],
-            ];
-            let along = d[0] * unit[0] + d[1] * unit[1] + d[2] * unit[2];
-            if along <= 0.0 || along > range {
-                continue;
-            }
-            let miss = [
-                d[0] - unit[0] * along,
-                d[1] - unit[1] * along,
-                d[2] - unit[2] * along,
-            ];
-            let radius = self
-                .templates
-                .get(index)
-                .map(|name| name.to_ascii_lowercase())
-                .and_then(|name| self.template_hit.get(&name))
-                .map(|(r, _)| *r)
-                .unwrap_or(0.065);
-            if (miss[0] * miss[0] + miss[1] * miss[1] + miss[2] * miss[2]).sqrt() > radius {
-                continue;
-            }
-            let at = [
-                from[0] + unit[0] * along,
-                from[1] + unit[1] * along,
-                from[2] + unit[2] * along,
-            ];
-            if self
-                .solids
-                .as_ref()
-                .is_some_and(|solids| solids.segment_blocked(from, at))
-            {
-                continue;
-            }
-            if best.is_none_or(|(was, _)| along < was) {
-                best = Some((along, index));
-            }
-        }
-        best.map(|(_, index)| index)
+    /// The player-only pre-sweep of `sithWeapon_WeaponFireProjectile` (`0x4d45a0`). The engine
+    /// searches from the projectile's own sector along its velocity for the lesser of 5.0
+    /// (`_DAT_00522eb4`) and its speed times 3.0 (`_DAT_00522ee0`), with the projectile as the
+    /// mover and flags 2, pops **one** record, and raises AI event `0x1000` on that record's
+    /// thing when it is a thing record whose thing is of type 2. A surface, or a thing of any
+    /// other type, nearest first, ends the sweep without an event. The caller has already
+    /// gated it on the local player as shooter and the projectile's typeflag `0x200000`.
+    fn sith_weapon_presweep_actor(&self, projectile: usize) -> Option<usize> {
+        let thing = self.things.get(projectile)?;
+        let speed = (thing.vel[0] * thing.vel[0] + thing.vel[1] * thing.vel[1] + thing.vel[2] * thing.vel[2]).sqrt();
+        let reach = if speed * 3.0 >= 5.0 { 5.0 } else { speed * 3.0 };
+        let dir = if speed > 0.0 { thing.vel.map(|axis| axis / speed) } else { [0.0; 3] };
+        let solids = self.solids.as_deref()?;
+        let sector = usize::try_from(thing.sector).ok().filter(|s| *s < solids.sectors.len())?;
+        let collide = self
+            .templates
+            .get(projectile)
+            .and_then(|name| self.template_collide.get(name))
+            .copied()
+            .unwrap_or(1);
+        let mover = crate::collide::MoveState {
+            pos: thing.pos,
+            sector,
+            vel: thing.vel,
+            remainder: [0.0; 3],
+            phys_flags: thing.phys_flags,
+            kind: self.types.get(projectile).copied().unwrap_or(3) as u32,
+            move_type: 1,
+            collide,
+            flags: thing.flags,
+            attach_flags: thing.attach_flags,
+            attach: thing.floor_attach,
+            owner: thing.owner,
+            water_surface: None,
+        };
+        let mut search = crate::collide::CollisionSearch::new();
+        solids.search_for_collisions(
+            sector, Some(&mover), thing.pos, dir, reach, 0.0, self.gates(), 2, &mut search,
+        );
+        let crate::collide::CollisionRecord::Solid(hit) = search.pop()? else { return None };
+        let contact = hit.thing?;
+        (self.types.get(contact.thing) == Some(&2)).then_some(contact.thing)
     }
 
     /// `dodge`'s shot-passing path (`0x50b360`, event `0x1000`): the player's pre-swept shot found the
@@ -13065,7 +13051,7 @@ impl Runtime {
         let pre_sweep = self.things[index].type_flags & 0x200000 != 0;
         if pre_sweep
             && usize::try_from(shooter).ok() == Some(self.player_thing())
-            && let Some(actor) = self.first_actor_on_path(spawn, self.things[index].vel, 5.0)
+            && let Some(actor) = self.sith_weapon_presweep_actor(index)
         {
             self.emit_ai_event(actor, 0x1000, Some(index));
         }
@@ -25134,6 +25120,29 @@ mod tests {
         assert_eq!(sample(0, None), None, "an actor with no instinct dodged");
     }
 
+    /// The shot-dodge actor's collision volume as the player's pre-sweep meets it: a type-2 body
+    /// at the fixture's (2, 0, 0), the template's default hit radius, in the test room's sector.
+    fn dodge_actor_volume() -> crate::collide::ThingSolid {
+        crate::collide::ThingSolid {
+            index: 1,
+            centre: [2.0, 0.0, 0.0],
+            origin: [2.0, 0.0, 0.0],
+            radius: 0.065,
+            z_min: -1.0,
+            z_max: 1.0,
+            sector: 0,
+            half: None,
+            yaw: 0.0,
+            angles: [0.0; 3],
+            mesh: None,
+            thing_flags: 0,
+            collide: 1,
+            owner: None,
+            kind: 2,
+            item: false,
+        }
+    }
+
     /// A runtime for the shot-dodge checks: player thing 0 at the origin facing +X (engine yaw -90),
     /// one actor at (2, 0, 0) whose class has `Dodge 0.3, 0.2` (weight 0.3, step 0.2). The template
     /// tables hold what `fire` needs — the bolt's `vel=(0/7/0)` and its shipped `typeflags=0x20440d` /
@@ -25166,6 +25175,13 @@ mod tests {
             )),
         );
         add_spawn_slots(&mut rt, 1);
+        // The player's pre-sweep (`sithWeapon_WeaponFireProjectile`) meets the actor through its
+        // collision volume, and the dodge's sight sweep starts in the actor's own sector: the
+        // test room has only sector 0.
+        rt.things[1].sector = 0;
+        let room = std::sync::Arc::new(crate::collide::test_room());
+        room.set_things(vec![dodge_actor_volume()]);
+        rt.solids = Some(room);
         rt
     }
 
@@ -25203,6 +25219,10 @@ mod tests {
     #[test]
     fn the_awareness_sweep_re_arms_the_one_shot_dodge_latch() {
         let mut rt = shot_dodge_runtime(0x200, 90.0, 0x20440d, 5.0);
+        // The sweep raises event 2 in the actor's sector, and skips sector 0: back to 7, with
+        // the collider out of the way (its room has the one sector).
+        rt.things[1].sector = 7;
+        rt.solids = None;
         rt.sector_adjoins = vec![Vec::new(); 8]; // both things sit in sector 7 (`door_runtime`)
         // A latched actor drops every event but 2 — the engine's own rate limit.
         rt.ai_flags.insert(1, 0x200 | 0x1000);
@@ -25489,6 +25509,15 @@ mod tests {
         assert!(!fires(shot_dodge_runtime(0x200, 0.0, 0x20440d, 5.0)));
         // Too far for the class's sight.
         assert!(!fires(shot_dodge_runtime(0x200, 90.0, 0x20440d, 0.5)));
+        // The pre-sweep reaches the lesser of 5.0 and the shot's speed times 3.0: a shot at 0.5
+        // units a second sweeps 1.5 and never meets the actor at 2; one at 0.8 sweeps 2.4 and
+        // does. (The room's walls sit at 2, so the 5.0 clamp itself is not held here.)
+        let mut slow = shot_dodge_runtime(0x200, 90.0, 0x20440d, 5.0);
+        slow.template_vel.insert("+bryarbolt".into(), [0.0, 0.5, 0.0]);
+        assert!(!fires(slow), "a slow shot's pre-sweep reached past speed * 3.0");
+        let mut brisk = shot_dodge_runtime(0x200, 90.0, 0x20440d, 5.0);
+        brisk.template_vel.insert("+bryarbolt".into(), [0.0, 0.8, 0.0]);
+        assert!(fires(brisk), "a 0.8 units-a-second shot never reached the actor at 2");
         // A projectile without the engine's typeflag bit: no pre-sweep, so no event at all.
         assert!(!fires(shot_dodge_runtime(0x200, 180.0, 0x440d, 5.0)));
         // A non-player shooter: the pre-sweep is player-only in `WeaponFireProjectile`.
@@ -25498,20 +25527,21 @@ mod tests {
         assert!(!rt.ai_move.contains_key(&1), "an actor's own shot made somebody dodge");
     }
 
-    /// `dodge`'s event-`0x1000` arm (`0x50b360`) runs `sithAI_CheckSightThing` from the actor's body
-    /// to the projectile thing. A type-7 thing in that line answers 3, so the actor does not dodge,
-    /// where the wall-only stand-in saw through it. The control is the same room without the body.
+    /// Two rules on one line. The player's pre-sweep pops one record and raises no event on a
+    /// thing that is not an actor, so a type-7 thing between the muzzle and the actor cancels
+    /// the event. And `dodge`'s event-`0x1000` arm (`0x50b360`) runs `sithAI_CheckSightThing`
+    /// from the actor's body to the projectile: handed the event anyway, the actor still does
+    /// not dodge a shot it cannot see. The control is the same room without the body.
     #[test]
     fn a_shot_dodge_needs_a_clear_line_to_the_projectile() {
         let mut clear = shot_dodge_runtime(0x200, 90.0, 0x20440d, 5.0);
-        clear.solids = Some(std::sync::Arc::new(crate::collide::test_room()));
-        assert!(clear.fire(0, "+bryarbolt").is_some(), "the shot did not spawn");
+        let bolt = clear.fire(0, "+bryarbolt").expect("the shot did not spawn");
+        assert_eq!(clear.sith_weapon_presweep_actor(bolt), Some(1), "the pre-sweep did not find the actor");
         assert!(clear.ai_move.contains_key(&1), "the control dodged nothing in an empty room");
 
         let mut blocked = shot_dodge_runtime(0x200, 90.0, 0x20440d, 5.0);
-        // A cog thing (type 7) between the actor at (2, 0, 0) and the player's muzzle at the origin.
-        // The sight sweep classifies a hit by the runtime type of the thing it names, so the body is a
-        // real slot here, as in `check_sight_thing_returns_the_engine_codes`.
+        // A cog thing (type 7) between the actor at (2, 0, 0) and the player's muzzle at the origin,
+        // as a real slot the sweep can classify.
         let cog = blocked.things.len();
         let mut cog_thing = blocked.things[0].clone();
         cog_thing.pos = [1.0, 0.0, 0.0];
@@ -25522,7 +25552,7 @@ mod tests {
         // The bolt takes the next free slot, so the cog keeps its own.
         add_spawn_slots(&mut blocked, 1);
         let room = std::sync::Arc::new(crate::collide::test_room());
-        room.set_things(vec![crate::collide::ThingSolid {
+        room.set_things(vec![dodge_actor_volume(), crate::collide::ThingSolid {
             index: cog,
             centre: [1.0, 0.0, 0.0],
             origin: [1.0, 0.0, 0.0],
@@ -25541,8 +25571,11 @@ mod tests {
             item: false,
         }]);
         blocked.solids = Some(room);
-        blocked.things[1].sector = 0; // the sweep starts in the looker's sector; the room has only 0
-        assert!(blocked.fire(0, "+bryarbolt").is_some(), "the shot did not spawn");
+        let bolt = blocked.fire(0, "+bryarbolt").expect("the shot did not spawn");
+        assert_eq!(blocked.sith_weapon_presweep_actor(bolt), None, "the pre-sweep raised an event on the cog");
+        assert!(!blocked.ai_move.contains_key(&1), "the pre-sweep let the actor dodge");
+        // The event by hand: only the arm's own sight line can refuse it now.
+        blocked.emit_ai_event(1, 0x1000, Some(bolt));
         assert!(!blocked.ai_move.contains_key(&1), "the actor dodged a shot it cannot see");
     }
 

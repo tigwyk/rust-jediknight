@@ -12490,3 +12490,31 @@ Readings: 639 tests pass. The encounter gate reads 0 drifts and 0 failures, the 
 its committed oracle with 2 mismatches against the retail prefix, and the audio gate passes with
 its one drift (tick 180 `01cantinaband02.wav`). No fixture moved: neither replay has a shot at a
 source behind a thing.
+
+## The player's pre-sweep is `sithWeapon_WeaponFireProjectile`'s own (row 207)
+
+`first_actor_on_path` was the port's stand-in for the pre-sweep: every actor's template radius
+against the shot's line within a fixed 5.0, nearest wins, with a wall check on the segment.
+
+The engine's arm (`0x4d45a0`), gated on the local player as shooter and the projectile's
+typeflag `0x200000`: `SearchForCollisions(projectile sector, projectile, projectile pos,
+normalize(velocity), reach, 0, 2)` with `reach` the lesser of 5.0 (`_DAT_00522eb4`) and the
+speed times 3.0 (`_DAT_00522ee0`), both read from the shipped image; then **one** pop, and AI
+event `0x1000` on the record's thing only when the record is a thing record and that thing is of
+type 2. A surface or a thing of any other type nearest first ends the sweep with no event. Flags
+2 carry no bit 1, and `sithCollision_SearchForCollisions` (`0x4e8160`) runs the thing search
+when bit 1 is clear, which is the port's own reading of the word.
+
+`Runtime::sith_weapon_presweep_actor` is that arm; the stand-in and its fixed reach are gone.
+Two globals of the engine gate are not read: `DAT_00832628 == 0` and `DAT_008ee670 != 0`.
+
+Held by the shot-dodge tests, whose fixture now carries the actor's collision volume in the test
+room's one sector (the sweep meets an actor only through its volume): the control's sweep finds
+the actor, a shot at 0.5 units a second sweeps 1.5 and never reaches the actor at 2 while one at
+0.8 sweeps 2.4 and does, and a type-7 thing on the line is the popped record and cancels the
+event. The 5.0 clamp is not held: the room's walls sit at 2. Handed the event by hand, the actor
+still does not dodge past that thing, which is the dodge arm's own sight line.
+
+Readings: 639 tests pass. The encounter gate reads 0 drifts and 0 failures, the route gate
+passes its committed oracle with 2 mismatches against the retail prefix, and the audio gate
+passes with its one drift (tick 180 `01cantinaband02.wav`). No fixture moved.
