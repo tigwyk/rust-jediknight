@@ -538,6 +538,9 @@ pub struct CapturedPhase {
     /// `next_pass_ms`: the instinct scheduler's next pass over this actor — the earliest deadline of
     /// its instincts, so it is the shot for a gunner already firing and the scan otherwise.
     pub next_pass_ms: i64,
+    /// The capture's `target` column is non-zero: the actor holds the local player as its fire
+    /// target (`ai + 0x74`) at the origin.
+    pub target: bool,
 }
 
 /// Whether the door-encounter telemetry is on (`BK_ENCOUNTER_OUT`). A process-wide check: the flag
@@ -8230,8 +8233,14 @@ impl Runtime {
             let template = self.templates.get(index).cloned().unwrap_or_default();
             if std::env::var("BK_AI_TRACE").is_ok_and(|v| v == "2") {
                 eprintln!(
-                    "ai: {index} `{template}` scan at {:.2} s sight {sight} flags {flags:#x}",
-                    self.time
+                    "ai: {index} `{template}` scan at {:.2} s sight {sight} flags {flags:#x} yaw {} fov {} eye {:?} dir {:?} dist {} at {}",
+                    self.time,
+                    self.things.get(index).map(|t| t.yaw).unwrap_or(0.0),
+                    self.ai.get(&index).map(|c| c.fov).unwrap_or(0.0),
+                    self.sith_ai_fire_point(index),
+                    self.ai_fire_view.get(&index).map(|v| v.dir).unwrap_or([0.0; 3]),
+                    self.ai_fire_view.get(&index).map(|v| v.dist).unwrap_or(0.0),
+                    self.ai_fire_view.get(&index).map(|v| v.at).unwrap_or(0.0)
                 );
             }
             if sight == 0 {
@@ -9753,6 +9762,16 @@ impl Runtime {
                 continue;
             }
             self.ai_flags.insert(*index, phase.flags);
+            if phase.target {
+                match self.local_player() {
+                    Some(player) => {
+                        self.ai_fire_target.insert(*index, player);
+                    }
+                    None => eprintln!(
+                        "encounter: actor {index} holds a fire target in the capture, but the runtime has no local player to name"
+                    ),
+                }
+            }
             if phase.fire_ms > 0
                 && let Some(body) = self.things.get_mut(*index)
             {
@@ -10085,6 +10104,15 @@ impl Runtime {
             // dispatch does: the record's code can be stale, and the shot's own refresh moves it.
             if scripted.is_none() && !engaged && aim.is_none() && !remembered && fleeing.is_none() {
                 // Nothing to act on: the actor stands where it is, turning to a scripted look target.
+                if std::env::var("BK_AI_TRACE").is_ok_and(|v| v == "2")
+                    && self.ai_flags.get(&index).copied().unwrap_or(0) & 0x2 != 0
+                {
+                    eprintln!(
+                        "ai: {index} word {:#x} accepts PrimaryFire but holds no fire target (time {:.2} s)",
+                        self.ai_flags.get(&index).copied().unwrap_or(0),
+                        self.time
+                    );
+                }
                 if let Some(thing) = self.things.get_mut(index) {
                     thing.ai_target = None;
                 }
@@ -14445,12 +14473,15 @@ impl Runtime {
         let Some(sector) = usize::try_from(source.sector).ok().filter(|s| *s < solids.sectors.len()) else {
             return true;
         };
-        let delta = [target.pos[0] - source.pos[0], target.pos[1] - source.pos[1], target.pos[2] - source.pos[2]];
+        // Both ends are the engine's `thing + 0xb8`, the body: `ai_thing_pos` drops the local
+        // player from its published eye.
+        let (Some(at), Some(end)) = (self.ai_thing_pos(from), self.ai_thing_pos(to)) else { return true };
+        let delta = [end[0] - at[0], end[1] - at[1], end[2] - at[2]];
         let dist = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
         let dir = if dist == 0.0 { delta } else { delta.map(|axis| axis / dist) };
         let flags = if any_adjoin { 0x2022 } else { 0x2122 };
         let mut search = crate::collide::CollisionSearch::new();
-        solids.search_for_collisions(sector, None, source.pos, dir, dist, 0.0, self.gates(), flags, &mut search);
+        solids.search_for_collisions(sector, None, at, dir, dist, 0.0, self.gates(), flags, &mut search);
         while let Some(record) = search.pop() {
             let crate::collide::CollisionRecord::Solid(hit) = record else { continue };
             match hit.thing {
@@ -16954,19 +16985,8 @@ impl Runtime {
                 self.view_at += 1;
                 Value::Num(index as f64)
             }
-            // `HasLOS(from, to)`: a straight line with nothing solid between. The collider is the
-            // same one the walker uses, so a doorway is a clear line and a wall is not.
-            "haslos" => {
-                let (a, b) = match (self.things.get(ti(0)), self.things.get(ti(1))) {
-                    (Some(a), Some(b)) => (a.pos, b.pos),
-                    _ => return Value::Num(0.0),
-                };
-                let clear = match self.solids.as_ref() {
-                    Some(solids) => !solids.segment_blocked(a, b),
-                    None => true,
-                };
-                Value::Num(if clear { 1.0 } else { 0.0 })
-            }
+            // `HasLOS(from, to)` (`0x505060`, `param_3` 0): the engine's `sithCollision_HasLOS`.
+            "haslos" => Value::Num(f64::from(self.sith_collision_has_los(ti(0), ti(1), false))),
             // `ThingViewDot(from, to)`: cos of the angle between `from`'s facing and the line to `to`.
             // The scripts keep the largest, which is the thing most centred in the view.
             "thingviewdot" => {
@@ -21058,7 +21078,7 @@ mod tests {
         rt.seed_capture_phase(
             811_474_043,
             0,
-            &[(1, CapturedPhase { flags: 0x232, fire_ms: 0, acquire_ms: 0, next_pass_ms: 0 })],
+            &[(1, CapturedPhase { flags: 0x232, fire_ms: 0, acquire_ms: 0, next_pass_ms: 0, target: false })],
         );
         rt.ai_tick(0, 0.1);
         assert_eq!(rt.shots_fired, 1, "the gunner did not fire");
@@ -21098,15 +21118,17 @@ mod tests {
             2,
             crate::ai::parse("alignment=-1.0, rank=0.5, fov=90, sightdist=5.0\n\nLookForTarget 500.0\n"),
         );
+        // The capture's target is the player: thing 0 must be the `walkplayer` the seed resolves.
+        rt.templates[0] = "walkplayer".into();
         rt.time = 0.4;
         rt.seed_capture_phase(
             811_474_043,
             4200,
             &[
                 // The capture's gunner: already engaged, next shot 104 ms after the origin.
-                (1, CapturedPhase { flags: 1586, fire_ms: 4304, acquire_ms: 4550, next_pass_ms: 4304 }),
+                (1, CapturedPhase { flags: 1586, fire_ms: 4304, acquire_ms: 4550, next_pass_ms: 4304, target: true }),
                 // A door actor only scanning: `acquire_next_ms` 4529, no shot scheduled.
-                (2, CapturedPhase { flags: 4, fire_ms: 0, acquire_ms: 4529, next_pass_ms: 4529 }),
+                (2, CapturedPhase { flags: 4, fire_ms: 0, acquire_ms: 4529, next_pass_ms: 4529, target: false }),
             ],
         );
         assert_eq!(crate::cog::random_state(), 811_474_043, "the capture's own rand() word");
@@ -21117,6 +21139,8 @@ mod tests {
         assert!((rt.ai_next_due[&1] - 0.504).abs() < 1e-6);
         assert!((scan_clock(&rt, 2) - 0.729).abs() < 1e-6, "scan at {}", scan_clock(&rt, 2));
         assert!((rt.things[2].ai_wait - 5.0).abs() < 1e-6, "an unscheduled shot was invented");
+        assert_eq!(rt.ai_fire_target.get(&1), Some(&0), "the gunner's captured fire target is the player");
+        assert!(!rt.ai_fire_target.contains_key(&2), "a scanning actor holds no fire target");
         // The origin clock is the capture's: the offsets are its milliseconds, not a guess.
         assert!(rt.ai_inst.get(&2).is_some_and(|slots| slots.iter().all(|c| *c > rt.time)));
     }
@@ -30260,6 +30284,57 @@ mod tests {
         assert_eq!(rt.check_sight_thing(1, [0.0, 0.0, 0.0], 0, fovcos, 5.0), 3);
     }
 
+/// The `HasLOS` verb (`0x505060`) is `sithCollision_HasLOS` (`0x4e7500`): the nearest record of
+/// the `0x2122` search decides. A clear line answers 1, a wall or another thing between answers
+/// 0, and a missing thing answers 0 (`00505060:14`).
+#[test]
+fn haslos_answers_by_the_nearest_record() {
+    let mut rt = door_runtime();
+    let mut actor = rt.things[0].clone();
+    actor.pos = [0.0, 0.0, 0.0];
+    actor.sector = 0;
+    let mut player = rt.things[0].clone();
+    player.pos = [0.0, 5.0, 0.0];
+    player.sector = 0;
+    rt.things = vec![player, actor];
+    rt.types = vec![10, 2, 0];
+    rt.solids = Some(std::sync::Arc::new(crate::collide::test_room()));
+    let look = |rt: &mut Runtime| rt.call("HasLOS", &[crate::cog::Value::Num(1.0), crate::cog::Value::Num(0.0)]).num();
+    assert_eq!(look(&mut rt), 1.0, "a clear line hid the player");
+    assert_eq!(
+        rt.call("HasLOS", &[crate::cog::Value::Num(1.0), crate::cog::Value::Num(9.0)]).num(),
+        0.0,
+        "a missing thing answered 1"
+    );
+    // A cog thing between the two hides the player.
+    rt.solids.as_ref().unwrap().set_things(vec![crate::collide::ThingSolid {
+        index: 2,
+        centre: [0.0, 1.5, 0.0],
+        origin: [0.0, 1.5, 0.0],
+        radius: 0.2,
+        z_min: -0.2,
+        z_max: 0.2,
+        sector: 0,
+        half: None,
+        yaw: 0.0,
+        angles: [0.0; 3],
+        mesh: None,
+        thing_flags: 0,
+        collide: 1,
+        owner: None,
+        kind: 7,
+        item: false,
+    }]);
+    assert_eq!(look(&mut rt), 0.0, "a cog thing in the line did not hide the player");
+    // A wall between the two.
+    rt.solids = Some(std::sync::Arc::new(crate::collide::test_room_walled(
+        [0.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        vec![[-1.0, 1.0, -1.0], [1.0, 1.0, -1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0]],
+    )));
+    assert_eq!(look(&mut rt), 0.0, "a wall did not hide the player");
+}
+
     /// The walker publishes the local player at its eye, where the engine's thing is the body
     /// (`thing + 0xb8`, which `sithAI_sub_4EAD60` `0x4ead60` and `sithAI_CheckSightThing` `0x4eb090`
     /// read): the AI's sight line ends a `PLAYER_EYE` lower.
@@ -30358,7 +30433,7 @@ mod tests {
             4200,
             &[(
                 1,
-                CapturedPhase { flags: 4, fire_ms: 0, acquire_ms: 0, next_pass_ms: 0 },
+                CapturedPhase { flags: 4, fire_ms: 0, acquire_ms: 0, next_pass_ms: 0, target: false },
             )],
         );
         assert_eq!(scan_clock(&rt, 1), 4.2, "a captured 0 scan must be due now");
@@ -30369,7 +30444,7 @@ mod tests {
             4200,
             &[(
                 1,
-                CapturedPhase { flags: 4, fire_ms: 0, acquire_ms: 4304, next_pass_ms: 4529 },
+                CapturedPhase { flags: 4, fire_ms: 0, acquire_ms: 4304, next_pass_ms: 4529, target: false },
             )],
         );
         assert!((scan_clock(&rt, 1) - 4.304).abs() < 1e-4, "the scan waited {}", scan_clock(&rt, 1));

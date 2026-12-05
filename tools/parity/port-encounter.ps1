@@ -105,11 +105,18 @@ foreach ($row in $rows) {
   }
   $env:BK_ENCOUNTER_OUT = $trace
   if ($seedPath) { $env:BK_ENCOUNTER_SEED = $seedPath }
+  # `--frames` is the screenshot's frame, not a run length: the capture ends on the port's frame
+  # budget (`BK_EXIT_FRAMES`), which this script has to set itself. Without it the run stops at
+  # its first sample unless a caller leaked the variable into the shell.
+  $priorExitFrames = $env:BK_EXIT_FRAMES
+  $env:BK_EXIT_FRAMES = "$($frames + 1)"
   try {
     & $Exe --start $row.Level --frames $frames --fixed-dt $stepText --shot $scratch --shot-at $shotAt --warp $pose --mute *> $log
   } finally {
     Remove-Item Env:BK_ENCOUNTER_OUT -ErrorAction SilentlyContinue
     Remove-Item Env:BK_ENCOUNTER_SEED -ErrorAction SilentlyContinue
+    if ($priorExitFrames) { $env:BK_EXIT_FRAMES = $priorExitFrames }
+    else { Remove-Item Env:BK_EXIT_FRAMES -ErrorAction SilentlyContinue }
   }
   if (-not (Test-Path -LiteralPath $trace)) { throw "the port wrote no encounter trace for $($row.Name); see $log" }
   $lines = @(Get-Content -LiteralPath $trace)

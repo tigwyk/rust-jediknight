@@ -19013,13 +19013,13 @@ mod engine_capture_tests {
         let gunner = seed.actors.iter().find(|(thing, _)| *thing == 154).expect("actor 154");
         assert_eq!(
             gunner.1,
-            runtime::CapturedPhase { flags: 1586, fire_ms: 4304, acquire_ms: 4550, next_pass_ms: 4304 },
+            runtime::CapturedPhase { flags: 1586, fire_ms: 4304, acquire_ms: 4550, next_pass_ms: 4304, target: true },
             "actor 154's phase"
         );
         let scanner = seed.actors.iter().find(|(thing, _)| *thing == 151).expect("actor 151");
         assert_eq!(
             scanner.1,
-            runtime::CapturedPhase { flags: 4, fire_ms: 0, acquire_ms: 4529, next_pass_ms: 4529 },
+            runtime::CapturedPhase { flags: 4, fire_ms: 0, acquire_ms: 4529, next_pass_ms: 4529, target: true },
             "actor 151's phase"
         );
         // The gunners that are not already firing carry no shot of their own.
@@ -27924,6 +27924,8 @@ fn read_capture_phase(path: &std::path::Path) -> Option<CapturePhase> {
         column("acquire_next_ms")?,
         column("next_pass_ms")?,
     );
+    // `target` is the fire target's pointer (`ai + 0x74`); a capture without the column seeds none.
+    let target = column("target");
     let mut rng_state = None;
     let mut actors = Vec::new();
     for line in lines {
@@ -27960,7 +27962,13 @@ fn read_capture_phase(path: &std::path::Path) -> Option<CapturePhase> {
                     (Some(index), Some(flags), Some(fire_ms), Some(acquire_ms), Some(next_pass_ms)) => {
                         actors.push((
                             index,
-                            runtime::CapturedPhase { flags, fire_ms, acquire_ms, next_pass_ms },
+                            runtime::CapturedPhase {
+                                flags,
+                                fire_ms,
+                                acquire_ms,
+                                next_pass_ms,
+                                target: target.is_some_and(|at| cells[at] != "0"),
+                            },
                         ))
                     }
                     _ => eprintln!(
