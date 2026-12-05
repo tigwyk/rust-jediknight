@@ -8082,7 +8082,9 @@ impl Runtime {
                 false
             }
             // `randomturn` (`0x50b700`): needs the awake bit (its registry word is 4); picks a
-            // random direction every class interval (5000 ms when the first number is 0).
+            // random direction every class interval (5000 ms when the first number is 0), and the
+            // handler itself sets the look frame, as the engine's does: the turn must not depend on
+            // the pass's idle branch, which an actor with a fire-target slot never takes.
             "randomturn" => {
                 rearm(
                     self,
@@ -8092,8 +8094,10 @@ impl Runtime {
                         5.0
                     },
                 );
-                self.ai_randomturn
-                    .insert(index, ctx.yaw + crate::cog::pseudo_random() as f32 * 360.0);
+                let chosen = ctx.yaw + crate::cog::pseudo_random() as f32 * 360.0;
+                self.ai_randomturn.insert(index, chosen);
+                let dir = forward_of_yaw(chosen);
+                self.ai_set_look_frame(index, [ctx.from[0] + dir[0], ctx.from[1] + dir[1], ctx.from[2]]);
                 true
             }
             // `opendoors` (`0x50abc0`): see `sithAICmd_OpenDoors`.
@@ -8381,7 +8385,8 @@ impl Runtime {
                     dir = dir.map(|v| v / dist);
                 }
                 if sight == 0 {
-                    if preset && !self.can_detect(index, target) {
+                    // The roll reads the sight test's own distance (`ai + 0x8d`).
+                    if preset && !self.can_detect(index, target, (dist - self.thing_radius(target)).max(0.0)) {
                         sight = 3;
                     } else {
                         self.ai_watched_seen.insert(index, tpos);
@@ -8431,14 +8436,16 @@ impl Runtime {
         let d = [tpos[0] - eye[0], tpos[1] - eye[1], tpos[2] - eye[2]];
         let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
         let dir = if len > 0.0 { [d[0] / len, d[1] / len, d[2] / len] } else { [0.0; 3] };
+        // The roll reads the sight test's own distance (`ai + 0x7c`): the fire point's length to
+        // the target less its radius.
+        let dist = (len - self.thing_radius(target)).max(0.0);
         if sight == 0 {
-            if rolls && !self.can_detect(index, target) {
+            if rolls && !self.can_detect(index, target, dist) {
                 sight = 3;
             } else {
                 self.remember(index, tpos, "sight");
             }
         }
-        let dist = (len - self.thing_radius(target)).max(0.0);
         self.ai_fire_view.insert(index, AiView { dir, dist, sight, at: self.time });
     }
 
@@ -9364,6 +9371,9 @@ impl Runtime {
 
     /// `sithAI_CanDetectSightThing` (`0x4ec140`): the **chance** that `actor` registers `target` on
     /// one sight check, from distance, the watcher's awake bit and the target's motion, pose and flags.
+    /// The distance is the sight test's own: each caller passes what `sithAI_CheckSightThing` just
+    /// wrote (`ai + 0x7c` from the fire point, `ai + 0x8d` from the body), the eye-to-target length
+    /// less the target's radius.
     /// Line of sight is a different question (`Ai::sees` plus the wall cast) — this one answers "did it
     /// notice". The engine's constants are read out of the executable's `.rdata`:
     ///
@@ -9384,20 +9394,13 @@ impl Runtime {
     /// - the block's own gate (round 317): a target whose `thingflags` carry `0x4`, or whose saber is
     ///   **on** (`thing + 0x2a8` bit 1 — the bit `jkSaber_Draw` and `jkPlayer_DrawPov` read), skips the
     ///   falloff, darkness and pose terms; the blade's glow is what gives the body away.
-    pub fn detect_chance(&self, actor: usize, target: usize) -> f32 {
+    pub fn detect_chance(&self, actor: usize, target: usize, distance: f32) -> f32 {
         let (Some(watcher), Some(seen)) = (self.things.get(actor), self.things.get(target)) else {
             return 1.0;
         };
         if !matches!(self.types.get(target).copied(), Some(2) | Some(10)) {
             return 1.0;
         }
-        let body = self.ai_thing_pos(target).unwrap_or(seen.pos);
-        let (dx, dy, dz) = (
-            body[0] - watcher.pos[0],
-            body[1] - watcher.pos[1],
-            body[2] - watcher.pos[2],
-        );
-        let distance = (dx * dx + dy * dy + dz * dz).sqrt();
         let mut chance = 1.0f32;
         if distance >= DETECT_NEAR {
             if self.ai_flags.get(&actor).copied().unwrap_or(0) & 0x200 == 0 {
@@ -9471,8 +9474,8 @@ impl Runtime {
         self.ai_last_seen_at.insert(actor, self.time);
     }
 
-    pub fn can_detect(&self, actor: usize, target: usize) -> bool {
-        crate::cog::pseudo_random() < self.detect_chance(actor, target) as f64
+    pub fn can_detect(&self, actor: usize, target: usize, distance: f32) -> bool {
+        crate::cog::pseudo_random() < self.detect_chance(actor, target, distance) as f64
     }
 
     /// `sithAI_CheckSightThing` (`0x4eb090`): the engine's one sight test, transliterated.
@@ -10081,14 +10084,11 @@ impl Runtime {
             // An actor with a fire target always reaches its instincts, as the engine's registry
             // dispatch does: the record's code can be stale, and the shot's own refresh moves it.
             if scripted.is_none() && !engaged && aim.is_none() && !remembered && fleeing.is_none() {
-                // Nothing to act on: the actor stands where it is, turning to a
-                // scripted look target — or, with `randomturn`, to the direction its scheduler slot
-                // last picked (`0x50b700`: a random direction every class interval).
-                let idle_yaw = look_yaw.or_else(|| self.ai_randomturn.get(&index).copied());
+                // Nothing to act on: the actor stands where it is, turning to a scripted look target.
                 if let Some(thing) = self.things.get_mut(index) {
                     thing.ai_target = None;
                 }
-                if let Some(yaw) = idle_yaw {
+                if let Some(yaw) = look_yaw {
                     let dir = forward_of_yaw(yaw);
                     self.ai_set_look_frame(index, [from[0] + dir[0], from[1] + dir[1], from[2]]);
                 }
@@ -10140,11 +10140,13 @@ impl Runtime {
             // scripted look stands. A bare line of sight is not a target (round 307). The line is
             // the engine's test from the fire point, read for the facing alone: the fire target's
             // record moves only where the engine's callers move it.
+            // The word's `0x2` is what the find writes, so a slot the scan filled without a find
+            // does not turn the body: no handler of the engine's turns it before the find.
             let sighted_target = self
                 .ai_fire_target
                 .get(&index)
                 .copied()
-                .filter(|_| ai_on)
+                .filter(|_| ai_on && mode & 0x2 != 0)
                 .and_then(|thing| {
                     let class = ai.as_ref()?;
                     let eye = self.sith_ai_fire_point(index);
@@ -26052,7 +26054,7 @@ mod tests {
             rt.types = vec![10, 2];
             rt.template_move.insert("walkplayer".into(), "physics".into());
             rt.ai_flags.insert(1, actor_flags);
-            rt.detect_chance(1, 0)
+            rt.detect_chance(1, 0, distance)
         };
         let moving = [1.0, 0.0, 0.0];
         assert_eq!(chance(1.0, moving, 0, 0, 0x200, 0), 1.0, "a target inside two units");
@@ -26109,7 +26111,7 @@ mod tests {
             rt.template_move.insert("walkplayer".into(), "physics".into());
         rt.ai_flags.insert(1, 0x200);
             rt.sector_ambient_light = vec![ambient];
-            rt.detect_chance(1, 0)
+            rt.detect_chance(1, 0, 8.0)
         };
         // 8 units and moving is 0.4; a 0.1-light room scales it by 0.3.
         assert!((chance(0.1, 0) - 0.12).abs() < 1e-5, "the darkness term is not applied");
@@ -27164,7 +27166,7 @@ mod tests {
                     },
                 );
             }
-            rt.detect_chance(1, 0)
+            rt.detect_chance(1, 0, 20.0)
         };
         // Dark, still and crouched at 20 units: 0.4 * 0.3 * 0.75 * 0.5 = 0.045, floored at 0.05.
         assert!((chance(false) - 0.05).abs() < 1e-5, "the dark/pose terms are not applied");
@@ -27200,7 +27202,7 @@ mod tests {
                  Follow 0.0, 0.5\n",
             ),
         );
-        assert!((rt.detect_chance(1, 0) - 0.1).abs() < 1e-5, "the setup is not a 0.1 roll");
+        assert!((rt.detect_chance(1, 0, 8.0) - 0.1).abs() < 1e-5, "the setup is not a 0.1 roll");
         assert!(!rt.fire_target_sight(1).1, "the actor had a target before ticking");
         let mut acquired = false;
         for _ in 0..1800 {
@@ -27276,7 +27278,7 @@ mod tests {
         assert_eq!(rt.ai_fire_view[&1].sight, 1, "a target past sightdist is not out of range");
         assert_eq!(crate::cog::random_state(), before, "an out-of-range refresh drew a roll");
         rt.things[0].pos = [8.0, 0.0, 0.0];
-        assert!((rt.detect_chance(1, 0) - 0.1).abs() < 1e-5, "the setup is not a 0.1 roll");
+        assert!((rt.detect_chance(1, 0, 8.0) - 0.1).abs() < 1e-5, "the setup is not a 0.1 roll");
         let mut rolls = 0;
         for _ in 0..2000 {
             rt.time += 1.0 / 30.0;
@@ -27757,6 +27759,73 @@ mod tests {
         rt.ai_last_seen.remove(&1);
         assert_eq!(rt.ai_tick(0, 1.0 / 60.0), 1, "the stale record stopped the shot");
         assert_eq!(rt.fire_target_sight(1).0, 0, "the shot's refresh did not rewrite the record");
+    }
+
+    /// The facing rule follows the word's `0x2`, the bit `lookfortarget`'s find writes. The scan
+    /// names the player in the fire-target slot before it looks, and an actor that has not found
+    /// the player keeps its own facing: no handler of the engine's turns such a body.
+    #[test]
+    fn an_actor_that_has_not_found_its_target_does_not_face_it() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut actor = base.clone();
+        actor.pos = [0.0, 0.0, 0.0];
+        actor.yaw = 0.0;
+        let mut player = base.clone();
+        player.pos = [2.0, 0.0, 0.0]; // a clear line, 90 degrees to the right
+        rt.things = vec![player, actor];
+        rt.templates = vec!["walkplayer".into(), "tuskan".into()];
+        rt.types = vec![10, 2];
+        rt.ai_flags.insert(1, 0x4); // searching: scanned, not found
+        rt.ai.insert(1, crate::ai::parse("alignment=-1.0, rank=0.5, fov=180, sightdist=5.0\n"));
+        rt.ai_engage(1, 0); // the slot the scan leaves, without the find
+        for _ in 0..2 {
+            rt.time += 0.1;
+            rt.ai_tick(0, 0.1); // the second tick blends toward any look frame the first one set
+        }
+        assert!(
+            rt.things[1].yaw.abs() < 1e-3,
+            "the actor turned {:.2} degrees toward a target it has not found",
+            rt.things[1].yaw
+        );
+    }
+
+    /// `randomturn` (`0x50b700`) sets its look frame in the handler, as the engine's does. An actor
+    /// whose class carries `LookForTarget` too has a fire-target slot from its first scan on, and the
+    /// pass's idle branch, which used to apply the turn, never runs for it again.
+    #[test]
+    fn a_scanned_actor_still_turns_on_its_random_turn() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut actor = base.clone();
+        actor.pos = [0.0, 0.0, 0.0];
+        actor.yaw = 0.0;
+        let mut player = base.clone();
+        player.pos = [-9.0, 0.0, 0.0]; // out of sight and out of mind
+        rt.things = vec![player, actor];
+        rt.templates = vec!["walkplayer".into(), "tuskan".into()];
+        rt.types = vec![10, 2];
+        rt.template_speed.insert("tuskan".into(), 1.0);
+        rt.ai.insert(
+            1,
+            crate::ai::parse(
+                "alignment=-1.0, rank=0.5, fov=90, sightdist=2.0\n\n\
+                 LookForTarget 500.0, 30000.0\n\
+                 RandomTurn 1000.0, 0.5\n",
+            ),
+        );
+        rt.ai_flags.insert(1, 0x4);
+        for _ in 0..40 {
+            rt.time += 1.0 / 30.0;
+            ai_frame(&mut rt, 0, 1.0 / 30.0);
+        }
+        assert!(rt.ai_fire_target.contains_key(&1), "the scan did not name the player in the slot");
+        assert_eq!(rt.ai_flags.get(&1).copied().unwrap_or(0) & 0x200, 0, "the actor found the player it cannot see");
+        assert!(
+            rt.things[1].yaw.abs() > 1e-3,
+            "the actor did not turn: yaw {:.2}",
+            rt.things[1].yaw
+        );
     }
 
     /// `sithWeapon_WeaponFire` (`0x4d44f0`) raises kind 1 only when its fifth argument, a sound
