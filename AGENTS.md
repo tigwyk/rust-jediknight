@@ -28,8 +28,11 @@ it is the most reliable evidence. This order replaces the "build a feedback loop
 4. Use a runtime print or a `BK_*_TRACE` run only after steps 1 to 3, and only to answer one named
    question about the port's own state. Retail captures and traces are confounded regression data.
    They never select a fix.
-5. Run the port headless (`BK_HEADLESS=1`, as the route and audio gates do). A windowed run
-   (`--live-play`, `--force-live`, `--shot` captures, the encounter gate) takes the user's mouse.
+5. Run the port headless (`BK_HEADLESS=1`, as the route, audio and encounter gates do). The three
+   gates are required before a merge on any AI or capture-harness change, in a shell with no
+   other `BK_*` variable set: a leaked `BK_EXIT_FRAMES` truncates the route and audio replays.
+   The encounter gate takes about 30 seconds and runs with no screen. A windowed run
+   (`--live-play`, `--force-live`, or `--shot` without `BK_HEADLESS=1`) takes the user's mouse.
    Ask the user before you start one.
 
 Example: `--live-play` stopped firing after the item Cogs became static. Reading `GetKeyLen`
