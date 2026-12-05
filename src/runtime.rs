@@ -25498,53 +25498,53 @@ mod tests {
         assert!(!rt.ai_move.contains_key(&1), "an actor's own shot made somebody dodge");
     }
 
-/// `dodge`'s event-`0x1000` arm (`0x50b360`) runs `sithAI_CheckSightThing` from the actor's body
-/// to the projectile thing. A type-7 thing in that line answers 3, so the actor does not dodge,
-/// where the wall-only stand-in saw through it. The control is the same room without the body.
-#[test]
-fn a_shot_dodge_needs_a_clear_line_to_the_projectile() {
-    let mut clear = shot_dodge_runtime(0x200, 90.0, 0x20440d, 5.0);
-    clear.solids = Some(std::sync::Arc::new(crate::collide::test_room()));
-    assert!(clear.fire(0, "+bryarbolt").is_some(), "the shot did not spawn");
-    assert!(clear.ai_move.contains_key(&1), "the control dodged nothing in an empty room");
+    /// `dodge`'s event-`0x1000` arm (`0x50b360`) runs `sithAI_CheckSightThing` from the actor's body
+    /// to the projectile thing. A type-7 thing in that line answers 3, so the actor does not dodge,
+    /// where the wall-only stand-in saw through it. The control is the same room without the body.
+    #[test]
+    fn a_shot_dodge_needs_a_clear_line_to_the_projectile() {
+        let mut clear = shot_dodge_runtime(0x200, 90.0, 0x20440d, 5.0);
+        clear.solids = Some(std::sync::Arc::new(crate::collide::test_room()));
+        assert!(clear.fire(0, "+bryarbolt").is_some(), "the shot did not spawn");
+        assert!(clear.ai_move.contains_key(&1), "the control dodged nothing in an empty room");
 
-    let mut blocked = shot_dodge_runtime(0x200, 90.0, 0x20440d, 5.0);
-    // A cog thing (type 7) between the actor at (2, 0, 0) and the player's muzzle at the origin.
-    // The sight sweep classifies a hit by the runtime type of the thing it names, so the body is a
-    // real slot here, as in `check_sight_thing_returns_the_engine_codes`.
-    let cog = blocked.things.len();
-    let mut cog_thing = blocked.things[0].clone();
-    cog_thing.pos = [1.0, 0.0, 0.0];
-    cog_thing.sector = 0;
-    blocked.things.push(cog_thing);
-    blocked.templates.push("+seacon".into());
-    blocked.types.push(7);
-    // The bolt takes the next free slot, so the cog keeps its own.
-    add_spawn_slots(&mut blocked, 1);
-    let room = std::sync::Arc::new(crate::collide::test_room());
-    room.set_things(vec![crate::collide::ThingSolid {
-        index: cog,
-        centre: [1.0, 0.0, 0.0],
-        origin: [1.0, 0.0, 0.0],
-        radius: 0.2,
-        z_min: -0.2,
-        z_max: 0.2,
-        sector: 0,
-        half: None,
-        yaw: 0.0,
-        angles: [0.0; 3],
-        mesh: None,
-        thing_flags: 0,
-        collide: 1,
-        owner: None,
-        kind: 7,
-        item: false,
-    }]);
-    blocked.solids = Some(room);
-    blocked.things[1].sector = 0; // the sweep starts in the looker's sector; the room has only 0
-    assert!(blocked.fire(0, "+bryarbolt").is_some(), "the shot did not spawn");
-    assert!(!blocked.ai_move.contains_key(&1), "the actor dodged a shot it cannot see");
-}
+        let mut blocked = shot_dodge_runtime(0x200, 90.0, 0x20440d, 5.0);
+        // A cog thing (type 7) between the actor at (2, 0, 0) and the player's muzzle at the origin.
+        // The sight sweep classifies a hit by the runtime type of the thing it names, so the body is a
+        // real slot here, as in `check_sight_thing_returns_the_engine_codes`.
+        let cog = blocked.things.len();
+        let mut cog_thing = blocked.things[0].clone();
+        cog_thing.pos = [1.0, 0.0, 0.0];
+        cog_thing.sector = 0;
+        blocked.things.push(cog_thing);
+        blocked.templates.push("+seacon".into());
+        blocked.types.push(7);
+        // The bolt takes the next free slot, so the cog keeps its own.
+        add_spawn_slots(&mut blocked, 1);
+        let room = std::sync::Arc::new(crate::collide::test_room());
+        room.set_things(vec![crate::collide::ThingSolid {
+            index: cog,
+            centre: [1.0, 0.0, 0.0],
+            origin: [1.0, 0.0, 0.0],
+            radius: 0.2,
+            z_min: -0.2,
+            z_max: 0.2,
+            sector: 0,
+            half: None,
+            yaw: 0.0,
+            angles: [0.0; 3],
+            mesh: None,
+            thing_flags: 0,
+            collide: 1,
+            owner: None,
+            kind: 7,
+            item: false,
+        }]);
+        blocked.solids = Some(room);
+        blocked.things[1].sector = 0; // the sweep starts in the looker's sector; the room has only 0
+        assert!(blocked.fire(0, "+bryarbolt").is_some(), "the shot did not spawn");
+        assert!(!blocked.ai_move.contains_key(&1), "the actor dodged a shot it cannot see");
+    }
 
     /// The POV key flags: mount `0x14` and fire `0x38` both carry an end bit, so neither loops; the
     /// old build wrapped every clip and the mount's raise replayed into a visible flicker.
@@ -25874,73 +25874,73 @@ fn a_shot_dodge_needs_a_clear_line_to_the_projectile() {
         }
     }
 
-/// The event-2 arm's line is `sithAI_CheckSightThing` from the actor's body to the source, so a
-/// type-7 thing between them answers 3 and the actor stays unalerted, where the wall-only
-/// stand-in heard through it. The control is the same room without the body.
-#[test]
-fn sensedanger_does_not_alert_to_a_source_behind_a_thing() {
-    for with_body in [false, true] {
-        let mut rt = door_runtime();
-        let base = rt.things[0].clone();
-        let mut actor = base.clone();
-        actor.pos = [1.0, 0.0, 0.0];
-        actor.sector = 0;
-        let mut heard = base.clone();
-        heard.pos = [1.9, 0.0, 0.0];
-        heard.sector = 0;
-        rt.things = vec![base, actor, heard];
-        rt.templates = vec!["walkplayer".into(), "grunt".into(), "grunt".into()];
-        rt.types = vec![10, 2, 2];
-        rt.things[1].health = 100.0;
-        rt.ai.insert(
-            1,
-            crate::ai::parse(
-                "alignment=-1.0, rank=0.5, fov=90, sightdist=5.0, heardist=2.0\n\nSenseDanger 0.30, 1.00\n",
-            ),
-        );
-        rt.sector_adjoins = vec![Vec::new(); 8];
-        rt.ai_flags.insert(1, 0x4);
-        let room = std::sync::Arc::new(crate::collide::test_room());
-        if with_body {
-            // A cog thing between the actor and the source, as a real slot the sweep can classify.
-            let mut cog = rt.things[0].clone();
-            cog.pos = [1.5, 0.0, 0.0];
-            cog.sector = 0;
-            rt.things.push(cog);
-            rt.templates.push("+seacon".into());
-            rt.types.push(7);
-            room.set_things(vec![crate::collide::ThingSolid {
-                index: 3,
-                centre: [1.5, 0.0, 0.0],
-                origin: [1.5, 0.0, 0.0],
-                radius: 0.2,
-                z_min: -0.2,
-                z_max: 0.2,
-                sector: 0,
-                half: None,
-                yaw: 0.0,
-                angles: [0.0; 3],
-                mesh: None,
-                thing_flags: 0,
-                collide: 1,
-                owner: None,
-                kind: 7,
-                item: false,
-            }]);
+    /// The event-2 arm's line is `sithAI_CheckSightThing` from the actor's body to the source, so a
+    /// type-7 thing between them answers 3 and the actor stays unalerted, where the wall-only
+    /// stand-in heard through it. The control is the same room without the body.
+    #[test]
+    fn sensedanger_does_not_alert_to_a_source_behind_a_thing() {
+        for with_body in [false, true] {
+            let mut rt = door_runtime();
+            let base = rt.things[0].clone();
+            let mut actor = base.clone();
+            actor.pos = [1.0, 0.0, 0.0];
+            actor.sector = 0;
+            let mut heard = base.clone();
+            heard.pos = [1.9, 0.0, 0.0];
+            heard.sector = 0;
+            rt.things = vec![base, actor, heard];
+            rt.templates = vec!["walkplayer".into(), "grunt".into(), "grunt".into()];
+            rt.types = vec![10, 2, 2];
+            rt.things[1].health = 100.0;
+            rt.ai.insert(
+                1,
+                crate::ai::parse(
+                    "alignment=-1.0, rank=0.5, fov=90, sightdist=5.0, heardist=2.0\n\nSenseDanger 0.30, 1.00\n",
+                ),
+            );
+            rt.sector_adjoins = vec![Vec::new(); 8];
+            rt.ai_flags.insert(1, 0x4);
+            let room = std::sync::Arc::new(crate::collide::test_room());
+            if with_body {
+                // A cog thing between the actor and the source, as a real slot the sweep can classify.
+                let mut cog = rt.things[0].clone();
+                cog.pos = [1.5, 0.0, 0.0];
+                cog.sector = 0;
+                rt.things.push(cog);
+                rt.templates.push("+seacon".into());
+                rt.types.push(7);
+                room.set_things(vec![crate::collide::ThingSolid {
+                    index: 3,
+                    centre: [1.5, 0.0, 0.0],
+                    origin: [1.5, 0.0, 0.0],
+                    radius: 0.2,
+                    z_min: -0.2,
+                    z_max: 0.2,
+                    sector: 0,
+                    half: None,
+                    yaw: 0.0,
+                    angles: [0.0; 3],
+                    mesh: None,
+                    thing_flags: 0,
+                    collide: 1,
+                    owner: None,
+                    kind: 7,
+                    item: false,
+                }]);
+            }
+            rt.solids = Some(room);
+            rt.sith_ai_awareness_create_transmitting_event(0, [1.9, 0.0, 0.0], 1, 1.0, Some(2));
+            run_awareness_tick(&mut rt);
+            // The sweep skips sector 0 (the engine's "no sector"), so the task's event is raised here.
+            rt.emit_ai_event(1, 2, None);
+            let flags = rt.ai_flags.get(&1).copied().unwrap_or(0);
+            assert_eq!(
+                flags & 0x800 != 0,
+                !with_body,
+                "with_body {with_body}: the alert word did not follow the line to the source"
+            );
         }
-        rt.solids = Some(room);
-        rt.sith_ai_awareness_create_transmitting_event(0, [1.9, 0.0, 0.0], 1, 1.0, Some(2));
-        run_awareness_tick(&mut rt);
-        // The sweep skips sector 0 (the engine's "no sector"), so the task's event is raised here.
-        rt.emit_ai_event(1, 2, None);
-        let flags = rt.ai_flags.get(&1).copied().unwrap_or(0);
-        assert_eq!(
-            flags & 0x800 != 0,
-            !with_body,
-            "with_body {with_body}: the alert word did not follow the line to the source"
-        );
     }
-}
 
     /// `sithActor_PlayDamageSoundFx` (`0x4ece90`): the hurt row for the damage kind, at
     /// `clamp(damage / health_after * 1.5, 0, 1)`, only for a blow of 3 or more that leaves the body
