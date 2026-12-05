@@ -1,0 +1,122 @@
+# Port backlog
+
+Ranked list of what the port still lacks, measured on 2026-12-05 against the engine's verb tables and the
+shipped scripts. Read this to pick work when no issue names it. Take the first item, port it from `decomp/`,
+hold it with one test, then strike its line here.
+
+## What the numbers are
+
+Three static sources; nothing was run.
+
+| Measure | Value | What it covers |
+|---|---|---|
+| Engine COG verbs registered (`sithCogFunction*_Startup`, `jkCog_RegisterVerbs`) | 450 | every verb a script can call |
+| Of those, quoted by name somewhere in `src/` | 299 | a quoted name means dispatched, not correct |
+| Absent from `src/` | 151 | each answers `0.0` and does nothing |
+| Absent and called by a shipped script | 29 | 540 COGs and 35 JKLs in `Res2`, `JK1`, `JK1CTF`, `JK1MP` GOBs |
+| Absent and called by a script a level loads | 23 | placed in a `.jkl` cog list, or attached by `items.dat`'s `cog=` column |
+| Absent and called by a story script a level loads | 13 | the campaign; 2 of those are a debug print and an option read |
+
+Regenerate with `python tools/parity/verb-coverage.py` (`--all` lists the never-called verbs too).
+
+**This list and `--cog-check` measure different things.** The gate reads 0 stubbed verb calls on all 34
+levels. It counts the unhandled calls its cold-start run reaches (`an_unhandled_verb_call_is_counted_as_unimplemented`
+holds that a reached call is counted), so it reaches none of the call sites below: each sits behind a
+guard that run leaves closed, or past a wait it does not sit out. Two were read: `06_brokendoor` reaches
+`SkipToFrame` only once the door has been opened `numopens` times, and `03_paddlepool` reaches
+`ClearSectorFlags` only once both switches are thrown. The gate's zero is true of what the levels execute
+with no player; it says nothing about the call sites.
+
+Two other counts were taken and are **not** coverage figures. By address, `src/` quotes 722 of the 2,401
+functions in `decomp/`: the search misses ports that do not quote the address (`sithThing_SetSector`) and
+counts doc-comment mentions. Of the 732 unnamed `FUN_`/`LAB_` functions, 519 (71,776 lines) are `rdClip`,
+`rdActive` and CRT startup, which Bevy replaces; 154 are COG verb bodies.
+
+## Tier 1: campaign-visible, engine code available
+
+Ordered by what a player notices. "Verified" means the port's code and the shipped script were both read.
+
+1. **The player's lightsaber** (verified). `Runtime::saber_swing` is a stand-in its own comments call one:
+   one capsule test on click, `SABER_DAMAGE = 35`, a 0.45 s wait, no walls, no blocking. The engine sweeps the
+   blade every frame: `jkSaber_UpdateCollision` (`0x40b860`, 265 lines: up to 6 things and 6 surfaces, the
+   block branch for actors with typeflag `0x2000`, damage from the script's `jkEnableSaber` argument),
+   `jkSaber_UpdateLength` (`0x40b6d0`, ignition and retract), `jkSaber_Enable` (`0x40bfc0`), and the
+   defaults of `jkPlayer_InitSaber` (`0x404760`). `cog/weap_saber.cog` passes `jkEnableSaber(player, 50,
+   0.15, 0.25)`, and 40, 60 and 160 on its other rows; the port discards the arguments. Size M to L, in
+   `src/runtime.rs` and `saber_blade` in `src/main.rs`. Hold with a headless check: a hit needs line of
+   sight, an adjacent actor takes the script's damage, a blocking actor sends message 5 instead.
+2. **`SkipToFrame`** (verified), `sithTrackThing_SkipToFrame` `0x5027d0`, in `decomp/`. Called by
+   `06_brokendoor` (06bbarons) and `19_counterweight` with `19_counterweight2` (19b). Size S, a new arm in
+   `Runtime::call` beside `jumptoframe`.
+3. **`ClearSectorFlags`** `0x4fedc0`, **not in `decomp/`** (a `LAB_` verb body: read it in Ghidra first).
+   `03_paddlepool` (03katarn) clears the water bit as the pool drains and `09_fueltanks` (09fuelstation)
+   moves it between layers, so in the port those sectors stay underwater. Size S, the mirror of the
+   `setsectorflags` arm.
+4. **`AIJump`** `0x500d30`, **not in `decomp/`**. `11_endlevel` (11gorc) stages Gorc's and Pic's jumps with
+   it. Size S.
+5. **`GetSurfaceSector`** `0x4ffec0`, in `decomp/`. `09_fuelexplode` (09fuelstation, 16a, 16b) spawns each
+   explosion in the surface's sector; with `0` it spawns in sector 0. Size S.
+6. **Sector geometry verbs**: `GetNumSectorVertices` `0x4fef30` (in `decomp/`), `GetSectorVertexPos`
+   `0x4fef90` (not in `decomp/`). `16a_randexplosions` (16a, 16b) places its explosions with them. Size S
+   each.
+7. **`SetParticleGrowthSpeed`** `0x504da0`, in `decomp/`; `force_heal` and `force_absorb` call it. Size S.
+8. **`SetCollideType`** `0x503cb0`, in `decomp/`; `kyle.cog` and three boss cogs make a pulled weapon
+   takeable again with it. Size S.
+9. **`SetFaceType`** `0x5006a0` (in `decomp/`) and **`SetSurfaceMat`** `0x500410` (not in `decomp/`) in
+   `03_paddlepool`; **`SetThingCollideSize`** `0x505200` (in `decomp/`) in `class_sequencer`. Size S each.
+10. **Force-power selection** (verified). The port has no current-power slot: `use_bin` sends `activated`
+    at once. All 14 `force_*.cog` handle `selected` by printing the power's name, which never arrives.
+    `sithInventory_SelectPower` `0x4d3330`, `SelectPowerPrior` `0x4d1a30`, `SelectPowerFollowing`
+    `0x4d1b90`, `GetCurPower` `0x4d1770`. Size M, beside `set_current_weapon`.
+11. **Difficulty** (verified). `sithActor_SetDifficulty` `0x4ecb70` scales health on Easy and Hard; the port
+    is Medium only and `getdifficulty` answers `1`. Size M.
+12. **Player look** (not verified). A subsystem read reports that `sithControl_PlayerLook` (`0x4d8f40`, no
+    direct callers) pitches only the head, clamps by the template's head-pitch limits and recentres after a
+    key turn, where the port applies mouse delta to body yaw and pitch. Read the control-callback
+    registration before porting; the route gate's scripted turns do not cover mouse look.
+
+## Tier 2: the tracker's own items
+
+The 17 `shortcut:` comments in `src/collide.rs`, `src/runtime.rs` and `src/main.rs` and the six roadmap
+rows that still name a remainder. Small ones first:
+
+| Item | Engine | Size |
+|---|---|---|
+| Music does not resume after a restore | `sithSoundMixer_ResumeMusic` `0x4db0f0` | S |
+| `SlideWall` ends after one lap when every corner lies on the first | `sithSurface_SlideWall` `0x4efb20` | S |
+| A puppet row without `0x20` loops and holds; the port ends at key + 0.25 s | `sithPuppet_UpdatePuppet` `0x4e3de0` | S |
+| An AI created without a class keeps the port's `None`; the engine clears control type `+0x14` | `sithAI_Create` `0x4e9cb0` | S |
+| `ResetThingMovement` also zeroes the thrust and walk offsets | `sithPhysics_ResetThingMovement` `0x4f61a0` | S |
+| The attach out-parameter of the AI walk test is dropped | `sithAI_CanWalk_ExplicitSector` `0x4eb640` | S |
+| The "is the counterpart itself" owner clause compares the slot, not the recorded serial | `sithCollision_SearchForThingCollisions` `0x4e8430` | M |
+| Per-message mask on COG links (roadmap "cog link filtering") | link dispatch | M |
+| Underwater horizontal drag keeps the walker's halved speed | `sithPhysics_UpdateUnderwaterThingPhysics` `0x4f6d80` | M |
+| The pit-fall arm runs in the body's move, not `sithPlayer_Update` | `sithPlayer_Update` `0x4c89d0` | M |
+| Particle and explosion life is in seconds, not engine milliseconds | `sithParticle_Update` `0x4f1c30`, `sithExplosion_Update` `0x4fb860` | M |
+| A weapon mover without a separate weapon thing | `sithWeapon_FireProjectile` `0x4d5f20` | L |
+
+The AI awareness remainders (`0x4f2c30` adjoin centre, row 210) wait on the user's choice.
+
+## Tier 3: multiplayer only
+
+`SetTeamScore`, `PlaySoundGlobal`, `AddScoreToTeammembers`, `SetPlayerKills`, `SetPlayerKilled`,
+`SetPlayerSuicides`, `SyncThingAttachment`, `GetScoreLimit`, `GetTimeLimit`, `jkStringConcatFormattedInt`
+(all `ctf_main.cog`), `ClearSurfaceFlags` (16 calls, all CTF) and `GetColormap` (`c3_fanspuzzle`). The
+port has no netcode, so these are gaps only if multiplayer is wanted.
+
+## Checked and not gaps
+
+- `GetAutoReload` (58 calls, every `pow_*.cog`): `sithWeapon_InitDefaults` sets it to 0, so the port's `0.0`
+  is the engine's default. Only the option toggle is missing.
+- A killed actor becoming a corpse: present. `sith_actor_destroy_actor` converts it on the next update; the
+  engine does it in `sithActor_KillActor` at once.
+- `PrintFlex` and `PrintVector`: console debug output.
+- Scripts no level loads: `08_spotlight` (`SkipToFrame`), `00_breakingglass` (`GetNumSurfaceVertices`,
+  `GetSurfaceNormal`, `GetSurfaceVertexPos`), `vectortest`. They are in `Res2.gob` and placed nowhere.
+- Software renderer (`rdClip`, `rdActive`, `std3D`), DirectPlay and DSS sync, Win32 and GOB plumbing:
+  replaced by Bevy or not needed.
+
+## Unread
+
+The 122 absent verbs no shipped script calls, the unnamed functions outside the renderer, `sithSound`,
+`sithCamera` and the HUD beyond the subsystem reads above. Item 12's read is the one to distrust most.

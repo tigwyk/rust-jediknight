@@ -1971,6 +1971,23 @@ mod tests {
         assert!(vm.take_due_timers().is_none());
     }
 
+    /// `--cog-check`'s "stubbed verb calls" counts the unhandled calls a run **reaches**: the verb falls
+    /// past `Runtime::handles` and the builtins to one arm. A verb called only behind a guard the
+    /// cold-start run leaves closed is never counted, which is why the gate can read zero while
+    /// `tools/parity/verb-coverage.py` lists call sites in the shipped scripts.
+    #[test]
+    fn an_unhandled_verb_call_is_counted_as_unimplemented() {
+        let script = parse("symbols\nmessage startup\nend\ncode\nstartup:\n\tNoSuchVerbProbe(1);\n\treturn;\nend\n")
+            .expect("parses");
+        let mut vm = Vm::new();
+        vm.run_label(&script, "startup").expect("the label runs");
+        assert_eq!(
+            vm.trace.unimplemented.get("nosuchverbprobe"),
+            Some(&1),
+            "a reached, unhandled call is not counted"
+        );
+    }
+
     /// `sithCog_SendMessageEx` (`0x4dedc0`) fills the slots the sender verbs read (bodies in `JK.EXE`):
     /// `GetSenderId` the link id, `GetSenderRef`/`GetSenderType` the object the link names (`+0x28`,
     /// `+0x2c`), `GetSourceRef` the thing that caused the message (`+0x30`), -1 for the world.
