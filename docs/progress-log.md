@@ -12218,3 +12218,49 @@ verb is not exercised there.
 Readings: `--ai` passes headless and 631 tests pass. `--things`, which no gate runs, fails the same
 way on `main` (`4c07c2b`) and on this tree: after `PathMoveResume` the mover goes from x 6.88 back
 to 6.76 ("a resumed path move did not continue toward its frame"). It is not touched here.
+
+## The sight eye is the engine's fire point (#156, row 207)
+
+The AI's scan casts from the point the engine casts from. `sithAI_sub_4EAD60` (`0x4ead60`)
+recomputes `ai + 0x208` once per engine frame: `rdMatrix_TransformVector34` of `thing + 0x17c`, the
+template's `fireoffset=`, through the thing's orient (`thing + 0x88`), added to the thing's position
+(`thing + 0xb8`). That point is the origin `sithAI_CheckSightThing` receives. It is the fire point
+the port already computed for the bolt (`sith_ai_fire_point`), so the scan, `ai_tick`'s sight
+record and `--ai`'s fire-target leg call that function. The port's own eye, one template radius plus
+0.01 above the body, is deleted with `ai_eye`; its comment read `thing + 0x17c` as the model's eye
+offset, and it is the fire offset. A template without `fireoffset=` casts from the body's origin.
+
+Every other AI sight line in the engine starts at the bare position, and two of the port's did not.
+`withdraw` (`0x50b1ca`) calls `sithAI_CheckSightThing(thing, thing + 0xb8, target, -1.0, class +
+0x14, 0)`: the class's sight distance and no cone. `flee` (`0x50af7e`) calls it with the instinct
+line's own first number (`instinct + 0xc`; the shipped `Flee` rows carry 1.0, 1.5, 5.0 or 10.0)
+instead of the class's sight distance, so the port's fleeing actor saw farther than the engine's.
+Both cast from the position now, and `flee`'s range is the line's.
+
+Tests: `the_scan_casts_from_the_models_eye_point` is `the_scan_casts_from_the_fire_point` (no
+`fireoffset=` scans from the body's origin, a raised muzzle from above it, and a rail between the
+two at 0.505 to 0.565 above the floor stops the lower line);
+`flee_walks_on_its_events_and_expires_on_its_duration` puts its target 1.5 units out, inside its
+line's own range.
+
+Readings: 631 tests pass, the 13 headless checks exit 0, the route gate passes its 1 204 fields with
+the retail drift unchanged at 2 of 342, and the audio gate passes its oracles with the retail drift
+unchanged at 1 sample. The audio replay changes, so `tools/parity/audiotrace/level1-audio-port.tsv`
+and `level1-audio-schedule.tsv` are its new output: 17 one-shots where the committed fixtures had
+20. A temporary probe ran both eyes over every scan of that replay, and the tree is built without it
+again: 99 scans answer differently, all one way, the raised eye had a line where the engine's has
+none. They are on the powerdroid 29 (61 scans, 6.07 to 6.90 s), `reeyeesbhgun` 181 (20, 3.05 to
+3.73 s), `greedo` 90 (6, 4.25 to 4.48 s), `reeyeesfist` 229 (6, 7.50 to 7.58 s, a surface where
+the raised eye met a thing), `reeyeesbhgun` 207 (4) and `reeyeesgun` 154 and 182 (one each). The
+one-shots follow: `greedo` 90's `pistol-1.wav` at tick 268 is gone with its line, the first
+firefight's rifle shots land 10 ticks later (239 to 249 and 269 to 279; 263 and 301 move one tick),
+its hits follow them (242 to 252; two at 272 and 274 become one at 282), and the second
+firefight's rifle shots at 610 and 680 become one at 675, with hits at 671 and 675.
+
+One reading moves away from retail and is named here, not fitted. Retail's window that ends at tick
+216 carries `pistol-1.wav` beside `i00gr11z.wav`, so retail's pistol actor fired before 3.6 s. The
+port's fired at 4.47 s with the raised eye and does not fire within the replay with the engine's,
+whose line from where the port's actor 90 stands is cut by a surface at 4.25 to 4.48 s. The eye is
+settled by the decomp, so the difference is elsewhere: where that actor stands (the port's walking
+is not retail's), where the player stands at those ticks, or an acquisition path the port lacks
+(the awareness sweep, row 210). The windowed encounter gate was not run.
