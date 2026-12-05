@@ -82,17 +82,6 @@ pub struct ThingSolid {
     pub item: bool,
 }
 
-impl ThingSolid {
-    /// World point to the thing's own plan frame.
-    fn local(&self, p: [f32; 2]) -> [f32; 2] {
-        let (sin, cos) = self.yaw.to_radians().sin_cos();
-        let (x, y) = (p[0] - self.centre[0], p[1] - self.centre[1]);
-        [x * cos + y * sin, -x * sin + y * cos]
-    }
-
-
-}
-
 #[derive(Clone, Default)]
 pub struct LevelGeometry {
     /// Per sector, the planes of its solid surfaces.
@@ -1688,97 +1677,6 @@ impl LevelGeometry {
         selected
     }
 
-    /// Whether a segment crosses a **solid thing** — the bar counter, a crate, a column.
-    ///
-    /// The engine's sight and shot rays go through the collision search, so a table between two
-    /// bodies blocks both; `segment_blocked` alone tests world surfaces, which let level 1's cantina
-    /// patron see the player across the bar counter (round 307). A segment that *starts* inside a
-    /// solid is not blocked by it: that is the actor's own body.
-    pub fn segment_thing(&self, from: [f32; 3], to: [f32; 3]) -> bool {
-        let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
-        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-        if len < 1e-4 {
-            return false;
-        }
-        let dir = [d[0] / len, d[1] / len, d[2] / len];
-        // The circle test runs in the floor plane, so its quadratic's `a` is the ray's horizontal
-        // speed squared, not 1: a sloped ray crosses a cylinder over a longer stretch of `t`.
-        let a = dir[0] * dir[0] + dir[1] * dir[1];
-        if a < 1e-8 {
-            return false;
-        }
-        let things = self.things();
-        for thing in things.iter() {
-            let (centre, radius, z_min, z_max) = (thing.centre, thing.radius, thing.z_min, thing.z_max);
-            if let Some(half) = thing.half {
-                let from_local = thing.local([from[0], from[1]]);
-                let to_local = thing.local([to[0], to[1]]);
-                // A ray that starts or ends inside the leaf is an actor's own body, not an obstacle.
-                if (from_local[0].abs() <= half[0] && from_local[1].abs() <= half[1])
-                    || (to_local[0].abs() <= half[0] && to_local[1].abs() <= half[1])
-                {
-                    continue;
-                }
-                let d_local = [to_local[0] - from_local[0], to_local[1] - from_local[1]];
-                let mut near = 0.0f32;
-                let mut far = len;
-                for axis in 0..2 {
-                    if d_local[axis].abs() < 1e-8 {
-                        if from_local[axis].abs() > half[axis] {
-                            near = f32::MAX;
-                            break;
-                        }
-                        continue;
-                    }
-                    let t1 = (-half[axis] - from_local[axis]) / d_local[axis];
-                    let t2 = (half[axis] - from_local[axis]) / d_local[axis];
-                    near = near.max(t1.min(t2));
-                    far = far.min(t1.max(t2));
-                    if near > far {
-                        break;
-                    }
-                }
-                if near > 0.0 && near <= len {
-                    let (z0, z1) = (from[2] + dir[2] * near, from[2] + dir[2] * far);
-                    if z0.min(z1) <= z_max && z0.max(z1) >= z_min {
-                        return true;
-                    }
-                }
-                continue;
-            }
-            let (dx, dy) = (from[0] - centre[0], from[1] - centre[1]);
-            let b = 2.0 * (dir[0] * dx + dir[1] * dy);
-            let c = dx * dx + dy * dy - radius * radius;
-            // The ray starts inside this cylinder: it is the actor's own body, not an obstacle.
-            if c <= 0.0 {
-                continue;
-            }
-            // The ray **ends** inside it: that is the target's own body, which never blocks the
-            // sight of itself.
-            let (tx, ty) = (to[0] - centre[0], to[1] - centre[1]);
-            if tx * tx + ty * ty <= radius * radius && to[2] >= z_min && to[2] <= z_max {
-                continue;
-            }
-            let disc = b * b - 4.0 * a * c;
-            if disc < 0.0 {
-                continue;
-            }
-            // Entry and exit of the infinite cylinder, clipped to the segment: the ray is inside the
-            // circle for that whole stretch, so it is blocked when its height there meets the span —
-            // including a ray that comes in over the top and dips into the counter.
-            let enter = (-b - disc.sqrt()) / (2.0 * a);
-            let leave = ((-b + disc.sqrt()) / (2.0 * a)).min(len);
-            if enter <= 0.0 || enter > len {
-                continue;
-            }
-            let (z0, z1) = (from[2] + dir[2] * enter, from[2] + dir[2] * leave);
-            if z0.min(z1) <= z_max && z0.max(z1) >= z_min {
-                return true;
-            }
-        }
-        false
-    }
-
     /// Whether `other` is in the collision search of a sphere of `radius` swept `left` along `dir` from
     /// `at` in `sector`, **through every room the sweep reaches**.
     ///
@@ -2976,8 +2874,8 @@ pub fn segment_blocked_at(&self, from: [f32; 3], to: [f32; 3]) -> Option<(usize,
             return Some((face.surface, p));
         }
     }
-    None
-}
+        None
+    }
 }
 
 impl LevelGeometry {
@@ -3482,6 +3380,15 @@ pub(crate) fn test_room() -> Solids {
         adjoin_flags: Vec::new(),
         ..Default::default()
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_room_walled(normal: [f32; 3], point: [f32; 3], verts: Vec<[f32; 3]>) -> Solids {
+    let mut room = test_room();
+    room.wall_of.insert(9, room.walls.len());
+    room.sectors[0].push(Plane { normal, point, surface: 9 });
+    room.walls.push(Face { normal, point, verts, surface: 9 });
+    room
 }
 
 #[cfg(test)]
@@ -4782,60 +4689,6 @@ mod tests {
         );
     }
 
-    /// A solid thing's cylinder stops a sight ray: a bar counter between two bodies blocks the
-    /// view the way the engine's collision ray does, while a ray that *starts* inside a cylinder
-    /// (the actor's own body) is not blocked by it.
-    #[test]
-    fn a_solid_thing_blocks_the_sight_segment_but_not_from_inside_it() {
-        let mut room = seam_floor();
-        room.set_things(vec![ThingSolid {
-            index: 0,
-            centre: [1.0, 0.0, -0.5],
-            origin: [1.0, 0.0, -0.5],
-            radius: 0.5,
-            z_min: -1.0,
-            z_max: 0.0,
-            sector: 0,
-            half: None,
-            yaw: 0.0,
-            angles: [0.0; 3],
-            mesh: None,
-            thing_flags: 0,
-            collide: 1,
-            owner: None,
-            kind: 7,
-            item: false,
-        }]);
-        assert!(
-            room.segment_thing([0.0, 0.0, -0.5], [2.0, 0.0, -0.5]),
-            "a counter between the bodies did not block sight"
-        );
-        assert!(
-            !room.segment_thing([1.0, 0.0, -0.5], [2.0, 0.0, -0.5]),
-            "the ray started inside the cylinder and was called blocked"
-        );
-        assert!(
-            !room.segment_thing([0.0, 0.0, 1.5], [2.0, 0.0, 1.5]),
-            "a ray above the counter was blocked"
-        );
-        // A segment that ends inside a cylinder is aimed at that body: it is not an obstacle to it.
-        assert!(
-            !room.segment_thing([0.0, 0.0, -0.5], [1.0, 0.0, -0.5]),
-            "the target's own body blocked the sight of itself"
-        );
-        // A sloped ray (an actor on a ledge looking down) is blocked too: the circle test must use
-        // the ray's horizontal speed, not assume it is level.
-        assert!(
-            room.segment_thing([0.0, 0.0, 0.5], [2.0, 0.0, -1.5]),
-            "a downward ray through the counter was not blocked"
-        );
-        // A ray that enters the circle above the counter's top and dips into it before leaving.
-        assert!(
-            room.segment_thing([0.4, 0.0, 0.1], [1.6, 0.0, -0.3]),
-            "a ray dipping into the counter from above was not blocked"
-        );
-    }
-
     /// A `collide=3` door leaf collides as its model's faces (two quads 0.025 apart), not as the
     /// template's 0.2 `size=` sphere: retail lets the body stand much closer to the leaf before it stops.
     #[test]
@@ -4926,15 +4779,6 @@ mod tests {
             .expect("the turned leaf did not stop the body");
         assert!((travel - 0.2225).abs() < 1e-4, "the turned leaf stopped at {travel}");
         assert!(normal[0] > 0.99, "the turned leaf's normal was {normal:?}");
-        // Sight and shots use the same box.
-        assert!(
-            room.segment_thing([1.0, -0.3, -0.5], [1.0, 0.3, -0.5]),
-            "the leaf did not block a ray across it"
-        );
-        assert!(
-            !room.segment_thing([1.0, 0.0, -0.5], [1.0, 0.3, -0.5]),
-            "the leaf blocked the ray of a body already inside it"
-        );
     }
 
     /// `support` answers the question a plane list cannot: is the body *over* this face?

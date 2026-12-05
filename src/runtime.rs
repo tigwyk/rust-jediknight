@@ -8038,7 +8038,7 @@ impl Runtime {
 
     /// The eye `sithAI_sub_4EAD60` raises above the body: one template radius plus the engine's
     /// 0.01 bias — the same point `ai_tick`'s sight preamble casts from.
-    fn ai_eye(&self, index: usize) -> [f32; 3] {
+    pub(crate) fn ai_eye(&self, index: usize) -> [f32; 3] {
         let Some(t) = self.things.get(index) else { return [0.0; 3] };
         let radius = self
             .templates
@@ -9112,12 +9112,7 @@ impl Runtime {
                 if watcher.flags & 0x2000000 == 0 && dark < 0.5 {
                     chance *= dark + 0.2;
                 }
-                let physics = self
-                    .templates
-                    .get(target)
-                    .map(|template| template.to_ascii_lowercase())
-                    .and_then(|template| self.template_move.get(&template))
-                    .is_some_and(|m| m.eq_ignore_ascii_case("physics"));
+                let physics = self.thing_moves_by_physics(target);
                 if physics {
                     if seen.phys_flags & 0x10000 != 0 {
                         chance *= DETECT_CROUCH;
@@ -9164,13 +9159,16 @@ impl Runtime {
     ///   yaw frame: `lvec = (−sin yaw, cos yaw)`, `rvec = (cos yaw, sin yaw)`.
     /// - The water rules (`004eb101-004eb13c`, ahead of the range and the cone): thing flag
     ///   `0x2000000` is "in water" (`sithThing_EnterWater`, `0x4cd370`). A dry looker cannot see a
-    ///   target in water unless it is the player (type 1) standing on an underwater floor
-    ///   (physflag `0x100000`, which `sithPhysics_FindFloor` `0x4f5550` sets); a looker in water
-    ///   cannot see a dry target. Both answer 3.
-    /// - The engine's collision sweep (flags `0x102`) stops on surfaces and on type-2/7 things and
-    ///   counts the target itself as visible; the port's stand-in is the `segment_blocked` +
-    ///   `segment_thing` pair, which covers surfaces and placed solid things but not other actors'
-    ///   bodies.
+    ///   target in water unless the target moves by physics (`thing + 0x10`, its template's
+    ///   `move=`) and stands on an underwater floor (physflag `0x100000`, which
+    ///   `sithPhysics_FindFloor` `0x4f5550` sets); a looker in water cannot see a dry target.
+    ///   Both answer 3.
+/// - The collision sweep (`004eb264-004eb2d8`): `sithCollision_FindSectorInRadius` from the
+///   looker's body to the eye (radius 0, so it may clamp the eye back), then
+///   `SearchForCollisions(sector, looker, eye, dir, dist, 0, 0x102)` with the looker as the mover,
+///   so its pair row admits actors, players, cog things, debris, weapons and items. The pop loop
+///   answers 0 on the target itself and on a stack that runs out; a surface and a thing of type 2
+///   (actor) or 7 (cog) answer 3, and every other thing is looked past.
     pub fn check_sight_thing(
         &self,
         observer: usize,
@@ -9193,7 +9191,7 @@ impl Runtime {
         // The water rules (`004eb101-004eb13c`), ahead of the range and the cone.
         let target_wet = t.flags & 0x2000000 != 0;
         let looker_wet = self.things.get(observer).is_some_and(|looker| looker.flags & 0x2000000 != 0);
-        if !looker_wet && target_wet && (self.types.get(target) != Some(&1) || t.phys_flags & 0x100000 == 0) {
+        if !looker_wet && target_wet && (!self.thing_moves_by_physics(target) || t.phys_flags & 0x100000 == 0) {
             return 3;
         }
         if looker_wet && !target_wet {
@@ -9215,12 +9213,53 @@ impl Runtime {
                 return 2;
             }
         }
-        if self.solids.as_ref().is_some_and(|s| {
-            s.segment_blocked(eye, tpos) || s.segment_thing(eye, tpos)
-        }) {
-            return 3;
+        let Some(solids) = self.solids.as_deref() else { return 0 };
+        let Some(looker) = self.things.get(observer) else { return 3 };
+        let Some(sector) = usize::try_from(looker.sector).ok().filter(|s| *s < solids.sectors.len()) else {
+            return 0;
+        };
+        let mut at = eye;
+        let sector = solids.find_sector_in_radius(sector, looker.pos, &mut at, 0.0, self.gates());
+        let name = self.templates.get(observer).map(|name| name.to_ascii_lowercase());
+        let mover = crate::collide::MoveState {
+            pos: looker.pos,
+            sector,
+            vel: looker.vel,
+            remainder: [0.0; 3],
+            phys_flags: looker.phys_flags,
+            kind: self.types.get(observer).copied().unwrap_or(2) as u32,
+            move_type: 1,
+            collide: name.as_ref().and_then(|name| self.template_collide.get(name)).copied().unwrap_or(1),
+            flags: looker.flags,
+            attach_flags: looker.attach_flags,
+            attach: looker.floor_attach,
+            owner: looker.owner,
+            water_surface: None,
+        };
+        let dir = if len == 0.0 { [0.0; 3] } else { [d[0] / len, d[1] / len, d[2] / len] };
+        let mut search = crate::collide::CollisionSearch::new();
+        search.exclude_thing(observer);
+        solids.search_for_collisions(sector, Some(&mover), at, dir, dist, 0.0, self.gates(), 0x102, &mut search);
+        while let Some(record) = search.pop() {
+            let crate::collide::CollisionRecord::Solid(hit) = record else { continue };
+            let Some(contact) = hit.thing else { return 3 };
+            if contact.thing == target {
+                return 0;
+            }
+            if matches!(self.types.get(contact.thing), Some(2) | Some(7)) {
+                return 3;
+            }
         }
         0
+    }
+
+    /// The `move=` word (`thing + 0x10`): the thing's template moves by physics, the engine's 1.
+    fn thing_moves_by_physics(&self, index: usize) -> bool {
+        self.templates
+            .get(index)
+            .map(|template| template.to_ascii_lowercase())
+            .and_then(|template| self.template_move.get(&template))
+            .is_some_and(|m| m.eq_ignore_ascii_case("physics"))
     }
 
     /// `sithAI_FirstThingInView` (`0x4eb790`): collect the things inside a frustum, in sector
@@ -27252,13 +27291,12 @@ mod tests {
         // A wall between the two: code 3, the owed shot goes and the body stays.
         let mut rt = door_runtime();
         engaged(&mut rt, [0.0, 3.0, 0.0], [0.0, 3.0, 0.0]);
-        let mut solids = crate::collide::test_room();
-        solids.walls.push(crate::collide::Face {
-            normal: [0.0, -1.0, 0.0],
-            point: [0.0, 1.0, 0.0],
-            verts: vec![[-1.0, 1.0, -1.0], [1.0, 1.0, -1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0]],
-            surface: 9,
-        });
+        rt.things[1].sector = 0; // the sight sweep starts in the looker's sector
+        let solids = crate::collide::test_room_walled(
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            vec![[-1.0, 1.0, -1.0], [1.0, 1.0, -1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0]],
+        );
         rt.solids = Some(std::sync::Arc::new(solids));
         assert_eq!(rt.ai_tick(0, 0.1), 0, "the actor fired through a wall");
         assert_eq!((rt.things[1].ai_wait, rt.things[1].ai_burst), (0.25, 1.0), "the failed attempt's clocks");
@@ -29265,25 +29303,19 @@ mod tests {
     #[test]
     fn the_scan_casts_from_the_models_eye_point() {
         let mut rt = door_runtime();
-        let mut solids = crate::collide::test_room();
         // A rail between the two at 0.52..0.58 above the floor: the thing-origin ray (z 0.5) passes
         // under it, the eye ray (z 0.575 -> 0.5) crosses it, which is the balcony the door gunner
         // stands behind.
-        solids.walls.push(crate::collide::Face {
-            normal: [0.0, -1.0, 0.0],
-            point: [0.0, 1.0, 0.0],
-            verts: vec![
-                [-1.0, 1.0, 0.52],
-                [1.0, 1.0, 0.52],
-                [1.0, 1.0, 0.58],
-                [-1.0, 1.0, 0.58],
-            ],
-            surface: 9,
-        });
+        let solids = crate::collide::test_room_walled(
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            vec![[-1.0, 1.0, 0.52], [1.0, 1.0, 0.52], [1.0, 1.0, 0.58], [-1.0, 1.0, 0.58]],
+        );
         rt.solids = Some(std::sync::Arc::new(solids));
         let mut actor = rt.things[0].clone();
         actor.pos = [0.0, 0.0, 0.5];
         actor.yaw = 0.0;
+        actor.sector = 0; // the sight sweep starts in the looker's sector
         let mut player = rt.things[0].clone();
         player.pos = [0.0, 2.0, 0.5];
         player.flags = 0x4;
@@ -29347,10 +29379,10 @@ mod tests {
     }
 
     /// `sithAI_CheckSightThing`'s water rules (`004eb101-004eb13c`), read from the decomp: thing
-    /// flag `0x2000000` is "in water". A dry looker cannot see a target in water unless it is the
-    /// player (type 1) standing on an underwater floor (physflag `0x100000`, `sithPhysics_FindFloor`
-    /// `0x4f5550`); a looker in water cannot see a dry target. Both answer 3, ahead of the range and
-    /// the cone.
+    /// flag `0x2000000` is "in water". A dry looker cannot see a target in water unless the target
+    /// moves by physics (`thing + 0x10`, its template's `move=`) and stands on an underwater floor
+    /// (physflag `0x100000`, `sithPhysics_FindFloor` `0x4f5550`); a looker in water cannot see a
+    /// dry target. Both answer 3, ahead of the range and the cone.
     #[test]
     fn check_sight_thing_refuses_across_the_water_line() {
         let mut rt = door_runtime();
@@ -29365,7 +29397,8 @@ mod tests {
         player.phys_flags = 0;
         rt.things = vec![player, actor];
         rt.templates = vec!["walkplayer".into(), "greedo".into()];
-        rt.types = vec![1, 2];
+        rt.types = vec![10, 2];
+        rt.template_move.insert("walkplayer".into(), "physics".into());
         let look = |rt: &Runtime| rt.check_sight_thing(1, [0.0, 0.0, 0.0], 0, 0.0, 5.0);
         // Both dry, or both in water: visible.
         assert_eq!(look(&rt), 0);
@@ -29382,12 +29415,12 @@ mod tests {
         assert_eq!(look(&rt), 3, "a dry looker saw a player off the underwater floor");
         rt.things[0].phys_flags |= 0x100000;
         assert_eq!(look(&rt), 0, "a dry looker could not see the player standing in the water");
-        // The same thing, not the player: no line even standing on the floor.
-        rt.types[0] = 2;
-        assert_eq!(look(&rt), 3, "a dry looker saw a thing in water that is not the player");
-        // Ahead of the range: a player in water beyond `sightdist` answers 3, not 1.
+        // The same body on a template that does not move by physics: no line even standing.
+        rt.template_move.remove("walkplayer");
+        assert_eq!(look(&rt), 3, "a dry looker saw a thing in water that does not move by physics");
+        rt.template_move.insert("walkplayer".into(), "physics".into());
+        // Ahead of the range: the player in water beyond `sightdist` answers 3, not 1.
         rt.things[0].pos = [0.0, 50.0, 0.0];
-        rt.types[0] = 1;
         rt.things[0].phys_flags &= !0x100000;
         assert_eq!(look(&rt), 3, "the range test ran before the water rules");
     }
@@ -29402,6 +29435,7 @@ mod tests {
         let mut actor = rt.things[0].clone();
         actor.pos = [0.0, 0.0, 0.0];
         actor.yaw = 0.0; // looks along +Y
+        actor.sector = 0; // the sweep starts in the looker's sector: the test room's one sector
         let mut player = rt.things[0].clone();
         player.pos = [0.0, 5.10, 0.0];
         rt.things = vec![player, actor];
@@ -29415,15 +29449,53 @@ mod tests {
         // Behind the facing at any range: code 2 (fovcos 0 rejects the rear hemisphere).
         rt.things[0].pos = [0.0, -3.0, 0.0];
         assert_eq!(rt.check_sight_thing(1, [0.0, 0.0, 0.0], 0, fovcos, 5.0), 2);
-        // A wall between the two: code 3.
         rt.things[0].pos = [0.0, 3.0, 0.0];
-        let mut solids = crate::collide::test_room();
-        solids.walls.push(crate::collide::Face {
-            normal: [0.0, -1.0, 0.0],
-            point: [0.0, 1.0, 0.0],
-            verts: vec![[-1.0, 1.0, -1.0], [1.0, 1.0, -1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0]],
-            surface: 9,
-        });
+        // The sweep's thing rules (`004eb29e-004eb2d8`): an item, a weapon or debris in the line
+        // is looked past, an actor or a cog thing answers 3, the looker's own body is skipped, and
+        // the target's own volume answers 0.
+        let room = std::sync::Arc::new(crate::collide::test_room());
+        rt.solids = Some(room.clone());
+        rt.types = vec![10, 2, 0, 0, 0, 0, 0, 0];
+        let volume = |index: usize, kind: u32, at: [f32; 3]| crate::collide::ThingSolid {
+            index,
+            centre: at,
+            origin: at,
+            radius: 0.2,
+            z_min: -0.2,
+            z_max: 0.2,
+            sector: 0,
+            half: None,
+            yaw: 0.0,
+            angles: [0.0; 3],
+            mesh: None,
+            thing_flags: 0,
+            collide: 1,
+            owner: None,
+            kind,
+            item: kind == 5,
+        };
+        for kind in [5, 3, 4] {
+            rt.types[7] = kind as i32;
+            room.set_things(vec![volume(7, kind, [0.0, 1.5, 0.0])]);
+            assert_eq!(rt.check_sight_thing(1, [0.0, 0.0, 0.0], 0, fovcos, 5.0), 0, "a type-{kind} thing in the line was not looked past");
+        }
+        for kind in [2, 7] {
+            rt.types[7] = kind as i32;
+            room.set_things(vec![volume(7, kind, [0.0, 1.5, 0.0])]);
+            assert_eq!(rt.check_sight_thing(1, [0.0, 0.0, 0.0], 0, fovcos, 5.0), 3, "a type-{kind} thing in the line did not block");
+        }
+        room.set_things(vec![volume(1, 2, [0.0, 0.0, 0.0])]);
+        assert_eq!(rt.check_sight_thing(1, [0.0, 0.0, 0.0], 0, fovcos, 5.0), 0, "the looker's own body blocked its sight");
+        rt.types[0] = 2;
+        room.set_things(vec![volume(0, 2, [0.0, 3.0, 0.0])]);
+        assert_eq!(rt.check_sight_thing(1, [0.0, 0.0, 0.0], 0, fovcos, 5.0), 0, "the target's own volume blocked the line to it");
+        // A wall between the two: code 3.
+        rt.solids = None;
+        let solids = crate::collide::test_room_walled(
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            vec![[-1.0, 1.0, -1.0], [1.0, 1.0, -1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0]],
+        );
         rt.solids = Some(std::sync::Arc::new(solids));
         assert_eq!(rt.check_sight_thing(1, [0.0, 0.0, 0.0], 0, fovcos, 5.0), 3);
     }
