@@ -9762,8 +9762,15 @@ impl Runtime {
                 continue;
             }
             self.ai_flags.insert(*index, phase.flags);
-            if phase.target && let Some(player) = self.local_player() {
-                self.ai_fire_target.insert(*index, player);
+            if phase.target {
+                match self.local_player() {
+                    Some(player) => {
+                        self.ai_fire_target.insert(*index, player);
+                    }
+                    None => eprintln!(
+                        "encounter: actor {index} holds a fire target in the capture, but the runtime has no local player to name"
+                    ),
+                }
             }
             if phase.fire_ms > 0
                 && let Some(body) = self.things.get_mut(*index)
@@ -21111,6 +21118,8 @@ mod tests {
             2,
             crate::ai::parse("alignment=-1.0, rank=0.5, fov=90, sightdist=5.0\n\nLookForTarget 500.0\n"),
         );
+        // The capture's target is the player: thing 0 must be the `walkplayer` the seed resolves.
+        rt.templates[0] = "walkplayer".into();
         rt.time = 0.4;
         rt.seed_capture_phase(
             811_474_043,
@@ -21130,6 +21139,8 @@ mod tests {
         assert!((rt.ai_next_due[&1] - 0.504).abs() < 1e-6);
         assert!((scan_clock(&rt, 2) - 0.729).abs() < 1e-6, "scan at {}", scan_clock(&rt, 2));
         assert!((rt.things[2].ai_wait - 5.0).abs() < 1e-6, "an unscheduled shot was invented");
+        assert_eq!(rt.ai_fire_target.get(&1), Some(&0), "the gunner's captured fire target is the player");
+        assert!(!rt.ai_fire_target.contains_key(&2), "a scanning actor holds no fire target");
         // The origin clock is the capture's: the offsets are its milliseconds, not a guess.
         assert!(rt.ai_inst.get(&2).is_some_and(|slots| slots.iter().all(|c| *c > rt.time)));
     }

@@ -12448,5 +12448,11 @@ fixture moved. The gate runs headless (`BK_HEADLESS=1`; its log says `mode: head
 (capture)`), so "the windowed encounter gate was not run" in earlier sections was a wrong
 excuse: it should run on every AI change.
 
-A leaked `BK_EXIT_FRAMES=300` from the encounter run truncated the route and audio replays to
-9 rows on one pass; they pass with the variable unset.
+A leaked `BK_EXIT_FRAMES=300` truncated the route and audio replays to 9 rows on one pass, and
+the reverse was also true: the encounter capture only ever ran its full length because that
+variable was in the shell. `--frames` is the screenshot's frame, not a run length, so
+`port-encounter.ps1` now sets the port's frame budget itself (the capture's frame count plus
+one, so the last cadence sample at 9 900 ms lands) and restores whatever the caller had. With
+the variable unset the gate reads 0 drifts and 0 failures. `the_door_encounter_starts_from_the_captured_a_i_phase`
+now asserts the seeded fire target, and a capture target the runtime cannot resolve (no local
+player) is named on stderr instead of seeding nothing in silence.
