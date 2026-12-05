@@ -12058,3 +12058,163 @@ along the corridor the port's walks at once: x = 1.0771, then down it. The port'
 row-210 shortcut, so its fist walks from 1.05 s, and its second gunner, which has no sight of the
 player (a `BK_AI_TRACE` run prints no `sees 155` line for it), walks from about 4.6 s on an event
 retail's never gets. That is the row-210 work and stays open there.
+## AI sight refuses across the water line (#156, row 207)
+
+The ledger's `sensedanger` row and `Runtime::check_sight_thing`'s own note called two tests of
+`sithAI_CheckSightThing` (`0x4eb090`) "cloak rules" and left them unmodelled: a `thingflags &
+0x2000000` on either side answers 3. The flag is not a cloak. `sithThing_EnterWater` (`0x4cd370`)
+sets it (`*thing | 0x2000000`), `kyle.cog` reads it for the player's bubbles and splashes
+(`GetThingFlags(player) & 0x2000000`), and the port sets it on the body's contact with water. The
+tests are the engine's water rules for sight, in the decomp and at `004eb101-004eb13c`, ahead of
+the range and the cone:
+
+- A dry looker cannot see a target in water (`(*looker & 0x2000000) == 0 && (*target & 0x2000000)
+  != 0`) unless the target's `move=` word (`thing + 0x10`) is 1, physics, and it carries physflag
+  `0x100000` (`thing + 0x1d0`): `cmp [ecx+0x10], 1; jne -> 3; test [ecx+0x1d0], 0x100000; jne on`.
+  A thing that does not move by physics, and the player without that flag, answer 3. The word is
+  the move type, which `sithThing_Update` (`0x4cc1e0`) switches on for its physics and path
+  updates; the thing's type is `thing + 0xc`. `sithPhysics_FindFloor` (`0x4f5550`) sets the
+  physflag when its upward search under water finds a floor, so the flag is "standing on an
+  underwater floor": the wading player is seen, the swimming one is not.
+- A looker in water cannot see a dry target (`test eax, eax; je on; test [ecx], 0x2000000; jne on`),
+  which answers 3 too. Two things in the same water, or both dry, are unaffected.
+
+The shipped campaign places 56 things with the bit in their `thingflags=` (levels 3, 4, 6, 9, 14
+and 17: rocks, a block bottom, light fixtures, a detonator and a revive pack among them), and every
+actor that wades takes the flag from its own contact, so the rule is reachable in play: an enemy in
+water does not see a dry player, and a dry enemy sees the player in water only while the player
+stands on the floor.
+
+`Runtime::check_sight_thing` takes the two tests between the radius-removed distance and the range
+gate, where the engine has them. `check_sight_thing_refuses_across_the_water_line` holds both dry,
+both in water, the refusal of a dry target by a looker in water, the refusal of the player in water
+by a dry looker and of a body in water whose template does not move by physics, the player's
+visibility once the physflag is set, and that a target in water beyond `sightdist` answers 3 and
+not 1. The `sensedanger` doc and the ledger row now name the one substitution left there, the
+arm's sound.
+
+Readings: 625 tests; `--ai`, `--hit`, `--die`, `--weapons`, `--items`, `--pickup` and `--scroll`
+pass headless; the route gate reads 0 failures (1 204 fields within 0.000001; retail drift 2 of 342
+fields, as before); the audio gate reads 1 drift (tick 180, `01cantinaband02.wav` expected 0.300,
+trace 0.500), 0 failures. No window was used. The game data was read statically, from the `.gob`
+files of the local install.
+
+## The sight line is the engine's collision sweep, and the segment stand-ins are gone (#156, row 207)
+
+`sithAI_CheckSightThing` (`0x4eb090`) ended with the port's own line test: `segment_blocked` over
+the collider's `walls` list and `segment_thing` over every registered thing's bounds box or size
+cylinder. The engine's ending (`004eb264-004eb2d8`) is a collision search, and that is what the port
+runs now. `sithCollision_FindSectorInRadius` (`0x4e71b0`) walks from the looker's body to its eye
+with radius 0, so an eye outside the looker's sector is clamped back onto the walk as the engine
+clamps it. `sithCollision_SearchForCollisions` (`0x4e8160`) then runs from the sector that walk
+ends in, with the looker as the mover, the unit vector to the target and the distance the radius
+already left (`max(len − r, 0)`), under flags `0x102`: the thing search runs, and an adjoin is
+passable when its row carries the draw bit (the move bit is not asked of a search with `0x100`).
+The pop loop answers 0 on the target's own volume and on a stack that runs out; a surface and a
+thing of type 2 (actor) or 7 (cog) answer 3; every other thing is looked past.
+
+`Solids::segment_thing` and `ThingSolid::local`, which existed for that one call, are deleted with
+the tests that held their cylinder and box arithmetic. `segment_blocked` stays for its other
+callers.
+
+One headless trace of the level-1 audio route ran both tests on 3 774 sight checks; 240 differ, in
+two classes, and the engine's rules explain both:
+
+- 213 checks the stand-ins blocked and the sweep does not. `segment_thing` stopped at any
+  registered thing's bounds box or size cylinder. The engine gates a thing by its `size=` sphere
+  (`sithIntersect_CheckSphereIntersection`, `0x508540`) and then, for `collide=3`, by its model's
+  geoset-0 faces (`sithIntersect_CheckSphereThingIntersection`, `0x5080d0`), and it meets only the
+  things in the sectors the search reached. Actors 29, 90, 185, 186 and 216 look past the type-7
+  things 31, 65, 101, 104, 109, 110, 114, 140 and 212 (`type=cog`, `collide=3`), and actor 181
+  looks past actor 182, whose sphere (radius 0.073) the ray passes over where the old cylinder
+  reached the thing's full height.
+- 27 checks the stand-ins let through and the sweep blocks. `segment_blocked` read only the
+  `walls` list (solid surfaces within about 45 degrees of vertical) and only a crossing made from
+  a face's normal side, which for a wall between two rooms is the face the far room claims; a
+  one-sided wall, a floor and a slope have no such face. The sweep reads every surface of each
+  sector it walks. Actor 29, standing below the platform the player is on, no longer sees the
+  player over the low wall between them (surfaces 1089, 1090 and 1075).
+
+The door route's audio trace and fade still match their fixtures.
+
+`--ai`'s `AISetFireTarget` leg needed its fixture corrected, not its expectation. It chose the
+victim's spot with `segment_blocked` and put the player three units to the actor's left. On level 1
+that spot is behind sector 142's solid wall (surface 1348, `HAS_COLLISION`, no adjoin), so the
+actor had no line to the victim; the leg passed because the old test let the actor see the player
+through that wall, and the actor turned on the player, which stood at the same spot. The leg now
+picks both spots with `check_sight_thing`: the victim at the first direction (four cardinal, four
+diagonal) whose line is clear, the player at the first the class's full test refuses. Level 1's
+first armed actor has no clear line to any of them, so the leg reports that and the legs after it
+still run; the verb is evidenced on a level whose actor can see.
+
+`tools/parity/audiotrace/level1-audio-port.tsv` and `level1-audio-schedule.tsv` are the replay's
+new output. Seven windows differ from the old oracle: tick 288 loses one of its two body hits and
+gains a `pistol-1.wav` and an impact, ticks 396 and 504 carry a rifle shot each and tick 432 an
+impact, and tick 684 loses one of its two body hits. In engine ticks: the `gr.snd` pistol shot at
+268, impacts at 281 and 417, rifle shots at 396 and 475, and the body hits at 284 and 671 gone.
+The retail comparison still differs in the one ambient volume sample it did (tick 180), and the
+door fixtures are unchanged.
+
+Remainder, not touched here: `sithAI_sub_4EAD60`'s port still passes the `AISetFireTarget` aim
+point through `segment_blocked` (the `aim` binding before its out-of-sight return), and the fire
+target never becomes the thing the sight test checks, as the engine's target thing (`ai + 0x1d0`)
+would.
+
+Readings: 624 tests; `--ai`, `--hit`, `--die`, `--weapons`, `--items`, `--save`, `--use-item`,
+`--pickup`, `--scroll`, `--force jump`, `--force speed` and `--force healing` pass headless; the
+route gate reads 0 failures (1 204 fields within 0.000001; retail drift 2 of 342 fields, as
+before); the audio gate passes its oracle, its one-shot oracle (18 events) and the door oracle and
+fade, and reads 1 retail drift (tick 180, `01cantinaband02.wav`), as before. No window was used.
+
+## The three open branches stack, and the combined tree is gated (#176, #177, #178)
+
+The three open pull requests each appended to this log and edited neighbouring roadmap rows, so
+whichever merged second could not go in after the first. `git merge-tree` put #176 clean against
+`main`, #177 clean against today's `main` but conflicting with #176 in both documents, and #178
+conflicting with `main` already and with #177 in both documents, `src/runtime.rs` and both level-1
+audio fixtures. No combination of the three had been built.
+
+The branches now contain each other. `spec/166-ai-target-position` (#177) carries a merge of
+`spec/156-scroll` (#176), and `spec/156-sight-water` (#178) carries a merge of that result, so the
+three merge into `main` in the order #176, #177, #178 without a conflict, and any other order
+brings the earlier ones along. Resolved by hand, in the merge commits:
+
+- the documents: each side's own roadmap rows (rows 207 and 208 are single long lines, so they were
+  merged token by token against the common base; every edit on both sides is an insertion at a
+  different point) and every appended section of this log, in merge order;
+- `the_scan_casts_from_the_models_eye_point`: #177 lowered the rail to 0.505..0.565, because its
+  eye ray now ends at the player's body, and #178 builds the rail with `test_room_walled`, so the
+  sight sweep reads it. The merged test takes both.
+
+`check_sight_thing` needed no hand resolution and was read whole after the merge: #177's
+`ai_thing_pos` target point feeds #178's sweep, so the cone test, the twice-subtracted distance and
+the search's direction all read the body. The combined schedule carries each change's own events:
+#177's landed shots (body hits at 214 and 610, the rifle shot at 610) and #178's extra shots (the
+pistol shot at 268, the rifle shot at 396, the impact at 415); #178 alone had an impact at 281 and
+a rifle shot at 475 as well, which the combined replay has not. So
+`tools/parity/audiotrace/level1-audio-port.tsv` and `level1-audio-schedule.tsv` are the combined
+replay's output: 20 one-shots.
+
+Readings, both trees built and gated headless in one session. `215b100` (#176 with #177): 631
+tests, 13 headless checks exit 0, the route gate 1 204 fields within 0.000001 with a retail drift
+of 2 of 342, the audio gate passing (16 events, retail drift 1 sample). `d120831` with the
+refreshed fixtures (#178's head): 631 tests, the same 13 checks exit 0, the route gate the same
+two readings, the audio gate passing its oracle, its one-shot oracle (20 events) and the door
+oracle and fade, with a retail drift of 1 sample. The windowed encounter gate was not run.
+
+## `--ai`'s fire-target leg runs on level 1 again (#178)
+
+The sight sweep's commit left the leg skipped on level 1: its eight candidate spots, 3 units out,
+all answered no line, and the section on the sweep says the verb was evidenced on an actor that can
+see. It was not: no gate runs `--ai` on another level. A temporary print in the sight loop named
+the blockers, eight wall surfaces (1321, 1322, 1323, 1327, 1336 and 1348), none a floor and none a
+thing: level 1's first armed actor stands in an alcove with walls 0.3, 0.65 and 0.97 units away on
+three sides and one 1.6 units ahead. The leg now tries 3, 1.5 and 0.75 units in eight directions
+and takes the first spot the engine's test calls clear, which is 1.5 units ahead; the player goes
+where the class's full test refuses. The verb is exercised again: the actor turns to the target and
+fires one shot with the player out of sight. On a level with no clear spot the leg now says the
+verb is not exercised there.
+
+Readings: `--ai` passes headless and 631 tests pass. `--things`, which no gate runs, fails the same
+way on `main` (`4c07c2b`) and on this tree: after `PathMoveResume` the mover goes from x 6.88 back
+to 6.76 ("a resumed path move did not continue toward its frame"). It is not touched here.

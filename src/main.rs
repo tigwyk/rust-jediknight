@@ -6026,10 +6026,9 @@ fn main() {
         assert_eq!(back, 0, "an actor fired at a player behind it");
 
         // `AISetFireTarget`: the actor shoots at the thing a script names instead of the player.
-        // `00_AITurnCoat.cog` and `06_drama.cog` are the shipped users. Put the player behind the
-        // actor (out of sight) and a victim in front, and the actor must still fire.
-        rt.things[player].pos = [at[0] - 3.0, at[1], at[2]];
-        rt.things[player].pos[0] = at[0] - 3.0;
+        // `00_AITurnCoat.cog` and `06_drama.cog` are the shipped users. Put the player where the
+        // actor cannot see it and a victim where it can, and the actor must still fire.
+        rt.things[actor].pos = at;
         rt.things[actor].yaw = 0.0;
         let victim = rt
             .things
@@ -6039,68 +6038,93 @@ fn main() {
             .map(|(i, _)| i)
             .expect("a level has another thing to shoot");
         rt.things[actor].pos = at;
-        // Put the victim where the actor can actually see it: the level's geometry decides, so try
-        // the four cardinal directions and take the first clear one.
+        // The engine's own sight test (`sithAI_CheckSightThing`) picks both spots, since the level's
+        // geometry decides: the victim at the first direction whose line is clear (no cone), the
+        // player at the first the class's full test refuses. Level 1's first armed actor stands in an
+        // alcove — walls 0.3, 0.65 and 0.97 units away on three sides and one 1.6 units ahead — so the
+        // 3-unit spots are all walled and the first clear one is the short one.
+        let eye = rt.ai_eye(actor);
+        let around = |offset: (f32, f32)| [at[0] + offset.0, at[1] + offset.1, at[2]];
         let mut spot = None;
-        for (dx, dy) in [(3.0f32, 0.0f32), (-3.0, 0.0), (0.0, 3.0), (0.0, -3.0)] {
-            let candidate = [at[0] + dx, at[1] + dy, at[2]];
-            if rt.solids.as_ref().is_none_or(|s| !s.segment_blocked(at, candidate)) {
-                spot = Some(candidate);
-                break;
+        'spots: for distance in [3.0f32, 1.5, 0.75] {
+            for (dx, dy) in [
+                (0.0f32, 1.0f32), (1.0, 0.0), (-1.0, 0.0), (0.0, -1.0),
+                (0.7, 0.7), (-0.7, 0.7), (0.7, -0.7), (-0.7, -0.7),
+            ] {
+                let candidate = around((dx * distance, dy * distance));
+                rt.things[victim].pos = candidate;
+                if rt.check_sight_thing(actor, eye, victim, -1.0, parsed.sightdist) == 0 {
+                    spot = Some(candidate);
+                    break 'spots;
+                }
             }
         }
-        let Some(spot) = spot else {
-            // Level 3's actor stands in a niche with no clear line in any cardinal direction, so the
-            // fire-target verb cannot be shown here; the plain fire tests above already ran.
+        if spot.is_none() {
+            // No clear spot up to 3 units away: the fire-target verb is not exercised on this
+            // level; the plain fire tests above already ran and the legs below still do.
             println!(
-                "  scripted: this level's actor has no clear line in any direction from {at:?}; AISetFireTarget is evidenced on an actor that can see"
+                "  scripted: this level's actor has no clear line to any spot up to 3 units around {at:?}; AISetFireTarget is not exercised here"
             );
-            return;
-        };
-        rt.things[victim].pos = spot;
-        rt.things[actor].pos = at;
-        rt.things[actor].ai_wait = 0.0;
-        rt.call(
-            "AISetFireTarget",
-            &[cog::Value::Num(actor as f64), cog::Value::Num(victim as f64)],
-        );
-        // The engine's fire path sets a look frame, so the actor blends onto the victim over
-        // several ticks before its facing passes the instinct's `minDot` gate and the shot leaves.
-        let mut before_player_shot = 0;
-        for _ in 0..120 {
+        }
+        if let Some(spot) = spot {
+            rt.things[victim].pos = spot;
+            let hidden = [
+                (0.0f32, -3.0f32), (-3.0, 0.0), (3.0, 0.0), (0.0, 3.0),
+                (-2.2, -2.2), (2.2, -2.2), (-2.2, 2.2), (2.2, 2.2),
+            ]
+                .into_iter()
+                .map(around)
+                .find(|candidate| {
+                    *candidate != spot && {
+                        rt.things[player].pos = *candidate;
+                        rt.check_sight_thing(actor, eye, player, parsed.fovcos(), parsed.sightdist) != 0
+                    }
+                })
+                .expect("the direction behind the actor is outside the class's cone");
+            rt.things[actor].pos = at;
             rt.things[actor].ai_wait = 0.0;
-            before_player_shot += frame(&mut rt, 1.0 / 30.0);
-            if before_player_shot > 0 {
-                break;
+            rt.call(
+                "AISetFireTarget",
+                &[cog::Value::Num(actor as f64), cog::Value::Num(victim as f64)],
+            );
+            // The engine's fire path sets a look frame, so the actor blends onto the victim over
+            // several ticks before its facing passes the instinct's `minDot` gate and the shot leaves.
+            let mut before_player_shot = 0;
+            for _ in 0..120 {
+                rt.things[actor].ai_wait = 0.0;
+                before_player_shot += frame(&mut rt, 1.0 / 30.0);
+                if before_player_shot > 0 {
+                    break;
+                }
             }
+            // The blend finishes after the shot; let the body settle onto the target.
+            for _ in 0..120 {
+                frame(&mut rt, 1.0 / 30.0);
+            }
+            let aimed = rt.things[actor].yaw;
+            let to_target = (-(spot[0] - at[0])).atan2(spot[1] - at[1]).to_degrees();
+            println!(
+                "  scripted: AISetFireTarget(actor, thing {victim}) -> the actor turns to {aimed:.0} deg (the target is at {to_target:.0}) and fires {before_player_shot} shot(s) with the player out of sight"
+            );
+            assert_eq!(
+                before_player_shot, 1,
+                "the actor did not fire at the thing a script named"
+            );
+            assert!(
+                (aimed - to_target).abs() < 5.0,
+                "the actor did not aim at the fire target ({aimed:.1} vs {to_target:.1} deg)"
+            );
+            // A negative index clears it, and the player is out of sight again.
+            rt.call("AISetFireTarget", &[cog::Value::Num(actor as f64), cog::Value::Num(-1.0)]);
+            rt.things[actor].yaw = 0.0;
+            rt.things[player].pos = hidden;
+            rt.things[actor].ai_wait = 0.0;
+            assert_eq!(
+                rt.ai_tick(player, 1.0 / 30.0),
+                0,
+                "clearing the fire target did not restore the instincts"
+            );
         }
-        // The blend finishes after the shot; let the body settle onto the target.
-        for _ in 0..120 {
-            frame(&mut rt, 1.0 / 30.0);
-        }
-        let aimed = rt.things[actor].yaw;
-        let to_target = (-(spot[0] - at[0])).atan2(spot[1] - at[1]).to_degrees();
-        println!(
-            "  scripted: AISetFireTarget(actor, thing {victim}) -> the actor turns to {aimed:.0} deg (the target is at {to_target:.0}) and fires {before_player_shot} shot(s) with the player behind it"
-        );
-        assert_eq!(
-            before_player_shot, 1,
-            "the actor did not fire at the thing a script named"
-        );
-        assert!(
-            (aimed - to_target).abs() < 5.0,
-            "the actor did not aim at the fire target ({aimed:.1} vs {to_target:.1} deg)"
-        );
-        // A negative index clears it, and the player behind is out of sight again.
-        rt.call("AISetFireTarget", &[cog::Value::Num(actor as f64), cog::Value::Num(-1.0)]);
-        rt.things[actor].yaw = 0.0;
-        rt.things[player].pos = [at[0] - 3.0, at[1], at[2]];
-        rt.things[actor].ai_wait = 0.0;
-        assert_eq!(
-            rt.ai_tick(player, 1.0 / 30.0),
-            0,
-            "clearing the fire target did not restore the instincts"
-        );
 
         // `AIFlee`: the verb sets the fleeing mode and the actor stops shooting. The run itself is
         // the `withdraw`/`flee` handlers' `SetMoveThing` (`0x50b150`), which is not ported, so the
@@ -32201,7 +32225,7 @@ mod registration_tests {
         fn wall_geometry() -> collide::LevelGeometry {
             let mut geometry = collide::LevelGeometry::default();
             geometry.walls.push(collide::Face {
-                normal: [1.0, 0.0, 0.0],
+                normal: [-1.0, 0.0, 0.0],
                 point: [0.75, 0.0, 0.0],
                 verts: vec![
                     [0.75, -1.0, -1.0],
@@ -32211,6 +32235,16 @@ mod registration_tests {
                 ],
                 surface: 0,
             });
+            // One sector whose surface 0 is that wall: a sight sweep walks the looker's sector's
+            // surfaces, so a wall no sector claims is in no search.
+            geometry.containment.push(vec![collide::ContainPlane {
+                normal: [-1.0, 0.0, 0.0],
+                point: [0.75, 0.0, 0.0],
+                surfflags: 0x4,
+                adjoin: -1,
+            }]);
+            geometry.sectors.push(vec![collide::Plane { normal: [-1.0, 0.0, 0.0], point: [0.75, 0.0, 0.0], surface: 0 }]);
+            geometry.wall_of.insert(0, 0);
             geometry
         }
 
@@ -34998,7 +35032,8 @@ mod walker_tests {
             collide::Gates::default(), &mut [1.0, 0.0, 0.0],
         );
         assert!((pos[0] + 0.05).abs() < 0.001, "the bound midpoint hid a mesh contact at the thing origin: {pos:?}");
-        assert!(solids.segment_thing([-0.1, 0.0, 0.0], [1.1, 0.0, 0.0]), "the sight/shot box must retain its offset centre");
+        let things = solids.things();
+        assert!((things[0].centre[0] - 0.5).abs() < 1e-6, "the plan box must keep its offset centre: {:?}", things[0].centre);
     }
 
     /// Two floors either side of one doorway: a lower room (`0 <= x <= 1`, floor z=0) and
