@@ -12,6 +12,24 @@ same order, its address in the doc comment.
 The full rules are in `docs/porting-roadmap.md` (Principles, "How to port one thing", "Rules for the
 next agent or contributor").
 
+### What captures are for
+
+A capture is a regression oracle, not a porting source. Port by reading `decomp/` and hold each
+function with a unit test whose expected value comes from the engine arithmetic. That loop covers
+every mechanic equally and needs no retail run. Use the captures only to catch a silent break end
+to end, and only in the three headless gates.
+
+- The committed captures cover two scenes: one route and one door fight. A mechanic outside them
+  gets no feedback from a gate, and a clean gate says nothing about it.
+- A trace difference says that two runs differ, not why. It never selects a fix, and a constant or
+  a branch changed to shrink it is a fit. Find the cause in the code, then let the gate confirm.
+- A fixture is refreshed only from a capture the user made. A fixture refreshed from the port's
+  own output grades the port against itself (#106 is what that costs).
+- Do not widen the capture tooling. A harness defect is fixed when it blocks a gate, and named in
+  the progress log; a new harness waits until the unported mechanics list is much shorter.
+- The remaining route gap against the full retail trace is a backlog: explain a field by reading
+  the code that writes it, and hold the explanation with a unit test.
+
 ## How to debug a port defect (code first)
 
 When the port misbehaves, find the cause by reading code. The engine code is available, so reading
