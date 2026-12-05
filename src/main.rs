@@ -5853,11 +5853,6 @@ fn main() {
         let raw = gobs.read(&format!("ai\\{class}")).expect("class file");
         let parsed = ai::parse(&String::from_utf8_lossy(&raw));
         rt.ai.insert(actor, parsed.clone());
-        // The probe measures the firing gates (sight range, cone, `PrimaryFire` cadence, aim), not the
-        // **detection roll**: `sithAI_CanDetectSightThing` is a probability (round 242) and has its own
-        // unit checks, so a one-tick, 3-unit probe would otherwise fail most of the time. Mark the
-        // actor as already engaged.
-        rt.ai_detected.insert(actor);
         // `PrimaryFire` (accept 2) fires only for a searching actor, and the sight preamble reads
         // only an awake or engaged one (`lookfortarget`'s accept word `0x204`): the word an
         // acquisition writes.
@@ -5870,6 +5865,11 @@ fn main() {
             .iter()
             .position(|t| t.eq_ignore_ascii_case("walkplayer"))
             .unwrap_or(0);
+        // The probe measures the firing gates (sight range, cone, `PrimaryFire` cadence, aim), not the
+        // **detection roll**: `sithAI_CanDetectSightThing` is a probability (round 242) and has its own
+        // unit checks, so a one-tick, 3-unit probe would otherwise fail most of the time. Start the
+        // actor from what the scan's find leaves (`Runtime::ai_engage`).
+        rt.ai_engage(actor, player);
         let inside = [at[0] + 3.0, at[1], at[2]];
         let outside = [at[0] + 8.0, at[1], at[2]];
         let behind = [at[0] - 3.0, at[1], at[2]];
@@ -5897,6 +5897,10 @@ fn main() {
         );
         let shots = |rt: &mut runtime::Runtime, pos: [f32; 3]| {
             rt.things[player].pos = pos;
+            // A frame of the engine's clock: the shot refreshes the fire target's line once a
+            // frame (`sithAI_FireWeapon`'s stamp), and `ai_tick` is the scheduler without
+            // `sithUpdate`'s clock.
+            rt.time += 1.0;
             let before = rt.spawn_count;
             let fired = rt.ai_tick(player, 1.0);
             (fired, rt.spawn_count - before)
@@ -5919,9 +5923,20 @@ fn main() {
         // actor engage someone above it. `sightdist` is 3D (`sithAI_CheckSightThing` subtracts the
         // whole vector), so 3 flat and 2.5 up is 3.9 of the 5.0 it has.
         rt.things[actor].ai_wait = 0.0;
-        let seen_unscripted = rt.ai_tick(player, 1.0);
-        // A scripted fire target skips the sight test (`can_see` is true for one), so this checks the
-        // *aim* rather than re-testing perception: whether the actor is looking the target's way.
+        rt.time += 1.0;
+        // The line's own answer, before any roll: the record the behind probe left says not visible,
+        // and the next refresh after that rolls `sithAI_CanDetectSightThing` (the player is type 10,
+        // in the roll's own list). The actor starts from the find's state, as the check's setup does,
+        // so the probe measures the aim and not a roll, with its body already facing the target as it
+        // would be after its turn: the facing gate is `PrimaryFire`'s, not the aim's.
+        let ledge_line =
+            rt.check_sight_thing(actor, rt.sith_ai_fire_point(actor), player, parsed.fovcos(), parsed.sightdist);
+        rt.ai_engage(actor, player);
+        rt.things[actor].yaw = -90.0;
+        let seen_unscripted = rt.ai_tick(player, 1.0 / 30.0);
+        // A scripted fire target needs no sight record (the pass's early-out lets one through), so
+        // this checks the *aim* rather than re-testing perception: whether the actor is looking the
+        // target's way.
         rt.call(
             "AISetFireTarget",
             &[cog::Value::Num(actor as f64), cog::Value::Num(player as f64)],
@@ -5934,7 +5949,7 @@ fn main() {
             .filter(|t| t.vel[2] > 0.5)
             .count();
         println!(
-            "  ledge: a target 2.5 units up -> {seen_unscripted} shot(s) on sight alone, {fired_at_ledge} with a scripted target; the actor aims {aim_pitch:.1} deg up, {rising} bolt(s) climbing"
+            "  ledge: the line answers {ledge_line}; a target 2.5 units up -> {seen_unscripted} shot(s) on sight alone, {fired_at_ledge} with a scripted target; the actor aims {aim_pitch:.1} deg up, {rising} bolt(s) climbing"
         );
         if fired_at_ledge > 0 {
             assert!(aim_pitch > 10.0, "the actor aimed {aim_pitch:.1} deg, not up at the ledge");
@@ -6102,7 +6117,10 @@ fn main() {
                 frame(&mut rt, 1.0 / 30.0);
             }
             let aimed = rt.things[actor].yaw;
-            let to_target = (-(spot[0] - at[0])).atan2(spot[1] - at[1]).to_degrees();
+            let end = rt.things[actor].pos;
+            // The bearing from where the body stands: the scripted `AISetMovePos` above is still
+            // pending, and the move arm carries the actor sideways while it shoots.
+            let to_target = (-(spot[0] - end[0])).atan2(spot[1] - end[1]).to_degrees();
             println!(
                 "  scripted: AISetFireTarget(actor, thing {victim}) -> the actor turns to {aimed:.0} deg (the target is at {to_target:.0}) and fires {before_player_shot} shot(s) with the player out of sight"
             );
@@ -32279,7 +32297,7 @@ mod registration_tests {
             let mut rt = world.borrow_mut();
             rt.ai_tick(0, 1.0 / 30.0);
             assert!(
-                rt.ai_detected.contains(&1),
+                rt.ai_fire_target.contains_key(&1) && rt.ai_fire_view.get(&1).is_some_and(|view| view.sight == 0),
                 "the control did not see through the wall, so the wall proves nothing"
             );
         }
@@ -32311,7 +32329,7 @@ mod registration_tests {
             "the hand-off did not give the swapped-in runtime the swapped-in collider"
         );
         assert!(
-            !sim.world.borrow().ai_detected.contains(&1),
+            !sim.world.borrow().ai_fire_view.get(&1).is_some_and(|view| view.sight == 0),
             "the first AI tick after a level swap saw through the wall: the hand-off ran too late"
         );
     }
@@ -33688,7 +33706,7 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
             rt.template_weapon.insert("driver".into(), "bolt".into());
             rt.template_vel.insert("bolt".into(), [0.0, 4.0, 0.0]);
             rt.ai.insert(0, ai::parse("alignment=-1.0, rank=0.5, fov=360, sightdist=9.0, accuracy=1.0\n\nPrimaryFire 750.0, 0.8, 9.0, 0.0, 0.0, 500.0, 0.0, 0.0, 0.0, 0.0\n"));
-            rt.ai_detected.insert(0);
+            rt.ai_engage(0, 1);
             rt.ai_flags.insert(0, 0x232); // the word acquisition writes: engaged and searching
             rt.time = 1.0;
         }
