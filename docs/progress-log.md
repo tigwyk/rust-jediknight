@@ -12603,3 +12603,38 @@ bit 2 is set. Both are on the backlog; neither is changed here.
 The gate's scope is worth its sentence: `--cog-check` runs the scripts each level places, so the
 weapon, force and item scripts attached through `items.dat` are outside it. That is why the
 `pow_*.cog` call sites are invisible to a green gate even where no guard sits in front of them.
+
+## A puppet track hands over its keyframe markers (backlog: the lightsaber, first half)
+
+`key::Key` now carries the `SECTION: MARKERS` pairs (`rdKeyframe_LoadEntry` `0x44aca0:105-131`):
+the count, then one `<frame> <message>` a line, at most 8, where a larger count fails the whole
+key as the loader's does. `kysabrf1.key` turns a blade's collision on at frame 2.5 and off at
+6.0.
+
+Each thing's tracks are `KeyTrack`s (`key`, the row's flags, the frame clock, the `0x80` fade
+level, the `0x10` pause) and `sith_puppet_update_tracks` is `rdPuppet_AdvanceTrack`
+(`0x43eaa0`). A new track's clock starts at frame 0, because `rdPuppet_AddTrack` (`0x43e780`)
+zeroes `+0x48`/`+0x49` and gives the row's low and high frames to the pose builder; an earlier
+draft of this change started the mode row on the row's low frame, which `ky.pup`'s
+`turnleft kyturnr.key 3` rows would have turned into a skipped first marker. The clock moves by
+the key's `fps`. At the last frame `0x20` holds and ends the track, `0x40` pauses there, `0x80`
+pauses and fades: the fade is a level that starts at 1.0 and drops by the rate 4.0
+(`+0x1c`, `0x43eaa0:49-52`) each second in `rdPuppet_UpdateTracks` (`0x43ed70`), so 0.25 s, not
+the 4.0 s an earlier comment read into the rate. Without those flags the track wraps by the
+`ROUND` of its laps. A step passes a marker whose frame lies in `(old, new]`; a step that wraps
+once passes the markers after `old` and those at or before `new`; two laps or more pass all of
+them. Each passed marker and a track's end (message 0) go to the callback, `LAB_004e4b10`:
+message 4 sets `jk_flags & 2`, 5 clears it, 14 sets `0x40`. `PlayKey` and `StopKey` keep their
+slot 1, and `JumpToFrame` no longer moves the clock, which is the pose's frame alone.
+
+Held by `reads_the_markers_section`, `a_mode_row_hands_its_markers_over_as_the_track_passes_them`,
+`a_wrapping_track_hands_over_the_markers_the_step_passed`,
+`a_play_key_track_ends_on_its_last_frame_with_message_zero` and
+`an_end_pause_row_fades_out_in_a_quarter_second`.
+
+What this does not do: the blade's own sweep. `saber_swing` is still the one-capsule stand-in,
+so bit 1 now follows the key and nothing reads it yet. That is the second half, on the backlog.
+
+Readings: 646 tests pass. The `--force`, `--weapons`, `--items`, `--save`, `--use-item`,
+`--pickup` and `--ai` checks pass headless. The route gate passes its oracle with 2 mismatches
+against the retail prefix, and the audio gate reads its one drift (tick 180). No fixture moved.

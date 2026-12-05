@@ -283,7 +283,7 @@ impl Level {
     /// `sithPuppet_UpdatePuppet`'s idle arm (`0x4e3de0:50-92`) read a block's slot.
     pub fn puppet_tables(
         &self,
-    ) -> std::collections::BTreeMap<(String, u32), std::collections::BTreeMap<usize, (String, u32)>> {
+    ) -> std::collections::BTreeMap<(String, u32), std::collections::BTreeMap<usize, (String, u32, u8, u8)>> {
         self.templates
             .iter()
             .filter_map(|t| {
@@ -295,7 +295,7 @@ impl Level {
                         .into_iter()
                         .filter_map(|s| {
                             crate::pup::MODE_NAMES.iter().position(|n| *n == s.name)
-                                .map(|i| (i, (s.key.to_ascii_lowercase(), s.flags)))
+                                .map(|i| (i, (s.key.to_ascii_lowercase(), s.flags, s.low, s.high)))
                         })
                         .collect();
                     ((t.name.to_ascii_lowercase(), m as u32), rows)
