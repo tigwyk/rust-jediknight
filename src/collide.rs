@@ -911,7 +911,7 @@ impl CollisionRecord {
         }
     }
 
-    fn kind(self) -> u32 {
+    pub(crate) fn kind(self) -> u32 {
         match self {
             Self::Solid(hit) => hit.kind,
             Self::Crossing { .. } => 0x20,

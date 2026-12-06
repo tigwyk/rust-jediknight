@@ -233,7 +233,7 @@ fn rotate(pitch: f32, yaw: f32, roll: f32) -> [[f32; 3]; 3] {
 }
 
 /// A node's own matrix: rotate by pitch/yaw/roll, then translate by `pos`.
-fn local_matrix(pos: [f32; 3], rot: [f32; 3]) -> Xform {
+pub(crate) fn local_matrix(pos: [f32; 3], rot: [f32; 3]) -> Xform {
     Xform { rot: rotate(rot[0], rot[1], rot[2]), pos }
 }
 
