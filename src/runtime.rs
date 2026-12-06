@@ -17577,8 +17577,7 @@ impl Runtime {
             // `0x2` ends on `0x20`, else `0x20` on `0x80`, else `0x4` on `0x40`; `0x1` stops the
             // clock; `0x8` restarts a track already on the key; without `0x10` the track fades in
             // over 0.1 s. Level 1's TIE bomber plays `01VTieB.key` with
-            // `PlayKey(tieBomber, key0, 1, 0x14)`. `StopKey` drops the track; `JumpToFrame` seeks
-            // its clock.
+            // `PlayKey(tieBomber, key0, 1, 0x14)`. `StopKey` drops the track.
             "playkey" => {
                 let thing = ti(0);
                 let key = args.get(1).map(render).unwrap_or_default();
@@ -17662,16 +17661,6 @@ impl Runtime {
                 let handle = idx(0) as u32;
                 if let Some(index) = self.surface_anims.iter().position(|record| record.flags != 0 && record.handle == handle) {
                     self.sith_surface_stop_anim(index);
-                }
-                Value::Nil
-            }
-            "jumptoframe" => {
-                let thing = ti(0);
-                if let Some(entry) = self.play_key.get_mut(&thing) {
-                    entry.2 = idx(1) as i32;
-                }
-                if let Some(track) = self.key_tracks.get_mut(&thing).and_then(|tracks| tracks.get_mut(&1)) {
-                    track.frame = idx(1) as f32;
                 }
                 Value::Nil
             }
@@ -18559,6 +18548,34 @@ impl Runtime {
                     self.queue_first_mode_sound(index, "moving", at, 1.0);
                     let speed = num(2) as f32 * 0.1;
                     self.things[index].move_to_frame(goal, if speed == 0.0 { 0.5 } else { speed });
+                    self.things_moved += 1;
+                }
+                Value::Nil
+            }
+            // `JumpToFrame(thing, frame, sector)` (`LAB_00502650`): a path thing (`move=` 2) jumps to
+            // one of its own frames. It leaves its sector when the given one differs, detaches when
+            // something holds it, takes the frame's position and angles, and enters the given sector
+            // only when it had none (`sithThing_ExitSector` `0x4cd220`, `sithThing_DetachThing`
+            // `0x4ce380`, `sithThing_EnterSector` `0x4cd2c0`). `09_pipedoor*.cog` use it against
+            // the doors' rotation creep. It is no puppet verb.
+            "jumptoframe" => {
+                if let (Ok(index), Ok(frame)) = (usize::try_from(idx(0)), usize::try_from(idx(1)))
+                    && self.floor_parent_move(index) == 2
+                    && frame < self.things[index].frames.len()
+                {
+                    let [x, y, z, pitch, yaw, roll] = self.things[index].frames[frame];
+                    if self.things[index].attach.is_some() {
+                        self.sith_thing_detach_thing(index);
+                    }
+                    let thing = &mut self.things[index];
+                    thing.pos = [x, y, z];
+                    thing.pitch = pitch;
+                    thing.yaw = yaw;
+                    thing.roll = roll;
+                    thing.frame = frame as f32;
+                    if thing.sector == 0 {
+                        thing.sector = idx(2) as i32;
+                    }
                     self.things_moved += 1;
                 }
                 Value::Nil
@@ -23058,8 +23075,7 @@ mod tests {
             rt.messages
         );
         // `PlayKey` swaps a puppet's animation for one of the script's own `keyframe` symbols — level
-        // 7's `07_rahnlines.cog` startup calls `PlayKey(camera1, keyfile, 1, 2)`. `StopAnim` drops it
-        // and `JumpToFrame` moves the start of the clip the script already asked for.
+        // 7's `07_rahnlines.cog` startup calls `PlayKey(camera1, keyfile, 1, 2)`.
         assert_eq!(
             rt.call(
                 "PlayKey",
@@ -23077,8 +23093,6 @@ mod tests {
             Some(("01vtieb.key".to_string(), 0x40, 1)),
             "the scripted key is stored with its end status (`0x4` gives `0x40`) and its low level"
         );
-        rt.call("JumpToFrame", &[Value::Num(0.0), Value::Num(4.0)]);
-        assert_eq!(rt.play_key.get(&0).map(|entry| entry.2), Some(4));
         // `GetGoalFrame` reports a path mover's destination, and 0 for a thing that is not moving.
         assert_eq!(rt.call("GetGoalFrame", &[Value::Num(0.0)]), Value::Num(0.0));
         rt.things[0].target = Some((1.0, 8.0));
@@ -24797,6 +24811,33 @@ mod tests {
         assert_eq!(rt.play_key[&1].2, 5, "the drawn pose does not follow the clock");
         assert_eq!(rt.call("PlayKey", &swing()), Value::Num(0.0));
         assert_eq!(rt.key_tracks[&1][&1].frame, 0.0, "flag 0x8 did not restart the track");
+    }
+
+    /// `JumpToFrame(thing, frame, sector)` (`LAB_00502650`): a path thing takes the frame's
+    /// position and angles, and the sector only when it had none; a frame off its path does
+    /// nothing. It is a path verb: a `PlayKey` track is not its to seek.
+    #[test]
+    fn jump_to_frame_puts_a_path_thing_on_its_frame() {
+        let mut rt = door_runtime();
+        rt.templates = vec!["walkplayer".into()];
+        rt.template_move.insert("walkplayer".into(), "path".into());
+        rt.things[0].frames.push([2.0, 3.0, 4.0, 10.0, 20.0, 30.0]);
+        let jump = |rt: &mut Runtime, frame: i64, sector: i64| {
+            rt.call("JumpToFrame", &[Value::Num(0.0), Value::Num(frame as f64), Value::Num(sector as f64)])
+        };
+        jump(&mut rt, 2, 3);
+        let thing = &rt.things[0];
+        assert_eq!(
+            (thing.pos, [thing.pitch, thing.yaw, thing.roll], thing.frame),
+            ([2.0, 3.0, 4.0], [10.0, 20.0, 30.0], 2.0),
+            "the thing did not take its frame's pose"
+        );
+        assert_eq!(thing.sector, 7, "a thing in a sector keeps it");
+        jump(&mut rt, 9, 5);
+        assert_eq!(rt.things[0].pos, [2.0, 3.0, 4.0], "a frame off the path moved the thing");
+        rt.things[0].sector = 0;
+        jump(&mut rt, 0, 5);
+        assert_eq!((rt.things[0].pos, rt.things[0].sector), ([0.0; 3], 5), "a thing without a sector takes the given one");
     }
 
     /// The `0x2000` actor arm (`0x40b860`): a blow the target does not see (`look . to < fov`)

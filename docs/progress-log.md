@@ -12693,12 +12693,17 @@ real `KYsabrf1.key`, the saber's own verbs and the thing tick):
   derives it (`0x2` ends on `0x20`, else `0x20` on `0x80`, else `0x4` on `0x40`), flag `0x8`
   restarts a track already on the key, and the pose the renderer draws for a `PlayKey` follows
   the track's clock instead of a fixed frame. `JumpToFrame` seeks the clock again.
+- `JumpToFrame` is a path verb, not a puppet one. `LAB_00502650` bounds a frame against the
+  thing's path (`+0x1d4`), takes that frame's position and angles (`+0x1d8`, 24 bytes a frame),
+  leaves the sector when the given one differs and enters it only when the thing had none, and
+  detaches a held thing. The port's arm wrote the `PlayKey` record; it now sits with `MoveToFrame`
+  and does that. `09_pipedoor*.cog`, `02_boom1.cog` and `19_payload.cog` call it.
 - Marker 14's `0x40` empties both hit lists on the next sweep, before the gates, as
   `jkSaber_UpdateCollision` reads it. `jkSaber_Enable` empties them too.
 - The engine scales nothing on this path: `rdPuppet_BuildJointMatrices` builds each node from
   its rest and key position in the level's own units.
 
-Readings: 652 tests pass. The `--saber` check reads the collision bit raised and the sweep taking
+Readings: 653 tests pass. The `--saber` check reads the collision bit raised and the sweep taking
 an actor spawned on the blade's line (0 health left). The `--weapons`, `--force`, `--items`,
 `--save`, `--use-item`, `--pickup`, `--ai` and `--cog-check` checks pass headless. The route gate
 passes its oracle with 2 mismatches against the retail prefix, and the audio gate reads its one
