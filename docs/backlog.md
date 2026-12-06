@@ -62,9 +62,9 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
    `PopVector`'s answer; the port now does the same.
 5. **`GetSurfaceSector`** (ported): the verb `0x4ffec0`, in `decomp/`. `09_fuelexplode` (09fuelstation,
    16a, 16b) spawns each explosion in the surface's sector.
-6. **Sector geometry verbs**: `GetNumSectorVertices` `0x4fef30` (in `decomp/`), `GetSectorVertexPos`
-   `0x4fef90` (not in `decomp/`). `16a_randexplosions` (16a, 16b) places its explosions with them. Size S
-   each.
+6. **Sector geometry verbs** (ported): `GetNumSectorVertices` `0x4fef30` and `GetSectorVertexPos`
+   `0x4fef90`, over the `VERTICES` rows each sector block ships. `16a_randexplosions` (16a, 16b)
+   places its explosions with them.
 7. **`SetParticleGrowthSpeed`** `0x504da0`, in `decomp/`; `force_heal` and `force_absorb` call it. Size S.
 8. **`SetCollideType`** `0x503cb0`, in `decomp/`; `kyle.cog` and three boss cogs make a pulled weapon
    takeable again with it. Size S.

@@ -134,6 +134,9 @@ pub struct Sector {
     pub colormap: u32,
     /// `(first, count)` into `Level::surfaces`, from the sector's own `SURFACES` row.
     pub surfaces: (usize, usize),
+    /// The sector's `VERTICES <n>` rows (`i: <idx>`), its world vertices: what `GetNumSectorVertices`
+    /// (`0x4fef30`) counts and `GetSectorVertexPos` (`0x4fef90`) indexes.
+    pub vertices: Vec<usize>,
     /// `COLLIDEBOX minx miny minz maxx maxy maxz` — the box the level ships, and the one
     /// `sithIntersect_IsSphereInSector` tests first: a sphere inside it is *inside* the sector with
     /// no surface test at all (`sithIntersect.c:58`). The enclosing `BOUNDBOX` is only the fallback
@@ -635,6 +638,20 @@ pub fn parse(text: &str) -> Level {
                     }
                 }
             }
+        } else if lower.starts_with("vertices") {
+            // `VERTICES <n>` then `i: <idx>` rows: the world vertices the sector owns, the list
+            // `GetNumSectorVertices` (`0x4fef30`) counts and `GetSectorVertexPos` (`0x4fef90`)
+            // indexes. Read ahead over exactly `n` rows, as the `world vertices` block is.
+            let n = line.split_whitespace().nth(1).and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+            i += 1;
+            let rows = read_rows(&lines, &mut i, n);
+            if let Some(s) = level.sectors.last_mut() {
+                s.vertices = rows
+                    .iter()
+                    .filter_map(|row| row.split_whitespace().nth(1).and_then(|v| v.parse().ok()))
+                    .collect();
+            }
+            continue;
         } else if lower.starts_with("surfaces") {
             // `SURFACES <first> <count>`: the sector's slice of the world surface list.
             if let Some(s) = level.sectors.last_mut() {
@@ -898,5 +915,13 @@ mod tests {
         assert_eq!(level.things.len(), 1);
         assert_eq!(level.things[0].template, "powerdroid");
         assert_eq!(level.things[0].aiclass.as_deref(), Some("gonkroam.ai"));
+    }
+
+    /// A sector's `VERTICES <n>` list and its `i: <idx>` rows: the world vertices it owns.
+    #[test]
+    fn a_sector_lists_its_vertices() {
+        let level = parse("SECTOR\nVERTICES 3\n0: 6\n1: 5\n2: 4\nSURFACES 0 30\nend\n");
+        assert_eq!(level.sectors[0].vertices, [6, 5, 4]);
+        assert_eq!(level.sectors[0].surfaces, (0, 30));
     }
 }
