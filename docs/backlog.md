@@ -38,7 +38,9 @@ counts doc-comment mentions. Of the 732 unnamed `FUN_`/`LAB_` functions, 519 (71
 
 Ordered by what a player notices. "Verified" means the port's code and the shipped script were both read.
 
-1. **The player's lightsaber** (verified). `Runtime::saber_swing` is a stand-in its own comments call one:
+1. **The player's lightsaber** (ported, PRs #190, #191 and #192): `saber_swing` is gone, the sweep is
+   `jkSaber_UpdateCollision` and the `PlayKey` verb reads its words as the engine does. What remains of
+   this item is `jkSaber_UpdateLength`'s ignition and retract (`0x40b6d0`). The original finding:
    one capsule test on click, `SABER_DAMAGE = 35`, a 0.45 s wait, no walls, no blocking. The engine sweeps the
    blade every frame: `jkSaber_UpdateCollision` (`0x40b860`, 265 lines: up to 6 things and 6 surfaces, the
    block branch for actors with typeflag `0x2000`, damage from the script's `jkEnableSaber` argument),
@@ -47,7 +49,7 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
    0.15, 0.25)`, and 40, 60 and 160 on its other rows; the port discards the arguments. Size M to L, in
    `src/runtime.rs` and `saber_blade` in `src/main.rs`. Hold with a headless check: a hit needs line of
    sight, an adjacent actor takes the script's damage, a blocking actor sends message 5 instead.
-2. **`SkipToFrame`** (verified), `sithTrackThing_SkipToFrame` `0x5027d0`, in `decomp/`. Called by
+2. **`SkipToFrame`** (ported): the verb `LAB_005027d0` and `sithTrackThing_SkipToFrame` `0x4fa770`, in `decomp/`. Called by
    `06_brokendoor` (06bbarons) and `19_counterweight` with `19_counterweight2` (19b). Size S, a new arm in
    `Runtime::call` beside `jumptoframe`.
 3. **`ClearSectorFlags`** `0x4fedc0`, **not in `decomp/`** (a `LAB_` verb body: read it in Ghidra first).
