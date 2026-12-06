@@ -16625,10 +16625,14 @@ impl Runtime {
             }
         }
         let num = |i: usize| args.get(i).map(|v| v.num()).unwrap_or(0.0);
-        let idx = |i: usize| num(i) as i64;
+        // `sithCogExec_PopInt` (`0x4e25c0`) converts a flex with `fldcw [0x860802]` then `fistp`,
+        // and `stdStartup` (`0x426bb0`) builds that word from the default with `ah = 7`: rounding
+        // toward negative infinity. A fractional index floors, so `-0.5` is `-1`, where a cast
+        // would give 0.
+        let idx = |i: usize| num(i).floor() as i64;
         // Thing indices are `i64` in a script and `usize` in the tables; a negative index is simply
         // "no such thing", which is what every caller wants.
-        let ti = |i: usize| usize::try_from(num(i) as i64).unwrap_or(usize::MAX);
+        let ti = |i: usize| usize::try_from(idx(i)).unwrap_or(usize::MAX);
         match verb.to_ascii_lowercase().as_str() {
             // ---- surfaces: the wall/cel verbs the wall-animation scripts drive ----
             "surfacecenter" => match self.surface(idx(0)) {
@@ -22380,6 +22384,9 @@ mod tests {
         assert_eq!(rt.call("GetNumSectorVertices", &[Value::Num(9.0)]), Value::Num(-1.0));
         assert_eq!(rt.call("GetSectorVertexPos", &[Value::Num(0.0), Value::Num(1.0)]), Value::Vec([4.0, 5.0, 6.0]));
         assert_eq!(rt.call("GetSectorVertexPos", &[Value::Num(0.0), Value::Num(2.0)]), Value::Nil, "an index past the count");
+        // `sithCogExec_PopInt` floors a flex: `1.6` is vertex 1, and `-0.5` is off the list.
+        assert_eq!(rt.call("GetSectorVertexPos", &[Value::Num(0.0), Value::Num(1.6)]), Value::Vec([4.0, 5.0, 6.0]));
+        assert_eq!(rt.call("GetSectorVertexPos", &[Value::Num(0.0), Value::Num(-0.5)]), Value::Nil, "a negative index");
         // `GetSurfaceSector(surface)` (`0x4ffec0`): the surface's sector, `-1` without one.
         assert_eq!(rt.call("GetSurfaceSector", &[Value::Num(2.0)]), Value::Num(1.0));
         assert_eq!(rt.call("GetSurfaceSector", &[Value::Num(0.0)]), Value::Num(0.0));

@@ -12819,6 +12819,15 @@ that block inline, over exactly `n` rows as the `world vertices` block is read, 
 verbs answer from it, and the port returns nil where the engine pushes nothing. The list is taken
 from the file, not derived from the sector's surfaces.
 
-Readings: 655 tests pass. The `--cog-check`, `--save` and `--pickup` checks pass headless. The
-route gate passes its oracle with 2 mismatches against the retail prefix, and the audio gate
-reads its one drift. Level 16 has no gate, so the verbs are held by their tests only.
+The index the script passes, `Rand() * n`, is a flex, and a verb converts it with
+`sithCogExec_PopInt` (`0x4e25c0`). Ghidra prints that as `ROUND(x)`, but the instruction is
+`fldcw [0x860802]` then `fistp`, and `stdStartup` (`0x426bb0`) builds that control word from the
+default with the high byte `7`: rounding toward negative infinity. (Its two neighbours are `0xb`,
+up, and `0xc`, toward zero.) So an index floors: `1.6` is `1`, `-0.5` is `-1`. The port's `idx`
+and `ti` helpers, which every verb arm uses, cast instead, which truncates toward zero; they now
+floor. For the script's non-negative draws the two agree.
+
+Readings: 655 tests pass. The `--cog-check`, `--save`, `--pickup`, `--ai` and `--weapons` checks
+pass headless. The route gate passes its oracle with 2 mismatches against the retail prefix, and
+the audio gate reads its one drift. Level 16 has no gate, so the verbs are held by their tests
+only.
