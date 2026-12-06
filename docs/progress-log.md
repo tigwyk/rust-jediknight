@@ -12755,9 +12755,13 @@ one drift. Levels 3 and 9 have no gate, so the verb is held by its test only.
 ## `AIJump` is the verb over `sithAI_Jump` (backlog: tier 1, item 4)
 
 `AIJump(thing, pos, speed)` had no arm. The verb (`0x500d30`, registered at `0x500c48`) pops a
-flex and a vector, then a thing, and returns unless all four hold: the thing exists, its attach
-state word (`thing+0x34`, which `sithThing_DetachThing` clears) is nonzero, it is of type 2 and it
-has an AI structure. `sithCogExec_PopVector` (`004e26e0`) answers 0 for any value but a vector and
+flex and a vector, then a thing, and returns unless all of these hold: the thing exists, its attach
+state word (`thing+0x34`, which `sithThing_DetachThing` clears) is nonzero, its type word
+(`thing+0xc`) is 2, its AI-class word (`thing+0x14`) is 2 and it has an AI structure.
+`sithThing_ParseThingArg` (`004cecb0`) sets that last word to 2 for a `type=` of 2 or an
+`aiclass=`, and `sithAI_Create` (`004e9cb0`) clears it when the thing has no AI class; in the port
+an actor of type 2 with an AI instance is the same set.
+`sithCogExec_PopVector` (`004e26e0`) answers 0 for any value but a vector and
 zeroes the output, and the verb returns on that too. Then it calls `sithAI_Jump` (`0x4eacf0`,
 in `decomp/`), which the port already had as `ai_jump_move` with the hop's velocity fixed at 1.0,
 the `Jump` instinct's argument: it now takes that argument, and the verb passes its speed.
@@ -12777,7 +12781,8 @@ reads its one drift. Level 11 has no gate, so the verb is held by its test only.
 
 The registration block gives both verbs: `AISetMovePos` is `0x500cd0` (registered at `0x500b51`)
 and `AISetLookPos` is `0x500e60` (registered at `0x500bc3`). Each pops a vector and returns unless
-`sithCogExec_PopVector` answered nonzero, the thing popped next is of type 2 and it has an AI.
+`sithCogExec_PopVector` answered nonzero, the thing popped next has the type word (`thing+0xc`)
+and the AI-class word (`thing+0x14`) at 2, and it has an AI.
 Then the first calls `sithAI_SetMoveThing(ai, pos, ai + 0x1bc)` and the second
 `sithAI_SetLookFrame(ai, pos)`. So `11_endlevel`'s `AISetMovePos(gorc, gorcLand)` and
 `AISetLookPos(gorc, gorcLand)`, which pass a `thing`, store nothing in the engine.

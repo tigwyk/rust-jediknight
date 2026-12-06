@@ -17555,7 +17555,9 @@ impl Runtime {
                 }
                 Value::Nil
             }
-            // `AIJump(thing, pos, speed)` (`0x500d30`): a thing of type 2 that is attached
+            // `AIJump(thing, pos, speed)` (`0x500d30`): a thing whose type word is 2
+            // (`thing+0xc`) and whose AI-class word is 2 (`thing+0x14`, which
+            // `sithThing_ParseThingArg` sets for a `type=` of 2 or an `aiclass=`), that is attached
             // (`thing+0x34`, the attach state word `sithThing_DetachThing` clears) and has an AI,
             // with a vector on the stack: `sithCogExec_PopVector` answers 0 for any other value
             // (`004e26e0`) and the verb returns. Then `sithAI_Jump(ai, pos, speed)`, where the
@@ -17572,7 +17574,8 @@ impl Runtime {
                 Value::Nil
             }
             // `AISetMovePos` (`0x500cd0`): `sithAI_SetMoveThing(ai, pos, ai + 0x1bc)` for a thing
-            // of type 2 with an AI. `AISetLookPos` (`0x500e60`) is `sithAI_SetLookFrame` for the
+            // of type 2 (`thing+0xc`) with the AI-class word (`thing+0x14`) of 2 and an AI.
+            // `AISetLookPos` (`0x500e60`) is `sithAI_SetLookFrame` for the
             // same thing; the port keeps the look point. Both return first when
             // `sithCogExec_PopVector` answers 0, so a thing where a vector is wanted stores
             // nothing (`11_endlevel` passes `AISetMovePos(gorc, gorcLand)` that way).
