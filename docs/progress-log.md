@@ -12638,3 +12638,73 @@ so bit 1 now follows the key and nothing reads it yet. That is the second half, 
 Readings: 646 tests pass. The `--force`, `--weapons`, `--items`, `--save`, `--use-item`,
 `--pickup` and `--ai` checks pass headless. The route gate passes its oracle with 2 mismatches
 against the retail prefix, and the audio gate reads its one drift (tick 180). No fixture moved.
+
+## The saber's sweep is `jkSaber_UpdateCollision` (backlog: the lightsaber, second half)
+
+The stand-in is gone: `saber_swing`, `SABER_SWING_WAIT`, `SABER_DAMAGE` and `saber_wait` are
+deleted, with the click-time branch of `fire_player` that called it.
+
+`jkSaber_UpdateCollision` (`0x40b860`) is `Runtime::jk_saber_update_collision`, run from the
+thing tick by `jk_saber_update_length` (`jkSaber_UpdateLength` `0x40b6d0:63-66`) for joint 3's
+node and, when the thing's flag word carries `0x10`, joint 4's. `Level::saber_nodes` reads the
+nodes from each puppet's `joints` block as `sithAnimClass_LoadPupEntry` (`0x4e5180`) stores them
+(`0x1040 + 4 * joint`). The ray starts at the hilt node's world position, the thing's orientation
+over `tdo::pose_nodes` at the playing track's frame, and runs along the node matrix's second
+orientation vector, the one `rdMatrix_TransformPoint34` multiplies by y, for the record's `dist`
+with no radius. The pose follows the `PlayKey` track while one plays: `weap_saber.cog` swings the
+body with `PlayKey(player, fireAnimR1, 1, 0x38)` on the `KYsabr*` keys, whose markers 4 and 5
+raise and clear the collision bit (`LAB_004e4b10`, `0x4e4c82` and `0x4e4c90`), and the mode row
+otherwise. The gate is that bit and `jkSaber_Enable`'s active word.
+
+The first solid ends the sweep, as both of the engine's arms return: a surface takes
+`sithSurface_HandleThingImpact(surface, player, damage, 0x10)` and joins the six; a thing of type
+5, 6 or 11 is ignored; any other takes the wall sparks when it is not an actor or carries typeflag
+`0x100`, then the blood sparks and `DamageThing(victim, player, damage, 0x10)`, unless it is an
+actor with typeflag `0x2000`: then the blow lands when the target's look row misses it by less
+than its `fov`, or `error <= rand() / 32768`, or the attacker carries typeflag `0x80`; otherwise
+the attacker plays `deflected` (sound mode 49), the target plays `block2` on a second roll of one
+half or more and `block` otherwise, the saber sparks spawn, and the target hears `blocked`
+(message 5). `rand()` is drawn only as far as the engine's short-circuit reaches. A spark is one
+every 200 ms of the engine clock, at the hit, owned by the attacker.
+
+The models come over at level setup (`body_models`, by template, through `template_model`), the
+way the puppet tables do. Two things the port lacks: a mesh face has no surface of its own (its
+`usize::MAX` skips the impact call, and the list still records it), and the look row is the
+thing's angles where the engine pre-rotates it by the puppet's `+0x15c`, the same note
+`sith_actor_thing_anim_blocked`'s port carries.
+
+Held by `the_saber_record_and_hilt_nodes_come_from_the_verbs_and_the_puppet`,
+`the_blade_sweeps_from_the_hilt_along_the_look_row_for_its_reach`,
+`a_wall_beyond_the_reach_a_cleared_bit_and_a_disabled_saber_sweep_nothing`,
+`an_actor_with_the_block_flag_blocks_or_takes_the_blow_by_its_roll` and
+`a_playing_body_key_poses_the_hilt_over_the_mode_row`. The `--weapons` check's saber part drives
+the sweep itself.
+
+Three corrections from proving the chain in a level (`--saber`, headless: the real `ky.3do`, the
+real `KYsabrf1.key`, the saber's own verbs and the thing tick):
+
+- The `PlayKey` verb read its two words the wrong way round. The verb `FUN_0040a620` pops the
+  flags, then the low hierarchy level, then the key and the thing, and calls
+  `sithPuppet_PlayKey(puppet, key, level, level + 2, flags, 0)`: the third word is the track's
+  low hierarchy level and the fourth its flags. The port took the third for the flags and the
+  fourth for a start frame, so `weap_saber.cog`'s `PlayKey(player, fireAnimR1, 1, 0x38)` made a
+  paused track (flag `0x1` read out of the level `1`) and no swing ever ran. Every shipped call
+  is four words in that shape. The track's end status now follows the flags as `0x4e48b0`
+  derives it (`0x2` ends on `0x20`, else `0x20` on `0x80`, else `0x4` on `0x40`), flag `0x8`
+  restarts a track already on the key, and the pose the renderer draws for a `PlayKey` follows
+  the track's clock instead of a fixed frame. `JumpToFrame` seeks the clock again.
+- `JumpToFrame` is a path verb, not a puppet one. `LAB_00502650` bounds a frame against the
+  thing's path (`+0x1d4`), takes that frame's position and angles (`+0x1d8`, 24 bytes a frame),
+  leaves the sector when the given one differs and enters it only when the thing had none, and
+  detaches a held thing. The port's arm wrote the `PlayKey` record; it now sits with `MoveToFrame`
+  and does that. `09_pipedoor*.cog`, `02_boom1.cog` and `19_payload.cog` call it.
+- Marker 14's `0x40` empties both hit lists on the next sweep, before the gates, as
+  `jkSaber_UpdateCollision` reads it. `jkSaber_Enable` empties them too.
+- The engine scales nothing on this path: `rdPuppet_BuildJointMatrices` builds each node from
+  its rest and key position in the level's own units.
+
+Readings: 653 tests pass. The `--saber` check reads the collision bit raised and the sweep taking
+an actor spawned on the blade's line (0 health left). The `--weapons`, `--force`, `--items`,
+`--save`, `--use-item`, `--pickup`, `--ai` and `--cog-check` checks pass headless. The route gate
+passes its oracle with 2 mismatches against the retail prefix, and the audio gate reads its one
+drift. No fixture moved.

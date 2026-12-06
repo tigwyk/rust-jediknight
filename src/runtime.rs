@@ -1855,6 +1855,37 @@ pub struct SaberInfo {
     pub saber_sparks: String,
 }
 
+/// `jkSaber_Enable`'s (`0x40bfc0`) record for one player's swing: the damage, the ray's reach
+/// and the third word `jkEnableSaber` passes, with the six surfaces and six things the sweep
+/// has taken and the time of its last spark.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaberRecord {
+    pub damage: f32,
+    pub dist: f32,
+    pub third: f32,
+    /// `+0x1a4`: set by `jkSaber_Enable`, cleared by `jkSaber_Disable` (`0x40c020`).
+    pub active: bool,
+    /// `+0x1f0`: the engine time of the last spark thing; the next waits 200 ms.
+    pub last_spark_ms: i32,
+    pub surfaces: Vec<i64>,
+    pub things: Vec<usize>,
+}
+
+/// What `jkSaber_UpdateCollision`'s ray met first: a world surface, or a thing.
+enum SaberHit {
+    Surface { surface: usize },
+    Thing { thing: usize, sector: usize, point: [f32; 3] },
+}
+
+/// The three spark templates of `jkSaber_InitializeSaberInfo` (`0x40b4c0`): `+0x500` for a
+/// surface or a hard thing, `+0x1f8` for a wound and `+0x1fc` for a block.
+#[derive(Clone, Copy)]
+enum SaberSpark {
+    Wall,
+    Blood,
+    Saber,
+}
+
 #[derive(Clone)]
 pub struct SectorState {
     /// `SetSectorThrust(sector, vector)`: the force the sector applies.
@@ -3225,12 +3256,16 @@ pub struct Runtime {
     pub force_target_colors: [u8; 3],
     /// The player's current weapon template, when a pickup has changed it.
     pub weapon: Option<String>,
-    /// `jkSetSaberInfo`: the blade this player carries. The engine keeps it in
-    /// `playerInfo->saberInfo` and `jkSaber.c` swings it; this build keeps the same numbers and
-    /// sweeps the blade itself (`saber_swing`), because the swing animations are the puppet work.
+    /// `jkSetSaberInfo`: the blade this player carries, as `jkSaber_InitializeSaberInfo`
+    /// (`0x40b4c0`) keeps it in `playerInfo->saberInfo`. The sweep of `jkSaber_UpdateCollision`
+    /// (`0x40b860`, [`Runtime::jk_saber_update_length`]) spawns its three spark templates.
     pub saber: BTreeMap<usize, SaberInfo>,
-    /// Seconds until the next swing, so holding the button is not a machine gun of blades.
-    pub saber_wait: f32,
+    /// `jkEnableSaber(player, damage, dist, third)`, by player.
+    pub saber_record: BTreeMap<usize, SaberRecord>,
+    /// Each template's `[joint 3, joint 4]` nodes (`Level::saber_nodes`): the blades' hilts.
+    pub saber_nodes: BTreeMap<String, [i32; 2]>,
+    /// The bodies the saber's sweep poses, by template: the model of each template's `model3d`.
+    pub body_models: BTreeMap<String, std::sync::Arc<crate::tdo::Model>>,
     /// The armed inventory bin (`SITHBIN_*`), which is how the engine names a weapon or a
     /// force power.
     pub cur_bin: i32,
@@ -3842,6 +3877,8 @@ impl Runtime {
             template_puppet: level.templates.iter().filter(|t| level.template_param(&t.name, "puppet").is_some())
                 .map(|t| t.name.to_ascii_lowercase()).collect(),
             puppet_tables: level.puppet_tables(),
+            saber_nodes: level.saber_nodes(),
+            body_models: BTreeMap::new(),
             thing_class_cog: BTreeMap::new(),
             template_class_cog: std::collections::HashMap::new(),
             static_cog_start: None,
@@ -4286,7 +4323,7 @@ impl Runtime {
             force_target_colors: [1, 2, 3],
             weapon: None,
             saber: BTreeMap::new(),
-            saber_wait: 0.0,
+            saber_record: BTreeMap::new(),
             cur_bin: 0,
             default_weapon: level
                 .template_param("walkplayer", "weapon")
@@ -5141,6 +5178,7 @@ impl Runtime {
                 world.borrow_mut().sith_puppet_update_thing_move(index);
                 world.borrow_mut().sith_puppet_idle_roll(index);
                 world.borrow_mut().sith_puppet_update_tracks(index, dt);
+                world.borrow_mut().jk_saber_update_length(index);
                 if Some(index) == pass.player_at {
                     callback(true);
                 }
@@ -6651,6 +6689,12 @@ impl Runtime {
         for &(slot, message) in &fired {
             self.sith_puppet_marker(index, slot, message);
         }
+        // The pose the renderer draws for a `PlayKey` reads the track's clock through `play_key`.
+        if let Some(frame) = self.key_tracks.get(&index).and_then(|tracks| tracks.get(&1)).map(|track| track.frame)
+            && let Some(entry) = self.play_key.get_mut(&index)
+        {
+            entry.2 = frame as i32;
+        }
         fired
     }
 
@@ -6669,6 +6713,211 @@ impl Runtime {
             14 => t.jk_flags |= 0x40,
             _ => {}
         }
+    }
+
+    /// `jkSaber_UpdateLength`'s sweep half (`0x40b6d0:63-66`): the hilt's node (`+0x104c`, joint
+    /// 3) is swept every tick, and a `0x10` double blade's (`+0x1050`, joint 4) after it.
+    pub(crate) fn jk_saber_update_length(&mut self, thing: usize) {
+        let Some(&[hilt, second]) = self
+            .templates
+            .get(thing)
+            .and_then(|t| self.saber_nodes.get(&t.to_ascii_lowercase()))
+        else {
+            return;
+        };
+        if hilt < 0 {
+            return;
+        }
+        self.jk_saber_update_collision(thing, hilt as usize);
+        if self.things[thing].jk_flags & 0x10 != 0 && second >= 0 {
+            self.jk_saber_update_collision(thing, second as usize);
+        }
+    }
+
+    /// `jkSaber_UpdateCollision` (`0x40b860`) up to its first solid. The ray starts at the hilt
+    /// node's world position (`rdModel3_GetMeshMatrix`: the thing's orientation over the posed
+    /// node) and runs along the node's second orientation vector, the one y multiplies in
+    /// `rdMatrix_TransformPoint34`, for the record's `dist` with no radius. Adjoins are stepped
+    /// over; a surface or a thing ends the sweep, as the engine's two arms both return.
+    fn jk_saber_search(&self, thing: usize, node: usize) -> Option<SaberHit> {
+        let record = self.saber_record.get(&thing).filter(|record| record.active)?;
+        let body = self.things.get(thing)?;
+        // Marker 4 sets bit 1 (`LAB_004e4b10`); marker 5 clears it.
+        if body.jk_flags & 2 == 0 {
+            return None;
+        }
+        let model = self.body_models.get(&self.templates.get(thing)?.to_ascii_lowercase())?;
+        let playing = self.key_tracks.get(&thing).and_then(|tracks| tracks.get(&1).or_else(|| tracks.get(&0)));
+        let (key, frame) = match playing {
+            // `weap_saber.cog` swings the body with `PlayKey(player, KYsabrr1.key, 1, 0x38)`, so
+            // the hilt follows that track (slot 1) while it plays, and the mode row otherwise.
+            Some(track) => (self.keys.get(&track.key), track.frame),
+            None => (None, 0.0),
+        };
+        let posed = crate::tdo::pose_nodes(model, key, frame);
+        let world = crate::tdo::local_matrix(body.pos, [body.pitch, body.yaw, body.roll]).then(posed.get(node)?);
+        let dir = [world.rot[0][1], world.rot[1][1], world.rot[2][1]];
+        let solids = self.solids.as_deref()?;
+        let sector = usize::try_from(body.sector).ok().filter(|s| *s < solids.sectors.len())?;
+        let mut base = world.pos;
+        let sector = solids.find_sector_in_radius(sector, body.pos, &mut base, 0.0, self.gates());
+        let name = self.templates.get(thing).map(|name| name.to_ascii_lowercase());
+        let mover = crate::collide::MoveState {
+            pos: body.pos,
+            sector,
+            vel: body.vel,
+            remainder: [0.0; 3],
+            phys_flags: body.phys_flags,
+            kind: self.types.get(thing).copied().unwrap_or(2) as u32,
+            move_type: 1,
+            collide: name.as_ref().and_then(|name| self.template_collide.get(name)).copied().unwrap_or(1),
+            flags: body.flags,
+            attach_flags: body.attach_flags,
+            attach: body.floor_attach,
+            owner: body.owner,
+            type_flags: body.type_flags, owner_signature: None,
+            water_surface: None,
+        };
+        let mut search = crate::collide::CollisionSearch::new();
+        search.exclude_thing(thing);
+        solids.search_for_collisions(sector, Some(&mover), base, dir, record.dist, 0.0, self.gates(), 0, &mut search);
+        while let Some(hit) = search.pop() {
+            let kind = hit.kind();
+            match hit {
+                crate::collide::CollisionRecord::Solid(hit) => {
+                    // Kind bit 0 separates the engine's two arms: clear is a surface.
+                    return Some(if kind & 1 == 0 {
+                        SaberHit::Surface { surface: hit.surface }
+                    } else {
+                        let contact = hit.thing?;
+                        SaberHit::Thing { thing: contact.thing, sector: hit.sector, point: hit.point }
+                    });
+                }
+                // A crossed adjoin moves the search on; the sweep steps over it.
+                crate::collide::CollisionRecord::Crossing { .. } | crate::collide::CollisionRecord::Adjoin { .. } => {}
+            }
+        }
+        None
+    }
+
+    /// `jkSaber_UpdateCollision` (`0x40b860`) for one hilt node, on the first solid the ray meets.
+    /// A surface takes the impact and joins the six. A thing of type 5, 6 or 11 is ignored. Any
+    /// other takes the wall sparks when it is not an actor (`type 2` or `10`) or carries typeflag
+    /// `0x100`; then, unless it is already among the six, an actor with typeflag `0x2000` gets the
+    /// block roll and everything else the blood sparks and `DamageThing(victim, player, damage,
+    /// 0x10)`. The engine stamps a spark at most every 200 ms.
+    fn jk_saber_update_collision(&mut self, thing: usize, node: usize) {
+        // Marker 14's `0x40` empties both lists before the gates, as the engine reads them.
+        if self.things[thing].jk_flags & 0x40 != 0 {
+            self.things[thing].jk_flags &= !0x40;
+            if let Some(record) = self.saber_record.get_mut(&thing) {
+                record.surfaces.clear();
+                record.things.clear();
+            }
+        }
+        let Some(hit) = self.jk_saber_search(thing, node) else { return };
+        let damage = self.saber_record.get(&thing).map_or(0.0, |record| record.damage);
+        let (mut surfaces, mut things) = self
+            .saber_record
+            .get(&thing)
+            .map_or((Vec::new(), Vec::new()), |record| (record.surfaces.clone(), record.things.clone()));
+        match hit {
+            SaberHit::Surface { surface } => {
+                // A mesh's face has no surface of its own in this build (`usize::MAX`).
+                if surface != usize::MAX {
+                    self.sith_surface_handle_thing_impact(surface, thing, damage, DAMAGE_SABER);
+                }
+                if surfaces.len() < 6 && !surfaces.contains(&(surface as i64)) {
+                    surfaces.push(surface as i64);
+                }
+            }
+            SaberHit::Thing { thing: victim, sector, point } => {
+                let Some(&kind) = self.types.get(victim) else { return };
+                let type_flags = self.things[victim].type_flags;
+                if matches!(kind, 5 | 6 | 0xb) {
+                    return;
+                }
+                let actor = matches!(kind, 2 | 10);
+                if type_flags & 0x100 != 0 || !actor {
+                    self.saber_sparks(thing, SaberSpark::Wall, point, sector);
+                }
+                if things.contains(&victim) {
+                    return;
+                }
+                if actor && type_flags & 0x2000 != 0 {
+                    self.saber_block_or_hit(thing, victim, point, sector, damage);
+                } else {
+                    self.saber_sparks(thing, SaberSpark::Blood, point, sector);
+                    self.damage_typed_from(victim as i64, damage, DAMAGE_SABER, thing as i64);
+                }
+                if things.len() < 6 {
+                    things.push(victim);
+                }
+            }
+        }
+        if let Some(record) = self.saber_record.get_mut(&thing) {
+            record.surfaces = surfaces;
+            record.things = things;
+        }
+    }
+
+    /// The `0x2000` actor arm of `jkSaber_UpdateCollision` (`0x40b860`). The blow lands when the
+    /// target's look row misses the blow by less than its `fov`, or the roll of `error` passes
+    /// (`error <= rand() / 32768`), or the attacker carries typeflag `0x80`; `rand()` is drawn only
+    /// as far as the engine's short-circuit reaches. A block plays the attacker's `deflected`
+    /// sound, then the target's `block2` (`0x1e`) on a second roll of one half or more and `block`
+    /// (`0x1d`) otherwise, the saber sparks, and message 5. The look row is the thing's own angles;
+    /// the engine pre-rotates it by the puppet's `+0x15c`, as `sith_actor_thing_anim_blocked`'s
+    /// port notes.
+    fn saber_block_or_hit(&mut self, attacker: usize, victim: usize, point: [f32; 3], sector: usize, damage: f32) {
+        let [error, fov, _] = self
+            .templates
+            .get(victim)
+            .and_then(|t| self.template_block.get(&t.to_ascii_lowercase()))
+            .copied()
+            .unwrap_or_default();
+        let (body, attacker_flags) = (&self.things[victim], self.things[attacker].type_flags);
+        let mut to = [point[0] - body.pos[0], point[1] - body.pos[1], point[2] - body.pos[2]];
+        normalize3(&mut to);
+        let look = rotate_by_angles([0.0, 1.0, 0.0], body.pitch, body.yaw, body.roll);
+        let random = || (crate::cog::pseudo_random() * 32768.0) as f32 * f32::from_bits(0x3800_0100);
+        let seen = Vec3::from(look).dot(Vec3::from(to)) >= fov;
+        let lands = !seen || error <= random() || attacker_flags & 0x80 != 0;
+        if lands {
+            self.saber_sparks(attacker, SaberSpark::Blood, point, sector);
+            self.damage_typed_from(victim as i64, damage, DAMAGE_SABER, attacker as i64);
+            return;
+        }
+        let at = self.things[attacker].pos;
+        self.queue_mode_sound(attacker, "deflected", at);
+        let mode = if random() >= 0.5 { 0x1e } else { 0x1d };
+        self.sith_puppet_play_mode(victim, mode);
+        self.saber_sparks(attacker, SaberSpark::Saber, point, sector);
+        self.send_thing_message(victim, "blocked", [0.0, 0.0]);
+    }
+
+    /// The sweep's spark thing, `sithThing_CreateThingAtPos` at the hit under the identity
+    /// rotation, owned by the attacker, at most one every 200 ms of the engine clock.
+    fn saber_sparks(&mut self, attacker: usize, spark: SaberSpark, point: [f32; 3], sector: usize) {
+        let template = match spark {
+            SaberSpark::Wall => self.saber.get(&attacker).map(|info| info.wall_sparks.clone()),
+            SaberSpark::Blood => self.saber.get(&attacker).map(|info| info.blood_sparks.clone()),
+            SaberSpark::Saber => self.saber.get(&attacker).map(|info| info.saber_sparks.clone()),
+        }
+        .unwrap_or_default();
+        if template.is_empty() {
+            return;
+        }
+        let now = self.clock_ms();
+        let due = self.saber_record.get(&attacker).is_some_and(|record| record.last_spark_ms + 200 <= now);
+        if !due {
+            return;
+        }
+        let Some(made) = self.spawn_at(template, point, sector as i32, [0.0; 3]) else { return };
+        if let Some(record) = self.saber_record.get_mut(&attacker) {
+            record.last_spark_ms = now;
+        }
+        self.things[made].owner = Some(attacker);
     }
 
     /// Finish the thing update and report all moved things.
@@ -13332,56 +13581,6 @@ impl Runtime {
         weapon.to_ascii_lowercase().contains("sab")
     }
 
-    /// How long a swing takes. `jkSaber.c`'s timing lives in the swing keyframes, which this build does
-    /// not play, so one number stands in for the whole animation.
-    pub const SABER_SWING_WAIT: f32 = 0.45;
-    /// Damage of one swing. The engine's own numbers are per blade section against the victim's
-    /// `saberDamage`; that table is not recovered, so this is one value with the same order as a bolt.
-    pub const SABER_DAMAGE: f32 = 35.0;
-
-    /// One saber swing: everything inside the blade's swept cylinder takes `DAMAGE_SABER`.
-    ///
-    /// `jkSaber.c` keeps the blade as a polyline of `length` from the hilt with a `base_rad` and a
-    /// `tip_rad`, and a swing traces it against the world. This build has the same numbers from
-    /// `jkSetSaberInfo`, in **model** units (a `.3do` node carries a 10x scale, which is why a
-    /// doorway is 0.30 level units and a body 0.60), so the blade is `length * 10` level units long.
-    ///
-    /// Returns the things it hit.
-    pub fn saber_swing(&mut self, player: usize) -> Vec<usize> {
-        if self.time < self.saber_wait {
-            return Vec::new();
-        }
-        let Some(blade) = self.saber.get(&player).cloned() else { return Vec::new() };
-        let Some(src) = self.things.get(player) else { return Vec::new() };
-        let (from, yaw) = (src.pos, src.yaw);
-        let reach = (blade.length * 10.0).max(0.4);
-        let radius = (blade.base_rad * 10.0).max(0.05) + 0.3;
-        let (sin, cos) = yaw.to_radians().sin_cos();
-        let mut hit = Vec::new();
-        for (index, thing) in self.things.iter().enumerate() {
-            // The player's own body is not a target, nor is anything already gone or an item: a swing
-            // goes through a health pack without smashing it.
-            if index == player || thing.destroyed {
-                continue;
-            }
-            if self.types.get(index).copied() == Some(5) {
-                continue;
-            }
-            let (px, py) = (thing.pos[0] - from[0], thing.pos[1] - from[1]);
-            let along = (px * cos + py * sin).clamp(0.0, reach);
-            let (dx, dy) = (px - cos * along, py - sin * along);
-            let dz = thing.pos[2] - from[2];
-            if (dx * dx + dy * dy + dz * dz).sqrt() <= radius {
-                hit.push(index);
-            }
-        }
-        self.saber_wait = self.time + Self::SABER_SWING_WAIT;
-        for &index in &hit {
-            self.damage_typed_from(index as i64, Self::SABER_DAMAGE, DAMAGE_SABER, player as i64);
-        }
-        hit
-    }
-
     /// A shot from the player, refused while `SetFireWait`'s cooldown is running. The engine arms
     /// `nextFire` on the shot rather than measuring from the click, so the wait starts when it fires.
     pub fn player_fire(&mut self, index: usize, weapon: &str) -> Option<usize> {
@@ -17371,10 +17570,14 @@ impl Runtime {
                 }
                 Value::Nil
             }
-            // `PlayKey(thing, key, flags, frame)` — `sithPuppet_PlayKey` swaps a puppet's animation for
-            // one of the script's own `keyframe` symbols. Level 1's TIE bomber plays `01VTieB.key` from
-            // frame 0x14 the moment the player sees it; `StopAnim` drops back to the puppet's own state
-            // track and `JumpToFrame` moves the start of the clip the script already asked for.
+            // `PlayKey(thing, key, lo, flags)`: the verb `FUN_0040a620` hands a type 2 or 10 thing's
+            // `sithPuppet_PlayKey` (`0x4e48b0`) one of the script's own `keyframe` symbols. The
+            // third word is the track's low hierarchy level (the high is two above it;
+            // `rdPuppet_AddTrack` stores both for the pose builder) and the fourth its flags:
+            // `0x2` ends on `0x20`, else `0x20` on `0x80`, else `0x4` on `0x40`; `0x1` stops the
+            // clock; `0x8` restarts a track already on the key; without `0x10` the track fades in
+            // over 0.1 s. Level 1's TIE bomber plays `01VTieB.key` with
+            // `PlayKey(tieBomber, key0, 1, 0x14)`. `StopKey` drops the track.
             "playkey" => {
                 let thing = ti(0);
                 let key = args.get(1).map(render).unwrap_or_default();
@@ -17384,21 +17587,41 @@ impl Runtime {
                         tracks.remove(&1);
                     }
                 } else {
-                    let flags = args.get(2).map(|v| v.num() as i32).unwrap_or(0);
-                    let frame = args.get(3).map(|v| v.num() as i32).unwrap_or(0);
-                    self.play_key.insert(thing, (key.to_ascii_lowercase(), flags, frame));
-                    self.key_tracks.entry(thing).or_default().insert(
-                        1,
-                        KeyTrack {
-                            key: key.to_ascii_lowercase(),
-                            flags: flags as u32,
-                            // `rdPuppet_AddTrack` zeroes the frame: the script's frame is the pose's.
-                            frame: 0.0,
-                            fade_out: None,
-                            // `sithPuppet_PlayKey` flag `0x1` sets the track's speed to 0.
-                            paused: flags & 1 != 0,
-                        },
-                    );
+                    let key = key.to_ascii_lowercase();
+                    let lo = args.get(2).map(|v| v.num() as i32).unwrap_or(0);
+                    let flags = args.get(3).map(|v| v.num() as i32).unwrap_or(0);
+                    let status = if flags & 2 != 0 {
+                        0x20
+                    } else if flags & 0x20 != 0 {
+                        0x80
+                    } else if flags & 4 != 0 {
+                        0x40
+                    } else {
+                        0
+                    };
+                    self.play_key.insert(thing, (key.clone(), status, lo));
+                    let tracks = self.key_tracks.entry(thing).or_default();
+                    let on_key = tracks.get(&1).is_some_and(|track| track.key == key);
+                    if flags & 8 != 0 && on_key {
+                        // Flag `0x8`: `rdPuppet_ResetTrack` on the track already playing this key.
+                        let track = tracks.get_mut(&1).expect("on_key");
+                        track.frame = 0.0;
+                        track.fade_out = None;
+                        track.paused = flags & 1 != 0;
+                        track.flags = status as u32;
+                    } else {
+                        tracks.insert(
+                            1,
+                            KeyTrack {
+                                key: key.clone(),
+                                flags: status as u32,
+                                // `rdPuppet_AddTrack` zeroes the clock.
+                                frame: 0.0,
+                                fade_out: None,
+                                paused: flags & 1 != 0,
+                            },
+                        );
+                    }
                     // A key on a **thing** (a script camera's `MAcamera.key`) moves its pose; the key's
                     // node transform is relative to where the thing stood when the key started.
                     if let Some(t) = self.things.get(thing) {
@@ -17438,13 +17661,6 @@ impl Runtime {
                 let handle = idx(0) as u32;
                 if let Some(index) = self.surface_anims.iter().position(|record| record.flags != 0 && record.handle == handle) {
                     self.sith_surface_stop_anim(index);
-                }
-                Value::Nil
-            }
-            "jumptoframe" => {
-                let thing = ti(0);
-                if let Some(entry) = self.play_key.get_mut(&thing) {
-                    entry.2 = idx(1) as i32;
                 }
                 Value::Nil
             }
@@ -17914,14 +18130,30 @@ impl Runtime {
                     .unwrap_or(0.0);
                 Value::Num(thrust as f64)
             }
-            // The saber's own camera and enable flags: the saber camera is a view this build has no
-            // renderer for, and `jkDisableSaber` turns the blade off.
+            // `jkSaber_Enable` (`0x40bfc0`): damage, reach and the third word go in the record,
+            // which goes active with both hit lists empty. `jkSaber_Disable` (`0x40c020`) clears
+            // active. The blade's own flags draw it; this build draws on the enabled switch.
             "jkenablesaber" => {
                 self.saber_enabled = true;
+                self.saber_record.insert(
+                    ti(0),
+                    SaberRecord {
+                        damage: args.get(1).map_or(0.0, |v| v.num()) as f32,
+                        dist: args.get(2).map_or(0.0, |v| v.num()) as f32,
+                        third: args.get(3).map_or(0.0, |v| v.num()) as f32,
+                        active: true,
+                        last_spark_ms: 0,
+                        surfaces: Vec::new(),
+                        things: Vec::new(),
+                    },
+                );
                 Value::Nil
             }
             "jkdisablesaber" => {
                 self.saber_enabled = false;
+                if let Some(record) = self.saber_record.get_mut(&ti(0)) {
+                    record.active = false;
+                }
                 Value::Nil
             }
             "jkgetsabercam" => Value::Num(self.saber_cam as f64),
@@ -18316,6 +18548,34 @@ impl Runtime {
                     self.queue_first_mode_sound(index, "moving", at, 1.0);
                     let speed = num(2) as f32 * 0.1;
                     self.things[index].move_to_frame(goal, if speed == 0.0 { 0.5 } else { speed });
+                    self.things_moved += 1;
+                }
+                Value::Nil
+            }
+            // `JumpToFrame(thing, frame, sector)` (`LAB_00502650`): a path thing (`move=` 2) jumps to
+            // one of its own frames. It leaves its sector when the given one differs, detaches when
+            // something holds it, takes the frame's position and angles, and enters the given sector
+            // only when it had none (`sithThing_ExitSector` `0x4cd220`, `sithThing_DetachThing`
+            // `0x4ce380`, `sithThing_EnterSector` `0x4cd2c0`). `09_pipedoor*.cog` use it against
+            // the doors' rotation creep. It is no puppet verb.
+            "jumptoframe" => {
+                if let (Ok(index), Ok(frame)) = (usize::try_from(idx(0)), usize::try_from(idx(1)))
+                    && self.floor_parent_move(index) == 2
+                    && frame < self.things[index].frames.len()
+                {
+                    let [x, y, z, pitch, yaw, roll] = self.things[index].frames[frame];
+                    if self.things[index].attach.is_some() {
+                        self.sith_thing_detach_thing(index);
+                    }
+                    let thing = &mut self.things[index];
+                    thing.pos = [x, y, z];
+                    thing.pitch = pitch;
+                    thing.yaw = yaw;
+                    thing.roll = roll;
+                    thing.frame = frame as f32;
+                    if thing.sector == 0 {
+                        thing.sector = idx(2) as i32;
+                    }
                     self.things_moved += 1;
                 }
                 Value::Nil
@@ -22815,8 +23075,7 @@ mod tests {
             rt.messages
         );
         // `PlayKey` swaps a puppet's animation for one of the script's own `keyframe` symbols — level
-        // 7's `07_rahnlines.cog` startup calls `PlayKey(camera1, keyfile, 1, 2)`. `StopAnim` drops it
-        // and `JumpToFrame` moves the start of the clip the script already asked for.
+        // 7's `07_rahnlines.cog` startup calls `PlayKey(camera1, keyfile, 1, 2)`.
         assert_eq!(
             rt.call(
                 "PlayKey",
@@ -22831,11 +23090,9 @@ mod tests {
         );
         assert_eq!(
             rt.play_key.get(&0).cloned(),
-            Some(("01vtieb.key".to_string(), 1, 20)),
-            "the scripted key is not stored lowercased with its start frame"
+            Some(("01vtieb.key".to_string(), 0x40, 1)),
+            "the scripted key is stored with its end status (`0x4` gives `0x40`) and its low level"
         );
-        rt.call("JumpToFrame", &[Value::Num(0.0), Value::Num(4.0)]);
-        assert_eq!(rt.play_key.get(&0).map(|entry| entry.2), Some(4));
         // `GetGoalFrame` reports a path mover's destination, and 0 for a thing that is not moving.
         assert_eq!(rt.call("GetGoalFrame", &[Value::Num(0.0)]), Value::Num(0.0));
         rt.things[0].target = Some((1.0, 8.0));
@@ -24387,14 +24644,14 @@ mod tests {
         assert!((rt.key_tracks[&1][&0].frame - 1.0).abs() < 1e-3, "two laps left the track near frame 1");
     }
 
-    /// A `PlayKey` track with `0x20` holds its last frame, sends message 0 and leaves
-    /// (`0x43eaa0:28-53`, then `rdPuppet_UpdateTracks` `0x43ed70:56-67`).
+/// A `PlayKey` track with flag `0x2` (status `0x20`) holds its last frame, sends message 0 and
+/// leaves (`0x43eaa0:28-53`, then `rdPuppet_UpdateTracks` `0x43ed70:56-67`).
     #[test]
     fn a_play_key_track_ends_on_its_last_frame_with_message_zero() {
         let mut rt = marker_runtime(vec![(3.0, 14)], 4, 0);
         let played = rt.call(
             "PlayKey",
-            &[Value::Num(1.0), Value::Str("walker.key".into()), Value::Num(32.0), Value::Num(0.0)],
+            &[Value::Num(1.0), Value::Str("walker.key".into()), Value::Num(0.0), Value::Num(2.0)],
         );
         assert_eq!(played, Value::Num(0.0));
         assert_eq!(rt.key_tracks[&1][&1].frame, 0.0, "the track starts on the named frame");
@@ -24422,6 +24679,240 @@ mod tests {
         }
         assert!((12..=13).contains(&ended.unwrap_or(0)), "the fade ran {ended:?} steps");
         assert!(rt.key_tracks[&1].get(&0).is_none(), "the faded track is gone");
+    }
+
+    /// `sithAnimClass_LoadPupEntry` (`0x4e5180`) stores each `joints` line's node at
+    /// `0x1040 + 4 * joint`, so the blade's hilt is joint 3's node and a joint the puppet does
+    /// not name is -1. `jkEnableSaber` (`0x40bfc0`) fills the swing's record with both hit lists
+    /// empty; `jkDisableSaber` (`0x40c020`) clears its active word.
+    #[test]
+    fn the_saber_record_and_hilt_nodes_come_from_the_verbs_and_the_puppet() {
+        let mut level = Level::default();
+        level.templates.push(crate::jkl::Template {
+            name: "tuskan".into(),
+            base: None,
+            params: vec![("puppet".into(), "walker.pup".into())],
+            model3d: None,
+            sprite: None,
+        });
+        level.puppets.insert(
+            "walker.pup".into(),
+            std::sync::Arc::new(crate::pup::parse("stand\twalker.key\t0\t0\t0\njoints\n0=15\n3=12\nend\n")),
+        );
+        assert_eq!(level.saber_nodes()["tuskan"], [12, -1]);
+
+        let mut rt = door_runtime();
+        let swing = |damage: f64, dist: f64, third: f64| {
+            [Value::Num(0.0), Value::Num(damage), Value::Num(dist), Value::Num(third)]
+        };
+        rt.call("jkEnableSaber", &swing(50.0, 0.15, 0.25));
+        fn record(rt: &Runtime) -> SaberRecord { rt.saber_record[&0].clone() }
+        assert_eq!(record(&rt), SaberRecord {
+            damage: 50.0, dist: 0.15, third: 0.25, active: true, last_spark_ms: 0,
+            surfaces: Vec::new(), things: Vec::new(),
+        });
+        // The next swing starts both hit lists over.
+        rt.saber_record.get_mut(&0).unwrap().surfaces.push(3);
+        rt.call("jkEnableSaber", &swing(160.0, 0.3, 1.2));
+        let again = record(&rt);
+        assert_eq!(
+            (again.damage, again.dist, again.third, again.surfaces.len()),
+            (160.0, 0.3, 1.2, 0),
+            "the second swing carries its own numbers and empty lists"
+        );
+        rt.call("jkDisableSaber", &[Value::Num(0.0)]);
+        assert!(!record(&rt).active, "jkDisableSaber cleared the active word");
+    }
+
+    /// A runtime whose player (thing 0) stands at the room's centre looking along +y, with a
+    /// one-node body whose hilt is at its origin, so the blade runs from the player's position
+    /// along its look row, in a walled room with a wall at `wall_y`.
+    fn sweep_runtime(wall_y: f32) -> Runtime {
+        let mut rt = door_runtime();
+        rt.solids = Some(std::sync::Arc::new(crate::collide::test_room_walled(
+            [0.0, 1.0, 0.0],
+            [0.0, wall_y, 0.0],
+            vec![[-1.0, wall_y, 0.2], [1.0, wall_y, 0.2], [1.0, wall_y, 0.8], [-1.0, wall_y, 0.8]],
+        )));
+        let mut player = rt.things[0].clone();
+        player.pos = [0.0, 0.0, 0.5];
+        player.sector = 0;
+        rt.things = vec![player];
+        rt.templates = vec!["walkplayer".into()];
+        rt.body_models.insert(
+            "walkplayer".into(),
+            std::sync::Arc::new(crate::tdo::Model { nodes: vec![crate::tdo::Node::default()], ..Default::default() }),
+        );
+        rt.saber_nodes.insert("walkplayer".into(), [0, -1]);
+        rt.call("jkEnableSaber", &[Value::Num(0.0), Value::Num(50.0), Value::Num(0.3), Value::Num(0.25)]);
+        rt.things[0].jk_flags |= 2;
+        rt
+    }
+
+    /// `jkSaber_UpdateCollision` (`0x40b860`): the blade starts at the hilt node's world position
+    /// and runs along the body's second orientation vector for the swing's `dist`. A wall 0.2
+    /// ahead is inside a reach of 0.3 and joins the six once; turned 90 degrees the blade misses.
+    #[test]
+    fn the_blade_sweeps_from_the_hilt_along_the_look_row_for_its_reach() {
+        let mut rt = sweep_runtime(0.2);
+        rt.jk_saber_update_length(0);
+        assert_eq!(rt.saber_record[&0].surfaces.len(), 1, "the blade did not reach a wall 0.2 ahead");
+        let surface = rt.saber_record[&0].surfaces[0];
+        rt.jk_saber_update_length(0);
+        assert_eq!(rt.saber_record[&0].surfaces, vec![surface], "the same wall joined the six twice");
+        rt.saber_record.get_mut(&0).unwrap().surfaces.clear();
+        rt.things[0].yaw = -90.0;
+        rt.jk_saber_update_length(0);
+        assert!(rt.saber_record[&0].surfaces.is_empty(), "a blade turned off the wall still hit it");
+    }
+
+    /// The sweep's gates, as `jkSaber_UpdateCollision` reads them: a wall beyond the swing's
+    /// `dist`, a cleared collision bit (marker 5) and an inactive record (`jkDisableSaber`).
+    #[test]
+    fn a_wall_beyond_the_reach_a_cleared_bit_and_a_disabled_saber_sweep_nothing() {
+        let mut rt = sweep_runtime(0.4);
+        rt.jk_saber_update_length(0);
+        assert!(rt.saber_record[&0].surfaces.is_empty(), "the blade reached 0.4 with a reach of 0.3");
+        let mut rt = sweep_runtime(0.2);
+        rt.things[0].jk_flags &= !2;
+        rt.jk_saber_update_length(0);
+        assert!(rt.saber_record[&0].surfaces.is_empty(), "a cleared collision bit still swept");
+        rt.things[0].jk_flags |= 2;
+        rt.call("jkDisableSaber", &[Value::Num(0.0)]);
+        rt.jk_saber_update_length(0);
+        assert!(rt.saber_record[&0].surfaces.is_empty(), "a disabled saber still swept");
+        // Marker 14's `0x40` empties both lists on the next sweep, before the gates read anything.
+        let mut rt = sweep_runtime(0.2);
+        rt.jk_saber_update_length(0);
+        assert_eq!(rt.saber_record[&0].surfaces.len(), 1);
+        rt.things[0].jk_flags = (rt.things[0].jk_flags & !2) | 0x40;
+        rt.jk_saber_update_length(0);
+        assert!(rt.saber_record[&0].surfaces.is_empty(), "marker 14 did not empty the lists");
+        assert_eq!(rt.things[0].jk_flags & 0x40, 0, "the sweep did not consume marker 14's bit");
+    }
+
+    /// `PlayKey(thing, key, lo, flags)`, as the verb `FUN_0040a620` reads it: the third word is
+    /// the track's low hierarchy level (the high is two above it) and the fourth its flags.
+    /// `weap_saber.cog`'s `PlayKey(player, fireAnimR1, 1, 0x38)` gives a track that runs, ends on
+    /// `0x80` (`0x20`), skips the fade-in (`0x10`) and restarts a track already on that key
+    /// (`0x8`). The pose the renderer draws follows the track's clock.
+    #[test]
+    fn play_key_reads_its_level_then_its_flags() {
+        let mut rt = marker_runtime(Vec::new(), 100, 0);
+        let swing = || {
+            [Value::Num(1.0), Value::Str("walker.key".into()), Value::Num(1.0), Value::Num(0x38 as f64)]
+        };
+        assert_eq!(rt.call("PlayKey", &swing()), Value::Num(0.0));
+        let track = &rt.key_tracks[&1][&1];
+        assert_eq!((track.flags, track.paused, track.frame), (0x80, false, 0.0));
+        assert_eq!(rt.play_key[&1].2, 1, "the low level");
+        rt.sith_puppet_update_tracks(1, 0.5);
+        assert_eq!(rt.key_tracks[&1][&1].frame, 5.0, "the swing's track did not run");
+        assert_eq!(rt.play_key[&1].2, 5, "the drawn pose does not follow the clock");
+        assert_eq!(rt.call("PlayKey", &swing()), Value::Num(0.0));
+        assert_eq!(rt.key_tracks[&1][&1].frame, 0.0, "flag 0x8 did not restart the track");
+    }
+
+    /// `JumpToFrame(thing, frame, sector)` (`LAB_00502650`): a path thing takes the frame's
+    /// position and angles, and the sector only when it had none; a frame off its path does
+    /// nothing. It is a path verb: a `PlayKey` track is not its to seek.
+    #[test]
+    fn jump_to_frame_puts_a_path_thing_on_its_frame() {
+        let mut rt = door_runtime();
+        rt.templates = vec!["walkplayer".into()];
+        rt.template_move.insert("walkplayer".into(), "path".into());
+        rt.things[0].frames.push([2.0, 3.0, 4.0, 10.0, 20.0, 30.0]);
+        let jump = |rt: &mut Runtime, frame: i64, sector: i64| {
+            rt.call("JumpToFrame", &[Value::Num(0.0), Value::Num(frame as f64), Value::Num(sector as f64)])
+        };
+        jump(&mut rt, 2, 3);
+        let thing = &rt.things[0];
+        assert_eq!(
+            (thing.pos, [thing.pitch, thing.yaw, thing.roll], thing.frame),
+            ([2.0, 3.0, 4.0], [10.0, 20.0, 30.0], 2.0),
+            "the thing did not take its frame's pose"
+        );
+        assert_eq!(thing.sector, 7, "a thing in a sector keeps it");
+        jump(&mut rt, 9, 5);
+        assert_eq!(rt.things[0].pos, [2.0, 3.0, 4.0], "a frame off the path moved the thing");
+        rt.things[0].sector = 0;
+        jump(&mut rt, 0, 5);
+        assert_eq!((rt.things[0].pos, rt.things[0].sector), ([0.0; 3], 5), "a thing without a sector takes the given one");
+    }
+
+    /// The `0x2000` actor arm (`0x40b860`): a blow the target does not see (`look . to < fov`)
+    /// lands, as does one whose `error` the roll passes or one from an attacker with typeflag
+    /// `0x80`; a seen blow with `error` 1 blocks, plays `block` or `block2`, and does no damage.
+    #[test]
+    fn an_actor_with_the_block_flag_blocks_or_takes_the_blow_by_its_roll() {
+        let mut rt = sweep_runtime(5.0);
+        let mut victim = rt.things[0].clone();
+        victim.pos = [0.0, 0.2, 0.5];
+        victim.jk_flags = 0;
+        victim.type_flags = 0x2000;
+        rt.things = vec![rt.things[0].clone(), victim];
+        rt.templates = vec!["walkplayer".into(), "greedio".into()];
+        rt.types = vec![10, 2];
+        let point = [0.0, 0.2, 0.5];
+        // Not seen: `fov` 2 is above any cosine.
+        rt.template_block.insert("greedio".into(), [1.0, 2.0, 0.0]);
+        rt.saber_block_or_hit(0, 1, point, 0, 50.0);
+        assert_eq!(rt.things[1].health, 50.0, "an unseen blow did its 50 damage");
+        assert!(rt.play_mode.get(&1).is_none(), "a landed blow played a block");
+        // Seen (`fov` -1) with `error` 1, which no roll of `rand() / 32768` passes.
+        rt.things[1].health = 100.0;
+        rt.template_block.insert("greedio".into(), [1.0, -1.0, 0.0]);
+        rt.saber_block_or_hit(0, 1, point, 0, 50.0);
+        assert_eq!(rt.things[1].health, 100.0, "a blocked blow did damage");
+        assert!(matches!(rt.play_mode.get(&1), Some(0x1d) | Some(0x1e)), "no block row played");
+        // The attacker's typeflag `0x80` lands the blow whatever the roll.
+        rt.things[0].type_flags = 0x80;
+        rt.saber_block_or_hit(0, 1, point, 0, 50.0);
+        assert_eq!(rt.things[1].health, 50.0, "a typeflag-0x80 attacker was blocked");
+    }
+
+    /// `weap_saber.cog` swings the body with `PlayKey(player, KYsabrr1.key, 1, 0x38)`, whose
+    /// markers raise and clear the collision bit, so the hilt follows that track while it plays
+    /// and the mode row otherwise.
+    #[test]
+    fn a_playing_body_key_poses_the_hilt_over_the_mode_row() {
+        let mut rt = sweep_runtime(0.2);
+        rt.body_models.insert(
+            "walkplayer".into(),
+            std::sync::Arc::new(crate::tdo::Model {
+                nodes: vec![crate::tdo::Node { name: "K_H".into(), ..Default::default() }],
+                ..Default::default()
+            }),
+        );
+        // The swing key draws the hilt node half a unit back, out of the wall's reach.
+        rt.keys.insert(
+            "swing.key".into(),
+            crate::key::Key {
+                frames: 4,
+                fps: 10.0,
+                nodes: vec![crate::key::Node {
+                    mesh: "K_H".into(),
+                    frames: vec![crate::key::Frame {
+                        frame: 0,
+                        flags: 0,
+                        pos: [0.0, -0.5, 0.0],
+                        rot: [0.0; 3],
+                        delta: [0.0; 3],
+                    }],
+                    declared_entries: 1,
+                }],
+                ..Default::default()
+            },
+        );
+        rt.key_tracks.entry(0).or_default().insert(
+            1,
+            KeyTrack { key: "swing.key".into(), flags: 0x38, frame: 0.0, fade_out: None, paused: false },
+        );
+        rt.jk_saber_update_length(0);
+        assert!(rt.saber_record[&0].surfaces.is_empty(), "the hilt followed the mode row while a body key played");
+        rt.key_tracks.get_mut(&0).unwrap().remove(&1);
+        rt.jk_saber_update_length(0);
+        assert_eq!(rt.saber_record[&0].surfaces.len(), 1, "without the body key the hilt is the mode row's");
     }
 
     /// `sithPuppet_PlayMode` (`0x4e47d0:17-21`) finds the row at `mode + block * 0x2b + 2`, the
