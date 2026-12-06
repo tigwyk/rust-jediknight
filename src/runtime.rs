@@ -678,19 +678,38 @@ impl ThingState {
         self.prepare_path_segment();
     }
 
+    /// `sithTrackThing_SkipToFrame` (`0x4fa770`): the goal frame is the segment's own end, where
+    /// `sithTrackThing_MoveToFrame` walks the frames between. The flag it clears (`+0x1dc` bit 2)
+    /// is that difference; its sounds, speed and remaining distance are `MoveToFrame`'s.
+    pub fn skip_to_frame(&mut self, goal: usize, speed: f32) {
+        if goal >= self.frames.len() {
+            return;
+        }
+        self.target = Some((goal as f32, speed));
+        self.prepare_toward(goal as i32);
+    }
+
     fn prepare_path_segment(&mut self) {
+        let Some(next) = self.target.map(|(goal, _)| {
+            let (goal, current) = (goal as i32, self.frame as i32);
+            if current == goal || current < 0 {
+                goal
+            } else if current < goal {
+                current + 1
+            } else {
+                current - 1
+            }
+        }) else {
+            return;
+        };
+        self.prepare_toward(next);
+    }
+
+    /// One segment of a path thing's run, ending on frame `next`.
+    fn prepare_toward(&mut self, next: i32) {
         let Some((goal, speed)) = self.target else { return };
         let goal = goal as i32;
         let current = self.frame as i32;
-        let next = if current == goal {
-            goal
-        } else if current < 0 {
-            goal
-        } else if current < goal {
-            current + 1
-        } else {
-            current - 1
-        };
         if current != goal {
             self.path.next = next;
         }
@@ -7012,6 +7031,7 @@ impl Runtime {
                 | "ismoving"
                 | "isthingmoving"
                 | "movetoframe"
+                | "skiptoframe"
                 | "stopthing"
                 | "setsectoradjoins"
                 | "getsectoradjoins"
@@ -18552,6 +18572,24 @@ impl Runtime {
                 }
                 Value::Nil
             }
+            // `SkipToFrame(thing, frame, speed)` (`LAB_005027d0`): the speed is scaled by 0.1 and
+            // floored at 0.5 as `MoveToFrame`'s is, then `sithTrackThing_SkipToFrame` (`0x4fa770`)
+            // runs the thing straight for the frame. The verb's tail is `sithDSSThing_PathMove`,
+            // the multiplayer copy of the move, which this build has no peer to send to.
+            "skiptoframe" => {
+                if let (Ok(index), Ok(goal)) = (usize::try_from(idx(0)), usize::try_from(idx(1)))
+                    && self.floor_parent_move(index) == 2
+                    && goal < self.things[index].frames.len()
+                {
+                    let at = self.things[index].pos;
+                    self.queue_first_mode_sound(index, "startmove", at, 1.0);
+                    self.queue_first_mode_sound(index, "moving", at, 1.0);
+                    let speed = num(2) as f32 * 0.1;
+                    self.things[index].skip_to_frame(goal, if speed == 0.0 { 0.5 } else { speed });
+                    self.things_moved += 1;
+                }
+                Value::Nil
+            }
             // `JumpToFrame(thing, frame, sector)` (`LAB_00502650`): a path thing (`move=` 2) jumps to
             // one of its own frames. It leaves its sector when the given one differs, detaches when
             // something holds it, takes the frame's position and angles, and enters the given sector
@@ -24838,6 +24876,35 @@ mod tests {
         rt.things[0].sector = 0;
         jump(&mut rt, 0, 5);
         assert_eq!((rt.things[0].pos, rt.things[0].sector), ([0.0; 3], 5), "a thing without a sector takes the given one");
+    }
+
+    /// `SkipToFrame(thing, frame, speed)` (`LAB_005027d0`, `sithTrackThing_SkipToFrame` `0x4fa770`):
+    /// the path thing runs straight for its goal frame, where `MoveToFrame` walks the frames
+    /// between. The speed is scaled by 0.1 and floored at 0.5; a frame off the path does nothing.
+    #[test]
+    fn skip_to_frame_runs_a_path_thing_straight_to_its_goal() {
+        let mut rt = door_runtime();
+        rt.templates = vec!["walkplayer".into()];
+        rt.template_move.insert("walkplayer".into(), "path".into());
+        // Frames along +x at 0, 1 and 3; the thing stands on the middle one.
+        rt.things[0].frames = vec![[0.0; 6], [1.0, 0.0, 0.0, 0.0, 0.0, 0.0], [3.0, 0.0, 0.0, 0.0, 0.0, 0.0]];
+        rt.things[0].pos = [1.0, 0.0, 0.0];
+        rt.things[0].frame = 1.0;
+        let skip = |rt: &mut Runtime, frame: i64, speed: f64| {
+            rt.call("SkipToFrame", &[Value::Num(0.0), Value::Num(frame as f64), Value::Num(speed)])
+        };
+        skip(&mut rt, 2, 5.0);
+        let thing = &rt.things[0];
+        assert_eq!(thing.path.next, 2, "the run does not end on the goal frame");
+        assert_eq!(thing.path.direction, [1.0, 0.0, 0.0]);
+        assert!((thing.path.remaining - 2.0 / 0.5).abs() < 1e-5, "two units at 5 * 0.1");
+        assert!(thing.path.moving, "the run did not start");
+        skip(&mut rt, 9, 5.0);
+        assert_eq!(rt.things[0].path.next, 2, "a frame off the path changed the run");
+        // `MoveToFrame` from the first frame still steps to its neighbour first.
+        rt.things[0].frame = 0.0;
+        rt.call("MoveToFrame", &[Value::Num(0.0), Value::Num(2.0), Value::Num(5.0)]);
+        assert_eq!(rt.things[0].path.next, 1, "`MoveToFrame` stopped stepping through the frames");
     }
 
     /// The `0x2000` actor arm (`0x40b860`): a blow the target does not see (`look . to < fov`)

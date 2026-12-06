@@ -47,7 +47,7 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
    0.15, 0.25)`, and 40, 60 and 160 on its other rows; the port discards the arguments. Size M to L, in
    `src/runtime.rs` and `saber_blade` in `src/main.rs`. Hold with a headless check: a hit needs line of
    sight, an adjacent actor takes the script's damage, a blocking actor sends message 5 instead.
-2. **`SkipToFrame`** (verified), `sithTrackThing_SkipToFrame` `0x5027d0`, in `decomp/`. Called by
+2. **`SkipToFrame`** (ported): the verb `LAB_005027d0` and `sithTrackThing_SkipToFrame` `0x4fa770`, in `decomp/`. Called by
    `06_brokendoor` (06bbarons) and `19_counterweight` with `19_counterweight2` (19b). Size S, a new arm in
    `Runtime::call` beside `jumptoframe`.
 3. **`ClearSectorFlags`** `0x4fedc0`, **not in `decomp/`** (a `LAB_` verb body: read it in Ghidra first).

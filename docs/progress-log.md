@@ -12708,3 +12708,24 @@ an actor spawned on the blade's line (0 health left). The `--weapons`, `--force`
 `--save`, `--use-item`, `--pickup`, `--ai` and `--cog-check` checks pass headless. The route gate
 passes its oracle with 2 mismatches against the retail prefix, and the audio gate reads its one
 drift. No fixture moved.
+
+## `SkipToFrame` runs a path thing straight to its frame (backlog: tier 1, item 2)
+
+`SkipToFrame(thing, frame, speed)` had no arm. The verb `LAB_005027d0` pops a float and scales it
+by 0.1 (`0x52324c`), floors a zero at 0.5, and calls `sithTrackThing_SkipToFrame` (`0x4fa770`) on a
+path thing (`move=` 2) whose frame is in its path. That function differs from
+`sithTrackThing_MoveToFrame` (`0x4fa840`) in one line: it clears the track flag `+0x1dc` bit 2
+where `MoveToFrame` sets it, which is the walk through the frames between. The sounds (mode 3
+`startmove`, then 5 `moving`, first row), the speed and the remaining distance are the same.
+
+In the port `ThingState::skip_to_frame` prepares the run's one segment toward the goal frame
+itself. `prepare_path_segment` now picks the segment's end (the neighbouring frame, as before)
+and `prepare_toward` builds it; `MoveToFrame` is unchanged, and its test in
+`skip_to_frame_runs_a_path_thing_straight_to_its_goal` still steps. The verb's tail is
+`sithDSSThing_PathMove` (`0x4f4c60`), the multiplayer copy of the move, which `MoveToFrame`'s
+port leaves out too. `06_brokendoor` and `19_counterweight` call it.
+
+Readings: 654 tests pass. The `--cog-check`, `--saber`, `--weapons`, `--ai`, `--pickup` and
+`--save` checks pass headless. The route gate passes its oracle with 2 mismatches against the
+retail prefix, and the audio gate reads its one drift. No fixture moved. Levels 6 and 19 have no
+gate, so the verb is held by its test only.
