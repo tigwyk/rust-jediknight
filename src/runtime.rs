@@ -18690,7 +18690,7 @@ impl Runtime {
                 }
                 Value::Nil
             }
-            // `SetSectorFlags(sector, bits)` / `ClearSectorFlags(sector, bits)` (`0x4fed90`,
+            // `SetSectorFlags(sector, bits)` / `ClearSectorFlags(sector, bits)` (`0x4fed60`,
             // `0x4fedc0`): `sector->flags |= bits` / `&= ~bits`. The one bit a shipped script sets or
             // clears is `SITH_SECTOR_UNDERWATER` (0x2), which is what makes a "passthru layer" a
             // water volume. The verbs' tail, `sithSector_SyncSector` (`0x4f8e80`), re-syncs the

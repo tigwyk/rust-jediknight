@@ -12738,9 +12738,9 @@ gate, so the verb is held by its test only.
 ## `ClearSectorFlags` clears a sector's flag bits (backlog: tier 1, item 3)
 
 `ClearSectorFlags(sector, bits)` had no arm, so `03_paddlepool`'s drained pool and the layer
-`09_fueltanks` empties stayed underwater. The verb (`0x4fedc0`, registered at `0x4fe7b5`) pops a
+`09_fueltanks` empties stayed underwater. The verb (`0x4fedc0`, registered at `0x4fe7b2`) pops a
 sector and an int, returns when either is null, and stores `sector->flags &= ~bits`. Its tail is
-`SetSectorFlags`'s (`0x4fed90`): when the renderer is up and the cog has a world thing of another
+`SetSectorFlags`'s (`0x4fed60`): when the renderer is up and the cog has a world thing of another
 type than 3 or 0x16, it calls `sithSector_SyncSector` (`0x4f8e80`) with a zero, which re-syncs the
 sector's render surfaces. The port leaves that tail out as it did for `SetSectorFlags`.
 
