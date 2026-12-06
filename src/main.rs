@@ -254,6 +254,7 @@ const GATES: &[&str] = &[
     "--things",
     "--move",
     "--pickup",
+    "--saber",
     "--align",
     "--activation",
     "--save",
@@ -818,6 +819,7 @@ fn main() {
     let mut fire_demo = false;
     let mut sprite_template: Option<String> = None;
     let mut pickup_check = false;
+    let mut saber_check = false;
     let mut align_check = false;
     let mut activation_check = false;
     let mut weapon_check: Option<String> = None;
@@ -1369,6 +1371,8 @@ fn main() {
             }
             // `--pickup`: walk the player onto level 1's own powerup and check it is taken.
             "--pickup" => pickup_check = true,
+            // `--saber`: the player's swing end to end, through the saber's own verbs and key.
+            "--saber" => saber_check = true,
             "--align" => align_check = true,
             "--activation" => activation_check = true,
             // `--weapon <template>`: taking a weapon changes what the player fires.
@@ -6590,6 +6594,100 @@ fn main() {
         println!("align: with bin 73 = 4 the tally answers {alignment:.1} and stores it in bin 75");
         println!("--- align check passed ---");
         return;
+    }
+
+    // `--saber`: the player's swing end to end, headless. `weap_saber.cog`'s fire is
+    // `jkEnableSaber(player, 50, 0.15, 0.25)` and `PlayKey(player, snapAnim1, 1, 0x38)` on
+    // `KYsabrf1.key`, whose markers raise the collision bit; the tick's sweep then takes what the
+    // blade meets. Once the bit is up, an actor is spawned on the blade's line.
+    if saber_check {
+        let built = collide::build(&world.level);
+        let sim_world = runtime::Runtime::handle_with_geometry(&world.level, &built);
+        let solids = collide::build(&world.level);
+        let (player, victim_template) = {
+            let mut rt = sim_world.borrow_mut();
+            // The tables level setup hands the runtime.
+            rt.solids = Some(std::sync::Arc::new(collide::build(&world.level)));
+            // The solid shapes level setup gives a spawned thing.
+            let shapes = SolidShapes::build(&world);
+            rt.collision_templates = shapes
+                .by_template
+                .iter()
+                .filter_map(|(name, shape)| {
+                    solid_things_at(std::slice::from_ref(shape), std::iter::once(([0.0; 3], 0, [0.0; 3])))
+                        .into_iter()
+                        .next()
+                        .map(|solid| (name.clone(), solid))
+                })
+                .collect();
+            rt.keys = world.keys.iter().map(|(name, key)| (name.clone(), key.as_ref().clone())).collect();
+            rt.body_models = world
+                .template_model
+                .iter()
+                .filter_map(|(template, model)| world.models.get(model).cloned().map(|model| (template.clone(), model)))
+                .collect();
+            let Some(player) = rt.templates.iter().position(|t| t.eq_ignore_ascii_case("walkplayer")) else {
+                println!("{level_name}: no walkplayer");
+                return;
+            };
+            let nodes = rt.saber_nodes.get("walkplayer").copied();
+            assert_eq!(nodes, Some([12, 12]), "ky.pup's `joints` block gives both blades node 12: {nodes:?}");
+            assert_eq!(
+                rt.call(
+                    "jkEnableSaber",
+                    &[cog::Value::Num(player as f64), cog::Value::Num(50.0), cog::Value::Num(0.15), cog::Value::Num(0.25)]
+                ),
+                cog::Value::Nil
+            );
+            let swing = || {
+                [cog::Value::Num(player as f64), cog::Value::Str("KYsabrf1.key".into()), cog::Value::Num(1.0), cog::Value::Num(0x38 as f64)]
+            };
+            assert_eq!(rt.call("PlayKey", &swing()), cog::Value::Num(0.0));
+            // An actor the block roll cannot turn away, where the level has one.
+            let actor = |rt: &runtime::Runtime, block_flag: u32| {
+                (0..rt.things.len())
+                    .find(|&i| rt.types.get(i).copied() == Some(2) && rt.things[i].type_flags & 0x2000 == block_flag)
+                    .map(|i| rt.templates[i].clone())
+            };
+            let victim_template = actor(&rt, 0)
+                .or_else(|| actor(&rt, 0x2000))
+                .expect("the level places an actor");
+            (player, victim_template)
+        };
+        let mut raised = false;
+        let mut victim = None;
+        let mut taken = false;
+        for _ in 0..90 {
+            runtime::Runtime::sith_thing_update(&sim_world, Some(&solids), 1.0 / 60.0, |_| {});
+            let mut rt = sim_world.borrow_mut();
+            let bit = rt.things[player].jk_flags & 2 != 0;
+            if let None = victim && bit {
+                // The blade's line a quarter frame on: the posed hilt's world matrix.
+                let model = rt.body_models["walkplayer"].clone();
+                let key = rt.keys["kysabrf1.key"].clone();
+                let frame = rt.play_key[&player].2 as f32 + 0.25;
+                let hilt = tdo::pose_nodes(&model, Some(&key), frame)[12];
+                let body = &rt.things[player];
+                let blade = tdo::local_matrix(body.pos, [body.pitch, body.yaw, body.roll]).then(&hilt);
+                let dir = [blade.rot[0][1], blade.rot[1][1], blade.rot[2][1]];
+                let at = [blade.pos[0] + dir[0] * 0.07, blade.pos[1] + dir[1] * 0.07, blade.pos[2] + dir[2] * 0.07];
+                let sector = rt.things[player].sector;
+                victim = Some(rt.spawn_at(victim_template.clone(), at, sector, [0.0; 3]).unwrap_or_else(|| {
+                    panic!("`{victim_template}` did not spawn on the blade's line")
+                }));
+            }
+            raised |= bit;
+            if let Some(victim) = victim
+                && rt.saber_record[&player].things.contains(&victim)
+            {
+                taken = true;
+                break;
+            }
+        }
+        let health = victim.map(|victim| sim_world.borrow().things[victim].health);
+        println!("saber: the swing's markers raised the collision bit: {raised}; the sweep took the {victim_template} on the blade's line: {taken} ({health:?} health left)");
+        assert!(raised, "`KYsabrf1.key`'s marker 4 never set the collision bit");
+        assert!(taken, "the sweep never took the actor on the blade's line");
     }
 
     if pickup_check {

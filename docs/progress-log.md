@@ -12680,8 +12680,26 @@ Held by `the_saber_record_and_hilt_nodes_come_from_the_verbs_and_the_puppet`,
 `a_playing_body_key_poses_the_hilt_over_the_mode_row`. The `--weapons` check's saber part drives
 the sweep itself.
 
-Readings: 651 tests pass. The `--weapons`, `--force`, `--items`, `--save`, `--use-item`,
-`--pickup`, `--ai` and `--cog-check` checks pass headless. The route gate passes its oracle with 2
-mismatches against the retail prefix, and the audio gate reads its one drift. No fixture moved.
-Not verified: a live swing in a level, which needs the body model, the saber's Cog and its
-`PlayKey` track together.
+Three corrections from proving the chain in a level (`--saber`, headless: the real `ky.3do`, the
+real `KYsabrf1.key`, the saber's own verbs and the thing tick):
+
+- The `PlayKey` verb read its two words the wrong way round. The verb `FUN_0040a620` pops the
+  flags, then the low hierarchy level, then the key and the thing, and calls
+  `sithPuppet_PlayKey(puppet, key, level, level + 2, flags, 0)`: the third word is the track's
+  low hierarchy level and the fourth its flags. The port took the third for the flags and the
+  fourth for a start frame, so `weap_saber.cog`'s `PlayKey(player, fireAnimR1, 1, 0x38)` made a
+  paused track (flag `0x1` read out of the level `1`) and no swing ever ran. Every shipped call
+  is four words in that shape. The track's end status now follows the flags as `0x4e48b0`
+  derives it (`0x2` ends on `0x20`, else `0x20` on `0x80`, else `0x4` on `0x40`), flag `0x8`
+  restarts a track already on the key, and the pose the renderer draws for a `PlayKey` follows
+  the track's clock instead of a fixed frame. `JumpToFrame` seeks the clock again.
+- Marker 14's `0x40` empties both hit lists on the next sweep, before the gates, as
+  `jkSaber_UpdateCollision` reads it. `jkSaber_Enable` empties them too.
+- The engine scales nothing on this path: `rdPuppet_BuildJointMatrices` builds each node from
+  its rest and key position in the level's own units.
+
+Readings: 652 tests pass. The `--saber` check reads the collision bit raised and the sweep taking
+an actor spawned on the blade's line (0 health left). The `--weapons`, `--force`, `--items`,
+`--save`, `--use-item`, `--pickup`, `--ai` and `--cog-check` checks pass headless. The route gate
+passes its oracle with 2 mismatches against the retail prefix, and the audio gate reads its one
+drift. No fixture moved.

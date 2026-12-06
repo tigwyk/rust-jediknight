@@ -6689,6 +6689,12 @@ impl Runtime {
         for &(slot, message) in &fired {
             self.sith_puppet_marker(index, slot, message);
         }
+        // The pose the renderer draws for a `PlayKey` reads the track's clock through `play_key`.
+        if let Some(frame) = self.key_tracks.get(&index).and_then(|tracks| tracks.get(&1)).map(|track| track.frame)
+            && let Some(entry) = self.play_key.get_mut(&index)
+        {
+            entry.2 = frame as i32;
+        }
         fired
     }
 
@@ -6801,6 +6807,14 @@ impl Runtime {
     /// block roll and everything else the blood sparks and `DamageThing(victim, player, damage,
     /// 0x10)`. The engine stamps a spark at most every 200 ms.
     fn jk_saber_update_collision(&mut self, thing: usize, node: usize) {
+        // Marker 14's `0x40` empties both lists before the gates, as the engine reads them.
+        if self.things[thing].jk_flags & 0x40 != 0 {
+            self.things[thing].jk_flags &= !0x40;
+            if let Some(record) = self.saber_record.get_mut(&thing) {
+                record.surfaces.clear();
+                record.things.clear();
+            }
+        }
         let Some(hit) = self.jk_saber_search(thing, node) else { return };
         let damage = self.saber_record.get(&thing).map_or(0.0, |record| record.damage);
         let (mut surfaces, mut things) = self
@@ -17556,10 +17570,15 @@ impl Runtime {
                 }
                 Value::Nil
             }
-            // `PlayKey(thing, key, flags, frame)` — `sithPuppet_PlayKey` swaps a puppet's animation for
-            // one of the script's own `keyframe` symbols. Level 1's TIE bomber plays `01VTieB.key` from
-            // frame 0x14 the moment the player sees it; `StopAnim` drops back to the puppet's own state
-            // track and `JumpToFrame` moves the start of the clip the script already asked for.
+            // `PlayKey(thing, key, lo, flags)`: the verb `FUN_0040a620` hands a type 2 or 10 thing's
+            // `sithPuppet_PlayKey` (`0x4e48b0`) one of the script's own `keyframe` symbols. The
+            // third word is the track's low hierarchy level (the high is two above it;
+            // `rdPuppet_AddTrack` stores both for the pose builder) and the fourth its flags:
+            // `0x2` ends on `0x20`, else `0x20` on `0x80`, else `0x4` on `0x40`; `0x1` stops the
+            // clock; `0x8` restarts a track already on the key; without `0x10` the track fades in
+            // over 0.1 s. Level 1's TIE bomber plays `01VTieB.key` with
+            // `PlayKey(tieBomber, key0, 1, 0x14)`. `StopKey` drops the track; `JumpToFrame` seeks
+            // its clock.
             "playkey" => {
                 let thing = ti(0);
                 let key = args.get(1).map(render).unwrap_or_default();
@@ -17569,21 +17588,41 @@ impl Runtime {
                         tracks.remove(&1);
                     }
                 } else {
-                    let flags = args.get(2).map(|v| v.num() as i32).unwrap_or(0);
-                    let frame = args.get(3).map(|v| v.num() as i32).unwrap_or(0);
-                    self.play_key.insert(thing, (key.to_ascii_lowercase(), flags, frame));
-                    self.key_tracks.entry(thing).or_default().insert(
-                        1,
-                        KeyTrack {
-                            key: key.to_ascii_lowercase(),
-                            flags: flags as u32,
-                            // `rdPuppet_AddTrack` zeroes the frame: the script's frame is the pose's.
-                            frame: 0.0,
-                            fade_out: None,
-                            // `sithPuppet_PlayKey` flag `0x1` sets the track's speed to 0.
-                            paused: flags & 1 != 0,
-                        },
-                    );
+                    let key = key.to_ascii_lowercase();
+                    let lo = args.get(2).map(|v| v.num() as i32).unwrap_or(0);
+                    let flags = args.get(3).map(|v| v.num() as i32).unwrap_or(0);
+                    let status = if flags & 2 != 0 {
+                        0x20
+                    } else if flags & 0x20 != 0 {
+                        0x80
+                    } else if flags & 4 != 0 {
+                        0x40
+                    } else {
+                        0
+                    };
+                    self.play_key.insert(thing, (key.clone(), status, lo));
+                    let tracks = self.key_tracks.entry(thing).or_default();
+                    let on_key = tracks.get(&1).is_some_and(|track| track.key == key);
+                    if flags & 8 != 0 && on_key {
+                        // Flag `0x8`: `rdPuppet_ResetTrack` on the track already playing this key.
+                        let track = tracks.get_mut(&1).expect("on_key");
+                        track.frame = 0.0;
+                        track.fade_out = None;
+                        track.paused = flags & 1 != 0;
+                        track.flags = status as u32;
+                    } else {
+                        tracks.insert(
+                            1,
+                            KeyTrack {
+                                key: key.clone(),
+                                flags: status as u32,
+                                // `rdPuppet_AddTrack` zeroes the clock.
+                                frame: 0.0,
+                                fade_out: None,
+                                paused: flags & 1 != 0,
+                            },
+                        );
+                    }
                     // A key on a **thing** (a script camera's `MAcamera.key`) moves its pose; the key's
                     // node transform is relative to where the thing stood when the key started.
                     if let Some(t) = self.things.get(thing) {
@@ -17630,6 +17669,9 @@ impl Runtime {
                 let thing = ti(0);
                 if let Some(entry) = self.play_key.get_mut(&thing) {
                     entry.2 = idx(1) as i32;
+                }
+                if let Some(track) = self.key_tracks.get_mut(&thing).and_then(|tracks| tracks.get_mut(&1)) {
+                    track.frame = idx(1) as f32;
                 }
                 Value::Nil
             }
@@ -23032,8 +23074,8 @@ mod tests {
         );
         assert_eq!(
             rt.play_key.get(&0).cloned(),
-            Some(("01vtieb.key".to_string(), 1, 20)),
-            "the scripted key is not stored lowercased with its start frame"
+            Some(("01vtieb.key".to_string(), 0x40, 1)),
+            "the scripted key is stored with its end status (`0x4` gives `0x40`) and its low level"
         );
         rt.call("JumpToFrame", &[Value::Num(0.0), Value::Num(4.0)]);
         assert_eq!(rt.play_key.get(&0).map(|entry| entry.2), Some(4));
@@ -24588,14 +24630,14 @@ mod tests {
         assert!((rt.key_tracks[&1][&0].frame - 1.0).abs() < 1e-3, "two laps left the track near frame 1");
     }
 
-    /// A `PlayKey` track with `0x20` holds its last frame, sends message 0 and leaves
-    /// (`0x43eaa0:28-53`, then `rdPuppet_UpdateTracks` `0x43ed70:56-67`).
+/// A `PlayKey` track with flag `0x2` (status `0x20`) holds its last frame, sends message 0 and
+/// leaves (`0x43eaa0:28-53`, then `rdPuppet_UpdateTracks` `0x43ed70:56-67`).
     #[test]
     fn a_play_key_track_ends_on_its_last_frame_with_message_zero() {
         let mut rt = marker_runtime(vec![(3.0, 14)], 4, 0);
         let played = rt.call(
             "PlayKey",
-            &[Value::Num(1.0), Value::Str("walker.key".into()), Value::Num(32.0), Value::Num(0.0)],
+            &[Value::Num(1.0), Value::Str("walker.key".into()), Value::Num(0.0), Value::Num(2.0)],
         );
         assert_eq!(played, Value::Num(0.0));
         assert_eq!(rt.key_tracks[&1][&1].frame, 0.0, "the track starts on the named frame");
@@ -24725,6 +24767,36 @@ mod tests {
         rt.call("jkDisableSaber", &[Value::Num(0.0)]);
         rt.jk_saber_update_length(0);
         assert!(rt.saber_record[&0].surfaces.is_empty(), "a disabled saber still swept");
+        // Marker 14's `0x40` empties both lists on the next sweep, before the gates read anything.
+        let mut rt = sweep_runtime(0.2);
+        rt.jk_saber_update_length(0);
+        assert_eq!(rt.saber_record[&0].surfaces.len(), 1);
+        rt.things[0].jk_flags = (rt.things[0].jk_flags & !2) | 0x40;
+        rt.jk_saber_update_length(0);
+        assert!(rt.saber_record[&0].surfaces.is_empty(), "marker 14 did not empty the lists");
+        assert_eq!(rt.things[0].jk_flags & 0x40, 0, "the sweep did not consume marker 14's bit");
+    }
+
+    /// `PlayKey(thing, key, lo, flags)`, as the verb `FUN_0040a620` reads it: the third word is
+    /// the track's low hierarchy level (the high is two above it) and the fourth its flags.
+    /// `weap_saber.cog`'s `PlayKey(player, fireAnimR1, 1, 0x38)` gives a track that runs, ends on
+    /// `0x80` (`0x20`), skips the fade-in (`0x10`) and restarts a track already on that key
+    /// (`0x8`). The pose the renderer draws follows the track's clock.
+    #[test]
+    fn play_key_reads_its_level_then_its_flags() {
+        let mut rt = marker_runtime(Vec::new(), 100, 0);
+        let swing = || {
+            [Value::Num(1.0), Value::Str("walker.key".into()), Value::Num(1.0), Value::Num(0x38 as f64)]
+        };
+        assert_eq!(rt.call("PlayKey", &swing()), Value::Num(0.0));
+        let track = &rt.key_tracks[&1][&1];
+        assert_eq!((track.flags, track.paused, track.frame), (0x80, false, 0.0));
+        assert_eq!(rt.play_key[&1].2, 1, "the low level");
+        rt.sith_puppet_update_tracks(1, 0.5);
+        assert_eq!(rt.key_tracks[&1][&1].frame, 5.0, "the swing's track did not run");
+        assert_eq!(rt.play_key[&1].2, 5, "the drawn pose does not follow the clock");
+        assert_eq!(rt.call("PlayKey", &swing()), Value::Num(0.0));
+        assert_eq!(rt.key_tracks[&1][&1].frame, 0.0, "flag 0x8 did not restart the track");
     }
 
     /// The `0x2000` actor arm (`0x40b860`): a blow the target does not see (`look . to < fov`)
