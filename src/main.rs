@@ -9320,9 +9320,10 @@ fn main() {
             ),
         }
 
-        // The saber: `jkSetSaberInfo` gives the player a blade, and a swing traces it as a segment
-        // `length * 10` long (a model unit is a tenth of a level unit, which is why a doorway is
-        // 0.30 and a body 0.60). No ammunition, no projectile, and a cooldown between swings.
+        // The saber: `jkEnableSaber` arms a swing and the tick's sweep (`jkSaber_UpdateCollision`)
+        // traces the blade from the hilt node (joint 3) along the body's second orientation vector
+        // for the swing's reach. The body key's marker 4 raises the collision bit; the track that
+        // raises it is `a_mode_row_hands_its_markers_over_as_the_track_passes_them`'s to test.
         {
             let before = rt.things[actor_index].health;
             rt.call(
@@ -9339,28 +9340,42 @@ fn main() {
                     cog::Value::Str("+saberspark".into()),
                 ],
             );
-            // Stand the player a stride away, facing the actor, and swing.
-            rt.things[player].pos = [actor_pos[0] - 0.8, actor_pos[1], actor_pos[2]];
-            rt.things[player].yaw = 0.0;
-            rt.time += 1.0;
-            let hit = rt.saber_swing(player);
-            let after = rt.things[actor_index].health;
-            // A second swing inside the cooldown must do nothing.
-            let again = rt.saber_swing(player);
-            let after_again = rt.things[actor_index].health;
-            println!(
-                "hit: a saber swing 0.8 units out reaches {hit:?} for {:.0} damage ({before:.0} -> {after:.0} health), and a second swing inside the {:.2} s cooldown does nothing ({again:?}, {after_again:.0})",
-                runtime::Runtime::SABER_DAMAGE,
-                runtime::Runtime::SABER_SWING_WAIT
+            // A body with one node, its hilt at its own origin.
+            let player_template = rt.templates[player].to_ascii_lowercase();
+            rt.body_models.insert(
+                player_template.clone(),
+                std::sync::Arc::new(tdo::Model { nodes: vec![tdo::Node::default()], ..Default::default() }),
             );
-            assert!(hit.contains(&actor_index), "the swing did not reach an actor 0.8 units out");
+            rt.saber_nodes.insert(player_template, [0, -1]);
+            // Stand the player a stride from the actor, looking at it, and arm the swing. The block
+            // roll is `an_actor_with_the_block_flag_blocks_or_takes_the_blow_by_its_roll`'s.
+            rt.things[player].pos = [actor_pos[0] - 0.2, actor_pos[1], actor_pos[2]];
+            rt.things[player].yaw = -90.0;
+            rt.things[actor_index].type_flags &= !0x2000;
+            let swing = || [cog::Value::Num(player as f64), cog::Value::Num(50.0), cog::Value::Num(0.3), cog::Value::Num(0.25)];
+            rt.call("jkEnableSaber", &swing());
+            rt.things[player].jk_flags |= 2;
+            rt.jk_saber_update_length(player);
+            let after = rt.things[actor_index].health;
+            println!(
+                "hit: a saber sweep 0.2 units out takes the actor for 50 damage ({before:.0} -> {after:.0} health); a cleared bit, a disabled saber and a reach of 0.3 do not"
+            );
+            assert_eq!(rt.saber_record[&player].things, vec![actor_index], "the sweep did not take an actor 0.2 units out");
             assert!(after < before, "the saber did no damage");
-            assert!(again.is_empty(), "the swing cooldown did not hold");
-            assert_eq!(after_again, after, "a second swing inside the cooldown did damage");
-            // And it does not reach across the room.
-            rt.time += 1.0;
+            // Marker 5 clears the bit, and a cleared bit sweeps nothing.
+            rt.things[player].jk_flags &= !2;
+            rt.jk_saber_update_length(player);
+            assert_eq!(rt.saber_record[&player].things.len(), 1, "a cleared collision bit swept again");
+            // `jkDisableSaber` ends the swing whatever the bit says.
+            rt.things[player].jk_flags |= 2;
+            rt.call("jkDisableSaber", &[cog::Value::Num(player as f64)]);
+            rt.jk_saber_update_length(player);
+            assert_eq!(rt.saber_record[&player].things.len(), 1, "a disabled saber swept again");
+            // And it does not reach across the room: four units is beyond a reach of 0.3.
+            rt.call("jkEnableSaber", &swing());
             rt.things[player].pos = [actor_pos[0] - 4.0, actor_pos[1], actor_pos[2]];
-            assert!(rt.saber_swing(player).is_empty(), "the blade reached four units");
+            rt.jk_saber_update_length(player);
+            assert!(rt.saber_record[&player].things.is_empty(), "the blade reached four units");
             // `jkDisableSaber` takes the blade away; `jkEnableSaber` puts it back. Nothing read the
             // flag before, so the drawn blade ignored both.
             assert!(rt.saber_shown(player), "the saber should be drawn after `jkSetSaberInfo`");
@@ -26168,13 +26183,9 @@ fn fire_player(
     if rt.time < rt.next_fire {
         return;
     }
-    // The saber is not a projectile: a swing traces the blade and spends no ammo. `jkSetSaberInfo`
-    // is what gives the player one, and the ending scripts hand it out on the light path.
-    if runtime::Runtime::is_saber(&weapon) && rt.saber.contains_key(&index) {
-        let hit = rt.saber_swing(index);
-        println!("swung {weapon}: {} thing(s) in reach", hit.len());
-        return;
-    }
+    // The saber is not a projectile: `weap_saber.cog` answers the fire with `jkEnableSaber` and the
+    // body key's markers, and the tick's sweep (`jkSaber_UpdateCollision`) does the damage. That
+    // runs from the bin's Cog, which the guard above hands the fire to.
     // Ammo: the bin follows the **armed** bin, not the level's default weapon. `AmmoBin` was resolved
     // once at load from `walkplayer`'s `weapon=`, so switching guns charged the bryar's clip for the
     // stormtrooper rifle's shots — and refused to fire the rifle once that clip was empty.
@@ -28617,6 +28628,13 @@ fn setup(
     // `talk` picks a mood sound from the actor's own `.snd` class. The runtime has no file access, so
     // the loader's parsed classes come over the same way the inventory tables do.
     sim.world.borrow_mut().sound_classes = world.sound_classes.clone();
+    // The bodies the saber's sweep poses for its hilt (`jkSaber_UpdateCollision`'s port in
+    // `runtime.rs`): each template's model, as the renderer resolves it.
+    sim.world.borrow_mut().body_models = world
+        .template_model
+        .iter()
+        .filter_map(|(template, model)| world.models.get(model).cloned().map(|model| (template.clone(), model)))
+        .collect();
     // Each wav's length (`sound+0x38`), for the mixer's replay gate (`004dba60:49-55`).
     sim.world.borrow_mut().wav_length_ms = world
         .wav_bytes
