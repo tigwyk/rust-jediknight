@@ -3010,6 +3010,9 @@ pub struct Runtime {
     /// adjoining room owns is not reachable from here: the cantina plate is sector 31's, the player stands
     /// in 260, and retail's `doorstatus` stays 0 at every pose measured (round 302/303).
     pub surface_sector: Vec<i32>,
+    /// Each sector's `VERTICES` rows as world positions: what `GetNumSectorVertices`
+    /// (`0x4fef30`) counts and `GetSectorVertexPos` (`0x4fef90`) indexes.
+    pub sector_vertices: Vec<Vec<[f32; 3]>>,
     /// Sounds a script asked for, in order: the wav, its volume, and where it came from.
     ///
     /// `PlaySoundThing` names a thing and `PlaySoundPos` a position; a request with no place
@@ -3420,6 +3423,16 @@ impl Runtime {
                         level.template_f32(&t.name, "chance").unwrap_or(0.0),
                     ],
                 )
+            })
+            .collect();
+        let sector_vertices: Vec<Vec<[f32; 3]>> = level
+            .sectors
+            .iter()
+            .map(|room| {
+                room.vertices
+                    .iter()
+                    .map(|&v| level.vertices.get(v).copied().unwrap_or([0.0; 3]))
+                    .collect()
             })
             .collect();
         // A surface's sector: the level groups surfaces per room (`SECTOR` rows carry
@@ -4124,6 +4137,7 @@ impl Runtime {
                 .map(|a| a.dist + usize::try_from(a.mirror).ok().and_then(|m| level.adjoins.get(m)).map_or(0.0, |m| m.dist))
                 .collect(),
             surface_adjoin: level.surfaces.iter().map(|s| s.adjoin).collect(),
+            sector_vertices,
             surface_sector,
             surface_geomode: level
                 .surfaces
@@ -7047,6 +7061,8 @@ impl Runtime {
                 | "getsectoradjoins"
                 | "setadjoinflags"
                 | "getsurfacesector"
+                | "getnumsectorvertices"
+                | "getsectorvertexpos"
                 | "clearadjoinflags"
                 | "setsectorflags"
                 | "clearsectorflags"
@@ -18702,6 +18718,18 @@ impl Runtime {
                     .map(|f| (f & SECTOR_ADJOINS_OFF == 0) as u8 as f64)
                     .unwrap_or(0.0),
             ),
+            // `GetNumSectorVertices(sector)` (`0x4fef30`): the sector's `VERTICES` row count,
+            // `-1` without a sector. `GetSectorVertexPos(sector, i)` (`0x4fef90`): the world
+            // vertex the `i`th row names; the verb pushes nothing for an `i` at or past the count.
+            // `16a_randexplosions` (16a, 16b) places its explosions with them.
+            "getnumsectorvertices" => {
+                Value::Num(self.sector_vertices.get(idx(0) as usize).map_or(-1.0, |v| v.len() as f64))
+            }
+            "getsectorvertexpos" => self
+                .sector_vertices
+                .get(idx(0) as usize)
+                .and_then(|v| usize::try_from(idx(1)).ok().and_then(|i| v.get(i).copied()))
+                .map_or(Value::Nil, |p| Value::Vec([p[0] as f64, p[1] as f64, p[2] as f64])),
             // `GetSurfaceSector(surface)` (`0x4ffec0`): `surface->parentSurface->sector`, pushed as
             // an int; `-1` when the surface or its sector is null. `09_fuelexplode` spawns each
             // explosion in it.
@@ -22344,6 +22372,14 @@ mod tests {
     fn sector_visibility_restores_only_adjoins_hidden_by_the_sector() {
         let mut rt = door_runtime();
         rt.surface_sector = vec![0, 0, 1, 0];
+        // `GetNumSectorVertices(sector)` (`0x4fef30`) counts the sector's `VERTICES` rows and
+        // `GetSectorVertexPos(sector, i)` (`0x4fef90`) answers one of them; the verb pushes
+        // nothing for an index past the count, which the interpreter reads as nil.
+        rt.sector_vertices = vec![vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]];
+        assert_eq!(rt.call("GetNumSectorVertices", &[Value::Num(0.0)]), Value::Num(2.0));
+        assert_eq!(rt.call("GetNumSectorVertices", &[Value::Num(9.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("GetSectorVertexPos", &[Value::Num(0.0), Value::Num(1.0)]), Value::Vec([4.0, 5.0, 6.0]));
+        assert_eq!(rt.call("GetSectorVertexPos", &[Value::Num(0.0), Value::Num(2.0)]), Value::Nil, "an index past the count");
         // `GetSurfaceSector(surface)` (`0x4ffec0`): the surface's sector, `-1` without one.
         assert_eq!(rt.call("GetSurfaceSector", &[Value::Num(2.0)]), Value::Num(1.0));
         assert_eq!(rt.call("GetSurfaceSector", &[Value::Num(0.0)]), Value::Num(0.0));

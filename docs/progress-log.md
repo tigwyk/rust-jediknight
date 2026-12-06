@@ -12801,3 +12801,24 @@ when the surface or that sector is null it pushes `-1`. In the port that word is
 Readings: 654 tests pass. The `--cog-check` and `--save` checks pass headless. The route gate
 passes its oracle with 2 mismatches against the retail prefix, and the audio gate reads its one
 drift. Levels 9 and 16 have no gate, so the verb is held by its test only.
+
+## The sector geometry verbs read the level's own vertex lists (backlog: tier 1, item 6)
+
+`GetNumSectorVertices(sector)` (`0x4fef30`, in `decomp/`) pushes the word at `sector+0x1c`, or
+`-1` without a sector. `GetSectorVertexPos(sector, i)` (`0x4fef90`, registered at `0x4fe84d`)
+pops an int and a sector and, when `0 <= i < sector+0x1c`, pushes the world vertex the `i`th
+entry of the array at `sector+0x20` names (`world+0x8c`, three floats each). For an `i` outside
+that range it pushes nothing at all. `16a_randexplosions` (16a, 16b) places each explosion at
+`GetSectorVertexPos(curSector, Rand() * GetNumSectorVertices(curSector))`.
+
+Neither verb had an arm, and the port parsed no sector vertex list. The list ships in the level:
+each sector block has a `VERTICES <n>` row and then `i: <idx>` rows naming world vertices
+(`01narshadda.jkl`: `VERTICES 55`, then 55 rows, before `SURFACES 0 30`). The parser now reads
+that block inline, over exactly `n` rows as the `world vertices` block is read, into
+`jkl::Sector::vertices`; the runtime resolves the indices to positions in `sector_vertices`. The
+verbs answer from it, and the port returns nil where the engine pushes nothing. The list is taken
+from the file, not derived from the sector's surfaces.
+
+Readings: 655 tests pass. The `--cog-check`, `--save` and `--pickup` checks pass headless. The
+route gate passes its oracle with 2 mismatches against the retail prefix, and the audio gate
+reads its one drift. Level 16 has no gate, so the verbs are held by their tests only.
