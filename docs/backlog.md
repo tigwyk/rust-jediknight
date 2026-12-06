@@ -52,10 +52,9 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
 2. **`SkipToFrame`** (ported): the verb `LAB_005027d0` and `sithTrackThing_SkipToFrame` `0x4fa770`, in `decomp/`. Called by
    `06_brokendoor` (06bbarons) and `19_counterweight` with `19_counterweight2` (19b). Size S, a new arm in
    `Runtime::call` beside `jumptoframe`.
-3. **`ClearSectorFlags`** `0x4fedc0`, **not in `decomp/`** (a `LAB_` verb body: read it in Ghidra first).
-   `03_paddlepool` (03katarn) clears the water bit as the pool drains and `09_fueltanks` (09fuelstation)
-   moves it between layers, so in the port those sectors stay underwater. Size S, the mirror of the
-   `setsectorflags` arm.
+3. **`ClearSectorFlags`** (ported): the verb `0x4fedc0`, read from the disassembly. `03_paddlepool`
+   (03katarn) clears the water bit as the pool drains and `09_fueltanks` (09fuelstation) moves it
+   between layers. The `sithSector_SyncSector` tail is left out, as for `SetSectorFlags`.
 4. **`AIJump`** `0x500d30`, **not in `decomp/`**. `11_endlevel` (11gorc) stages Gorc's and Pic's jumps with
    it. Size S.
 5. **`GetSurfaceSector`** `0x4ffec0`, in `decomp/`. `09_fuelexplode` (09fuelstation, 16a, 16b) spawns each

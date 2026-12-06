@@ -7047,6 +7047,7 @@ impl Runtime {
                 | "setadjoinflags"
                 | "clearadjoinflags"
                 | "setsectorflags"
+                | "clearsectorflags"
                 | "setsectorlight"
                 | "setsectortint"
                 | "setcolormap"
@@ -18689,12 +18690,16 @@ impl Runtime {
                 }
                 Value::Nil
             }
-            // `SetSectorFlags(sector, bits)`: `sector->flags |= bits` and nothing else. The one
-            // bit a shipped script sets is `SITH_SECTOR_UNDERWATER` (0x2), which is what makes a
-            // "passthru layer" a water volume.
-            "setsectorflags" => {
+            // `SetSectorFlags(sector, bits)` / `ClearSectorFlags(sector, bits)` (`0x4fed60`,
+            // `0x4fedc0`): `sector->flags |= bits` / `&= ~bits`. The one bit a shipped script sets or
+            // clears is `SITH_SECTOR_UNDERWATER` (0x2), which is what makes a "passthru layer" a
+            // water volume. The verbs' tail, `sithSector_SyncSector` (`0x4f8e80`), re-syncs the
+            // sector's render surfaces and is left out.
+            "setsectorflags" | "clearsectorflags" => {
+                let set = verb.eq_ignore_ascii_case("setsectorflags");
+                let bits = idx(1) as u32;
                 if let Some(flags) = self.sector_flags.get_mut(idx(0) as usize) {
-                    *flags |= idx(1) as u32;
+                    *flags = if set { *flags | bits } else { *flags & !bits };
                 }
                 Value::Nil
             }
@@ -21382,6 +21387,10 @@ mod tests {
         // `SetSectorAdjoins(sector, 0)` is the same switch as `0x80` in that word.
         rt.call("SetSectorAdjoins", &[Value::Num(0.0), Value::Num(0.0)]);
         assert_eq!(rt.sector_flags[0] & crate::collide::SECTOR_ADJOINS_OFF, 0x80);
+        // `ClearSectorFlags(sector, bits)` (`0x4fedc0`): `sector->flags &= ~bits`, so the pool
+        // `03_paddlepool` drains stops being water. Other bits stay.
+        rt.call("ClearSectorFlags", &[Value::Num(0.0), Value::Num(2.0)]);
+        assert_eq!(rt.call("GetSectorFlags", &[Value::Num(0.0)]), Value::Num(128.0), "the 0x80 from the adjoins switch stays");
         assert!(!rt.gates().passable(0, 1, 0), "a hidden sector doorway is not crossed");
     }
 
