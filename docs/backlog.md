@@ -60,8 +60,8 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
    vector, so in the engine none of those jumps. Its `AISetMovePos(gorc, gorcLand)` and
    `AISetLookPos(gorc, gorcLand)` pass a thing too, and both verbs (`0x500cd0`, `0x500e60`) test
    `PopVector`'s answer; the port now does the same.
-5. **`GetSurfaceSector`** `0x4ffec0`, in `decomp/`. `09_fuelexplode` (09fuelstation, 16a, 16b) spawns each
-   explosion in the surface's sector; with `0` it spawns in sector 0. Size S.
+5. **`GetSurfaceSector`** (ported): the verb `0x4ffec0`, in `decomp/`. `09_fuelexplode` (09fuelstation,
+   16a, 16b) spawns each explosion in the surface's sector.
 6. **Sector geometry verbs**: `GetNumSectorVertices` `0x4fef30` (in `decomp/`), `GetSectorVertexPos`
    `0x4fef90` (not in `decomp/`). `16a_randexplosions` (16a, 16b) places its explosions with them. Size S
    each.

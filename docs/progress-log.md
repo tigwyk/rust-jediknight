@@ -12789,3 +12789,15 @@ moves and turns nothing and a vector still stores.
 Readings: 654 tests pass. The `--cog-check`, `--ai` and `--weapons` checks pass headless. The
 route gate passes its oracle with 2 mismatches against the retail prefix, and the audio gate
 reads its one drift.
+
+## `GetSurfaceSector` answers a surface's sector (backlog: tier 1, item 5)
+
+`GetSurfaceSector(surface)` had no arm and the interpreter answered 0, so `09_fuelexplode`
+(`09fuelstation`, 16a, 16b) spawned each explosion in sector 0. The verb (`0x4ffec0`, registered
+at `0x4ffb68`) pops a surface and pushes the first word of the surface's parent sector as an int;
+when the surface or that sector is null it pushes `-1`. In the port that word is
+`Runtime::surface_sector`, and the arm reads it, `-1` for a surface the level does not have.
+
+Readings: 654 tests pass. The `--cog-check` and `--save` checks pass headless. The route gate
+passes its oracle with 2 mismatches against the retail prefix, and the audio gate reads its one
+drift. Levels 9 and 16 have no gate, so the verb is held by its test only.

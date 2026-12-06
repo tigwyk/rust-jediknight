@@ -7046,6 +7046,7 @@ impl Runtime {
                 | "setsectoradjoins"
                 | "getsectoradjoins"
                 | "setadjoinflags"
+                | "getsurfacesector"
                 | "clearadjoinflags"
                 | "setsectorflags"
                 | "clearsectorflags"
@@ -18701,6 +18702,12 @@ impl Runtime {
                     .map(|f| (f & SECTOR_ADJOINS_OFF == 0) as u8 as f64)
                     .unwrap_or(0.0),
             ),
+            // `GetSurfaceSector(surface)` (`0x4ffec0`): `surface->parentSurface->sector`, pushed as
+            // an int; `-1` when the surface or its sector is null. `09_fuelexplode` spawns each
+            // explosion in it.
+            "getsurfacesector" => {
+                Value::Num(self.surface_sector.get(idx(0) as usize).copied().unwrap_or(-1) as f64)
+            }
             // `SetAdjoinFlags(surface, bits)` / `ClearAdjoinFlags(surface, bits)`:
             // `pSurface->pAdjoin->flags |= / &= ~bits`, on the row that surface carries — the row
             // the sweep reads when a body crosses that way (`collide::Gates`).
@@ -22337,6 +22344,10 @@ mod tests {
     fn sector_visibility_restores_only_adjoins_hidden_by_the_sector() {
         let mut rt = door_runtime();
         rt.surface_sector = vec![0, 0, 1, 0];
+        // `GetSurfaceSector(surface)` (`0x4ffec0`): the surface's sector, `-1` without one.
+        assert_eq!(rt.call("GetSurfaceSector", &[Value::Num(2.0)]), Value::Num(1.0));
+        assert_eq!(rt.call("GetSurfaceSector", &[Value::Num(0.0)]), Value::Num(0.0));
+        assert_eq!(rt.call("GetSurfaceSector", &[Value::Num(9.0)]), Value::Num(-1.0));
         rt.surface_adjoin = vec![0, 1, 2, 3];
         rt.adjoin_flags = vec![0x3, 0x2, 0x3, 0x103];
         rt.call("SetSectorAdjoins", &[Value::Num(0.0), Value::Num(0.0)]);
