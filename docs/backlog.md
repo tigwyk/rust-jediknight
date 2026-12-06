@@ -65,7 +65,7 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
 6. **Sector geometry verbs** (ported): `GetNumSectorVertices` `0x4fef30` and `GetSectorVertexPos`
    `0x4fef90`, over the `VERTICES` rows each sector block ships. `16a_randexplosions` (16a, 16b)
    places its explosions with them.
-7. **`SetParticleGrowthSpeed`** `0x504da0`, in `decomp/`; `force_heal` and `force_absorb` call it. Size S.
+7. **`SetParticleGrowthSpeed`** (ported): `0x504da0`; `force_heal` and `force_absorb` shrink their spheres with it.
 8. **`SetCollideType`** `0x503cb0`, in `decomp/`; `kyle.cog` and three boss cogs make a pulled weapon
    takeable again with it. Size S.
 9. **`SetFaceType`** `0x5006a0` (in `decomp/`) and **`SetSurfaceMat`** `0x500410` (not in `decomp/`) in

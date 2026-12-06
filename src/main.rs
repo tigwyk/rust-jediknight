@@ -32534,7 +32534,7 @@ fn a_thing_is_clipped_by_its_render_types_radius() {
     let mut rt = runtime::Runtime::new(&jkl::Level::default());
     rt.types = vec![2, 13, 11, 7];
     rt.templates = vec!["crate".into(), "+laserhit".into(), "smoke".into(), "unmodelled".into()];
-    rt.particles.insert(2, runtime::ParticleCloud { elements: Vec::new(), cels: 1, size: 1.0, age: 0.0, radius: 0.35 });
+    rt.particles.insert(2, runtime::ParticleCloud { elements: Vec::new(), cels: 1, size: 1.0, age: 0.0, radius: 0.35, maxthrust: 0.0 });
     assert_eq!(thing_clip_radius(&rt, Some(&world), 0), 2.5, "an actor's model radius");
     let sheet = 0.003_125f32.sqrt();
     assert!((thing_clip_radius(&rt, Some(&world), 1) - sheet).abs() < 1e-7, "sqrt((0.1/2)^2 + (0.05/2)^2) = {sheet}");

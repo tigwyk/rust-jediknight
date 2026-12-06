@@ -379,6 +379,9 @@ pub struct ParticleCloud {
     pub elements: Vec<crate::par::Vertex>,
     /// The material's cel count (`rdMaterial + 100`).
     pub cels: u32,
+    /// The grow arm's rate (`thing + 0x140`): the template's `maxthrust=`, which
+    /// `SetParticleGrowthSpeed` (`0x504da0`) overwrites.
+    pub maxthrust: f32,
     /// The grow arm's scale (`thing + 0x158`).
     pub size: f32,
     /// Seconds since creation (`thing + 0x15c`).
@@ -7149,6 +7152,7 @@ impl Runtime {
                 | "playmode"
                 | "getlifeleft"
                 | "setlifeleft"
+                | "setparticlegrowthspeed"
                 | "getitemflags"
                 | "getparam"
                 | "getcurweapon"
@@ -14650,7 +14654,7 @@ impl Runtime {
             params.pitchrange, params.yawrange, self.things[index].type_flags, cels, engine_frand,
         );
         let radius = params.range;
-        self.particles.insert(index, ParticleCloud { elements: cloud.vertices, cels, size: 1.0, age: 0.0, radius });
+        self.particles.insert(index, ParticleCloud { elements: cloud.vertices, cels, size: 1.0, age: 0.0, radius, maxthrust: params.maxthrust });
     }
 
     /// `sithThing_Initialize` (`0x4cd100`) for the placed things, in thing order, once the loader
@@ -14725,10 +14729,8 @@ impl Runtime {
             }
         }
         if flags & 1 != 0 {
-            let maxthrust = self.templates.get(index)
-                .and_then(|t| self.template_particle.get(&t.to_ascii_lowercase()))
-                .map_or(0.0, |params| params.maxthrust);
             let cloud = self.particles.get_mut(&index).expect("checked above");
+            let maxthrust = cloud.maxthrust;
             // `_DAT_00523134` and `0x3c23d70a` are both 0.01f.
             let scale = if 0.01 <= cloud.size {
                 let grown = maxthrust * dt + cloud.size;
@@ -17553,14 +17555,15 @@ impl Runtime {
                 }
                 Value::Nil
             }
-            // `AIJump(thing, pos, speed)` (`0x500d30`): a thing of type 2 that is attached
-            // (`thing+0x34`, the attach state word `sithThing_DetachThing` clears) and has an AI,
-            // with a vector on the stack: `sithCogExec_PopVector` answers 0 for any other value
-            // (`004e26e0`) and the verb returns. Then `sithAI_Jump(ai, pos, speed)`, where the
-            // speed is the hop's velocity multiplier.
+            // `AIJump(thing, pos, speed)` (`0x500d30`): a thing whose AI-class word is 2
+            // (`thing+0x14`, which `sithThing_ParseThingArg` sets for a `type=` of 2 or an
+            // `aiclass=`; no type word is tested) that is attached (`thing+0x34`, the attach state
+            // word `sithThing_DetachThing` clears) and has an AI, with a vector on the stack:
+            // `sithCogExec_PopVector` answers 0 for any other value (`004e26e0`) and the verb
+            // returns. Then `sithAI_Jump(ai, pos, speed)`, where the speed is the hop's velocity
+            // multiplier.
             "aijump" => {
-                if self.types.get(ti(0)) == Some(&2)
-                    && self.ai.contains_key(&ti(0))
+                if self.ai.contains_key(&ti(0))
                     && self.things.get(ti(0)).is_some_and(|t| t.floor_attach.is_some())
                     && let Some(Value::Vec(xyz)) = args.get(1)
                 {
@@ -17570,13 +17573,13 @@ impl Runtime {
                 Value::Nil
             }
             // `AISetMovePos` (`0x500cd0`): `sithAI_SetMoveThing(ai, pos, ai + 0x1bc)` for a thing
-            // of type 2 with an AI. `AISetLookPos` (`0x500e60`) is `sithAI_SetLookFrame` for the
+            // whose AI-class word (`thing+0x14`) is 2 and that has an AI; no type word is tested.
+            // `AISetLookPos` (`0x500e60`) is `sithAI_SetLookFrame` for the
             // same thing; the port keeps the look point. Both return first when
             // `sithCogExec_PopVector` answers 0, so a thing where a vector is wanted stores
             // nothing (`11_endlevel` passes `AISetMovePos(gorc, gorcLand)` that way).
             "aisetmovepos" | "aisetlookpos" => {
                 if let Some(Value::Vec(xyz)) = args.get(1)
-                    && self.types.get(ti(0)) == Some(&2)
                     && self.ai.contains_key(&ti(0))
                 {
                     let pos = [xyz[0] as f32, xyz[1] as f32, xyz[2] as f32];
@@ -17962,6 +17965,16 @@ impl Runtime {
             "getlifeleft" => Value::Num(self.life_left.get(&ti(0)).copied().unwrap_or(0.0) as f64),
             "setlifeleft" => {
                 self.life_left.insert(ti(0), num(1) as f32);
+                Value::Nil
+            }
+            // `SetParticleGrowthSpeed(thing, speed)` (`0x504da0`): for a thing of type 11, the
+            // grow arm's rate (`thing+0x140`, the template's `maxthrust=` until a script sets it).
+            "setparticlegrowthspeed" => {
+                if self.types.get(ti(0)) == Some(&11)
+                    && let Some(cloud) = self.particles.get_mut(&ti(0))
+                {
+                    cloud.maxthrust = num(1) as f32;
+                }
                 Value::Nil
             }
             // `GetParam(n)`: the payload a timer carried. `SetTimerEx(delay, type, sender, param)`
@@ -21183,6 +21196,12 @@ mod tests {
         assert_eq!([cloud.elements[0].cel, cloud.elements[1].cel], [3, 1]);
         assert_eq!(cloud.size, 31.0, "size grows by maxthrust * dt");
         assert!((cloud.radius - 0.04 * 31.0).abs() < 1e-6);
+        // `SetParticleGrowthSpeed(thing, speed)` (`0x504da0`): the grow arm's rate is the thing's
+        // own word (`thing+0x140`), not the template's. `force_heal` sets -3.0, `force_absorb` -0.8.
+        rt.call("SetParticleGrowthSpeed", &[Value::Num(index as f64), Value::Num(-3.0)]);
+        rt.call("SetParticleGrowthSpeed", &[Value::Num(99.0), Value::Num(7.0)]);
+        rt.sith_particle_update(index, 1.0);
+        assert_eq!(rt.particles[&index].size, 28.0, "the grow arm reads the thing's rate");
     }
 
     /// A solid body's registry entry as the live game's `place` writes it: the template's `size=`

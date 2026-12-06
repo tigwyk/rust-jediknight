@@ -12755,9 +12755,13 @@ one drift. Levels 3 and 9 have no gate, so the verb is held by its test only.
 ## `AIJump` is the verb over `sithAI_Jump` (backlog: tier 1, item 4)
 
 `AIJump(thing, pos, speed)` had no arm. The verb (`0x500d30`, registered at `0x500c48`) pops a
-flex and a vector, then a thing, and returns unless all four hold: the thing exists, its attach
-state word (`thing+0x34`, which `sithThing_DetachThing` clears) is nonzero, it is of type 2 and it
-has an AI structure. `sithCogExec_PopVector` (`004e26e0`) answers 0 for any value but a vector and
+flex and a vector, then a thing, and returns unless all of these hold: the thing exists, its attach
+state word (`thing+0x34`, which `sithThing_DetachThing` clears) is nonzero, its AI-class word
+(`thing+0x14`) is 2 and it has an AI structure. The verb tests no type word.
+`sithThing_ParseThingArg` (`004cecb0`) sets that word to 2 for a `type=` of 2 or an `aiclass=`, and
+`sithAI_Create` (`004e9cb0`) clears it when the thing has no AI class. In the port a thing with an
+AI instance is the same set, whichever its type.
+`sithCogExec_PopVector` (`004e26e0`) answers 0 for any value but a vector and
 zeroes the output, and the verb returns on that too. Then it calls `sithAI_Jump` (`0x4eacf0`,
 in `decomp/`), which the port already had as `ai_jump_move` with the hop's velocity fixed at 1.0,
 the `Jump` instinct's argument: it now takes that argument, and the verb passes its speed.
@@ -12777,7 +12781,8 @@ reads its one drift. Level 11 has no gate, so the verb is held by its test only.
 
 The registration block gives both verbs: `AISetMovePos` is `0x500cd0` (registered at `0x500b51`)
 and `AISetLookPos` is `0x500e60` (registered at `0x500bc3`). Each pops a vector and returns unless
-`sithCogExec_PopVector` answered nonzero, the thing popped next is of type 2 and it has an AI.
+`sithCogExec_PopVector` answered nonzero, the thing popped next has the AI-class word
+(`thing+0x14`) at 2 and it has an AI; no type word is tested.
 Then the first calls `sithAI_SetMoveThing(ai, pos, ai + 0x1bc)` and the second
 `sithAI_SetLookFrame(ai, pos)`. So `11_endlevel`'s `AISetMovePos(gorc, gorcLand)` and
 `AISetLookPos(gorc, gorcLand)`, which pass a `thing`, store nothing in the engine.
@@ -12831,3 +12836,20 @@ Readings: 655 tests pass. The `--cog-check`, `--save`, `--pickup`, `--ai` and `-
 pass headless. The route gate passes its oracle with 2 mismatches against the retail prefix, and
 the audio gate reads its one drift. Level 16 has no gate, so the verbs are held by their tests
 only.
+
+## `SetParticleGrowthSpeed` sets the thing's own grow rate (backlog: tier 1, item 7)
+
+`SetParticleGrowthSpeed(thing, speed)` (`0x504da0`, registered at `0x501dba`) pops a flex and a
+thing and, when the thing exists and is of type 11, stores the flex at `thing+0x140`. The particle
+update's grow arm reads that word, which `sithParticle_Initalize` fills from the template's
+`maxthrust=`. `force_heal` sets it to -3.0 on its sphere and `force_absorb` to -0.8, so the
+spheres shrink; without the verb the port kept the template's rate for the thing's whole life.
+
+`ParticleCloud::maxthrust` now holds the thing's word: the template's value at creation, the
+verb's after a call. The arm changes it for a thing of type 11 that has a cloud. The stream test
+asserts that a second update grows by the new rate, and that the verb on a thing that does not
+exist changes nothing.
+
+Readings: 655 tests pass. The `--force healing`, `--force absorb`, `--cog-check` and `--pickup`
+checks pass headless. The route gate passes its oracle with 2 mismatches against the retail
+prefix, and the audio gate reads its one drift.
