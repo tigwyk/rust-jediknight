@@ -558,6 +558,10 @@ pub struct PathState {
     next: i32,
     blocked: u32,
     moving: bool,
+    /// A `SkipToFrame` run: the engine's track flag `+0x1dc` bit 2 clear. The savegame does not
+    /// carry it. shortcut: a save taken mid-skip restores as a stepping move; upgrade when a
+    /// shipped script saves during one.
+    skip: bool,
     rotation: crate::path_rotation::PathRotation,
 }
 
@@ -675,17 +679,22 @@ impl ThingState {
             return;
         }
         self.target = Some((goal as f32, speed));
+        self.path.skip = false;
         self.prepare_path_segment();
     }
 
     /// `sithTrackThing_SkipToFrame` (`0x4fa770`): the goal frame is the segment's own end, where
     /// `sithTrackThing_MoveToFrame` walks the frames between. The flag it clears (`+0x1dc` bit 2)
-    /// is that difference; its sounds, speed and remaining distance are `MoveToFrame`'s.
+    /// is that difference: the verb writes the goal and the direction, leaves the next-frame word
+    /// (`+0x258`) as it was, and `sithTrackThing_Tick` (`004faf00:162-169`) sets the current frame
+    /// from that word on arrival without stepping on. The sounds, speed and remaining distance
+    /// are `MoveToFrame`'s.
     pub fn skip_to_frame(&mut self, goal: usize, speed: f32) {
         if goal >= self.frames.len() {
             return;
         }
         self.target = Some((goal as f32, speed));
+        self.path.skip = true;
         self.prepare_toward(goal as i32);
     }
 
@@ -710,7 +719,7 @@ impl ThingState {
         let Some((goal, speed)) = self.target else { return };
         let goal = goal as i32;
         let current = self.frame as i32;
-        if current != goal {
+        if current != goal && !self.path.skip {
             self.path.next = next;
         }
         let Some(&frame) = usize::try_from(next).ok().and_then(|index| self.frames.get(index)) else {
@@ -782,7 +791,7 @@ impl ThingState {
     fn finish_path_step(&mut self) {
         if !self.path.moving && !self.path.rotation.active && self.spin.is_none() {
             self.frame = self.path.next as f32;
-            if self.target.is_some_and(|(goal, _)| self.path.next != goal as i32) {
+            if !self.path.skip && self.target.is_some_and(|(goal, _)| self.path.next != goal as i32) {
                 self.prepare_path_segment();
             } else {
                 self.stop_path();
@@ -24895,12 +24904,14 @@ mod tests {
         };
         skip(&mut rt, 2, 5.0);
         let thing = &rt.things[0];
-        assert_eq!(thing.path.next, 2, "the run does not end on the goal frame");
+        // The verb writes the goal and leaves the next-frame word alone (`0x4fa770`).
+        assert_eq!(thing.path.next, 0, "the skip wrote the next-frame word");
         assert_eq!(thing.path.direction, [1.0, 0.0, 0.0]);
         assert!((thing.path.remaining - 2.0 / 0.5).abs() < 1e-5, "two units at 5 * 0.1");
         assert!(thing.path.moving, "the run did not start");
+        assert_eq!(rt.call("GetGoalFrame", &[Value::Num(0.0)]), Value::Num(2.0), "the goal is the skipped-to frame");
         skip(&mut rt, 9, 5.0);
-        assert_eq!(rt.things[0].path.next, 2, "a frame off the path changed the run");
+        assert_eq!(rt.things[0].path.next, 0, "a frame off the path changed the run");
         // `MoveToFrame` from the first frame still steps to its neighbour first.
         rt.things[0].frame = 0.0;
         rt.call("MoveToFrame", &[Value::Num(0.0), Value::Num(2.0), Value::Num(5.0)]);

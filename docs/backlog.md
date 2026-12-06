@@ -38,7 +38,9 @@ counts doc-comment mentions. Of the 732 unnamed `FUN_`/`LAB_` functions, 519 (71
 
 Ordered by what a player notices. "Verified" means the port's code and the shipped script were both read.
 
-1. **The player's lightsaber** (verified). `Runtime::saber_swing` is a stand-in its own comments call one:
+1. **The player's lightsaber** (ported, PRs #190, #191 and #192): `saber_swing` is gone, the sweep is
+   `jkSaber_UpdateCollision` and the `PlayKey` verb reads its words as the engine does. What remains of
+   this item is `jkSaber_UpdateLength`'s ignition and retract (`0x40b6d0`). The original finding:
    one capsule test on click, `SABER_DAMAGE = 35`, a 0.45 s wait, no walls, no blocking. The engine sweeps the
    blade every frame: `jkSaber_UpdateCollision` (`0x40b860`, 265 lines: up to 6 things and 6 surfaces, the
    block branch for actors with typeflag `0x2000`, damage from the script's `jkEnableSaber` argument),

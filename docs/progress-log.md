@@ -12718,12 +12718,17 @@ path thing (`move=` 2) whose frame is in its path. That function differs from
 where `MoveToFrame` sets it, which is the walk through the frames between. The sounds (mode 3
 `startmove`, then 5 `moving`, first row), the speed and the remaining distance are the same.
 
-In the port `ThingState::skip_to_frame` prepares the run's one segment toward the goal frame
-itself. `prepare_path_segment` now picks the segment's end (the neighbouring frame, as before)
-and `prepare_toward` builds it; `MoveToFrame` is unchanged, and its test in
-`skip_to_frame_runs_a_path_thing_straight_to_its_goal` still steps. The verb's tail is
+In the port `ThingState::skip_to_frame` writes the goal and raises `PathState::skip`, the
+engine's track flag `+0x1dc` bit 2 cleared; `prepare_path_segment` picks a stepping segment's end
+(the neighbouring frame, as before) and `prepare_toward` builds either kind. A skip leaves the
+next-frame word (`+0x258`) as it was, as the verb does, and the arrival does not step on:
+`sithTrackThing_Tick` (`004faf00:162-169`) copies that word into the current frame and calls
+`sithTrackThing_Arrivedidk` only under the flag. `GetGoalFrame` reads `+0x25c`, the word the verb
+writes. `MoveToFrame` clears the skip and is unchanged; its step is asserted in
+`skip_to_frame_runs_a_path_thing_straight_to_its_goal`. The verb's tail is
 `sithDSSThing_PathMove` (`0x4f4c60`), the multiplayer copy of the move, which `MoveToFrame`'s
-port leaves out too. `06_brokendoor` and `19_counterweight` call it.
+port leaves out too. `06_brokendoor` and `19_counterweight` call it. The savegame does not carry
+the skip word: a save taken mid-skip restores as a stepping move (a `shortcut:` on the field).
 
 Readings: 654 tests pass. The `--cog-check`, `--saber`, `--weapons`, `--ai`, `--pickup` and
 `--save` checks pass headless. The route gate passes its oracle with 2 mismatches against the
