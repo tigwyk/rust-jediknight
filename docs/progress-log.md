@@ -12831,3 +12831,20 @@ Readings: 655 tests pass. The `--cog-check`, `--save`, `--pickup`, `--ai` and `-
 pass headless. The route gate passes its oracle with 2 mismatches against the retail prefix, and
 the audio gate reads its one drift. Level 16 has no gate, so the verbs are held by their tests
 only.
+
+## `SetParticleGrowthSpeed` sets the thing's own grow rate (backlog: tier 1, item 7)
+
+`SetParticleGrowthSpeed(thing, speed)` (`0x504da0`, registered at `0x501dba`) pops a flex and a
+thing and, when the thing exists and is of type 11, stores the flex at `thing+0x140`. The particle
+update's grow arm reads that word, which `sithParticle_Initalize` fills from the template's
+`maxthrust=`. `force_heal` sets it to -3.0 on its sphere and `force_absorb` to -0.8, so the
+spheres shrink; without the verb the port kept the template's rate for the thing's whole life.
+
+`ParticleCloud::maxthrust` now holds the thing's word: the template's value at creation, the
+verb's after a call. The arm changes it for a thing of type 11 that has a cloud. The stream test
+asserts that a second update grows by the new rate, and that the verb on a thing that does not
+exist changes nothing.
+
+Readings: 655 tests pass. The `--force healing`, `--force absorb`, `--cog-check` and `--pickup`
+checks pass headless. The route gate passes its oracle with 2 mismatches against the retail
+prefix, and the audio gate reads its one drift.

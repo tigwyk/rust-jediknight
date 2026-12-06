@@ -379,6 +379,9 @@ pub struct ParticleCloud {
     pub elements: Vec<crate::par::Vertex>,
     /// The material's cel count (`rdMaterial + 100`).
     pub cels: u32,
+    /// The grow arm's rate (`thing + 0x140`): the template's `maxthrust=`, which
+    /// `SetParticleGrowthSpeed` (`0x504da0`) overwrites.
+    pub maxthrust: f32,
     /// The grow arm's scale (`thing + 0x158`).
     pub size: f32,
     /// Seconds since creation (`thing + 0x15c`).
@@ -7149,6 +7152,7 @@ impl Runtime {
                 | "playmode"
                 | "getlifeleft"
                 | "setlifeleft"
+                | "setparticlegrowthspeed"
                 | "getitemflags"
                 | "getparam"
                 | "getcurweapon"
@@ -14650,7 +14654,7 @@ impl Runtime {
             params.pitchrange, params.yawrange, self.things[index].type_flags, cels, engine_frand,
         );
         let radius = params.range;
-        self.particles.insert(index, ParticleCloud { elements: cloud.vertices, cels, size: 1.0, age: 0.0, radius });
+        self.particles.insert(index, ParticleCloud { elements: cloud.vertices, cels, size: 1.0, age: 0.0, radius, maxthrust: params.maxthrust });
     }
 
     /// `sithThing_Initialize` (`0x4cd100`) for the placed things, in thing order, once the loader
@@ -14725,10 +14729,8 @@ impl Runtime {
             }
         }
         if flags & 1 != 0 {
-            let maxthrust = self.templates.get(index)
-                .and_then(|t| self.template_particle.get(&t.to_ascii_lowercase()))
-                .map_or(0.0, |params| params.maxthrust);
             let cloud = self.particles.get_mut(&index).expect("checked above");
+            let maxthrust = cloud.maxthrust;
             // `_DAT_00523134` and `0x3c23d70a` are both 0.01f.
             let scale = if 0.01 <= cloud.size {
                 let grown = maxthrust * dt + cloud.size;
@@ -17964,6 +17966,16 @@ impl Runtime {
                 self.life_left.insert(ti(0), num(1) as f32);
                 Value::Nil
             }
+            // `SetParticleGrowthSpeed(thing, speed)` (`0x504da0`): for a thing of type 11, the
+            // grow arm's rate (`thing+0x140`, the template's `maxthrust=` until a script sets it).
+            "setparticlegrowthspeed" => {
+                if self.types.get(ti(0)) == Some(&11)
+                    && let Some(cloud) = self.particles.get_mut(&ti(0))
+                {
+                    cloud.maxthrust = num(1) as f32;
+                }
+                Value::Nil
+            }
             // `GetParam(n)`: the payload a timer carried. `SetTimerEx(delay, type, sender, param)`
             // stores it; grip uses it to check a thing signature is still the same thing.
             "getparam" => Value::Num(usize::try_from(idx(0)).ok().and_then(|i| self.last_params.get(i)).copied().unwrap_or(0.0)),
@@ -21183,6 +21195,12 @@ mod tests {
         assert_eq!([cloud.elements[0].cel, cloud.elements[1].cel], [3, 1]);
         assert_eq!(cloud.size, 31.0, "size grows by maxthrust * dt");
         assert!((cloud.radius - 0.04 * 31.0).abs() < 1e-6);
+        // `SetParticleGrowthSpeed(thing, speed)` (`0x504da0`): the grow arm's rate is the thing's
+        // own word (`thing+0x140`), not the template's. `force_heal` sets -3.0, `force_absorb` -0.8.
+        rt.call("SetParticleGrowthSpeed", &[Value::Num(index as f64), Value::Num(-3.0)]);
+        rt.call("SetParticleGrowthSpeed", &[Value::Num(99.0), Value::Num(7.0)]);
+        rt.sith_particle_update(index, 1.0);
+        assert_eq!(rt.particles[&index].size, 28.0, "the grow arm reads the thing's rate");
     }
 
     /// A solid body's registry entry as the live game's `place` writes it: the template's `size=`
