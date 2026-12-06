@@ -12767,9 +12767,25 @@ the `Jump` instinct's argument: it now takes that argument, and the verb passes 
 thing where the verb wants a vector: in the engine none of them jumps. The port now agrees, where
 the arm as first written would have sent all three toward the origin with a 2000 ms lockout. The
 same script's `AISetMovePos(gorc, gorcLand)` and `AISetLookPos(gorc, gorcLand)` pass the thing the
-same way; whether their verbs (`0x500cd0`, `0x500da0`'s neighbour) test `PopVector`'s answer is
-not read yet.
+same way; the next section reads their verbs.
 
 Readings: 654 tests pass. The `--cog-check`, `--ai` and `--weapons` checks pass headless. The
 route gate passes its oracle with 2 mismatches against the retail prefix, and the audio gate
 reads its one drift. Level 11 has no gate, so the verb is held by its test only.
+
+## `AISetMovePos` and `AISetLookPos` want a vector
+
+The registration block gives both verbs: `AISetMovePos` is `0x500cd0` (registered at `0x500b51`)
+and `AISetLookPos` is `0x500e60` (registered at `0x500bc3`). Each pops a vector and returns unless
+`sithCogExec_PopVector` answered nonzero, the thing popped next is of type 2 and it has an AI.
+Then the first calls `sithAI_SetMoveThing(ai, pos, ai + 0x1bc)` and the second
+`sithAI_SetLookFrame(ai, pos)`. So `11_endlevel`'s `AISetMovePos(gorc, gorcLand)` and
+`AISetLookPos(gorc, gorcLand)`, which pass a `thing`, store nothing in the engine.
+
+The port's arm took any second argument and read a non-vector as the origin, which would have
+sent Gorc there. It now applies the same three gates. The jump test asserts a thing argument
+moves and turns nothing and a vector still stores.
+
+Readings: 654 tests pass. The `--cog-check`, `--ai` and `--weapons` checks pass headless. The
+route gate passes its oracle with 2 mismatches against the retail prefix, and the audio gate
+reads its one drift.
