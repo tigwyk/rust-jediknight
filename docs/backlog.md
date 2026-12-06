@@ -57,8 +57,9 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
    between layers. The `sithSector_SyncSector` tail is left out, as for `SetSectorFlags`.
 4. **`AIJump`** (ported): the verb `0x500d30`, read from the disassembly, over `sithAI_Jump` `0x4eacf0`.
    `11_endlevel` (11gorc) calls it three times, each time with a thing where the verb wants a
-   vector, so in the engine none of those jumps. Its `AISetMovePos(gorc, gorcLand)` passes a thing
-   the same way: check whether that verb tests `PopVector`'s answer.
+   vector, so in the engine none of those jumps. Its `AISetMovePos(gorc, gorcLand)` and
+   `AISetLookPos(gorc, gorcLand)` pass a thing too, and both verbs (`0x500cd0`, `0x500e60`) test
+   `PopVector`'s answer; the port now does the same.
 5. **`GetSurfaceSector`** `0x4ffec0`, in `decomp/`. `09_fuelexplode` (09fuelstation, 16a, 16b) spawns each
    explosion in the surface's sector; with `0` it spawns in sector 0. Size S.
 6. **Sector geometry verbs**: `GetNumSectorVertices` `0x4fef30` (in `decomp/`), `GetSectorVertexPos`

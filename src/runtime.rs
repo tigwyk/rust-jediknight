@@ -17548,20 +17548,25 @@ impl Runtime {
                 }
                 Value::Nil
             }
-            // `AISetMovePos` (`0x500cd0`): `sithAI_SetMoveThing(ai, pos, ai + 0x1bc)` for an
-            // AI-controlled thing. `AISetLookPos` keeps the port's stored look point.
+            // `AISetMovePos` (`0x500cd0`): `sithAI_SetMoveThing(ai, pos, ai + 0x1bc)` for a thing
+            // of type 2 with an AI. `AISetLookPos` (`0x500e60`) is `sithAI_SetLookFrame` for the
+            // same thing; the port keeps the look point. Both return first when
+            // `sithCogExec_PopVector` answers 0, so a thing where a vector is wanted stores
+            // nothing (`11_endlevel` passes `AISetMovePos(gorc, gorcLand)` that way).
             "aisetmovepos" | "aisetlookpos" => {
-                let pos = match args.get(1) {
-                    Some(Value::Vec(xyz)) => [xyz[0] as f32, xyz[1] as f32, xyz[2] as f32],
-                    _ => [0.0; 3],
-                };
-                if verb.eq_ignore_ascii_case("aisetmovepos") {
-                    self.ai_set_move_thing_cog(ti(0), pos);
-                } else {
-                    self.ai_look.insert(ti(0), pos);
-                }
-                if std::env::var_os("BK_AI_TRACE").is_some() {
-                    println!("ai: {verb} sets thing {} to {pos:?}", ti(0));
+                if let Some(Value::Vec(xyz)) = args.get(1)
+                    && self.types.get(ti(0)) == Some(&2)
+                    && self.ai.contains_key(&ti(0))
+                {
+                    let pos = [xyz[0] as f32, xyz[1] as f32, xyz[2] as f32];
+                    if verb.eq_ignore_ascii_case("aisetmovepos") {
+                        self.ai_set_move_thing_cog(ti(0), pos);
+                    } else {
+                        self.ai_look.insert(ti(0), pos);
+                    }
+                    if std::env::var_os("BK_AI_TRACE").is_some() {
+                        println!("ai: {verb} sets thing {} to {pos:?}", ti(0));
+                    }
                 }
                 Value::Nil
             }
@@ -24642,6 +24647,16 @@ mod tests {
         assert_eq!(rt.ai_move_speed.get(&1), Some(&2.0));
         assert!((rt.things[1].vel[2] - 9.0).abs() < 1e-4, "6.0 * jumpspeed 1.5, got {:?}", rt.things[1].vel);
         assert_eq!(rt.ai_move_lock.get(&1), Some(&2.0));
+        // `AISetMovePos` (`0x500cd0`) and `AISetLookPos` (`0x500e60`) test `PopVector`'s answer
+        // the same way: with a thing where they want a vector nothing is stored.
+        let move_pos = rt.ai_move.get(&1).copied();
+        rt.call("AISetMovePos", &[Value::Num(1.0), Value::Num(0.0)]);
+        assert_eq!(rt.ai_move.get(&1), move_pos.as_ref(), "a thing argument moved the actor");
+        let look_pos = rt.ai_look.get(&1).copied();
+        rt.call("AISetLookPos", &[Value::Num(1.0), Value::Num(0.0)]);
+        assert_eq!(rt.ai_look.get(&1), look_pos.as_ref(), "a thing argument turned the actor");
+        rt.call("AISetLookPos", &[Value::Num(1.0), target.clone()]);
+        assert_eq!(rt.ai_look.get(&1), Some(&[4.0, 0.0, 0.0]));
     }
 
     /// `sithAnimClass_LoadPupEntry` (`0x4e5180:118`) writes a mode row only for a key the keyframe
