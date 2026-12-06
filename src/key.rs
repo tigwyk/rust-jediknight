@@ -60,6 +60,10 @@ pub struct Key {
     /// What the header says the node count is.
     pub declared_nodes: usize,
     pub nodes: Vec<Node>,
+    /// `SECTION: MARKERS`: the frame each marker sits on and the message it carries, which
+    /// `rdPuppet_AdvanceTrack` (`0x43eaa0`) hands the track's callback as the track passes it.
+    /// At most 8, as the loader allows.
+    pub markers: Vec<(f32, u32)>,
 }
 
 impl Key {
@@ -93,6 +97,21 @@ fn six(tokens: &[&str]) -> Option<[f32; 3]> {
     Some(out)
 }
 
+/// The float `sscanf("%f")` reads: the longest prefix that parses, so `2.5abc` is 2.5.
+fn scan_float(text: &str) -> Option<f32> {
+    (1..=text.len())
+        .rev()
+        .filter(|&end| text.is_char_boundary(end))
+        .find_map(|end| text[..end].parse().ok())
+}
+
+/// The integer `sscanf("%d")` reads: an optional sign then the digit run, so `4.000000` is 4.
+fn scan_int(text: &str) -> Option<i32> {
+    let digits = text.trim_start_matches(['+', '-']).bytes().take_while(u8::is_ascii_digit).count();
+    let end = usize::from(text.starts_with(['+', '-'])) + digits;
+    (digits > 0).then(|| text[..end].parse().ok()).flatten()
+}
+
 /// Parse a `.key` file. Never fails: a malformed file simply yields no nodes, which
 /// the coverage audit reports as undecoded rather than crashing a level sweep.
 pub fn parse(text: &str) -> Key {
@@ -111,6 +130,34 @@ pub fn parse(text: &str) -> Key {
         match tokens.first().copied() {
             Some("FRAMES") => {
                 key.frames = tokens.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                continue;
+            }
+            Some("MARKERS") => {
+                // `rdKeyframe_LoadEntry` (`0x44aca0:105-131`) reads the count, and a count over 8
+                // fails the whole key, then one `<frame> <message>` pair per line.
+                let count = tokens.get(1).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                if count > 8 {
+                    key = Key::default();
+                    return key;
+                }
+                while key.markers.len() < count {
+                    let Some(row) = lines.next() else { break };
+                    let row = row.trim();
+                    if row.is_empty() || row.starts_with('#') {
+                        continue;
+                    }
+                    let tokens = numbers(row);
+                    let pair = (
+                        tokens.first().and_then(|v| scan_float(v)),
+                        tokens.get(1).and_then(|v| scan_int(v)).map(|message| message as u32),
+                    );
+                    let (Some(frame), Some(message)) = pair else {
+                        // The loader's failed `%f %d` read aborts the whole key.
+                        key = Key::default();
+                        return key;
+                    };
+                    key.markers.push((frame, message));
+                }
                 continue;
             }
             Some("FPS") => {
@@ -221,5 +268,27 @@ mod tests {
         assert_eq!(node.frames[2].delta, [0.0; 3]);
         assert_eq!(key.entries(), 3);
         assert!(key.complete());
+    }
+
+    /// `SECTION: MARKERS` (`rdKeyframe_LoadEntry` `0x44aca0:105-131`): the count, then one
+    /// `<frame> <message>` pair a line. `kysabrf1.key` turns a blade's collision on at frame 2.5
+    /// and off at 6.0. A count over 8 fails the whole key, as the loader's does.
+    #[test]
+    fn reads_the_markers_section() {
+        let text = "SECTION: HEADER\nFRAMES 9\nFPS 15.000\nJOINTS 18\n\nSECTION: MARKERS\n\nMARKERS 2\n\
+                    2.500000 4\n6.000000 5\n\nSECTION: KEYFRAME NODES\n\nNODES 1\n\nNODE 0\n\
+                    MESH NAME $$$DUMMY\nENTRIES 1\n0: 0 0x0001 0.0 0.0 0.0 0.0 0.0 0.0\n";
+        let key = parse(text);
+        assert_eq!(key.markers, [(2.5, 4), (6.0, 5)]);
+        assert_eq!(key.nodes.len(), 1, "the nodes after the markers still load");
+        let key = parse(&text.replacen("MARKERS 2", "MARKERS 9", 1));
+        assert_eq!((key.frames, key.nodes.len(), key.markers.len()), (0, 0, 0), "nine markers did not fail the key");
+        let key = parse(&text.replacen("6.000000 5", "x", 1));
+        assert_eq!((key.frames, key.nodes.len(), key.markers.len()), (0, 0, 0), "an unreadable marker row did not fail the key");
+        // `sscanf("%f %d")` reads `4.000000` as 4 and `-1` as -1; both load.
+        let key = parse(&text.replacen("6.000000 5", "6.000000 4.000000", 1));
+        assert_eq!(key.markers[1], (6.0, 4), "a float message field loads as its integer prefix");
+        let key = parse(&text.replacen("6.000000 5", "6x -1", 1));
+        assert_eq!(key.markers[1], (6.0, u32::MAX), "a trailing sign and text after the float load");
     }
 }
