@@ -12751,3 +12751,25 @@ the adjoins switch set.
 Readings: 654 tests pass. The `--cog-check`, `--save` and `--ai` checks pass headless. The route
 gate passes its oracle with 2 mismatches against the retail prefix, and the audio gate reads its
 one drift. Levels 3 and 9 have no gate, so the verb is held by its test only.
+
+## `AIJump` is the verb over `sithAI_Jump` (backlog: tier 1, item 4)
+
+`AIJump(thing, pos, speed)` had no arm. The verb (`0x500d30`, registered at `0x500c48`) pops a
+flex and a vector, then a thing, and returns unless all four hold: the thing exists, its attach
+state word (`thing+0x34`, which `sithThing_DetachThing` clears) is nonzero, it is of type 2 and it
+has an AI structure. `sithCogExec_PopVector` (`004e26e0`) answers 0 for any value but a vector and
+zeroes the output, and the verb returns on that too. Then it calls `sithAI_Jump` (`0x4eacf0`,
+in `decomp/`), which the port already had as `ai_jump_move` with the hop's velocity fixed at 1.0,
+the `Jump` instinct's argument: it now takes that argument, and the verb passes its speed.
+
+`11_endlevel` declares `GorcLand` as a `thing`, so all three of its `AIJump` calls
+(`AIJump(gorc, gorcLand, 6.0)`, `AIJump(pic, player, 5.0)`, `AIJump(gorc, player, 5.0)`) pass a
+thing where the verb wants a vector: in the engine none of them jumps. The port now agrees, where
+the arm as first written would have sent all three toward the origin with a 2000 ms lockout. The
+same script's `AISetMovePos(gorc, gorcLand)` and `AISetLookPos(gorc, gorcLand)` pass the thing the
+same way; whether their verbs (`0x500cd0`, `0x500da0`'s neighbour) test `PopVector`'s answer is
+not read yet.
+
+Readings: 654 tests pass. The `--cog-check`, `--ai` and `--weapons` checks pass headless. The
+route gate passes its oracle with 2 mismatches against the retail prefix, and the audio gate
+reads its one drift. Level 11 has no gate, so the verb is held by its test only.
