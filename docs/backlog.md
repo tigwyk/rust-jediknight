@@ -55,8 +55,10 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
 3. **`ClearSectorFlags`** (ported): the verb `0x4fedc0`, read from the disassembly. `03_paddlepool`
    (03katarn) clears the water bit as the pool drains and `09_fueltanks` (09fuelstation) moves it
    between layers. The `sithSector_SyncSector` tail is left out, as for `SetSectorFlags`.
-4. **`AIJump`** `0x500d30`, **not in `decomp/`**. `11_endlevel` (11gorc) stages Gorc's and Pic's jumps with
-   it. Size S.
+4. **`AIJump`** (ported): the verb `0x500d30`, read from the disassembly, over `sithAI_Jump` `0x4eacf0`.
+   `11_endlevel` (11gorc) calls it three times, each time with a thing where the verb wants a
+   vector, so in the engine none of those jumps. Its `AISetMovePos(gorc, gorcLand)` passes a thing
+   the same way: check whether that verb tests `PopVector`'s answer.
 5. **`GetSurfaceSector`** `0x4ffec0`, in `decomp/`. `09_fuelexplode` (09fuelstation, 16a, 16b) spawns each
    explosion in the surface's sector; with `0` it spawns in sector 0. Size S.
 6. **Sector geometry verbs**: `GetNumSectorVertices` `0x4fef30` (in `decomp/`), `GetSectorVertexPos`

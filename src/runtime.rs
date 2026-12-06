@@ -6994,6 +6994,7 @@ impl Runtime {
                 | "aiclearmode"
                 | "aisetmovespeed"
                 | "aisetmovepos"
+                | "aijump"
                 | "aisetmovething"
                 | "aisetlookpos"
                 | "aisetmoveframe"
@@ -7472,11 +7473,12 @@ impl Runtime {
     /// `sithAI_Jump` (`0x4eacf0`): a move at speed **2.0** (`0x40000000`) toward the stored
     /// destination and puppet play mode `0x1b`; when `sithPuppet_PlayMode` (`0x4e47d0`) answers
     /// `-1`, the puppet has no `jump` row for its current block, and the hop comes from
-    /// `sithPlayerActions_JumpWithVel` (`0x4fc270`), which adds `jumpspeed` straight up. With a
+    /// `sithPlayerActions_JumpWithVel` (`0x4fc270`) with the caller's `vel`, which scales
+    /// `jumpspeed` (the `Jump` instinct passes 1.0, `0050abf0`; the `AIJump` verb its speed). With a
     /// row the track is the app's to play (`mode_tracks`) and the body adds no velocity: the
     /// track moves only a path mover (`sithPuppet_UpdatePuppet`, `004e3de0:95-125`). The
     /// 2000 ms lockout and the moving flag close it.
-    fn ai_jump_move(&mut self, actor: usize, pos: [f32; 3]) {
+    fn ai_jump_move(&mut self, actor: usize, pos: [f32; 3], vel: f32) {
         self.ai_move_speed.insert(actor, 2.0);
         self.ai_move.insert(actor, pos);
         // `sithAI_Jump` (`004eacf0:18-21`): `sithPuppet_PlayMode` reads the `0x1b` slot in the
@@ -7487,7 +7489,7 @@ impl Runtime {
         if has_jump_key {
             self.mode_tracks.push((actor, 0x1b));
         } else {
-            self.sith_player_actions_jump_with_vel(actor, 1.0);
+            self.sith_player_actions_jump_with_vel(actor, vel);
         }
         self.ai_move_lock.insert(actor, self.time + 2.0);
         *self.ai_flags.entry(actor).or_insert(0) |= 0x1;
@@ -9777,7 +9779,7 @@ impl Runtime {
         // destination it already holds, taken at speed 2.0 with the puppet's `0x1b` jump play, the
         // `jumpspeed` hop and the 2000 ms lockout. The yaw snap the port had here is not engine
         // behaviour — the handler never sets a look frame, so the body keeps its facing.
-        self.ai_jump_move(actor, goal);
+        self.ai_jump_move(actor, goal, 1.0);
         if std::env::var_os("BK_AI_TRACE").is_some() {
             eprintln!("ai: {actor} is blocked and nudges toward {goal:?} (jump)");
         }
@@ -17530,6 +17532,22 @@ impl Runtime {
                 }
                 Value::Nil
             }
+            // `AIJump(thing, pos, speed)` (`0x500d30`): a thing of type 2 that is attached
+            // (`thing+0x34`, the attach state word `sithThing_DetachThing` clears) and has an AI,
+            // with a vector on the stack: `sithCogExec_PopVector` answers 0 for any other value
+            // (`004e26e0`) and the verb returns. Then `sithAI_Jump(ai, pos, speed)`, where the
+            // speed is the hop's velocity multiplier.
+            "aijump" => {
+                if self.types.get(ti(0)) == Some(&2)
+                    && self.ai.contains_key(&ti(0))
+                    && self.things.get(ti(0)).is_some_and(|t| t.floor_attach.is_some())
+                    && let Some(Value::Vec(xyz)) = args.get(1)
+                {
+                    let pos = [xyz[0] as f32, xyz[1] as f32, xyz[2] as f32];
+                    self.ai_jump_move(ti(0), pos, num(2) as f32);
+                }
+                Value::Nil
+            }
             // `AISetMovePos` (`0x500cd0`): `sithAI_SetMoveThing(ai, pos, ai + 0x1bc)` for an
             // AI-controlled thing. `AISetLookPos` keeps the port's stored look point.
             "aisetmovepos" | "aisetlookpos" => {
@@ -24595,6 +24613,35 @@ mod tests {
             !rt.emit_ai_event(1, 0x400, None),
             "a standing actor took the jump event"
         );
+        // `AIJump(thing, pos, speed)` (`0x500d30`): a thing of type 2 with an AI that is
+        // attached, then `sithAI_Jump(ai, pos, speed)`; the speed is the hop's velocity
+        // multiplier. The first hop detached the actor (`004fc270:68`): airborne, the verb
+        // returns on the attach word (`0x500d67`) and nothing moves or arms.
+        rt.call("AIJump", &[Value::Num(1.0), Value::Vec([4.0, 0.0, 0.0]), Value::Num(6.0)]);
+        assert_eq!((rt.things[1].vel[2], rt.ai_move_lock.get(&1)), (1.5, Some(&2.0)), "an airborne actor jumped");
+        // Seat it on the floor again, as Gorc and Pic stand when the script calls.
+        rt.things[1].floor_attach = Some(crate::collide::Attach {
+            normal: [0.0, 0.0, 1.0],
+            point: [0.0, 0.0, 0.0],
+            surface: Some(1),
+            thing: None,
+            friction: 1.0,
+        });
+        rt.things[1].vel[2] = 0.0;
+        let target = Value::Vec([4.0, 0.0, 0.0]);
+        let before = rt.things[0].vel;
+        rt.call("AIJump", &[Value::Num(0.0), target.clone(), Value::Num(6.0)]);
+        assert_eq!(rt.things[0].vel, before, "the player (type 10) jumped");
+        // `sithCogExec_PopVector` answers 0 for any other value (`004e26e0`), so the shipped
+        // `AIJump(pic, player, 5.0)`, where `player` is a thing, does nothing at all.
+        rt.ai_move_lock.insert(1, 99.0);
+        rt.call("AIJump", &[Value::Num(1.0), Value::Num(0.0), Value::Num(5.0)]);
+        assert_eq!((rt.things[1].vel[2], rt.ai_move_lock.get(&1)), (0.0, Some(&99.0)), "a thing argument jumped");
+        rt.call("AIJump", &[Value::Num(1.0), target.clone(), Value::Num(6.0)]);
+        assert_eq!(rt.ai_move.get(&1), Some(&[4.0, 0.0, 0.0]));
+        assert_eq!(rt.ai_move_speed.get(&1), Some(&2.0));
+        assert!((rt.things[1].vel[2] - 9.0).abs() < 1e-4, "6.0 * jumpspeed 1.5, got {:?}", rt.things[1].vel);
+        assert_eq!(rt.ai_move_lock.get(&1), Some(&2.0));
     }
 
     /// `sithAnimClass_LoadPupEntry` (`0x4e5180:118`) writes a mode row only for a key the keyframe
