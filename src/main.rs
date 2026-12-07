@@ -22569,6 +22569,11 @@ fn rebuild_surfaces(
     batches: Option<Res<SurfaceBatches>>,
     collisions: Option<Res<Collision>>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut commands: Commands,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    mut face_entities: Local<std::collections::BTreeMap<usize, (i32, bool, Entity)>>,
+    mut face_materials: Local<HashMap<(i32, bool), Handle<StandardMaterial>>>,
     mut seen: Local<(u32, u32, u32)>,
 ) {
     let _span = Span::new("rebuild_surfaces");
@@ -22577,18 +22582,36 @@ fn rebuild_surfaces(
     else {
         return;
     };
-    let (epoch, hidden, scene) = {
+    let (epoch, hidden, own, scene) = {
         let rt = sim.world.borrow();
+        // Faces a script changed (`SetSurfaceMat`, `SetFaceType`) leave the level's batches too, as
+        // a face with `GEOMETRY_NONE` does, and each draws on its own below.
+        let mut hidden = rt
+            .face_geomode
+            .iter()
+            .filter(|(_, mode)| **mode == 0)
+            .map(|(surface, _)| *surface)
+            .collect::<std::collections::BTreeSet<usize>>();
+        hidden.extend(rt.surface_swapped.iter().copied());
+        hidden.extend(rt.surface_face_set.iter().copied());
+        let own = hidden
+            .iter()
+            .filter(|surface| rt.face_geomode.get(surface) != Some(&0))
+            .filter(|surface| rt.surface_swapped.contains(surface) || rt.surface_face_set.contains(surface))
+            .filter_map(|surface| {
+                let material = rt.surface_material.get(*surface).copied()?;
+                let blended = rt.surface_face_set.contains(surface)
+                    && rt.surface_faceflags.get(*surface).is_some_and(|flags| flags & 0x2 != 0);
+                Some((*surface, material, blended))
+            })
+            .collect::<Vec<_>>();
         (
             // The geomode, the cel and the light all end up baked into the mesh; the pair of epochs is
             // what the rebuild watches, and only a geomode change is worth a line of log. The scroll
             // epoch is separate: a scroll only re-lays the scrolling faces, so it rides the frame.
             (rt.geomode_epoch, rt.surface_epoch, rt.scroll_epoch),
-            rt.face_geomode
-                .iter()
-                .filter(|(_, mode)| **mode == 0)
-                .map(|(surface, _)| *surface)
-                .collect::<std::collections::BTreeSet<usize>>(),
+            hidden,
+            own,
             SurfaceScene::new(&rt),
         )
     };
@@ -22608,6 +22631,45 @@ fn rebuild_surfaces(
             "surfaces: geomode changed, {patched} batch(es) rebuilt with {} surface(s) hidden",
             hidden.len()
         );
+    }
+    // A changed face's own entity: unlit and double-sided as the level's materials, blended when
+    // the script set the `0x2` face flag. shortcut: the entity's mesh is built once, so a cel
+    // animation, a scroll or a light change on such a face does not reach it, and it keeps a
+    // standard material when the level shader is on; upgrade when a shipped script changes such a
+    // face.
+    for (surface, (_, _, entity)) in face_entities.iter() {
+        if !own.iter().any(|(s, _, _)| s == surface) {
+            commands.entity(*entity).despawn();
+        }
+    }
+    face_entities.retain(|surface, (material, blended, _)| own.contains(&(*surface, *material, *blended)));
+    for (surface, material, blended) in own {
+        if face_entities.contains_key(&surface) {
+            continue;
+        }
+        let Some((sector, batch)) = scene.single(&world.level, &collisions.0, &world.images, surface, material)
+        else {
+            continue;
+        };
+        let handle = face_materials
+            .entry((material, blended))
+            .or_insert_with(|| {
+                let mut drawn = StandardMaterial { unlit: true, double_sided: true, cull_mode: None, ..default() };
+                if let Some(image) = world.images.get(&material) {
+                    drawn.base_color_texture = Some(images.add(image.clone()));
+                } else {
+                    drawn.base_color = Color::srgb(0.42, 0.42, 0.46);
+                }
+                if blended {
+                    drawn.alpha_mode = AlphaMode::Blend;
+                }
+                materials.add(drawn)
+            })
+            .clone();
+        let entity = commands
+            .spawn((Mesh3d(meshes.add(to_mesh(batch))), MeshMaterial3d(handle), SectorId(sector), LevelEntity))
+            .id();
+        face_entities.insert(surface, (material, blended, entity));
     }
 }
 

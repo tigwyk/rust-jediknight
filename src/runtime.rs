@@ -3015,13 +3015,17 @@ pub struct Runtime {
     /// `SetSurfaceFlags` is not implemented, so the level's own word is the whole answer.
     pub surface_flags: Vec<u32>,
     /// Each surface's material (`sithSurface + 0x34`): the level's, or what `SetSurfaceMat`
-    /// (`0x500410`) stored. shortcut: the draw builds its batches from the level and does not read
-    /// this, so a swapped material does not change on screen; upgrade when the batcher can move a
-    /// face between `(sector, material)` batches.
+    /// (`0x500410`) stored.
     pub surface_material: Vec<i32>,
+    /// The surfaces a script swapped the material of (`SetSurfaceMat`). The draw takes each out of
+    /// the level's `(sector, material)` batches and draws it as its own entity, which is the port's
+    /// `sithSurface_SyncSurface`.
+    pub surface_swapped: std::collections::BTreeSet<usize>,
+    /// The surfaces a script ORed bits into with `SetFaceType`. Drawn like a swapped one; a face
+    /// with `0x2` set gets a blended material.
+    pub surface_face_set: std::collections::BTreeSet<usize>,
     /// Each surface's `faceflags` word (`sithSurface + 0x18`), the level's or what `SetFaceType`
-    /// (`0x5006a0`) ORed in. shortcut: the draw does not read it, so a face the script marks
-    /// translucent is not drawn that way; upgrade with the material swap above.
+    /// (`0x5006a0`) ORed in.
     pub surface_faceflags: Vec<u32>,
     /// Last `touched` clock per linked surface (`sithSurface+0x58`, engine milliseconds).
     surface_touched_ms: BTreeMap<usize, u32>,
@@ -4219,6 +4223,8 @@ impl Runtime {
             surface_flags: level.surfaces.iter().map(|s| s.surfflags).collect(),
             surface_material: level.surfaces.iter().map(|s| s.material).collect(),
             surface_faceflags: level.surfaces.iter().map(|s| s.faceflags).collect(),
+            surface_swapped: std::collections::BTreeSet::new(),
+            surface_face_set: std::collections::BTreeSet::new(),
             surface_touched_ms: BTreeMap::new(),
             sounds: Vec::new(),
             sound_loops: Vec::new(),
@@ -17666,18 +17672,25 @@ impl Runtime {
             "setfacetype" => {
                 if let Some(flags) = self.surface_faceflags.get_mut(ti(0)) {
                     *flags |= num(1).floor() as u32;
+                    // The verb's `sithSurface_SyncSurface`: the draw rebuilds, and the face is
+                    // drawn on its own, translucent when its `0x2` bit is set.
+                    self.surface_face_set.insert(ti(0));
+                    self.geomode_epoch = self.geomode_epoch.wrapping_add(1);
                 }
                 Value::Nil
             }
             // `SetSurfaceMat(surface, mat)` (`0x500410`): store the material in place of the face's
             // and answer the old one's index, `-1` when the face or its material was null. The tail
-            // is `sithSurface_SyncSurface`, left out; the port's draw does not read this word.
+            // is `sithSurface_SyncSurface`: the draw rebuilds, and the face is drawn on its own
+            // with the new material.
             "setsurfacemat" => {
                 let surface = ti(0);
                 let Some(material) = self.surface_material.get_mut(surface) else {
                     return Value::Num(-1.0);
                 };
                 let old = std::mem::replace(material, idx(1) as i32);
+                self.surface_swapped.insert(surface);
+                self.geomode_epoch = self.geomode_epoch.wrapping_add(1);
                 Value::Num(if old < 0 { -1.0 } else { old as f64 })
             }
             // `SetFaceGeoMode(surface, mode)` / `GetFaceGeoMode(surface)`: `sithSurface_SetGeoMode`.
@@ -22531,6 +22544,11 @@ mod tests {
         assert_eq!(rt.call("SetSurfaceMat", &[Value::Num(2.0), Value::Num(7.0)]), Value::Num(-1.0));
         assert_eq!(rt.call("SetSurfaceMat", &[Value::Num(9.0), Value::Num(7.0)]), Value::Num(-1.0));
         assert_eq!(rt.surface_material, [3, 7, 7, 3]);
+        // Each verb is the face's `sithSurface_SyncSurface`: the draw rebuilds and takes the face
+        // out of the level's batches to draw on its own.
+        assert_eq!(rt.geomode_epoch, 4, "one rebuild per stored change");
+        assert_eq!(rt.surface_swapped.iter().collect::<Vec<_>>(), [&1, &2]);
+        assert_eq!(rt.surface_face_set.iter().collect::<Vec<_>>(), [&2]);
         rt.surface_adjoin = vec![0, 1, 2, 3];
         rt.adjoin_flags = vec![0x3, 0x2, 0x3, 0x103];
         rt.call("SetSectorAdjoins", &[Value::Num(0.0), Value::Num(0.0)]);
