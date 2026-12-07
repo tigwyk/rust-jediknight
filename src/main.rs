@@ -29306,22 +29306,22 @@ fn setup(
         let instance = sim.world.borrow().thing_class_cog.get(&thing).copied();
         if let Some(instance) = instance {
             let index = instance as usize;
-        let script = &world.cogs[&sim.instances[index].0];
-        if script.messages().any(|message| message.name == "created") && script.label("created").is_some() {
-            let identity = runtime::SourceSender {
-                source_type: runtime::THING_SOURCE, source: thing as i32, sender_type: 0, sender: 0,
-            };
-            let own_sender = sim.instances[index].1.set_message_sender(Some(0), Some(&identity));
-            {
-                let mut rt = sim.world.borrow_mut();
-                rt.last_params.clear();
-                rt.last_params.extend_from_slice(&[0.0, 0.0]);
-            }
-            let result = run_cog(&world.cogs, &mut sim, index, "created");
-            sim.instances[index].1.restore_message_sender(own_sender);
-            if let Err(error) = result && error != cog::SLEEPING {
-                println!("trigger: `{}`'s `created` failed: {error}", sim.instances[index].0);
-            }
+            let script = &world.cogs[&sim.instances[index].0];
+            if script.messages().any(|message| message.name == "created") && script.label("created").is_some() {
+                let identity = runtime::SourceSender {
+                    source_type: runtime::THING_SOURCE, source: thing as i32, sender_type: 0, sender: 0,
+                };
+                let own_sender = sim.instances[index].1.set_message_sender(Some(0), Some(&identity));
+                {
+                    let mut rt = sim.world.borrow_mut();
+                    rt.last_params.clear();
+                    rt.last_params.extend_from_slice(&[0.0, 0.0]);
+                }
+                let result = run_cog(&world.cogs, &mut sim, index, "created");
+                sim.instances[index].1.restore_message_sender(own_sender);
+                if let Err(error) = result && error != cog::SLEEPING {
+                    println!("trigger: `{}`'s `created` failed: {error}", sim.instances[index].0);
+                }
             }
         }
         // The same thing, after its `created`: an actor's health takes the difficulty's scale

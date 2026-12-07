@@ -23088,11 +23088,13 @@ mod tests {
             // A full actor reads 1.0 to retreat, talk and a turret.
             assert_eq!(rt.max_health(0, 0.0), 100.0 * scale);
             assert!((rt.things[0].health / rt.max_health(0, 1.0) - 1.0).abs() < 1e-5, "full health reads 1.0 on difficulty {difficulty}");
-            // A save carries the scaled ceiling: it reads the same after a restore.
-            let restored = Snapshot::from_bytes(&rt.snapshot().to_bytes()).expect("the port's own layout");
+            // A save carries the scaled ceiling: it reads the same after a restore. The port's
+            // restore path skips the scale itself (`main.rs`); the runtime function does not.
+            let bytes = rt.snapshot().to_bytes();
+            assert!(bytes.windows(4).any(|window| window == b"BKT2"), "a scaled actor writes its ceiling");
+            let restored = Snapshot::from_bytes(&bytes).expect("the port's own layout");
             let mut reloaded = Runtime::new(&level);
             reloaded.restore(&restored);
-            reloaded.sith_actor_set_difficulty(0);
             assert_eq!((reloaded.things[0].health, reloaded.things[0].max_health), (100.0 * scale, 100.0 * scale), "after a restore");
             // Not an actor (the player is type 10): never scaled.
             rt.types.insert(0, 10);
@@ -23101,6 +23103,7 @@ mod tests {
             // A thing with no ceiling of its own and no template ceiling falls back to what the
             // caller has, which is the scaled health: that is not scaled a second time.
             rt.things[0].max_health = 0.0;
+            assert!(!rt.snapshot().to_bytes().windows(4).any(|window| window == b"BKT2"), "no ceiling, no trailer");
             rt.template_max_health.clear();
             assert_eq!(rt.max_health(0, rt.things[0].health), rt.things[0].health);
         }
