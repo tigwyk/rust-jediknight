@@ -3010,6 +3010,12 @@ pub struct Runtime {
     /// (`SITH_SURFACE_WATER` 0x20000 / `VERYDEEPWATER` 0x100000) are what halve the player's move;
     /// `SetSurfaceFlags` is not implemented, so the level's own word is the whole answer.
     pub surface_flags: Vec<u32>,
+    /// Each surface's material (`sithSurface + 0x34`): the level's, or what `SetSurfaceMat`
+    /// (`0x500410`) stored. The port's draw builds from the level and does not read it.
+    pub surface_material: Vec<i32>,
+    /// Each surface's `faceflags` word (`sithSurface + 0x18`), the level's or what `SetFaceType`
+    /// (`0x5006a0`) ORed in. The port's draw does not read it.
+    pub surface_faceflags: Vec<u32>,
     /// Last `touched` clock per linked surface (`sithSurface+0x58`, engine milliseconds).
     surface_touched_ms: BTreeMap<usize, u32>,
     /// Which sector claims each world surface (`SURFACES <first> <count>` per room), `-1` when no room
@@ -4203,6 +4209,8 @@ impl Runtime {
                 SurfaceGeo { pool, faces }
             },
             surface_flags: level.surfaces.iter().map(|s| s.surfflags).collect(),
+            surface_material: level.surfaces.iter().map(|s| s.material).collect(),
+            surface_faceflags: level.surfaces.iter().map(|s| s.faceflags).collect(),
             surface_touched_ms: BTreeMap::new(),
             sounds: Vec::new(),
             sound_loops: Vec::new(),
@@ -7050,6 +7058,8 @@ impl Runtime {
                 | "jkclearflags"
                 | "setfacegeomode"
                 | "getfacegeomode"
+                | "setfacetype"
+                | "setsurfacemat"
                 | "setfirewait"
                 | "setgoalflags"
                 | "cleargoalflags"
@@ -17630,6 +17640,28 @@ impl Runtime {
                 }
                 Value::Nil
             }
+            // `SetFaceType(surface, bits)` (`0x5006a0`): `faceflags |= bits` on the word the level
+            // row's fourth column fills (`sithSurface + 0x18`,
+            // `sithSurface_ReadSurfacesListText` `004e5c00:130-137`); its third column is
+            // `surfflags` (`+0x10`), the movement and sky word, which the verb does not touch. The
+            // tail, `sithSurface_SyncSurface`, is the renderer's and is left out.
+            "setfacetype" => {
+                if let Some(flags) = self.surface_faceflags.get_mut(ti(0)) {
+                    *flags |= num(1).floor() as u32;
+                }
+                Value::Nil
+            }
+            // `SetSurfaceMat(surface, mat)` (`0x500410`): store the material in place of the face's
+            // and answer the old one's index, `-1` when the face or its material was null. The tail
+            // is `sithSurface_SyncSurface`, left out; the port's draw does not read this word.
+            "setsurfacemat" => {
+                let surface = ti(0);
+                let Some(material) = self.surface_material.get_mut(surface) else {
+                    return Value::Num(-1.0);
+                };
+                let old = std::mem::replace(material, idx(1) as i32);
+                Value::Num(if old < 0 { -1.0 } else { old as f64 })
+            }
             // `SetFaceGeoMode(surface, mode)` / `GetFaceGeoMode(surface)`: `sithSurface_SetGeoMode`.
             // Mode 0 is `GEOMETRY_NONE` — `00_breakingglass.cog` sets it on the glass it shatters and
             // `00_slashablefaces.cog` sets 4 back when the panel is intact — so the renderer has to stop
@@ -22450,6 +22482,21 @@ mod tests {
         assert_eq!(rt.call("GetSurfaceSector", &[Value::Num(2.0)]), Value::Num(1.0));
         assert_eq!(rt.call("GetSurfaceSector", &[Value::Num(0.0)]), Value::Num(0.0));
         assert_eq!(rt.call("GetSurfaceSector", &[Value::Num(9.0)]), Value::Num(-1.0));
+        // `SetFaceType(surface, bits)` (`0x5006a0`) ORs bits into the surface's flag word;
+        // `03_paddlepool` sets 2 on its water face. `SetSurfaceMat(surface, mat)` (`0x500410`)
+        // stores the material and answers the one it replaces, `-1` when there was none.
+        rt.surface_faceflags = vec![0, 0, 0, 0];
+        rt.surface_flags = vec![0, 0, 1, 0];
+        rt.surface_material = vec![3, 3, -1, 3];
+        rt.call("SetFaceType", &[Value::Num(2.0), Value::Num(2.0)]);
+        assert_eq!(rt.surface_faceflags, [0, 0, 2, 0], "a face without the bit");
+        rt.call("SetFaceType", &[Value::Num(2.0), Value::Num(0x10 as f64)]);
+        assert_eq!(rt.surface_faceflags, [0, 0, 0x12, 0], "the word is ORed, not replaced");
+        assert_eq!(rt.surface_flags, [0, 0, 1, 0], "the surfflags word is not the face type's");
+        assert_eq!(rt.call("SetSurfaceMat", &[Value::Num(1.0), Value::Num(7.0)]), Value::Num(3.0));
+        assert_eq!(rt.call("SetSurfaceMat", &[Value::Num(2.0), Value::Num(7.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("SetSurfaceMat", &[Value::Num(9.0), Value::Num(7.0)]), Value::Num(-1.0));
+        assert_eq!(rt.surface_material, [3, 7, 7, 3]);
         rt.surface_adjoin = vec![0, 1, 2, 3];
         rt.adjoin_flags = vec![0x3, 0x2, 0x3, 0x103];
         rt.call("SetSectorAdjoins", &[Value::Num(0.0), Value::Num(0.0)]);
@@ -27954,6 +28001,7 @@ mod tests {
         level.surfaces.push(crate::jkl::Surface {
             material: 0,
             surfflags,
+            faceflags: 0,
             geo: 0,
             adjoin: -1,
             verts: vec![(0, 0), (1, 1), (2, 2), (3, 3)],
