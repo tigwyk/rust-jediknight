@@ -12934,8 +12934,9 @@ the handles that exist, so a material swap could not move a face between batches
 now leaves them instead: `rebuild_surfaces` adds the surfaces in `Runtime::surface_swapped` and
 `Runtime::surface_face_set` to the `hidden` set it already hands `build_world`, which drops the
 face's polygons from its level batch on the same rebuild a `GEOMETRY_NONE` face uses, and spawns
-one entity per changed face from `SurfaceScene::single`, the same polygon the batch build would
-have pushed, with the stored material and `SectorId` of the sector the level lists it under. A
+its entities from `SurfaceScene::single`, the same polygon the batch build would have pushed, with
+the stored material: one per sector that claims the face, keyed `(surface, sector)`, as the batch
+build draws the face in each claimant (none gives `usize::MAX`, the batch key for that case). A
 face whose `faceflags` carry `0x2` gets a blended material. Both verbs bump `geomode_epoch`, so
 the rebuild is a full one and a later scroll-only rebuild cannot put the face back. A face that is
 also at geomode 0 stays hidden. A face that changes again (another material, or the blend added
@@ -12944,14 +12945,37 @@ one face never draws twice.
 
 A level swap despawns every `LevelEntity` and a material index names another texture in the next
 level, so the system forgets its face entities and materials and forces one rebuild when the
-`World` resource changes.
+`World` resource changes. `World` is inserted at startup and by `swap_level`, and is never taken as
+`ResMut`, so that fires once per level load and not per frame.
+
+`SetSurfaceMat` takes a `material` symbol, which is a name: `03_paddlepool.cog` passes `texture0`,
+and `03katarn.jkl` binds it to `00fwater.mat`. The verb read the argument as a number, so the
+shipped call stored material 0. It now resolves a name through `Runtime::material_names`, as
+`MaterialAnim` does, and stores nothing for a name the level does not list.
 
 The entity's mesh is built once: a cel animation, a scroll or a light change on a changed face
 does not reach it, and it keeps a standard material when the level shader is on. That is a
-`shortcut:` in the system. Level 3, where `03_paddlepool` calls both verbs, has no gate, and the
-headless checks do not run the renderer, so the face on screen is not checked; a windowed run of
-that level is the remaining confirmation.
+`shortcut:` in the system.
 
-Readings: 657 tests pass. The `--cog-check`, `--save` and `--pickup` checks pass headless. The
+## The face entity is asserted in an App (backlog: tier 1, item 9, the draw, continued)
+
+`a_changed_face_draws_once_and_is_replaced_when_it_changes_again` runs `rebuild_surfaces` in a
+headless `App` over one triangle, the way `reused_placed_slot_replaces_its_visual` does: after
+`SetSurfaceMat(face, water.mat)` one `LevelEntity` with a mesh exists under the face's sector,
+opaque; after `SetFaceType(face, 2)` there is still one, a new entity with a blended material, and
+the first is despawned. This pins the spawn, the replace and the blend without reading pixels.
+The per-claimant entities (two claiming sectors, and none) are not asserted: the claims are fixed
+for a level, and the system returns early when nothing changed.
+
+Two windowed attempts on `03katarn` with a temporary hook on surface 4138 did not show the face
+change. The second ran the cog's whole branch (`SetFaceGeoMode 0` on the six pool tops, then both
+verbs) from the chamber above the pool (sector 328, eye at `1.2,10.9,0.6` looking down): the tops
+left, the pool below was water in every frame, and a frame with surface 4138 set to `00light6.mat`
+matched one with it set to `00fwater.mat`, also with mirror face 4139 hidden. Surfaces 4138 and
+4139 share seven vertices on one plane (z = -0.196), and the pool is a stack of thin water
+sectors (481 from -0.196 to -0.05, 482 below it), so the frame cannot say whether the entity drew
+under another water face or not at all. The hook was removed.
+
+Readings: 658 tests pass. The `--cog-check`, `--save` and `--pickup` checks pass headless. The
 route gate passes its oracle with 2 mismatches against the retail prefix, and the audio gate
 reads its one drift.
