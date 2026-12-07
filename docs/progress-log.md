@@ -12907,3 +12907,21 @@ right answers, but the water face does not change on screen. That draw work is s
 Readings: 656 tests pass. The `--cog-check`, `--save` and `--pickup` checks pass headless. The
 route gate passes its oracle with 2 mismatches against the retail prefix, and the audio gate
 reads its one drift.
+
+## `SetThingCollideSize` sets the thing's own size word (backlog: tier 1, item 9, last verb)
+
+`SetThingCollideSize(thing, radius)` (`0x505200`, registered at `0x501fce`) pops a flex and a
+thing and, when the thing exists, stores the flex at `thing+0x30`. That is the size the sphere
+tests read: `sithIntersect_CheckSphereThingIntersection` (`005080d0:43,51`) takes the hit
+thing's `+0x30`. It is not the move sweep's radius, `thing+0x2c`, which the port's `move_size`
+reads and which the verb leaves alone. `class_sequencer` gives its weapon a 0.3 sphere with it.
+
+`Runtime::thing_size` holds each thing's word. The sight check's `thing_radius` reads it over the
+template's `size=`, and `SolidShapes::place` takes it as a third closure beside the collide word,
+so a target entry's sphere radius is the thing's own. A box or mesh shape keeps its own extents.
+A first draft also routed the word through `move_size` and the AI's move radius, which are the
+`+0x2c` word; that was withdrawn.
+
+Readings: 656 tests pass. The `--cog-check`, `--weapons`, `--pickup` and `--ai` checks pass
+headless. The route gate passes its oracle with 2 mismatches against the retail prefix, and the
+audio gate reads its one drift.

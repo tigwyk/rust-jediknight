@@ -2521,6 +2521,10 @@ pub struct Runtime {
     /// over the template's. The savegame does not carry it. shortcut: a save taken after the verb
     /// restores the template's mode; upgrade when a shipped script saves in that window.
     pub thing_collide: BTreeMap<usize, u32>,
+    /// A thing's own size word (`thing+0x30`), which `SetThingCollideSize` (`0x505200`) writes over
+    /// the template's `size=`. The savegame does not carry it. shortcut: a save taken after the
+    /// verb restores the template's size; upgrade when a shipped script saves in that window.
+    pub thing_size: BTreeMap<usize, f32>,
     /// A template's `physflags=`: a created thing starts with it (the engine copies the template word),
     /// and the generic mover reads bit `0x1` (gravity) and its thruster exemption `0x400000`.
     pub template_phys_flags: BTreeMap<String, u32>,
@@ -3970,6 +3974,7 @@ impl Runtime {
                 (t.name.to_ascii_lowercase(), mode)
             }).collect(),
             thing_collide: BTreeMap::new(),
+            thing_size: BTreeMap::new(),
             template_vel: level
                 .templates
                 .iter()
@@ -7320,6 +7325,7 @@ impl Runtime {
                 | "getphysicsflags"
                 | "setphysicsflags"
                 | "setcollidetype"
+                | "setthingcollidesize"
                 | "clearphysicsflags"
                 | "jkgetflags"
                 | "jksetflags"
@@ -9020,11 +9026,14 @@ impl Runtime {
     /// A thing's radius as the sight checks read it (`sithAI_CheckSightThing`'s `param_3[0xc]`):
     /// the template's hit radius, else 0.065.
     fn thing_radius(&self, target: usize) -> f32 {
-        self.templates
-            .get(target)
-            .and_then(|name| self.template_hit.get(&name.to_ascii_lowercase()))
-            .map(|(r, _)| *r)
-            .unwrap_or(0.065)
+        self.thing_size(
+            target,
+            self.templates
+                .get(target)
+                .and_then(|name| self.template_hit.get(&name.to_ascii_lowercase()))
+                .map(|(r, _)| *r)
+                .unwrap_or(0.065),
+        )
     }
 
     /// `follow`'s event arms. `0x200` and `0x400` share the sidestep (`0x5093f0:90-116`): gated
@@ -12681,6 +12690,12 @@ impl Runtime {
                 .map(|(radius, _)| *radius)
                 .unwrap_or(0.065)
         })
+    }
+
+    /// A thing's size word (`thing + 0x30`): what `SetThingCollideSize` (`0x505200`) stored, else
+    /// the caller's template value.
+    fn thing_size(&self, index: usize, from_template: f32) -> f32 {
+        self.thing_size.get(&index).copied().unwrap_or(from_template)
     }
 
     fn floor_parent_move(&self, index: usize) -> u32 {
@@ -18054,6 +18069,15 @@ impl Runtime {
                 }
                 Value::Nil
             }
+            // `SetThingCollideSize(thing, radius)` (`0x505200`): store the flex at `thing+0x30`,
+            // the size the sphere tests and the move sweep read. `class_sequencer` gives its
+            // weapon a 0.3 sphere with it.
+            "setthingcollidesize" => {
+                if self.things.get(ti(0)).is_some() {
+                    self.thing_size.insert(ti(0), num(1) as f32);
+                }
+                Value::Nil
+            }
             "clearphysicsflags" => {
                 if let Some(thing) = self.thing_mut(idx(0)) {
                     thing.phys_flags &= !(idx(1) as u32);
@@ -22464,6 +22488,13 @@ mod tests {
         rt.call("SetCollideType", &[Value::Num(0.0), Value::Num(2.0)]);
         assert_eq!(Runtime::body_state(&rt, 0).unwrap().0.collide, 2);
         assert_eq!(rt.thing_collide.keys().collect::<Vec<_>>(), [&0], "another thing keeps its template's mode");
+        // `SetThingCollideSize(thing, radius)` (`0x505200`): the thing's own size word
+        // (`thing+0x30`), which the sphere tests read in place of the template's `size=`. The
+        // move sweep's radius is the other word (`thing+0x2c`) and does not move.
+        let swept = rt.move_size(0);
+        rt.call("SetThingCollideSize", &[Value::Num(0.0), Value::Num(0.3)]);
+        assert!((rt.thing_radius(0) - 0.3).abs() < 1e-6);
+        assert_eq!(rt.move_size(0), swept, "the verb reached the move sweep's radius");
     }
 
     #[test]
