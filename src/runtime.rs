@@ -3930,7 +3930,9 @@ impl Runtime {
             weapon_reactivate: false,
             weapon_pending: -1,
             weapon_select_arg: 0,
-            auto_switch: 1,
+            // `sithWeapon_InitDefaults` (`0x4d3430`): autoPickup 1, autoSwitch 3 (both bits, the
+            // word `sithWeapon_WriteConf` prints as `autoSwitch`).
+            auto_switch: 3,
             auto_pickup: 1,
             super_flags: 0,
             weapon_mesh: BTreeMap::new(),
@@ -22770,6 +22772,7 @@ mod tests {
     #[test]
     fn select_weapon_asks_the_cog_and_waits_for_the_mount() {
         let (mut rt, player) = selection_runtime();
+        assert_eq!(rt.call("GetAutoSwitch", &[]), Value::Num(3.0), "sithWeapon_InitDefaults sets autoSwitch to 3");
         let log = std::cell::RefCell::new(Vec::new());
         assert!(!rt.sith_weapon_select_weapon(player, 3, false, &mut recording_send(&log, &[(8, -1.0)])));
         assert_eq!(log.take(), [(8, "autoselect", -1)]);

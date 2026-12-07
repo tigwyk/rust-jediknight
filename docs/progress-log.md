@@ -12979,3 +12979,18 @@ under another water face or not at all. The hook was removed.
 Readings: 658 tests pass. The `--cog-check`, `--save` and `--pickup` checks pass headless. The
 route gate passes its oracle with 2 mismatches against the retail prefix, and the audio gate
 reads its one drift.
+
+## The auto-switch default is 3 (backlog: tier 1, item 10)
+
+`Runtime::auto_switch` started at 1. `sithWeapon_InitDefaults` (`0x4d3430`) sets `DAT_008bd084` to
+3, and `sithWeapon_WriteConf` (`0x4d6370`) prints that word as `autoSwitch`; the same function sets
+`autoPickup` (`DAT_008bd080`) to 1, which the port already had. The default is now 3.
+
+Four weapon scripts (`weap_concrifle`, `weap_raildet`, `weap_seqcharge`, `weap_thermdet`) answer
+`AutoSelectWeapon(player, 1)` with a low priority unless `GetAutoSwitch()` has bit 2, so the port's
+old default kept them out of the automatic switch. `sithWeapon_ReadConf` (`0x4d6430`), which reads
+the player's `jk.cfg` over these defaults, is not ported; the default is the only source.
+
+Readings: 658 tests pass. The `--cog-check`, `--save` and `--pickup` checks pass headless. The
+route gate passes its oracle with 2 mismatches against the retail prefix, and the audio gate
+reads its one drift.

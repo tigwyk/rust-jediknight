@@ -72,12 +72,13 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
    screen**): `03_paddlepool` swaps its water face's material and marks it translucent. A changed
    face leaves the level's batches and draws as its own entity. **`SetThingCollideSize`** `0x505200`
    is ported: the thing's `+0x30` size, read by the sphere tests.
-10. **The auto-switch default** (verified). `Runtime::auto_switch` starts at 1; `sithWeapon_InitDefaults`
-    (`0x4d3430`) sets the engine's word to 3, the one `sithWeapon_WriteConf` prints as `autoSwitch`. Four
-    weapon scripts (`weap_concrifle`, `weap_raildet`, `weap_seqcharge`, `weap_thermdet`) answer a low
-    priority to `AutoSelectWeapon(player, 1)` unless bit 2 is set (`if ((selectMode == 1) &&
-    !(GetAutoSwitch() & 2)) ReturnEx(...)`), so the port never auto-selects them that way. Size S, one
-    constant; the getter's body is not in `decomp/`.
+10. **The auto-switch default** (ported). `Runtime::auto_switch` starts at 3, the word
+    `sithWeapon_InitDefaults` (`0x4d3430`) sets (`DAT_008bd084`, the one `sithWeapon_WriteConf` prints
+    as `autoSwitch`). Four weapon scripts (`weap_concrifle`, `weap_raildet`, `weap_seqcharge`,
+    `weap_thermdet`) answer a low priority to `AutoSelectWeapon(player, 1)` unless bit 2 is set (`if
+    ((selectMode == 1) && !(GetAutoSwitch() & 2)) ReturnEx(...)`), so with the port's old default of 1
+    they were never auto-selected that way. `sithWeapon_ReadConf` (`0x4d6430`, the player's
+    `jk.cfg`) is not ported, so the default is the only source.
 11. **Force-power selection** (verified). The port has no current-power slot: `use_bin` sends `activated`
     at once. All 14 `force_*.cog` handle `selected` by printing the power's name, which never arrives.
     `sithInventory_SelectPower` `0x4d3330`, `SelectPowerPrior` `0x4d1a30`, `SelectPowerFollowing`
