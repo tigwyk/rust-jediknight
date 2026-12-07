@@ -68,10 +68,10 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
 7. **`SetParticleGrowthSpeed`** (ported): `0x504da0`; `force_heal` and `force_absorb` shrink their spheres with it.
 8. **`SetCollideType`** (ported): `0x503cb0`; the three Dark Jedi cogs and `kyle.cog` use it to keep a
    pulled weapon's powerup untakeable for 0.3 s.
-9. **`SetFaceType`** `0x5006a0` and **`SetSurfaceMat`** `0x500410` (state ported; **draw still open**):
-   `03_paddlepool` swaps its water face's material and marks it translucent. The runtime holds
-   both words; the port's draw builds from the level and does not read them. **`SetThingCollideSize`**
-   `0x505200` is ported: the thing's `+0x30` size, read by the sphere tests.
+9. **`SetFaceType`** `0x5006a0` and **`SetSurfaceMat`** `0x500410` (ported, draw included; **not seen on
+   screen**): `03_paddlepool` swaps its water face's material and marks it translucent. A changed
+   face leaves the level's batches and draws as its own entity. **`SetThingCollideSize`** `0x505200`
+   is ported: the thing's `+0x30` size, read by the sphere tests.
 10. **The auto-switch default** (verified). `Runtime::auto_switch` starts at 1; `sithWeapon_InitDefaults`
     (`0x4d3430`) sets the engine's word to 3, the one `sithWeapon_WriteConf` prints as `autoSwitch`. Four
     weapon scripts (`weap_concrifle`, `weap_raildet`, `weap_seqcharge`, `weap_thermdet`) answer a low

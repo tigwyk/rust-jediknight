@@ -12925,3 +12925,33 @@ A first draft also routed the word through `move_size` and the AI's move radius,
 Readings: 656 tests pass. The `--cog-check`, `--weapons`, `--pickup` and `--ai` checks pass
 headless. The route gate passes its oracle with 2 mismatches against the retail prefix, and the
 audio gate reads its one drift.
+
+## A changed face draws on its own (backlog: tier 1, item 9, the draw)
+
+`SetFaceType` and `SetSurfaceMat` end in `sithSurface_SyncSurface`, which makes the renderer
+redraw the face. The port's batches are keyed by `(sector, material)` and its rebuild only patches
+the handles that exist, so a material swap could not move a face between batches. A changed face
+now leaves them instead: `rebuild_surfaces` adds the surfaces in `Runtime::surface_swapped` and
+`Runtime::surface_face_set` to the `hidden` set it already hands `build_world`, which drops the
+face's polygons from its level batch on the same rebuild a `GEOMETRY_NONE` face uses, and spawns
+one entity per changed face from `SurfaceScene::single`, the same polygon the batch build would
+have pushed, with the stored material and `SectorId` of the sector the level lists it under. A
+face whose `faceflags` carry `0x2` gets a blended material. Both verbs bump `geomode_epoch`, so
+the rebuild is a full one and a later scroll-only rebuild cannot put the face back. A face that is
+also at geomode 0 stays hidden. A face that changes again (another material, or the blend added
+by a later `SetFaceType`) has its old entity despawned on the same rebuild its new one spawns, so
+one face never draws twice.
+
+A level swap despawns every `LevelEntity` and a material index names another texture in the next
+level, so the system forgets its face entities and materials and forces one rebuild when the
+`World` resource changes.
+
+The entity's mesh is built once: a cel animation, a scroll or a light change on a changed face
+does not reach it, and it keeps a standard material when the level shader is on. That is a
+`shortcut:` in the system. Level 3, where `03_paddlepool` calls both verbs, has no gate, and the
+headless checks do not run the renderer, so the face on screen is not checked; a windowed run of
+that level is the remaining confirmation.
+
+Readings: 657 tests pass. The `--cog-check`, `--save` and `--pickup` checks pass headless. The
+route gate passes its oracle with 2 mismatches against the retail prefix, and the audio gate
+reads its one drift.

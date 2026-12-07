@@ -164,6 +164,39 @@ impl SurfaceScene {
     ) -> Built {
         build_world(level, geometry, images, hidden, &self.look, only_scrolling)
     }
+
+    /// One surface on its own, as a script's `SetSurfaceMat` or `SetFaceType` leaves it: the polygon
+    /// the batch build would have pushed, drawn with `material` and owned by the sector the level
+    /// lists it under. `None` for a face with no drawable geometry.
+    pub(crate) fn single(
+        &self,
+        level: &jkl::Level,
+        geometry: &crate::collide::LevelGeometry,
+        images: &HashMap<i32, Image>,
+        index: usize,
+        material: i32,
+    ) -> Option<(usize, crate::Batch)> {
+        let surface = level.surfaces.get(index)?;
+        if material < 0 || surface.verts.len() < 3 {
+            return None;
+        }
+        let tex_size = images
+            .get(&material)
+            .map(|img| (img.texture_descriptor.size.width as f32, img.texture_descriptor.size.height as f32))
+            .unwrap_or((1.0, 1.0));
+        let owner = geometry.surface_sectors.get(index).copied().filter(|sector| *sector != usize::MAX);
+        let mut batch = crate::Batch::default();
+        batch.push_polygon(
+            level,
+            surface,
+            tex_size,
+            self.look.cel(index, material),
+            surface_light(&self.look, index, owner),
+            self.look.scroll(index, surface.surfflags),
+            self.look.fullbright(index),
+        );
+        Some((owner?, batch))
+    }
 }
 
 /// The light for a drawn surface. `owner` is the single sector the level lists the surface under;
@@ -372,6 +405,25 @@ mod tests {
             .expect("surface batch keyed by sector and material");
         assert_eq!(batch.indices.len(), 3, "one triangle");
         assert_eq!(built.keys.get(&(0, 0)).map(Vec::as_slice), Some(&[0][..]));
+    }
+
+    /// A face a script changed (`SetSurfaceMat`, `SetFaceType`) is hidden from the level's batches
+    /// and built on its own, with the material the script stored.
+    #[test]
+    fn a_changed_face_leaves_the_batches_and_builds_on_its_own() {
+        let level = triangle_level();
+        let geometry = crate::collide::build(&level);
+        let scene = SurfaceScene::default();
+        let hidden = [0].into_iter().collect::<std::collections::BTreeSet<usize>>();
+
+        let built = scene.build(&level, &geometry, &Default::default(), &hidden, false);
+        assert!(built.batches.is_empty(), "the changed face is still in a level batch");
+        assert_eq!(built.skipped, 1);
+
+        let (sector, batch) = scene.single(&level, &geometry, &Default::default(), 0, 0).expect("the face's own geometry");
+        assert_eq!(sector, 0, "owned by the sector the level lists it under");
+        assert_eq!(batch.indices.len(), 3, "the same triangle, once");
+        assert!(scene.single(&level, &geometry, &Default::default(), 0, -1).is_none(), "a face with no material does not draw");
     }
 
     /// The batch pass reads the claims it is handed; it does not re-derive them from the level.
