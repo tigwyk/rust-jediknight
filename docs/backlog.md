@@ -82,10 +82,16 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
     that the default of 1 kept them out of the automatic switch, was wrong: the mask decides.
     `sithWeapon_ReadConf` (`0x4d6430`, the player's `jk.cfg`) is not ported, so the default is the
     only source.
-11. **Force-power selection** (verified). The port has no current-power slot: `use_bin` sends `activated`
-    at once. All 14 `force_*.cog` handle `selected` by printing the power's name, which never arrives.
-    `sithInventory_SelectPower` `0x4d3330`, `SelectPowerPrior` `0x4d1a30`, `SelectPowerFollowing`
-    `0x4d1b90`, `GetCurPower` `0x4d1770`. Size M, beside `set_current_weapon`.
+11. **Force-power selection** (ported; **not played**). `Runtime::cur_power` (`playerInfo + 0x1350`) is
+    set by `sithInventory_SelectPower` `0x4d3330`, `SelectPowerPrior` `0x4d1a30` and
+    `SelectPowerFollowing` `0x4d1b90`: the old power's Cog hears `deselected`, the new one
+    `selected`. The "force" key (control `0x20`, DIK `0x21`, F) sends the current power's Cog
+    `activated` on the press and `deactivated` on the release, from the player's inventory controls
+    (`0x4d2920`-`0x4d3013`, unnamed in `decomp/`). **Open in that function:** the item keys (control
+    `0x19`/`0x1a`, `sithInventory_FindNextTypeID` to the next item and `SelectItem` `0x4d1440`; the
+    "item" key `0x1b`, DIK `0x1c`, Enter), and the per-bin keys (`0x2a + n`, one per bin with flag
+    `0x100`, from `sithInventory_KeybindInit` `0x4d3120`), which have no default DIK bind. The port
+    has no current-item slot.
 12. **Difficulty** (verified). `sithActor_SetDifficulty` `0x4ecb70` scales health on Easy and Hard; the port
     is Medium only and `getdifficulty` answers `1`. Size M.
 13. **Player look** (not verified). A subsystem read reports that `sithControl_PlayerLook` (`0x4d8f40`, no

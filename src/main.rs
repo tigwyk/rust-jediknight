@@ -13054,6 +13054,9 @@ fn main() {
                     (live_play_drive.before(read_controls), read_controls.before(sith_update), place_camera.after(sith_update)),
                     // `sithControl_Update`'s weapon callback runs before `sithUpdate` (`0x4d5830`).
                     fire_player.after(demo_aim).after(read_controls).before(sith_update),
+                    // The player's inventory controls (`0x4d2920`-`0x4d3013`, unnamed in `decomp/`):
+                    // the force-power keys, before `sithUpdate` with the weapon keys.
+                    power_keys.after(read_controls).before(sith_update),
                     cull_sectors,
                     rebuild_surfaces,
                     sky_follows_camera,
@@ -14031,6 +14034,7 @@ fn carry_from_save(path: &std::path::Path) -> Result<runtime::CarryOver, String>
         inv: bins.iter().map(|bin| (bin.bin as i32, bin.value())).collect(),
         weapon: None,
         cur_bin: 0,
+        cur_power: 0,
         saber: None,
         jk_flags: 0,
         // The bin table is the part the autosave format keeps; health matches retail's autosaves.
@@ -26272,6 +26276,51 @@ fn demo_aim(
     }
 }
 
+/// The force-power keys of the player's inventory controls (`0x4d2920`-`0x4d3013`, in the
+/// disassembly, unnamed in `decomp/`), every frame before `sithUpdate`. The binds are
+/// `sithControl_RegisterKeyboardBindings` (`0x4d7d40`): control `0x1e` (the walk upwards) on DIK
+/// `0x28` (`'`) and `0x12` (E), control `0x1f` (the walk downwards) on DIK `0x27` (`;`) and
+/// `0x10` (Q), and control `0x20` ("force") on DIK `0x21` (F). Each walk runs once per press
+/// (`sithControl_GetKey` counts the presses; a frame sees one), and `0x20` is an edge: `activated`
+/// on the press, `deactivated` on the release, to the current power's Cog.
+fn power_keys(keys: Res<ButtonInput<KeyCode>>, sim: Option<ResMut<Sim>>, world: Option<Res<World>>) {
+    let (Some(mut sim), Some(world)) = (sim, world) else { return };
+    let handle = sim.world.clone();
+    let Some(player) = handle.borrow().local_player() else { return };
+    // The function is the type-10 (player) thing's and returns at once for a dead one (thing
+    // flags `0x200`).
+    if handle.borrow().player_dead {
+        return;
+    }
+    let before = handle.borrow().pending_messages.len();
+    {
+        let mut rt = handle.borrow_mut();
+        // The engine reads the "force" key first (`0x4d2b8f`), then the two walks (`0x4d2f71`): a
+        // walk the same frame deselects the power the key just activated and clears its word.
+        rt.power_key(player, keys.pressed(KeyCode::KeyF));
+        for key in [KeyCode::Quote, KeyCode::KeyE] {
+            if keys.just_pressed(key) {
+                rt.sith_inventory_select_power_prior(player);
+            }
+        }
+        for key in [KeyCode::Semicolon, KeyCode::KeyQ] {
+            if keys.just_pressed(key) {
+                rt.sith_inventory_select_power_following(player);
+            }
+        }
+    }
+    let level = &*world;
+    // What the Cogs send in turn runs at once too; bounded like the bus, as `fire_player` does.
+    for _round in 0..8 {
+        let at = before.min(handle.borrow().pending_messages.len());
+        let sent = handle.borrow_mut().pending_messages.split_off(at);
+        if sent.is_empty() {
+            break;
+        }
+        deliver_pending_messages(&level.cogs, &mut sim, sent);
+    }
+}
+
 /// `sithWeapon_ProcessWeaponControls` (`0x4d5830`) for the local player, every frame before
 /// `sithUpdate`: the weapon keys `1`..`0` and `[`/`]` (previous/next) select, and the fire buttons
 /// (left mode 0, right mode 1) send the current weapon's Cog `activated`/`deactivated`. The messages
@@ -32553,6 +32602,39 @@ mod registration_tests {
             !sim.world.borrow().ai_fire_view.get(&1).is_some_and(|view| view.sight == 0),
             "the first AI tick after a level swap saw through the wall: the hand-off ran too late"
         );
+    }
+
+    /// The player's inventory controls read the "force" key (`0x20`) before the power walks
+    /// (`0x1e`/`0x1f`): a walk in the same frame deselects the power the key just activated and
+    /// clears the key's word. The other order would leave the new power activated.
+    #[test]
+    fn the_force_key_is_read_before_the_power_walks() {
+        let mut world = bare_world(HashMap::new());
+        world.level = jkl::parse("World templates 1\nwalkplayer none type=player health=100\nend\nWorld things 1\n0: walkplayer kyle 0 0 0 0 0 0 0\nend\n");
+        let handle = runtime::Runtime::handle(&world.level);
+        {
+            let mut rt = handle.borrow_mut();
+            for bin in [21, 22] {
+                rt.item_flags.insert(bin, 0x109);
+                rt.inv_available.insert(bin, true);
+                rt.bin_cog_index.insert(bin, 0);
+            }
+            rt.cur_power = 21;
+        }
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(Sim {
+                world: handle.clone(), instances: Vec::new(), entities: HashMap::new(),
+                elapsed: 0.0, reported: 0.0, escaped: Default::default(),
+            })
+            .insert_resource(ButtonInput::<KeyCode>::default())
+            .add_systems(Update, power_keys);
+        // F ("force") and `;` (control `0x1f`) in one frame.
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyF);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Semicolon);
+        app.update();
+        let (cur_power, power_active) = { let rt = handle.borrow(); (rt.cur_power, rt.power_active) };
+        assert_eq!((cur_power, power_active), (22, false), "the key first, then the walk cleared its word");
     }
 
     /// The draw for a changed face: `SetSurfaceMat` and `SetFaceType` take the face out of the
