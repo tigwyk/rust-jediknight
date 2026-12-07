@@ -13002,3 +13002,68 @@ not ported.
 Readings: 658 tests pass. The `--cog-check`, `--save`, `--pickup` and `--weapons` checks pass
 headless. The route gate passes its oracle with 2 mismatches against the retail prefix, and the
 audio gate reads its one drift.
+
+## Force powers are selected and the "force" key reaches the current one (backlog: tier 1, item 11)
+
+The port had no current-power slot: the inventory strip's Enter sent `activated` straight to a bin's
+Cog, and the `selected` message every `force_*.cog` answers with the power's name never went out.
+
+`Runtime::cur_power` is `playerInfo + 0x1350` (`sithInventory_GetCurPower` `0x4d1770`), which
+`sithInventory_ResetInventory` (`0x4d2560`) starts at 0. `sith_inventory_select_power` is
+`sithInventory_SelectPower` (`0x4d3330`): a bin below 0, one whose `items.dat` flags lack `0x1` or
+`0x8`, or one the player does not have available (flag `0x4`) changes nothing; otherwise the old
+power's Cog hears `deselected` (0x12) and, if `DAT_008339e8` is set, `deactivated` (0x15) with the
+word cleared, the new one hears `selected` (0x11), and the slot moves. The two walks,
+`SelectPowerPrior` (`0x4d1a30`, upwards, 200 wrapping to 0) and `SelectPowerFollowing`
+(`0x4d1b90`, downwards, 0 wrapping to 199), take the first bin that passes the same test, deselect
+the current one whether or not they find one, and move the slot only on a find. Each message is
+`SendMessage(cog, msg, 1, bin, 3, player, 0)`.
+
+The keys are the player's inventory controls, one function ending at `0x4d3013` that has no name
+in `decomp/` and was read from the disassembly. Control `0x20` is read first: an edge on
+`DAT_008339e8` (`Runtime::power_active`). A press that finds it clear sets it at once and, if the
+current power is not below 0, `now` is not below the bin's next-fire word (the one `ActivateBin`
+and `SetBinWait` set), the bin is available and has a Cog, sends `activated` as `SendMessage(cog,
+1, 1, bin, 3, player, 0)`; a release that finds it set clears it at once and sends `deactivated`
+(0x15) with a `0` in that slot. Controls `0x1e` and `0x1f` then run the walks once per press. The
+binds are `sithControl_RegisterKeyboardBindings` (`0x4d7d40`): `0x1e` on DIK `0x28` (`'`) and
+`0x12` (E), `0x1f` on DIK `0x27` (`;`) and `0x10` (Q), `0x20` on DIK `0x21` (F). The system
+`power_keys` reads them in that order before `sithUpdate` and drains what the Cogs send at once,
+as `fire_player` does. A walk in the same frame as a press deselects the power the press activated.
+
+`cur_power` and `power_active` are saved beside `cur_bin`, as `sithDSS_SyncGameState` (`0x4fa420`)
+stores `+0x134c`, `+0x1350` and `DAT_008339e8`, and `Runtime::carry` takes `cur_power` across a
+level change with the inventory. That the engine keeps `+0x1350` across a level change is an
+inference from `playerInfo` holding the inventory the port already carries; it was not read. The
+key's word is not carried: the new level's first frame finds the key released.
+
+`SetBinWait(player, bin, wait)` is `sithInventory_SetBinWait` (`0x4d32f0`): for a registered bin it
+stores `wait + now` in that same next-fire word. The port's verb kept the raw `wait` in a map
+nothing read, so a power Cog's cooldown never held the key; it now writes `Runtime::bin_fire` and
+the map is gone.
+
+Not ported from that function: the item keys (`0x19`/`0x1a` walk to the next item with flag `0x2`
+through `sithInventory_FindNextTypeID` and call `SelectItem` `0x4d1440`; `0x1b`, Enter, sends the
+current item's Cog `activated`/`deactivated`). The per-bin keys are `sithInventory_KeybindInit`
+(`0x4d3120`): one control (`0x2a + n`) for each bin whose flags carry `0x100`, the fourteen powers,
+each registered with no key function and given no DIK bind by `sithControl_RegisterKeyboardBindings`.
+The port has no current-item slot.
+
+A conflict for the user: the engine's second bind for control `0x1e` is E, and the port already
+uses E for use/activate. Both now act on one press. The port's own weapon keys (`[` and `]`) are
+not the engine's binds for controls `0x1c`/`0x1d` (DIK `0x35` and `0x22`, and `0x34`); that was
+not changed here. Nothing was played with the keys: the windowed check was not asked for.
+
+Readings: 660 tests pass. The `--cog-check`, `--save`, `--pickup`, `--weapons`, `--force jump`,
+`--force speed` and `--force healing`
+checks pass headless. The route gate passes its oracle with 2 mismatches against the retail prefix.
+
+**The audio gate's fixture compare fails on this branch:** `shothit02.wav` lands at tick 468 where
+the fixture has 504 (36 ticks early), in both replays, and the gate stops before its door and
+schedule phases. `main` passes. The branch's diff only adds code, and the new system does nothing
+without a key pressed, so the cause was tested: on `main`, adding an empty system (`|| {}`) to the
+same `Update` tuple gives the same 36-tick shift. The port's sound order depends on the system
+graph, not only on the constraints: two systems with no order between them both reach that sound,
+and the scheduler's tie-break changes when the graph changes. Which pair was not located; the fix
+is an explicit `.before`/`.after` between them, found by constraining candidates until `main`'s
+empty-system variant passes.

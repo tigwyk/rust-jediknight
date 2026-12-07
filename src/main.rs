@@ -14031,6 +14031,7 @@ fn carry_from_save(path: &std::path::Path) -> Result<runtime::CarryOver, String>
         inv: bins.iter().map(|bin| (bin.bin as i32, bin.value())).collect(),
         weapon: None,
         cur_bin: 0,
+        cur_power: 0,
         saber: None,
         jk_flags: 0,
         // The bin table is the part the autosave format keeps; health matches retail's autosaves.
@@ -32553,6 +32554,39 @@ mod registration_tests {
             !sim.world.borrow().ai_fire_view.get(&1).is_some_and(|view| view.sight == 0),
             "the first AI tick after a level swap saw through the wall: the hand-off ran too late"
         );
+    }
+
+    /// The player's inventory controls read the "force" key (`0x20`) before the power walks
+    /// (`0x1e`/`0x1f`): a walk in the same frame deselects the power the key just activated and
+    /// clears the key's word. The other order would leave the new power activated.
+    #[test]
+    fn the_force_key_is_read_before_the_power_walks() {
+        let mut world = bare_world(HashMap::new());
+        world.level = jkl::parse("World templates 1\nwalkplayer none type=player health=100\nend\nWorld things 1\n0: walkplayer kyle 0 0 0 0 0 0 0\nend\n");
+        let handle = runtime::Runtime::handle(&world.level);
+        {
+            let mut rt = handle.borrow_mut();
+            for bin in [21, 22] {
+                rt.item_flags.insert(bin, 0x109);
+                rt.inv_available.insert(bin, true);
+                rt.bin_cog_index.insert(bin, 0);
+            }
+            rt.cur_power = 21;
+        }
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(Sim {
+                world: handle.clone(), instances: Vec::new(), entities: HashMap::new(),
+                elapsed: 0.0, reported: 0.0, escaped: Default::default(),
+            })
+            .insert_resource(ButtonInput::<KeyCode>::default())
+            .add_systems(Update, power_keys);
+        // F ("force") and `;` (control `0x1f`) in one frame.
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyF);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Semicolon);
+        app.update();
+        let (cur_power, power_active) = { let rt = handle.borrow(); (rt.cur_power, rt.power_active) };
+        assert_eq!((cur_power, power_active), (22, false), "the key first, then the walk cleared its word");
     }
 
     /// The draw for a changed face: `SetSurfaceMat` and `SetFaceType` take the face out of the

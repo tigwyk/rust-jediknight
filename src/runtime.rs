@@ -1185,6 +1185,10 @@ pub struct Snapshot {
     pub inv: BTreeMap<i32, f32>,
     pub weapon: Option<String>,
     pub cur_bin: i32,
+    /// The current force power and the "force" key's word (`DAT_008339e8`), saved as the engine's
+    /// `sithDSS_SyncGameState` saves them.
+    pub cur_power: i32,
+    pub power_active: bool,
     pub saber: Option<SaberInfo>,
     pub adjoin_flags: Vec<u16>,
     pub sector_light: Vec<f32>,
@@ -1227,6 +1231,8 @@ impl Snapshot {
         out.extend_from_slice(&(weapon.len() as u16).to_le_bytes());
         out.extend_from_slice(weapon.as_bytes());
         out.extend_from_slice(&self.cur_bin.to_le_bytes());
+        out.extend_from_slice(&self.cur_power.to_le_bytes());
+        out.push(u8::from(self.power_active));
         match &self.saber {
             Some(blade) => {
                 out.push(1);
@@ -1468,6 +1474,8 @@ impl Snapshot {
         let weapon = at.text()?;
         save.weapon = (!weapon.is_empty()).then_some(weapon);
         save.cur_bin = at.i32()?;
+        save.cur_power = at.i32()?;
+        save.power_active = at.u8()? != 0;
         if at.u8()? != 0 {
             save.saber = Some(SaberInfo {
                 side: at.text()?,
@@ -1851,6 +1859,9 @@ pub struct CarryOver {
     pub inv: BTreeMap<i32, f32>,
     pub weapon: Option<String>,
     pub cur_bin: i32,
+    /// The current force power, which lives in the same `playerInfo`, and the "force" key's word,
+    /// which a new level's first frame finds clear.
+    pub cur_power: i32,
     pub saber: Option<SaberInfo>,
     pub jk_flags: u32,
     /// Health is `jkPlayer_*` state too, so a level change keeps it. The shield bar is inventory
@@ -3064,6 +3075,13 @@ pub struct Runtime {
     /// `ActivateBin` activated it, its fire delay and its next fire, each -1 when unset. Absent is all
     /// -1. `sithInventory_SendFire` sends the bin's Cog `fire` on that cadence.
     pub bin_fire: BTreeMap<i32, BinFire>,
+    /// The current force power (`playerInfo + 0x1350`, `sithInventory_GetCurPower` `0x4d1770`),
+    /// which `sithInventory_SelectPower` (`0x4d3330`) sets. `sithInventory_ResetInventory`
+    /// (`0x4d2560`) starts a new game at 0.
+    pub cur_power: i32,
+    /// `DAT_008339e8`: the "force" key (`0x20`) is held and its `activated` went to the current
+    /// power's Cog, so the Cog has had the press and awaits the release.
+    pub power_active: bool,
     /// Hits that wait for the Cog host: a cog-linked thing's `damaged` handlers run inside the hit
     /// and the player's item Cogs broadcast from inside theirs ([`Self::flush_damage`]); what is
     /// left when the update ends lands without a host.
@@ -3072,7 +3090,6 @@ pub struct Runtime {
     /// flush queued hits with a Cog host: that is when a hit with none waits for it.
     in_thing_update: bool,
     flush_at_hand: bool,
-    pub bin_wait: BTreeMap<i32, f32>,
     /// Seconds this world has been stepped, which the hold timers read.
     pub time: f32,
     /// `sithUpdate`'s wrapping frame counter (`DAT_008ee640`).
@@ -4237,10 +4254,11 @@ impl Runtime {
             inv_available: BTreeMap::new(),
             inv_activated: BTreeMap::new(),
             bin_fire: BTreeMap::new(),
+            cur_power: 0,
+            power_active: false,
             pending_damage: Vec::new(),
             in_thing_update: false,
             flush_at_hand: false,
-            bin_wait: BTreeMap::new(),
             time: 0.0,
             update_frame: 0,
             rendered_frame: BTreeMap::new(),
@@ -13796,7 +13814,7 @@ impl Runtime {
     }
 
     /// The Cog an inventory bin's `items.dat` row names (`sithInventory_GetType(bin)->cog`, `+0x8c`).
-    fn bin_cog(&self, bin: i32) -> Option<i32> {
+    pub(crate) fn bin_cog(&self, bin: i32) -> Option<i32> {
         self.bin_cog_index.get(&bin).copied()
     }
 
@@ -13972,6 +13990,99 @@ impl Runtime {
     pub(crate) fn sith_weapon_send(&mut self, cog: i32, msg: &'static str, sender_ref: i32, player: usize) {
         let Some(instance) = self.cog_instance(cog) else { return };
         let identity = SourceSender { source_type: 1, source: sender_ref, sender_type: THING_SOURCE, sender: player as i32 };
+        self.pending_messages.push((instance, msg, [0.0; 2], None, Some(identity)));
+    }
+
+    /// The bins `sithInventory_SelectPower` and its two walks accept: one `items.dat` registers
+    /// (flag `0x1`), that is a force power (flag `0x8`), and the player has available (flag `0x4`).
+    fn power_ok(&self, bin: i32) -> bool {
+        self.item_flags.get(&bin).is_some_and(|flags| flags & 0x8 != 0) && self.inventory_available(bin)
+    }
+
+    /// The old power's Cog hears `deselected` (0x12), and `deactivated` (0x15) if the "force" key
+    /// had activated it; the key's `DAT_008339e8` clears with it. Shared by the three selectors.
+    fn power_deselect(&mut self, player: usize, bin: i32) {
+        if let Some(cog) = self.bin_cog(bin) {
+            self.sith_weapon_send(cog, "deselected", bin, player);
+            if self.power_active {
+                self.sith_weapon_send(cog, "deactivated", bin, player);
+                self.power_active = false;
+            }
+        }
+    }
+
+    /// `sithInventory_SelectPower` (`0x4d3330`): `bin` becomes the current power. Its Cog hears
+    /// `selected` (0x11), the one before it `deselected`. Nothing for a bin below 0, one the level
+    /// does not list as a power, or one the player cannot use.
+    pub(crate) fn sith_inventory_select_power(&mut self, player: usize, bin: i32) {
+        if bin < 0 || !self.power_ok(bin) {
+            return;
+        }
+        self.power_deselect(player, self.cur_power);
+        if let Some(cog) = self.bin_cog(bin) {
+            self.sith_weapon_send(cog, "selected", bin, player);
+        }
+        self.cur_power = bin;
+    }
+
+    /// `sithInventory_SelectPowerPrior` (`0x4d1a30`): the next power above the current one, wrapping
+    /// at 200 to 0. The current one is deselected even when nothing replaces it; the slot moves
+    /// only on a find.
+    pub(crate) fn sith_inventory_select_power_prior(&mut self, player: usize) {
+        let found = (1..200).map(|step| (self.cur_power + step).rem_euclid(200)).find(|bin| self.power_ok(*bin));
+        self.power_deselect(player, self.cur_power);
+        if let Some(found) = found {
+            if let Some(cog) = self.bin_cog(found) {
+                self.sith_weapon_send(cog, "selected", found, player);
+            }
+            self.cur_power = found;
+        }
+    }
+
+    /// `sithInventory_SelectPowerFollowing` (`0x4d1b90`): the same walk downwards, wrapping at 0
+    /// to 199.
+    pub(crate) fn sith_inventory_select_power_following(&mut self, player: usize) {
+        let found = (1..200).map(|step| (self.cur_power - step).rem_euclid(200)).find(|bin| self.power_ok(*bin));
+        self.power_deselect(player, self.cur_power);
+        if let Some(found) = found {
+            if let Some(cog) = self.bin_cog(found) {
+                self.sith_weapon_send(cog, "selected", found, player);
+            }
+            self.cur_power = found;
+        }
+    }
+
+    /// The "force" key (`0x20`) of the player's inventory controls (`0x4d2b8f`-`0x4d2c6d` in the
+    /// disassembly; the function has no name in `decomp/`). A press that finds `power_active`
+    /// clear sets it at once, then, if the current power is not below 0, is available, has a Cog
+    /// and is not waiting (`now` is not below the bin's next-fire word, `playerInfo + bin*0x18 +
+    /// 0x14`, the one `ActivateBin` and `SetBinWait` set), sends `SendMessage(cog, activated, 1,
+    /// bin, 3, player, 0)`. A release that finds it set clears it at once, then sends the same
+    /// with `deactivated` (0x15) and a `0` in the slot the press has `1` in.
+    pub(crate) fn power_key(&mut self, player: usize, held: bool) {
+        let bin = self.cur_power;
+        if held && !self.power_active {
+            self.power_active = true;
+            let waiting = self.bin_fire.get(&bin).is_some_and(|fire| self.time < fire.next_fire);
+            if bin >= 0 && !waiting && self.inventory_available(bin)
+                && let Some(cog) = self.bin_cog(bin)
+            {
+                self.send_slot(cog, "activated", bin, player, 1);
+            }
+        } else if !held && self.power_active {
+            self.power_active = false;
+            if bin >= 0 && self.inventory_available(bin)
+                && let Some(cog) = self.bin_cog(bin)
+            {
+                self.send_slot(cog, "deactivated", bin, player, 0);
+            }
+        }
+    }
+
+    /// `sithCog_SendMessage(cog, msg, slot, senderRef, 3, player, 0)` through the frame's bus.
+    fn send_slot(&mut self, cog: i32, msg: &'static str, sender_ref: i32, player: usize, slot: i32) {
+        let Some(instance) = self.cog_instance(cog) else { return };
+        let identity = SourceSender { source_type: slot, source: sender_ref, sender_type: THING_SOURCE, sender: player as i32 };
         self.pending_messages.push((instance, msg, [0.0; 2], None, Some(identity)));
     }
 
@@ -16079,6 +16190,10 @@ impl Runtime {
             inv: self.inv.clone(),
             weapon: self.weapon.clone(),
             cur_bin: self.cur_bin,
+            // `sithDSS_SyncGameState` (`0x4fa420`) stores `+0x1348`, `+0x134c` and `+0x1350` in a
+            // row, then `DAT_008339e8` among the key words.
+            cur_power: self.cur_power,
+            power_active: self.power_active,
             saber: self.saber.get(&self.player_thing()).cloned(),
             adjoin_flags: self.adjoin_flags.clone(),
             sector_light: self.sectors.iter().map(|s| s.light).collect(),
@@ -16269,6 +16384,8 @@ impl Runtime {
         self.inv = save.inv.clone();
         self.weapon = save.weapon.clone();
         self.cur_bin = save.cur_bin;
+        self.cur_power = save.cur_power;
+        self.power_active = save.power_active;
         // A save is never written for a dead player (`sithGamesave_Save` refuses `0x200`).
         self.player_dead = false;
         self.restore_requested = false;
@@ -16447,6 +16564,7 @@ impl Runtime {
             inv: self.inv.clone(),
             weapon: self.weapon.clone(),
             cur_bin: self.cur_bin,
+            cur_power: self.cur_power,
             saber: self.saber.get(&player).cloned(),
             jk_flags: self.things.get(player).map(|t| t.jk_flags).unwrap_or(0),
             health: self.things.get(player).map(|t| t.health).unwrap_or(0.0),
@@ -16467,6 +16585,7 @@ impl Runtime {
         }
         self.weapon = carry.weapon.clone();
         self.cur_bin = carry.cur_bin;
+        self.cur_power = carry.cur_power;
         if let Some(blade) = &carry.saber {
             let player = self.player_thing();
             self.saber.insert(player, blade.clone());
@@ -18075,7 +18194,12 @@ impl Runtime {
             "getparam" => Value::Num(usize::try_from(idx(0)).ok().and_then(|i| self.last_params.get(i)).copied().unwrap_or(0.0)),
 
             "setbinwait" => {
-                self.bin_wait.insert(idx(1) as i32, num(2) as f32);
+                // `sithInventory_SetBinWait` (`0x4d32f0`): a registered bin's next-fire word, the
+                // one `ActivateBin` sets and the "force" key's press and `SendFire` wait on.
+                let (bin, wait) = (idx(1) as i32, num(2) as f32);
+                if self.item_flags.contains_key(&bin) {
+                    self.bin_fire.entry(bin).or_default().next_fire = self.time + wait;
+                }
                 Value::Nil
             }
             // `GetAttachFlags` and `GetThingAttachFlags` share the handler at `0x5034f0`.
@@ -22769,6 +22893,99 @@ mod tests {
                 _ => COG_NO_ANSWER,
             }
         }
+    }
+    /// `sithInventory_SelectPower` (`0x4d3330`), `SelectPowerPrior` (`0x4d1a30`),
+    /// `SelectPowerFollowing` (`0x4d1b90`) and the "force" key: each message as `SendMessage(cog,
+    /// msg, 1, bin, 3, player, 0)`, and the key's release with a `0` in that slot.
+    #[test]
+    fn force_powers_are_selected_and_the_force_key_reaches_the_current_one() {
+        let (mut rt, player) = selection_runtime();
+        // `items.dat`'s power rows: `0x108` (jump, speed, seeing, pull, ...), `0x118` (absorb,
+        // protection), and an unavailable one.
+        for bin in [21, 22, 28, 30] {
+            rt.item_flags.insert(bin, 0x108);
+            rt.inv.insert(bin, 1.0);
+            rt.bin_cog_index.insert(bin, bin + 9);
+        }
+        for (bin, available) in [(21, true), (22, true), (28, false), (30, true)] {
+            rt.inv_available.insert(bin, available);
+        }
+        let sent = |rt: &mut Runtime| {
+            rt.pending_messages
+                .drain(..)
+                .map(|(_, label, _, _, id)| (label, id.map(|id| (id.source, id.source_type))))
+                .collect::<Vec<_>>()
+        };
+        let key = |rt: &mut Runtime, held: bool| rt.power_key(player, held);
+
+        rt.sith_inventory_select_power(player, 21);
+        assert_eq!((rt.cur_power, sent(&mut rt)), (21, vec![("selected", Some((21, 1)))]));
+        key(&mut rt, true);
+        assert_eq!(sent(&mut rt), [("activated", Some((21, 1)))]);
+        assert!(rt.power_active);
+        key(&mut rt, true);
+        assert!(sent(&mut rt).is_empty(), "a held key does not activate twice");
+
+        rt.sith_inventory_select_power_prior(player);
+        assert_eq!(rt.cur_power, 22);
+        assert_eq!(
+            sent(&mut rt),
+            [("deselected", Some((21, 1))), ("deactivated", Some((21, 1))), ("selected", Some((22, 1)))]
+        );
+        assert!(!rt.power_active, "the selection cleared the key's word");
+        key(&mut rt, false);
+        assert!(sent(&mut rt).is_empty(), "a release after that sends nothing");
+
+        rt.sith_inventory_select_power_following(player);
+        assert_eq!(
+            (rt.cur_power, sent(&mut rt)),
+            (21, vec![("deselected", Some((22, 1))), ("selected", Some((21, 1)))])
+        );
+        // Down from 21: 28 is not available, so the walk wraps over 199..22 and finds 30.
+        rt.sith_inventory_select_power_following(player);
+        assert_eq!(
+            (rt.cur_power, sent(&mut rt)),
+            (30, vec![("deselected", Some((21, 1))), ("selected", Some((30, 1)))])
+        );
+        // Up from 30: nothing above, nothing below that is available except 21 and 22.
+        rt.sith_inventory_select_power_prior(player);
+        assert_eq!(rt.cur_power, 21, "the walk wraps at 200 to 0");
+        assert_eq!(sent(&mut rt), [("deselected", Some((30, 1))), ("selected", Some((21, 1)))]);
+        rt.sith_inventory_select_power(player, 28);
+        rt.sith_inventory_select_power(player, -1);
+        assert_eq!((rt.cur_power, sent(&mut rt).len()), (21, 0), "an unavailable or negative bin changes nothing");
+        key(&mut rt, true);
+        key(&mut rt, false);
+        assert_eq!(sent(&mut rt), [("activated", Some((21, 1))), ("deactivated", Some((21, 0)))]);
+        assert!(!rt.power_active);
+
+        // The press waits while `now` is below the bin's next-fire word; the word is still set, so
+        // the release sends `deactivated`.
+        rt.bin_fire.insert(21, BinFire { next_fire: 10.0, ..Default::default() });
+        rt.time = 5.0;
+        key(&mut rt, true);
+        assert!(rt.power_active && sent(&mut rt).is_empty(), "no `activated` while the bin waits");
+        key(&mut rt, false);
+        assert_eq!(sent(&mut rt), [("deactivated", Some((21, 0)))]);
+        rt.time = 10.0;
+        key(&mut rt, true);
+        assert_eq!(sent(&mut rt), [("activated", Some((21, 1)))], "the word reached, the press goes out");
+
+        // `sithDSS_SyncGameState` saves `+0x1350` and `DAT_008339e8` with the weapon slot.
+        let restored = Snapshot::from_bytes(&rt.snapshot().to_bytes()).expect("the port's own layout");
+        assert_eq!((restored.cur_power, restored.power_active), (21, true));
+
+        // `SetBinWait(player, bin, wait)` is the same word: `wait + now`, a registered bin only.
+        assert_eq!(rt.bin_fire[&21].next_fire, 10.0);
+        rt.call("SetBinWait", &[Value::Num(player as f64), Value::Num(21.0), Value::Num(1.0)]);
+        rt.call("SetBinWait", &[Value::Num(player as f64), Value::Num(29.0), Value::Num(5.0)]);
+        assert_eq!(rt.bin_fire[&21].next_fire, 11.0);
+        assert!(!rt.bin_fire.contains_key(&29), "an unregistered bin gets no word");
+        key(&mut rt, false);
+        assert_eq!(sent(&mut rt), [("deactivated", Some((21, 0)))]);
+        rt.time = 10.5;
+        key(&mut rt, true);
+        assert!(rt.power_active && sent(&mut rt).is_empty(), "the Cog's own wait holds the press");
     }
 
     /// `sithWeapon_SelectWeapon` (`0x4d52d0`): ask the incoming Cog `autoselect(-1)`, refuse on a
