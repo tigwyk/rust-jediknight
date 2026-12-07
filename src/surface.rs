@@ -166,7 +166,7 @@ impl SurfaceScene {
     }
 
     /// One surface on its own, as a script's `SetSurfaceMat` or `SetFaceType` leaves it: the polygon
-    /// the batch build would have pushed, drawn with `material` and owned by the sector the level
+    /// the batch build would have pushed, drawn with `material` and lit by the sector the level
     /// lists it under. `None` for a face with no drawable geometry.
     pub(crate) fn single(
         &self,
@@ -175,7 +175,7 @@ impl SurfaceScene {
         images: &HashMap<i32, Image>,
         index: usize,
         material: i32,
-    ) -> Option<(usize, crate::Batch)> {
+    ) -> Option<crate::Batch> {
         let surface = level.surfaces.get(index)?;
         if material < 0 || surface.verts.len() < 3 {
             return None;
@@ -195,7 +195,7 @@ impl SurfaceScene {
             self.look.scroll(index, surface.surfflags),
             self.look.fullbright(index),
         );
-        Some((owner?, batch))
+        Some(batch)
     }
 }
 
@@ -420,8 +420,7 @@ mod tests {
         assert!(built.batches.is_empty(), "the changed face is still in a level batch");
         assert_eq!(built.skipped, 1);
 
-        let (sector, batch) = scene.single(&level, &geometry, &Default::default(), 0, 0).expect("the face's own geometry");
-        assert_eq!(sector, 0, "owned by the sector the level lists it under");
+        let batch = scene.single(&level, &geometry, &Default::default(), 0, 0).expect("the face's own geometry");
         assert_eq!(batch.indices.len(), 3, "the same triangle, once");
         assert!(scene.single(&level, &geometry, &Default::default(), 0, -1).is_none(), "a face with no material does not draw");
     }

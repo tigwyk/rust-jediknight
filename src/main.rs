@@ -22572,7 +22572,7 @@ fn rebuild_surfaces(
     mut commands: Commands,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
-    mut face_entities: Local<std::collections::BTreeMap<usize, (i32, bool, Entity)>>,
+    mut face_entities: Local<std::collections::BTreeMap<(usize, usize), (i32, bool, Entity)>>,
     mut face_materials: Local<HashMap<(i32, bool), Handle<StandardMaterial>>>,
     mut seen: Local<(u32, u32, u32)>,
 ) {
@@ -22643,20 +22643,27 @@ fn rebuild_surfaces(
     // the script set the `0x2` face flag. shortcut: the entity's mesh is built once, so a cel
     // animation, a scroll or a light change on such a face does not reach it, and it keeps a
     // standard material when the level shader is on.
-    // A face that changed again (its material, or the blend) is replaced, not kept.
-    face_entities.retain(|surface, (material, blended, entity)| {
-        let keep = own.contains(&(*surface, *material, *blended));
+    // A face that changed again (its material, or the blend) is replaced, not kept. It has one
+    // entity per sector that claims it, as the batch build draws it in each, so hiding one
+    // claimant leaves the others; a face nobody claims has none (`usize::MAX`, as its batch key).
+    let claimed = |surface: usize| -> Vec<usize> {
+        collisions
+            .0
+            .surface_claims
+            .get(surface)
+            .filter(|claims| !claims.is_empty())
+            .cloned()
+            .unwrap_or_else(|| vec![usize::MAX])
+    };
+    face_entities.retain(|(surface, sector), (material, blended, entity)| {
+        let keep = own.contains(&(*surface, *material, *blended)) && claimed(*surface).contains(sector);
         if !keep {
             commands.entity(*entity).despawn();
         }
         keep
     });
     for (surface, material, blended) in own {
-        if face_entities.contains_key(&surface) {
-            continue;
-        }
-        let Some((sector, batch)) = scene.single(&world.level, &collisions.0, &world.images, surface, material)
-        else {
+        let Some(batch) = scene.single(&world.level, &collisions.0, &world.images, surface, material) else {
             continue;
         };
         let handle = face_materials
@@ -22674,10 +22681,15 @@ fn rebuild_surfaces(
                 materials.add(drawn)
             })
             .clone();
-        let entity = commands
-            .spawn((Mesh3d(meshes.add(to_mesh(batch))), MeshMaterial3d(handle), SectorId(sector), LevelEntity))
-            .id();
-        face_entities.insert(surface, (material, blended, entity));
+        for sector in claimed(surface) {
+            if face_entities.contains_key(&(surface, sector)) {
+                continue;
+            }
+            let entity = commands
+                .spawn((Mesh3d(meshes.add(to_mesh(batch.clone()))), MeshMaterial3d(handle.clone()), SectorId(sector), LevelEntity))
+                .id();
+            face_entities.insert((surface, sector), (material, blended, entity));
+        }
     }
 }
 
@@ -32541,6 +32553,79 @@ mod registration_tests {
             !sim.world.borrow().ai_fire_view.get(&1).is_some_and(|view| view.sight == 0),
             "the first AI tick after a level swap saw through the wall: the hand-off ran too late"
         );
+    }
+
+    /// The draw for a changed face: `SetSurfaceMat` and `SetFaceType` take the face out of the
+    /// level's batches and give it one entity of its own, which is replaced, not duplicated, when
+    /// the face changes again.
+    #[test]
+    fn a_changed_face_draws_once_and_is_replaced_when_it_changes_again() {
+        let mut world = bare_world(HashMap::new());
+        world.level.vertices = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        world.level.texverts = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        world.level.materials = vec!["first.mat".into(), "water.mat".into()];
+        world.level.sectors = vec![jkl::Sector { surfaces: (0, 1), ..Default::default() }];
+        world.level.surfaces = vec![jkl::Surface {
+            material: 0,
+            surfflags: 0,
+            faceflags: 0,
+            geo: 4,
+            adjoin: -1,
+            verts: vec![(0, 0), (1, 1), (2, 2)],
+            intensities: vec![1.0; 3],
+            normal: [0.0, 0.0, 1.0],
+        }];
+        let geometry = collide::build(&world.level);
+        let handle = runtime::Runtime::handle(&world.level);
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(Sim {
+                world: handle.clone(),
+                instances: Vec::new(),
+                entities: HashMap::new(),
+                elapsed: 0.0,
+                reported: 0.0,
+                escaped: Default::default(),
+            })
+            .insert_resource(SurfaceBatches::default())
+            .insert_resource(Collision(std::sync::Arc::new(geometry)))
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<Image>::default())
+            .add_systems(Update, rebuild_surfaces);
+        fn faces(app: &mut App) -> Vec<(Entity, Handle<Mesh>, Handle<StandardMaterial>, usize)> {
+            let mut query = app
+                .world_mut()
+                .query_filtered::<(Entity, &Mesh3d, &MeshMaterial3d<StandardMaterial>, &SectorId), With<crate::LevelEntity>>();
+            query
+                .iter(app.world())
+                .map(|(entity, mesh, material, sector)| (entity, mesh.0.clone(), material.0.clone(), sector.0))
+                .collect()
+        }
+        fn blend(app: &App, material: &Handle<StandardMaterial>) -> Option<AlphaMode> {
+            app.world().resource::<Assets<StandardMaterial>>().get(material).map(|m| m.alpha_mode)
+        }
+
+        app.update();
+        assert!(faces(&mut app).is_empty(), "an unchanged face stays in its level batch");
+
+        // `SetSurfaceMat(face, water)`, as `03_paddlepool.cog` passes a material name.
+        handle.borrow_mut().material_names.insert("water.mat".into(), 1);
+        handle.borrow_mut().call("SetSurfaceMat", &[cog::Value::Num(0.0), cog::Value::Str("water.mat".into())]);
+        app.update();
+        let drawn = faces(&mut app);
+        assert_eq!(drawn.len(), 1, "the changed face draws once: {drawn:?}");
+        assert_eq!(drawn[0].3, 0, "under the sector the level lists it in");
+        assert_ne!(blend(&app, &drawn[0].2), Some(AlphaMode::Blend), "opaque until a script says otherwise");
+
+        // Then `SetFaceType(face, 2)`, the cog's next line.
+        handle.borrow_mut().call("SetFaceType", &[cog::Value::Num(0.0), cog::Value::Num(2.0)]);
+        app.update();
+        let next = faces(&mut app);
+        assert_eq!(next.len(), 1, "the face is replaced, not drawn twice: {next:?}");
+        assert_ne!(next[0].0, drawn[0].0, "with its own entity");
+        assert!(app.world().get_entity(drawn[0].0).is_err(), "the old entity is despawned");
+        assert_eq!(blend(&app, &next[0].2), Some(AlphaMode::Blend), "the `0x2` face flag blends");
     }
 
     #[test]
