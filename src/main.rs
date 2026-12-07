@@ -13054,7 +13054,7 @@ fn main() {
                     (live_play_drive.before(read_controls), read_controls.before(sith_update), place_camera.after(sith_update)),
                     // `sithControl_Update`'s weapon callback runs before `sithUpdate` (`0x4d5830`).
                     fire_player.after(demo_aim).after(read_controls).before(sith_update),
-                    // The player's inventory controls (ending at `0x4d3013`, unnamed in `decomp/`):
+                    // The player's inventory controls (`0x4d2920`-`0x4d3013`, unnamed in `decomp/`):
                     // the force-power keys, before `sithUpdate` with the weapon keys.
                     power_keys.after(read_controls).before(sith_update),
                     cull_sectors,
@@ -26276,7 +26276,7 @@ fn demo_aim(
     }
 }
 
-/// The force-power keys of the player's inventory controls (ending at `0x4d3013`, in the
+/// The force-power keys of the player's inventory controls (`0x4d2920`-`0x4d3013`, in the
 /// disassembly, unnamed in `decomp/`), every frame before `sithUpdate`. The binds are
 /// `sithControl_RegisterKeyboardBindings` (`0x4d7d40`): control `0x1e` (the walk upwards) on DIK
 /// `0x28` (`'`) and `0x12` (E), control `0x1f` (the walk downwards) on DIK `0x27` (`;`) and
@@ -26287,6 +26287,11 @@ fn power_keys(keys: Res<ButtonInput<KeyCode>>, sim: Option<ResMut<Sim>>, world: 
     let (Some(mut sim), Some(world)) = (sim, world) else { return };
     let handle = sim.world.clone();
     let Some(player) = handle.borrow().local_player() else { return };
+    // The function is the type-10 (player) thing's and returns at once for a dead one (thing
+    // flags `0x200`).
+    if handle.borrow().player_dead {
+        return;
+    }
     let before = handle.borrow().pending_messages.len();
     {
         let mut rt = handle.borrow_mut();

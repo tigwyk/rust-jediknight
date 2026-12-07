@@ -87,7 +87,7 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
     `SelectPowerFollowing` `0x4d1b90`: the old power's Cog hears `deselected`, the new one
     `selected`. The "force" key (control `0x20`, DIK `0x21`, F) sends the current power's Cog
     `activated` on the press and `deactivated` on the release, from the player's inventory controls
-    (ending at `0x4d3013`, unnamed in `decomp/`). **Open in that function:** the item keys (control
+    (`0x4d2920`-`0x4d3013`, unnamed in `decomp/`). **Open in that function:** the item keys (control
     `0x19`/`0x1a`, `sithInventory_FindNextTypeID` to the next item and `SelectItem` `0x4d1440`; the
     "item" key `0x1b`, DIK `0x1c`, Enter), and the per-bin keys (`0x2a + n`, one per bin with flag
     `0x100`, from `sithInventory_KeybindInit` `0x4d3120`), which have no default DIK bind. The port

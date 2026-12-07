@@ -13019,7 +13019,7 @@ word cleared, the new one hears `selected` (0x11), and the slot moves. The two w
 the current one whether or not they find one, and move the slot only on a find. Each message is
 `SendMessage(cog, msg, 1, bin, 3, player, 0)`.
 
-The keys are the player's inventory controls, one function ending at `0x4d3013` that has no name
+The keys are the player's inventory controls, one function `0x4d2920`-`0x4d3013` that has no name
 in `decomp/` and was read from the disassembly. Control `0x20` is read first: an edge on
 `DAT_008339e8` (`Runtime::power_active`). A press that finds it clear sets it at once and, if the
 current power is not below 0, `now` is not below the bin's next-fire word (the one `ActivateBin`
@@ -13030,6 +13030,12 @@ binds are `sithControl_RegisterKeyboardBindings` (`0x4d7d40`): `0x1e` on DIK `0x
 `0x12` (E), `0x1f` on DIK `0x27` (`;`) and `0x10` (Q), `0x20` on DIK `0x21` (F). The system
 `power_keys` reads them in that order before `sithUpdate` and drains what the Cogs send at once,
 as `fire_player` does. A walk in the same frame as a press deselects the power the press activated.
+
+The function starts at `0x4d2920`: it returns at once for a thing that is not of type 10 or that
+is dead (thing flags `0x200`, the port's `player_dead`). A third gate is not ported: when the
+thing's word at `+0x130` has `0x200000`, the function sends `deactivated` to every held key's bin
+and to the current item and power, clears both key words, and returns, reading no key. Which state
+that word stands for was not looked up.
 
 `cur_power` and `power_active` are saved beside `cur_bin`, as `sithDSS_SyncGameState` (`0x4fa420`)
 stores `+0x134c`, `+0x1350` and `DAT_008339e8`, and `Runtime::carry` takes `cur_power` across a
