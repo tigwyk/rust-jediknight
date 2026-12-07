@@ -12941,6 +12941,7 @@ the rebuild is a full one and a later scroll-only rebuild cannot put the face ba
 also at geomode 0 stays hidden. A face that changes again (another material, or the blend added
 by a later `SetFaceType`) has its old entity despawned on the same rebuild its new one spawns, so
 one face never draws twice.
+
 A level swap despawns every `LevelEntity` and a material index names another texture in the next
 level, so the system forgets its face entities and materials and forces one rebuild when the
 `World` resource changes.
