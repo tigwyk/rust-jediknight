@@ -22582,6 +22582,13 @@ fn rebuild_surfaces(
     else {
         return;
     };
+    // A level swap despawns every `LevelEntity`, these faces among them, and a material index
+    // means another texture in the next level: start both over.
+    if world.is_changed() {
+        face_entities.clear();
+        face_materials.clear();
+        *seen = (u32::MAX, u32::MAX, u32::MAX);
+    }
     let (epoch, hidden, own, scene) = {
         let rt = sim.world.borrow();
         // Faces a script changed (`SetSurfaceMat`, `SetFaceType`) leave the level's batches too, as
