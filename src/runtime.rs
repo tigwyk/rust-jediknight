@@ -8529,12 +8529,7 @@ impl Runtime {
                     self.time + instinct.weight / 1000.0,
                 );
                 let chance = instinct.args.first().copied().unwrap_or(0.0) as f64;
-                let max_health = self
-                    .template_max_health
-                    .get(&ctx.template)
-                    .copied()
-                    .unwrap_or(ctx.health)
-                    .max(1.0);
+                let max_health = self.max_health(index, ctx.health).max(1.0);
                 if crate::cog::pseudo_random() < chance
                     && let Some(mode) = talk_mode(
                         self.ai_flags.get(&index).copied().unwrap_or(0),
@@ -8645,11 +8640,7 @@ impl Runtime {
                 if self.ai_withdraw.contains_key(&index) {
                     return false;
                 }
-                let max_health = self
-                    .template_max_health
-                    .get(&ctx.template)
-                    .copied()
-                    .unwrap_or(0.0);
+                let max_health = self.max_health(index, 0.0);
                 let fraction = instinct.weight;
                 let chance = instinct.args.first().copied().unwrap_or(0.0) as f64;
                 if max_health > 0.0
@@ -10805,12 +10796,7 @@ impl Runtime {
                 // (arg5 = 0.20), the damaged cadence (arg6 = 500 ms) and the self-destruct delay
                 // (arg7 = 10 s). The port has no articulated head, so a healthy turret fires from the
                 // body, uses the class's `sightdist` as the reach and no facing gate (fov 360).
-                let max_health = self
-                    .template_max_health
-                    .get(&ai_template)
-                    .copied()
-                    .unwrap_or(health)
-                    .max(1.0);
+                let max_health = self.max_health(index, health).max(1.0);
                 let damaged = arg(5) > 0.0 && health < max_health * arg(5);
                 if damaged {
                     // `FUN_0050a0f0`: the first damaged call arms `now + arg7`; once that passes the
@@ -14095,6 +14081,18 @@ impl Runtime {
             *health *= scale;
         }
         self.difficulty_scale.insert(thing, scale);
+    }
+
+    /// `thing + 0x134`, the health ceiling: the template's `maxhealth`, or `fallback` when it has
+    /// none, times the difficulty scale the thing was given, so an actor at full health reads 1.0
+    /// on every difficulty.
+    pub(crate) fn max_health(&self, index: usize, fallback: f32) -> f32 {
+        self.templates
+            .get(index)
+            .and_then(|name| self.template_max_health.get(name))
+            .copied()
+            .unwrap_or(fallback)
+            * self.difficulty_scale.get(&index).copied().unwrap_or(1.0)
     }
 
     /// The "force" key (`0x20`) of the player's inventory controls (`0x4d2b8f`-`0x4d2c6d` in the
@@ -17465,11 +17463,7 @@ impl Runtime {
             "healthing" => {
                 let amount = num(1) as f32;
                 let index = usize::try_from(idx(0)).unwrap_or(usize::MAX);
-                let max = self
-                    .templates
-                    .get(index)
-                    .map(|name| self.template_max_health.get(name).copied().unwrap_or(f32::MAX))
-                    .unwrap_or(f32::MAX);
+                let max = self.max_health(index, f32::MAX);
                 if amount > 0.0
                     && matches!(self.types.get(index).copied(), Some(2) | Some(10))
                     && let Some(thing) = self.thing_mut(idx(0))
@@ -23051,6 +23045,10 @@ mod tests {
             rt.sith_actor_set_difficulty_at(0, difficulty);
             let stored = (scale != 1.0).then_some(scale);
             assert_eq!((rt.things[0].health, rt.difficulty_scale.get(&0).copied()), (100.0 * scale, stored), "difficulty {difficulty}");
+            // The ceiling scales with the health: a full actor reads 1.0 to retreat, talk and a turret.
+            rt.template_max_health.insert("grunt".into(), 100.0);
+            assert_eq!(rt.max_health(0, 0.0), 100.0 * scale);
+            assert!((rt.things[0].health / rt.max_health(0, 1.0) - 1.0).abs() < 1e-5, "full health reads 1.0 on difficulty {difficulty}");
             // Not an actor (the player is type 10): never scaled.
             rt.types.insert(0, 10);
             rt.sith_actor_set_difficulty_at(0, 0);

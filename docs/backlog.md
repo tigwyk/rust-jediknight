@@ -95,7 +95,8 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
 12. **Difficulty** (ported in part). `--difficulty 0|1|2` sets `runtime::DIFFICULTY` (`DAT_008ee670`),
     which the loader's `thingflags` gate, `sithActor_SetDifficulty` `0x4ecb70` (an actor's health
     takes 0.8 on Easy, 1.2 on Hard, at level open) and `GetDifficulty` read. **Open:** the per-difficulty
-    AI class files (`sithAIClass_LoadEntry` `0x4f15c0` opens `<name>_<difficulty>.ai` first), the
+    AI class files (`sithAIClass_LoadEntry` `0x4f15c0` opens `<name><difficulty>`, as in
+    `st2020.ai0` and `st2020.ai2`, before the plain name), the
     Easy/Hard aim assist (`sithWeapon_GetAimOrient` `0x4d5c60`, `WeaponFireProjectile` `0x4d45a0`),
     the new-player menu's choice (`jkGuiPlayer_ShowNewPlayer` `0x410870`) and the player's `jk.cfg`.
 13. **Player look** (not verified). A subsystem read reports that `sithControl_PlayerLook` (`0x4d8f40`, no

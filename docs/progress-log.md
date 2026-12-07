@@ -13084,17 +13084,17 @@ into `runtime::DIFFICULTY` and is Medium by default.
 ceiling (`+0x134`) by 0.8 on Easy (`_DAT_005230a8`) and 1.2 on Hard (`_DAT_005230a4`); Medium leaves
 them. Its one caller is `sithOpenPostProcess` (`0x4c4880`), which runs it over the level's things
 for type 2 in the same pass that sends `created`, so an actor a Cog creates later is never scaled.
-The port does the same in that pass. It has no per-thing ceiling: the template's `maxhealth` is the
-ceiling, so the scale is kept per thing in `Runtime::difficulty_scale` and applied where
-`HealThing` clamps. The health fractions the AI reads (retreat, talk, a turret's damaged cadence)
-are ratios of health to that ceiling, so scaling both leaves them unchanged and they were not
-touched.
+The port does the same in that pass. It has no per-thing ceiling field: `Runtime::max_health` is
+the template's `maxhealth` times the scale kept per thing in `Runtime::difficulty_scale`, and
+that is the ceiling `HealThing` clamps to and the one `retreat`, `talk` and a turret's damaged
+cadence divide by, so an actor at full health reads 1.0 on every difficulty as it does in the
+engine. Scaling the health alone would have had every actor start at 0.8 on Easy and 1.2 on Hard.
 
 The loader's row gate now follows the setting: a row carrying `0x1000` is not in Easy, `0x2000` not
 in Medium, `0x4000` not in Hard (`tf_not`). `GetDifficulty` answers it.
 
 Not ported, all readers of the same word found in `decomp/`: the per-difficulty AI class files
-(`sithAIClass_LoadEntry` `0x4f15c0` opens `<name>_<difficulty>.ai` before the plain name), the
+(`sithAIClass_LoadEntry` `0x4f15c0` opens `<name><difficulty>`, as in `st2020.ai0` and `st2020.ai2`, before the plain name), the
 Easy and Hard aim assist (`sithWeapon_GetAimOrient` `0x4d5c60`, `sithWeapon_WeaponFireProjectile`
 `0x4d45a0`), the new-player menu's choice (`jkGuiPlayer_ShowNewPlayer` `0x410870`), and the
 `jk.cfg` read. `thing + 0x130` is the type-flags word, so the inventory controls' forced-release gate
