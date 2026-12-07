@@ -74,11 +74,14 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
    is ported: the thing's `+0x30` size, read by the sphere tests.
 10. **The auto-switch default** (ported). `Runtime::auto_switch` starts at 3, the word
     `sithWeapon_InitDefaults` (`0x4d3430`) sets (`DAT_008bd084`, the one `sithWeapon_WriteConf` prints
-    as `autoSwitch`). Four weapon scripts (`weap_concrifle`, `weap_raildet`, `weap_seqcharge`,
-    `weap_thermdet`) answer a low priority to `AutoSelectWeapon(player, 1)` unless bit 2 is set (`if
-    ((selectMode == 1) && !(GetAutoSwitch() & 2)) ReturnEx(...)`), so with the port's old default of 1
-    they were never auto-selected that way. `sithWeapon_ReadConf` (`0x4d6430`, the player's
-    `jk.cfg`) is not ported, so the default is the only source.
+    as `autoSwitch`). `sithWeapon_SelectWeapon` (`0x4d52d0`) clears bit 2 of that word (and of the
+    multiplayer one) around its `autoselect` query and restores it; the port now does the same for
+    its one word, so the four weapon scripts (`weap_concrifle`, `weap_raildet`, `weap_seqcharge`,
+    `weap_thermdet`) that answer `AutoSelectWeapon(player, 1)` with a low priority when
+    `!(GetAutoSwitch() & 2)` answer inside that query whatever the default. The earlier note here,
+    that the default of 1 kept them out of the automatic switch, was wrong: the mask decides.
+    `sithWeapon_ReadConf` (`0x4d6430`, the player's `jk.cfg`) is not ported, so the default is the
+    only source.
 11. **Force-power selection** (verified). The port has no current-power slot: `use_bin` sends `activated`
     at once. All 14 `force_*.cog` handle `selected` by printing the power's name, which never arrives.
     `sithInventory_SelectPower` `0x4d3330`, `SelectPowerPrior` `0x4d1a30`, `SelectPowerFollowing`

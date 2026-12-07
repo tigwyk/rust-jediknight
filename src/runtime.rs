@@ -13863,8 +13863,9 @@ impl Runtime {
     /// `autoselect` (sender ref -1) and a negative answer refuses. The outgoing Cog then gets
     /// `deselected` and `deactivated` for each activated mode, and the bin becomes the pending
     /// selection that [`Self::sith_weapon_update_actor_weapon_state`] completes after the mount wait.
-    /// The engine clears bit 2 of `0x8bd084`/`0x8bd090` around the query and restores it; nothing in
-    /// the port reads those words.
+    /// The engine clears bit 2 of the auto-switch words around the query, so the Cog's
+    /// `!(GetAutoSwitch() & 2)` arm answers for an explicit selection whatever the player set, and
+    /// restores the bit after. The port has the single-player word only.
     pub(crate) fn sith_weapon_select_weapon(&mut self, player: usize, bin: i32, flag: bool, send: &mut WeaponSend) -> bool {
         let current = self.cur_bin;
         if bin == current
@@ -13874,10 +13875,15 @@ impl Runtime {
         {
             return false;
         }
-        if let Some(cog) = self.bin_cog(bin)
-            && send(self, cog, "autoselect", -1, player) < 0.0
-        {
-            return false;
+        if let Some(cog) = self.bin_cog(bin) {
+            // Bit 2 off for the query, back after: the mask `sithWeapon_SelectWeapon` applies.
+            let saved = self.auto_switch & 2;
+            self.auto_switch &= !2;
+            let answer = send(self, cog, "autoselect", -1, player);
+            self.auto_switch |= saved;
+            if answer < 0.0 {
+                return false;
+            }
         }
         if let Some(cog) = self.bin_cog(current) {
             let pending = self.weapon_pending;
@@ -22774,6 +22780,17 @@ mod tests {
         let (mut rt, player) = selection_runtime();
         assert_eq!(rt.call("GetAutoSwitch", &[]), Value::Num(3.0), "sithWeapon_InitDefaults sets autoSwitch to 3");
         let log = std::cell::RefCell::new(Vec::new());
+        // `sithWeapon_SelectWeapon` clears bit 2 of autoSwitch around the `autoselect` query and
+        // restores it, so the default of 3 does not close the Cogs' low-priority arm.
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut masked = |rt: &mut Runtime, cog: i32, label: &'static str, sender_ref: i32, _: usize| {
+            seen.borrow_mut().push(rt.auto_switch);
+            recording_send(&std::cell::RefCell::new(Vec::new()), &[(8, -1.0)])(rt, cog, label, sender_ref, 0)
+        };
+        assert!(!rt.sith_weapon_select_weapon(player, 3, false, &mut masked));
+        assert_eq!(seen.take(), [1], "bit 2 is clear while the Cog answers");
+        assert_eq!(rt.auto_switch, 3, "and set again after");
+
         assert!(!rt.sith_weapon_select_weapon(player, 3, false, &mut recording_send(&log, &[(8, -1.0)])));
         assert_eq!(log.take(), [(8, "autoselect", -1)]);
         assert_eq!(rt.weapon_pending, -1, "a refused bin went pending");

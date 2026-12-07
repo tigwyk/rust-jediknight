@@ -12987,10 +12987,14 @@ reads its one drift.
 `autoPickup` (`DAT_008bd080`) to 1, which the port already had. The default is now 3.
 
 Four weapon scripts (`weap_concrifle`, `weap_raildet`, `weap_seqcharge`, `weap_thermdet`) answer
-`AutoSelectWeapon(player, 1)` with a low priority unless `GetAutoSwitch()` has bit 2, so the port's
-old default kept them out of the automatic switch. `sithWeapon_ReadConf` (`0x4d6430`), which reads
-the player's `jk.cfg` over these defaults, is not ported; the default is the only source.
+`AutoSelectWeapon(player, 1)` with a low priority when `!(GetAutoSwitch() & 2)`. That arm is read
+inside the query `sithWeapon_SelectWeapon` (`0x4d52d0`) makes, and the engine clears bit 2 of
+`DAT_008bd084` and `DAT_008bd090` around it and restores them, so the arm answers whatever the
+player set. The port did not apply the mask; it does now, for the single-player word (it has no
+multiplayer word). Without the mask the new default of 3 would have closed the arm that the old
+default of 1 left open. `sithWeapon_ReadConf` (`0x4d6430`), which reads the player's `jk.cfg` over
+these defaults, is not ported.
 
-Readings: 658 tests pass. The `--cog-check`, `--save` and `--pickup` checks pass headless. The
-route gate passes its oracle with 2 mismatches against the retail prefix, and the audio gate
-reads its one drift.
+Readings: 658 tests pass. The `--cog-check`, `--save`, `--pickup` and `--weapons` checks pass
+headless. The route gate passes its oracle with 2 mismatches against the retail prefix, and the
+audio gate reads its one drift.
