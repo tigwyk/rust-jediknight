@@ -71,7 +71,7 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
 9. **`SetFaceType`** `0x5006a0` and **`SetSurfaceMat`** `0x500410` (state ported; **draw still open**):
    `03_paddlepool` swaps its water face's material and marks it translucent. The runtime holds
    both words; the port's draw builds from the level and does not read them. **`SetThingCollideSize`**
-   `0x505200` (in `decomp/`) in `class_sequencer` is not started.
+   `0x505200` is ported: the thing's `+0x30` size, read by the sphere tests.
 10. **The auto-switch default** (verified). `Runtime::auto_switch` starts at 1; `sithWeapon_InitDefaults`
     (`0x4d3430`) sets the engine's word to 3, the one `sithWeapon_WriteConf` prints as `autoSwitch`. Four
     weapon scripts (`weap_concrifle`, `weap_raildet`, `weap_seqcharge`, `weap_thermdet`) answer a low

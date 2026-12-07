@@ -9201,7 +9201,7 @@ fn main() {
         let solids = std::sync::Arc::new(collide::build(&world.level));
         let mut rt = sim_world.borrow_mut();
         // The bodies a bolt may meet, as the game's frame lists them (`SolidShapes::place`).
-        solids.set_things(SolidShapes::build(&world).place(&rt.things, &rt.templates, |i| rt.created_thing_serial(i).is_some(), |i| rt.thing_collide.get(&i).copied()));
+        solids.set_things(SolidShapes::build(&world).place(&rt.things, &rt.templates, |i| rt.created_thing_serial(i).is_some(), |i| rt.thing_collide.get(&i).copied(), |i| rt.thing_size.get(&i).copied()));
         rt.solids = Some(solids.clone());
         let player = rt
             .templates
@@ -27109,7 +27109,7 @@ impl SolidShapes {
     /// The solids for a runtime, whose things carry the moved positions and their own sectors.
     /// A runtime slot keeps its placement's shape only while that placement still occupies it;
     /// created occupants resolve through the template map (#83).
-    fn place(&self, things: &[crate::runtime::ThingState], templates: &[String], created: impl Fn(usize) -> bool, collide: impl Fn(usize) -> Option<u32>) -> Vec<collide::ThingSolid> {
+    fn place(&self, things: &[crate::runtime::ThingState], templates: &[String], created: impl Fn(usize) -> bool, collide: impl Fn(usize) -> Option<u32>, size: impl Fn(usize) -> Option<f32>) -> Vec<collide::ThingSolid> {
         let resolved: Vec<Option<SolidShape>> = things
             .iter()
             .enumerate()
@@ -27126,6 +27126,16 @@ impl SolidShapes {
                 shape.thing_flags = thing.flags;
                 if let Some(collide) = collide(i) {
                     shape.collide = collide;
+                }
+                // `thing+0x30`, the size `sithIntersect_CheckSphereThingIntersection` sweeps a
+                // sphere with (`005080d0:43`). A sphere shape takes it for its span too; a box or
+                // mesh shape keeps its own extents.
+                if let Some(radius) = size(i) {
+                    shape.radius = radius;
+                    if shape.half.is_none() && shape.mesh.is_none() {
+                        shape.lo[2] = -radius;
+                        shape.hi[2] = radius;
+                    }
                 }
                 Some(shape)
             })
@@ -30686,7 +30696,7 @@ fn sith_update(
     // collides with its own template's shape, not the placement list's word for that index.
     if let (Some(solids), Some(shapes)) = (collisions.as_deref(), shapes.as_deref()) {
         let world = sim.world.borrow();
-        solids.0.set_things(shapes.place(&world.things, &world.templates, |i| world.created_thing_serial(i).is_some(), |i| world.thing_collide.get(&i).copied()));
+        solids.0.set_things(shapes.place(&world.things, &world.templates, |i| world.created_thing_serial(i).is_some(), |i| world.thing_collide.get(&i).copied(), |i| world.thing_size.get(&i).copied()));
     }
     // 4. `sithAI_Process`. The route capture's `--no-ai`: retail runs the same route under
     // `disableai`, so the AI tick (and its encounter sampling) is skipped and the scripted
@@ -35108,10 +35118,16 @@ mod walker_tests {
         };
         let runtime_things = vec![thing_at(0.0), thing_at(5.0), thing_at(9.0)];
         let templates = vec!["crate".to_string(), "barrel".to_string(), "barrel".to_string()];
-        let solids = shapes.place(&runtime_things, &templates, |i| i != 0, |_| None);
-        // A thing's own `collide` word (`SetCollideType`) replaces its template's in its entry.
-        let overridden = shapes.place(&runtime_things, &templates, |i| i != 0, |i| (i == 1).then_some(0));
+        let solids = shapes.place(&runtime_things, &templates, |i| i != 0, |_| None, |_| None);
+        // A thing's own `collide` word (`SetCollideType`) replaces its template's in its entry, and
+        // so does its own size word (`SetThingCollideSize`, `thing+0x30`).
+        let overridden = shapes.place(&runtime_things, &templates, |i| i != 0, |i| (i == 1).then_some(0), |i| (i == 1).then_some(0.9));
         assert_eq!(overridden.iter().find(|solid| solid.index == 1).map(|solid| solid.collide), Some(0), "the thing's own mode reached its entry");
+        assert_eq!(overridden.iter().find(|solid| solid.index == 1).map(|solid| solid.radius), Some(0.9), "the thing's own size reached its entry");
+        let entry = overridden.iter().find(|solid| solid.index == 1).unwrap();
+        if entry.half.is_none() && entry.mesh.is_none() {
+            assert!((entry.z_max - entry.z_min - 1.8).abs() < 1e-6, "a sphere's span is twice its size, got {}", entry.z_max - entry.z_min);
+        }
         assert_eq!(solids.len(), 3, "a spawned thing never joined the collision world");
         assert_eq!(solids[1].radius, 0.3, "the spawned thing did not take its own template's sphere");
         assert_eq!(solids[2].radius, 0.3, "a reused slot kept the destroyed placement's shape");
@@ -35146,7 +35162,7 @@ mod walker_tests {
         };
         let things = vec![made(0x20000d), made(0xc), made(0x1)];
         let templates = vec!["bolt".to_string(), "shard".to_string(), "lamp".to_string()];
-        let solids = shapes.place(&things, &templates, |i| i != 0, |_| None);
+        let solids = shapes.place(&things, &templates, |i| i != 0, |_| None, |_| None);
         let chain = |name: &str| {
             solids.iter().find(|solid| templates[solid.index] == name).and_then(|solid| solid.owner)
         };
