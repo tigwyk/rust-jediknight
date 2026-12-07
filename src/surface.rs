@@ -339,6 +339,7 @@ mod tests {
         level.surfaces = vec![jkl::Surface {
             material: 0,
             surfflags: 0,
+            faceflags: 0,
             geo: 4,
             adjoin: -1,
             verts: vec![(0, 0), (1, 1), (2, 2)],

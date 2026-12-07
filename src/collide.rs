@@ -4116,6 +4116,7 @@ mod tests {
         level.surfaces = vec![crate::jkl::Surface {
             material: 0,
             surfflags: 0x80005,
+            faceflags: 0,
             geo: 4,
             adjoin: -1,
             verts: vec![(0, 0), (1, 1), (2, 2), (3, 3)],
@@ -4147,6 +4148,7 @@ mod tests {
         let face = |adjoin: i32| crate::jkl::Surface {
             material: 0,
             surfflags: 0,
+            faceflags: 0,
             geo: 4,
             adjoin,
             verts: vec![(0, 0), (1, 1), (2, 2), (3, 3)],
@@ -4188,6 +4190,7 @@ mod tests {
         level.surfaces = vec![crate::jkl::Surface {
             material: 0,
             surfflags: 0x4,
+            faceflags: 0,
             geo: 4,
             adjoin: -1,
             verts: vec![(0, 0), (1, 1), (2, 2), (3, 3)],
@@ -4850,6 +4853,7 @@ mod tests {
         level.surfaces = vec![crate::jkl::Surface {
             material: 0,
             surfflags: 0,
+            faceflags: 0,
             geo: 4,
             adjoin: -1,
             verts: vec![(0, 0), (1, 1), (2, 2)],
@@ -4900,6 +4904,7 @@ mod tests {
         let face = |adjoin: i32| crate::jkl::Surface {
             material: 0,
             surfflags: 0,
+            faceflags: 0,
             geo: 4,
             adjoin,
             verts: vec![(0, 0), (1, 1), (2, 2)],

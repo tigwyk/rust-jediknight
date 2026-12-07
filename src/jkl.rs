@@ -172,6 +172,10 @@ pub struct Surface {
     pub material: i32,
     /// Raw `surfflags` word. Which bit marks a sky face is not yet established.
     pub surfflags: u32,
+    /// Raw `faceflags` word (`sithSurface + 0x18`, the row's fourth column): what `SetFaceType`
+    /// (`0x5006a0`) ORs into. The loader clears its `0x4` bit unless `DAT_008ee668 & 1`; the port
+    /// keeps the column as shipped.
+    pub faceflags: u32,
     pub geo: i32,
     pub adjoin: i32,
     /// (world vertex, texture vertex or -1)
@@ -722,6 +726,7 @@ fn parse_surface(line: &str) -> Option<Surface> {
     }
     let material: i32 = f[1].parse().ok()?;
     let surfflags = u32::from_str_radix(f[2].trim_start_matches("0x"), 16).unwrap_or(0);
+    let faceflags = u32::from_str_radix(f[3].trim_start_matches("0x"), 16).unwrap_or(0);
     let geo: i32 = f[4].parse().ok()?;
     let adjoin: i32 = f[7].parse().ok()?;
     let nverts: usize = f[9].parse().ok()?;
@@ -741,7 +746,7 @@ fn parse_surface(line: &str) -> Option<Surface> {
         .filter_map(|k| f.get(start + nverts + k).and_then(|s| s.parse().ok()))
         .collect();
 
-    Some(Surface { material, surfflags, geo, adjoin, verts, intensities, normal: [0.0; 3] })
+    Some(Surface { material, surfflags, faceflags, geo, adjoin, verts, intensities, normal: [0.0; 3] })
 }
 
 /// `idx: nx ny nz` from the surface-normal block.

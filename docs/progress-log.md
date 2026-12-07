@@ -12880,3 +12880,30 @@ Readings: 656 tests pass. The `--cog-check`, `--pickup`, `--use-item`, `--weapon
 checks pass headless. The route gate passes its oracle with 2 mismatches against the retail
 prefix, and the audio gate reads its one drift. The pull happens in boss fights, which no gate
 reaches.
+
+## `SetFaceType` and `SetSurfaceMat` store the surface's words (backlog: tier 1, item 9, state only)
+
+`SetFaceType(surface, bits)` (`0x5006a0`, registered at `0x4ffd30`) pops an int and a surface and
+ORs the int into `sithSurface + 0x18`. That word is the level row's fourth column, `faceflags`:
+`sithSurface_ReadSurfacesListText` (`004e5c00:130-137`) reads the third column, `surfflags`, into
+`+0x10` and the fourth into `+0x18`, where it also clears the `0x4` bit unless
+`DAT_008ee668 & 1` (the port keeps the column as shipped). The
+port had one word, `surfflags`, and had skipped the fourth column. `jkl::Surface::faceflags` now
+carries it and `Runtime::surface_faceflags` holds it per surface; the verb ORs there and leaves
+`surface_flags` alone. An earlier draft of the arm ORed into `surface_flags`, which would have
+set `surfflags & 4`, a solid-floor bit (`collide.rs:701`), from a face-type call.
+
+`SetSurfaceMat(surface, mat)` (`0x500410`, registered at `0x4ffcab`) pops a material and a
+surface, stores the material at `sithSurface + 0x34` and pushes the index of the one it replaced,
+`-1` when the surface or its old material was null. `Runtime::surface_material` holds the level's
+material per surface and the verb swaps it. `03_paddlepool` calls both on its water face
+(`SetSurfaceMat(adjoin3, texture0)` then `SetFaceType(adjoin3, 2)`) as the pool fills.
+
+Both verbs end in `sithSurface_SyncSurface` when the renderer is up, and the port's draw does
+not read either word: its batches are built from the level, keyed by `(sector, material)`, and a
+material swap moves a face between batches. So the state is the engine's and the scripts see the
+right answers, but the water face does not change on screen. That draw work is still open.
+
+Readings: 656 tests pass. The `--cog-check`, `--save` and `--pickup` checks pass headless. The
+route gate passes its oracle with 2 mismatches against the retail prefix, and the audio gate
+reads its one drift.
