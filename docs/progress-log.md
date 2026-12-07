@@ -13084,11 +13084,14 @@ into `runtime::DIFFICULTY` and is Medium by default.
 ceiling (`+0x134`) by 0.8 on Easy (`_DAT_005230a8`) and 1.2 on Hard (`_DAT_005230a4`); Medium leaves
 them. Its one caller is `sithOpenPostProcess` (`0x4c4880`), which runs it over the level's things
 for type 2 in the same pass that sends `created`, so an actor a Cog creates later is never scaled.
-The port does the same in that pass. It has no per-thing ceiling field: `Runtime::max_health` is
-the template's `maxhealth` times the scale kept per thing in `Runtime::difficulty_scale`, and
-that is the ceiling `HealThing` clamps to and the one `retreat`, `talk` and a turret's damaged
-cadence divide by, so an actor at full health reads 1.0 on every difficulty as it does in the
-engine. Scaling the health alone would have had every actor start at 0.8 on Easy and 1.2 on Hard.
+The port does the same in that pass, per thing after its `created` and whether or not it has a
+class Cog. Each thing carries its ceiling as `ThingState::max_health` (`+0x134`): the template's
+`maxhealth` at creation, scaled with the health. That is the ceiling `HealThing` clamps to and the
+one `retreat`, `talk` and a turret's damaged cadence divide by (`Runtime::max_health`), so an actor
+at full health reads 1.0 on every difficulty as it does in the engine. Scaling the health alone
+would have had every actor start at 0.8 on Easy and 1.2 on Hard. A snapshot carries the ceiling in
+a `BKT2` trailer, and the port's own restore path, which also runs this pass, does not scale a
+restored thing a second time. `TF_NOT_MEDIUM` is gone: the tests use `tf_not(1)`.
 
 The loader's row gate now follows the setting: a row carrying `0x1000` is not in Easy, `0x2000` not
 in Medium, `0x4000` not in Hard (`tf_not`). `GetDifficulty` answers it.

@@ -29303,12 +29303,9 @@ fn setup(
     // fire, which is why that save reads bin 73 = 0 while level 2's (after level 1 was
     // played) reads 10.5.
     for thing in 0..level.things.len() {
-        // The same pass, per thing: an actor's health takes the difficulty's scale
-        // (`sithActor_SetDifficulty`, `0x4ecb70`).
-        sim.world.borrow_mut().sith_actor_set_difficulty(thing);
         let instance = sim.world.borrow().thing_class_cog.get(&thing).copied();
-        let Some(instance) = instance else { continue };
-        let index = instance as usize;
+        if let Some(instance) = instance {
+            let index = instance as usize;
         let script = &world.cogs[&sim.instances[index].0];
         if script.messages().any(|message| message.name == "created") && script.label("created").is_some() {
             let identity = runtime::SourceSender {
@@ -29325,6 +29322,13 @@ fn setup(
             if let Err(error) = result && error != cog::SLEEPING {
                 println!("trigger: `{}`'s `created` failed: {error}", sim.instances[index].0);
             }
+            }
+        }
+        // The same thing, after its `created`: an actor's health takes the difficulty's scale
+        // (`sithActor_SetDifficulty`, `0x4ecb70`). A restore opens through `sithOpenNormal`,
+        // which does not run this pass, and the saved health is already scaled.
+        if restoring.as_ref().is_none_or(|pending| pending.0.is_none()) {
+            sim.world.borrow_mut().sith_actor_set_difficulty(thing);
         }
     }
     // `sithOpenPostProcess` closes with `sithGamesave_Save` of the level's `_JKAUTO_` save. A
