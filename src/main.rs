@@ -1176,6 +1176,14 @@ fn main() {
                 i += 1;
                 exit_after = args.get(i).and_then(|v| v.parse().ok());
             }
+            // `--difficulty 0|1|2`: Easy, Medium, Hard (`DAT_008ee670`), read by the loader's
+            // `thingflags` gate, `sithActor_SetDifficulty` and `GetDifficulty`.
+            "--difficulty" => {
+                if let Some(next) = args.get(i + 1).and_then(|v| v.parse::<i32>().ok()).filter(|d| (0..=2).contains(d)) {
+                    runtime::DIFFICULTY.store(next, std::sync::atomic::Ordering::Relaxed);
+                    i += 1;
+                }
+            }
             "--start" => {
                 start_in_level = true;
                 if let Some(next) = args.get(i + 1).filter(|a| !a.starts_with('-')) {
@@ -29295,6 +29303,9 @@ fn setup(
     // fire, which is why that save reads bin 73 = 0 while level 2's (after level 1 was
     // played) reads 10.5.
     for thing in 0..level.things.len() {
+        // The same pass, per thing: an actor's health takes the difficulty's scale
+        // (`sithActor_SetDifficulty`, `0x4ecb70`).
+        sim.world.borrow_mut().sith_actor_set_difficulty(thing);
         let instance = sim.world.borrow().thing_class_cog.get(&thing).copied();
         let Some(instance) = instance else { continue };
         let index = instance as usize;

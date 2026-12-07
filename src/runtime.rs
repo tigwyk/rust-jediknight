@@ -969,9 +969,28 @@ impl SourceSender {
 }
 
 /// The JKL `thingflags` difficulty bits: `0x1000` not in Easy, `0x2000` not in Medium, `0x4000`
-/// not in Hard. The loader does not create a placement the active difficulty excludes. The port
-/// runs Medium (`GetDifficulty` answers 1), so a row carrying this bit is not spawned.
+/// not in Hard. The loader does not create a placement the active difficulty excludes.
 pub const TF_NOT_MEDIUM: u32 = 0x2000;
+
+/// The bit a row carries when it is not in `difficulty` (0 Easy, 1 Medium, 2 Hard).
+pub fn tf_not(difficulty: i32) -> u32 {
+    0x1000 << difficulty.clamp(0, 2)
+}
+
+/// What `sithActor_SetDifficulty` multiplies an actor's health by on `difficulty`: 0.8 on Easy,
+/// 1.2 on Hard, nothing on Medium.
+pub fn health_scale(difficulty: i32) -> Option<f32> {
+    match difficulty {
+        0 => Some(0.8),
+        2 => Some(1.2),
+        _ => None,
+    }
+}
+
+/// `DAT_008ee670`: the game's difficulty, 0 Easy, 1 Medium, 2 Hard. `jkPlayer_ReadConf` (`0x404ea0`)
+/// reads it from the player's `jk.cfg` and leaves 1 without one; the new-player menu sets it. The
+/// port takes it from `--difficulty` and is Medium by default.
+pub static DIFFICULTY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
 /// A template's `type=` word as the engine's `SithThingType` number.
 ///
 /// From `types_enums.h`: camera 1, actor 2, weapon 3, debris 4, item 5, explosion 6,
@@ -3082,6 +3101,10 @@ pub struct Runtime {
     /// `DAT_008339e8`: the "force" key (`0x20`) is held and its `activated` went to the current
     /// power's Cog, so the Cog has had the press and awaits the release.
     pub power_active: bool,
+    /// Per thing, what `sithActor_SetDifficulty` scaled an actor's health by at level open: 0.8 on
+    /// Easy, 1.2 on Hard, absent for an unscaled thing. The template's `maxhealth` is scaled by it
+    /// where a heal clamps.
+    pub difficulty_scale: BTreeMap<usize, f32>,
     /// Hits that wait for the Cog host: a cog-linked thing's `damaged` handlers run inside the hit
     /// and the player's item Cogs broadcast from inside theirs ([`Self::flush_damage`]); what is
     /// left when the update ends lands without a host.
@@ -3793,7 +3816,7 @@ impl Runtime {
         let excluded: Vec<bool> = level
             .things
             .iter()
-            .map(|t| t.template.is_empty() || t.flags & TF_NOT_MEDIUM != 0)
+            .map(|t| t.template.is_empty() || t.flags & tf_not(DIFFICULTY.load(std::sync::atomic::Ordering::Relaxed)) != 0)
             .collect();
         let mut runtime = Self {
             placed_things: Vec::new(),
@@ -4256,6 +4279,7 @@ impl Runtime {
             bin_fire: BTreeMap::new(),
             cur_power: 0,
             power_active: false,
+            difficulty_scale: BTreeMap::new(),
             pending_damage: Vec::new(),
             in_thing_update: false,
             flush_at_hand: false,
@@ -14052,6 +14076,27 @@ impl Runtime {
         }
     }
 
+    /// `sithActor_SetDifficulty` (`0x4ecb70`) for a type-2 (actor) thing: the health and its
+    /// ceiling (`thing + 0x138` and `+ 0x134`) take 0.8 on Easy (`_DAT_005230a8`) and 1.2 on Hard
+    /// (`_DAT_005230a4`); Medium leaves them. `sithOpenPostProcess` (`0x4c4880`) calls it for every
+    /// actor at level open, so an actor a Cog creates later is never scaled.
+    pub(crate) fn sith_actor_set_difficulty(&mut self, thing: usize) {
+        let difficulty = DIFFICULTY.load(std::sync::atomic::Ordering::Relaxed);
+        self.sith_actor_set_difficulty_at(thing, difficulty);
+    }
+
+    /// The same for a named difficulty, so a test need not touch the setting other tests read.
+    pub(crate) fn sith_actor_set_difficulty_at(&mut self, thing: usize, difficulty: i32) {
+        if self.types.get(thing) != Some(&2) {
+            return;
+        }
+        let Some(scale) = health_scale(difficulty) else { return };
+        if let Some(health) = self.things.get_mut(thing).map(|t| &mut t.health) {
+            *health *= scale;
+        }
+        self.difficulty_scale.insert(thing, scale);
+    }
+
     /// The "force" key (`0x20`) of the player's inventory controls (`0x4d2b8f`-`0x4d2c6d` in the
     /// disassembly; the function has no name in `decomp/`). A press that finds `power_active`
     /// clear sets it at once, then, if the current power is not below 0, is available, has a Cog
@@ -19412,7 +19457,7 @@ impl Runtime {
             "vectory" => Value::Num(args.first().map(vec3).unwrap_or([0.0; 3])[1] as f64),
             "vectorz" => Value::Num(args.first().map(vec3).unwrap_or([0.0; 3])[2] as f64),
             "getlocalplayerthing" => Value::Num(self.player_thing() as f64),
-            "getdifficulty" => Value::Num(1.0),
+            "getdifficulty" => Value::Num(f64::from(DIFFICULTY.load(std::sync::atomic::Ordering::Relaxed))),
             // `sithInventory_IsInventoryActivated` (`0x4d2110`): a registered bin's activated bit.
             "isinvactivated" => Value::Num(
                 f64::from(u8::from(self.bin_flag(idx(1) as i32, 1) && self.inv_activated.get(&(idx(1) as i32)) == Some(&true))),
@@ -22986,6 +23031,31 @@ mod tests {
         rt.time = 10.5;
         key(&mut rt, true);
         assert!(rt.power_active && sent(&mut rt).is_empty(), "the Cog's own wait holds the press");
+    }
+
+    /// `sithActor_SetDifficulty` (`0x4ecb70`): an actor's health takes 0.8 on Easy and 1.2 on Hard,
+    /// Medium leaves it, and a thing that is not an actor is never scaled. The loader's row gate
+    /// (`thingflags` `0x1000`/`0x2000`/`0x4000`) is the same setting.
+    #[test]
+    fn difficulty_scales_an_actor_and_gates_the_rows() {
+        assert_eq!((tf_not(0), tf_not(1), tf_not(2)), (0x1000, 0x2000, 0x4000));
+        for (difficulty, scale) in [(0, 0.8), (1, 1.0), (2, 1.2)] {
+            let mut level = pool_level(4);
+            level.templates.push(crate::jkl::Template {
+                name: "grunt".into(), base: None, params: vec![("type".into(), "actor".into()), ("health".into(), "100".into())],
+                model3d: None, sprite: None,
+            });
+            level.things.push(crate::jkl::Thing { template: "grunt".into(), sector: 0, ..Default::default() });
+            let mut rt = Runtime::new(&level);
+            assert_eq!((rt.things[0].health, rt.difficulty_scale.get(&0).copied()), (100.0, None), "the loader does not scale");
+            rt.sith_actor_set_difficulty_at(0, difficulty);
+            let stored = (scale != 1.0).then_some(scale);
+            assert_eq!((rt.things[0].health, rt.difficulty_scale.get(&0).copied()), (100.0 * scale, stored), "difficulty {difficulty}");
+            // Not an actor (the player is type 10): never scaled.
+            rt.types.insert(0, 10);
+            rt.sith_actor_set_difficulty_at(0, 0);
+            assert_eq!((rt.things[0].health, rt.difficulty_scale.get(&0).copied()), (100.0 * scale, stored), "a non-actor is left alone");
+        }
     }
 
     /// `sithWeapon_SelectWeapon` (`0x4d52d0`): ask the incoming Cog `autoselect(-1)`, refuse on a
