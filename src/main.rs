@@ -27128,9 +27128,14 @@ impl SolidShapes {
                     shape.collide = collide;
                 }
                 // `thing+0x30`, the size `sithIntersect_CheckSphereThingIntersection` sweeps a
-                // sphere with (`005080d0:43`); a box or mesh shape keeps its own extents.
+                // sphere with (`005080d0:43`). A sphere shape takes it for its span too; a box or
+                // mesh shape keeps its own extents.
                 if let Some(radius) = size(i) {
                     shape.radius = radius;
+                    if shape.half.is_none() && shape.mesh.is_none() {
+                        shape.lo[2] = -radius;
+                        shape.hi[2] = radius;
+                    }
                 }
                 Some(shape)
             })
@@ -35119,6 +35124,10 @@ mod walker_tests {
         let overridden = shapes.place(&runtime_things, &templates, |i| i != 0, |i| (i == 1).then_some(0), |i| (i == 1).then_some(0.9));
         assert_eq!(overridden.iter().find(|solid| solid.index == 1).map(|solid| solid.collide), Some(0), "the thing's own mode reached its entry");
         assert_eq!(overridden.iter().find(|solid| solid.index == 1).map(|solid| solid.radius), Some(0.9), "the thing's own size reached its entry");
+        let entry = overridden.iter().find(|solid| solid.index == 1).unwrap();
+        if entry.half.is_none() && entry.mesh.is_none() {
+            assert!((entry.z_max - entry.z_min - 1.8).abs() < 1e-6, "a sphere's span is twice its size, got {}", entry.z_max - entry.z_min);
+        }
         assert_eq!(solids.len(), 3, "a spawned thing never joined the collision world");
         assert_eq!(solids[1].radius, 0.3, "the spawned thing did not take its own template's sphere");
         assert_eq!(solids[2].radius, 0.3, "a reused slot kept the destroyed placement's shape");

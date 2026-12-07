@@ -18070,8 +18070,8 @@ impl Runtime {
                 Value::Nil
             }
             // `SetThingCollideSize(thing, radius)` (`0x505200`): store the flex at `thing+0x30`,
-            // the size the sphere tests and the move sweep read. `class_sequencer` gives its
-            // weapon a 0.3 sphere with it.
+            // the size the sphere tests read; the move sweep's radius is `thing+0x2c` and does not
+            // move. `class_sequencer` gives its weapon a 0.3 sphere with it.
             "setthingcollidesize" => {
                 if self.things.get(ti(0)).is_some() {
                     self.thing_size.insert(ti(0), num(1) as f32);
