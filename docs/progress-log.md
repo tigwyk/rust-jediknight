@@ -12938,7 +12938,9 @@ one entity per changed face from `SurfaceScene::single`, the same polygon the ba
 have pushed, with the stored material and `SectorId` of the sector the level lists it under. A
 face whose `faceflags` carry `0x2` gets a blended material. Both verbs bump `geomode_epoch`, so
 the rebuild is a full one and a later scroll-only rebuild cannot put the face back. A face that is
-also at geomode 0 stays hidden.
+also at geomode 0 stays hidden. A face that changes again (another material, or the blend added
+by a later `SetFaceType`) has its old entity despawned on the same rebuild its new one spawns, so
+one face never draws twice.
 
 The entity's mesh is built once: a cel animation, a scroll or a light change on a changed face
 does not reach it, and it keeps a standard material when the level shader is on. That is a

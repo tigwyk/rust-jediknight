@@ -22635,14 +22635,15 @@ fn rebuild_surfaces(
     // A changed face's own entity: unlit and double-sided as the level's materials, blended when
     // the script set the `0x2` face flag. shortcut: the entity's mesh is built once, so a cel
     // animation, a scroll or a light change on such a face does not reach it, and it keeps a
-    // standard material when the level shader is on; upgrade when a shipped script changes such a
-    // face.
-    for (surface, (_, _, entity)) in face_entities.iter() {
-        if !own.iter().any(|(s, _, _)| s == surface) {
+    // standard material when the level shader is on.
+    // A face that changed again (its material, or the blend) is replaced, not kept.
+    face_entities.retain(|surface, (material, blended, entity)| {
+        let keep = own.contains(&(*surface, *material, *blended));
+        if !keep {
             commands.entity(*entity).despawn();
         }
-    }
-    face_entities.retain(|surface, (material, blended, _)| own.contains(&(*surface, *material, *blended)));
+        keep
+    });
     for (surface, material, blended) in own {
         if face_entities.contains_key(&surface) {
             continue;
