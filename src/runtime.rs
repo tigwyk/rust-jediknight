@@ -3930,7 +3930,9 @@ impl Runtime {
             weapon_reactivate: false,
             weapon_pending: -1,
             weapon_select_arg: 0,
-            auto_switch: 1,
+            // `sithWeapon_InitDefaults` (`0x4d3430`): autoPickup 1, autoSwitch 3 (both bits, the
+            // word `sithWeapon_WriteConf` prints as `autoSwitch`).
+            auto_switch: 3,
             auto_pickup: 1,
             super_flags: 0,
             weapon_mesh: BTreeMap::new(),
@@ -13861,8 +13863,9 @@ impl Runtime {
     /// `autoselect` (sender ref -1) and a negative answer refuses. The outgoing Cog then gets
     /// `deselected` and `deactivated` for each activated mode, and the bin becomes the pending
     /// selection that [`Self::sith_weapon_update_actor_weapon_state`] completes after the mount wait.
-    /// The engine clears bit 2 of `0x8bd084`/`0x8bd090` around the query and restores it; nothing in
-    /// the port reads those words.
+    /// The engine clears bit 2 of the auto-switch words around the query, so the Cog's
+    /// `!(GetAutoSwitch() & 2)` arm answers for an explicit selection whatever the player set, and
+    /// restores the bit after. The port has the single-player word only.
     pub(crate) fn sith_weapon_select_weapon(&mut self, player: usize, bin: i32, flag: bool, send: &mut WeaponSend) -> bool {
         let current = self.cur_bin;
         if bin == current
@@ -13872,10 +13875,15 @@ impl Runtime {
         {
             return false;
         }
-        if let Some(cog) = self.bin_cog(bin)
-            && send(self, cog, "autoselect", -1, player) < 0.0
-        {
-            return false;
+        if let Some(cog) = self.bin_cog(bin) {
+            // Bit 2 off for the query, back after: the mask `sithWeapon_SelectWeapon` applies.
+            let saved = self.auto_switch & 2;
+            self.auto_switch &= !2;
+            let answer = send(self, cog, "autoselect", -1, player);
+            self.auto_switch |= saved;
+            if answer < 0.0 {
+                return false;
+            }
         }
         if let Some(cog) = self.bin_cog(current) {
             let pending = self.weapon_pending;
@@ -22770,7 +22778,19 @@ mod tests {
     #[test]
     fn select_weapon_asks_the_cog_and_waits_for_the_mount() {
         let (mut rt, player) = selection_runtime();
+        assert_eq!(rt.call("GetAutoSwitch", &[]), Value::Num(3.0), "sithWeapon_InitDefaults sets autoSwitch to 3");
         let log = std::cell::RefCell::new(Vec::new());
+        // `sithWeapon_SelectWeapon` clears bit 2 of autoSwitch around the `autoselect` query and
+        // restores it, so the default of 3 does not close the Cogs' low-priority arm.
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut masked = |rt: &mut Runtime, cog: i32, label: &'static str, sender_ref: i32, _: usize| {
+            seen.borrow_mut().push(rt.auto_switch);
+            recording_send(&std::cell::RefCell::new(Vec::new()), &[(8, -1.0)])(rt, cog, label, sender_ref, 0)
+        };
+        assert!(!rt.sith_weapon_select_weapon(player, 3, false, &mut masked));
+        assert_eq!(seen.take(), [1], "bit 2 is clear while the Cog answers");
+        assert_eq!(rt.auto_switch, 3, "and set again after");
+
         assert!(!rt.sith_weapon_select_weapon(player, 3, false, &mut recording_send(&log, &[(8, -1.0)])));
         assert_eq!(log.take(), [(8, "autoselect", -1)]);
         assert_eq!(rt.weapon_pending, -1, "a refused bin went pending");
@@ -22829,6 +22849,18 @@ mod tests {
         assert_eq!(rt.weapon_pending, 0);
         rt.weapon_pending = -1;
         assert_eq!(rt.sith_weapon_auto_select(player, 1, &mut recording_send(&log, &[(7, 500.0), (8, 500.0), (9, -1.0)])), 2);
+        // `sithWeapon_AutoSelect` sends the Cog `autoselect` with `kind` as the sender ref and
+        // applies no mask, so there `GetAutoSwitch()` is the player's word. A Cog with the four
+        // weapon scripts' arm (`selectMode == 1 && !(GetAutoSwitch() & 2)`: a low priority) answers
+        // high under the default of 3 and wins; under 1 it answers low and the other bin wins.
+        let mut arm = |rt: &mut Runtime, cog: i32, _: &'static str, sender_ref: i32, _: usize| match cog {
+            7 => 400.0,
+            _ if sender_ref == 1 && rt.auto_switch & 2 == 0 => 1.0,
+            _ => 500.0,
+        };
+        assert_eq!(rt.sith_weapon_auto_select(player, 1, &mut arm), 3, "autoSwitch 3: the arm stays open");
+        rt.auto_switch = 1;
+        assert_eq!(rt.sith_weapon_auto_select(player, 1, &mut arm), 2, "autoSwitch 1: the arm answers low");
     }
 
     /// `004d5997-004d59f3`: when every stop's Cog answers -1.0 the engine never reaches
