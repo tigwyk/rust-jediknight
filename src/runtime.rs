@@ -2517,6 +2517,10 @@ pub struct Runtime {
     pub template_aiclass: BTreeMap<String, String>,
     /// A template's `collide=` mode, read by `MoveThing` when it selects search flags.
     pub template_collide: BTreeMap<String, u32>,
+    /// A thing's own `collide=` mode, which `SetCollideType` (`0x503cb0`) writes at `thing+0x28`
+    /// over the template's. The savegame does not carry it. shortcut: a save taken after the verb
+    /// restores the template's mode; upgrade when a shipped script saves in that window.
+    pub thing_collide: BTreeMap<usize, u32>,
     /// A template's `physflags=`: a created thing starts with it (the engine copies the template word),
     /// and the generic mover reads bit `0x1` (gravity) and its thruster exemption `0x400000`.
     pub template_phys_flags: BTreeMap<String, u32>,
@@ -3363,6 +3367,12 @@ fn backpack_bin(flags: Option<u32>) -> bool {
 }
 
 impl Runtime {
+    /// A thing's `collide` word (`thing+0x28`): `SetCollideType` (`0x503cb0`) when a script set
+    /// it, else the template's `collide=` as the caller resolved it.
+    pub fn collide_type(&self, index: usize, from_template: u32) -> u32 {
+        self.thing_collide.get(&index).copied().unwrap_or(from_template)
+    }
+
     pub fn new(level: &Level) -> Self {
         Self::new_inner(level, None)
     }
@@ -3950,6 +3960,7 @@ impl Runtime {
                 let mode = level.template_param(&t.name, "collide").and_then(|s| s.parse().ok()).unwrap_or(0);
                 (t.name.to_ascii_lowercase(), mode)
             }).collect(),
+            thing_collide: BTreeMap::new(),
             template_vel: level
                 .templates
                 .iter()
@@ -5911,7 +5922,7 @@ impl Runtime {
                         pos: [t.pos[0], t.pos[1], t.pos[2] - eye], sector, vel: t.vel,
                         remainder: [0.0; 3], phys_flags: t.phys_flags,
                         kind: rt.types.get(index).copied().unwrap_or(0) as u32,
-                        move_type: rt.floor_parent_move(index), collide: rt.template_collide.get(name).copied().unwrap_or(0),
+                        move_type: rt.floor_parent_move(index), collide: rt.collide_type(index, rt.template_collide.get(name).copied().unwrap_or(0)),
                         flags: t.flags, attach: t.floor_attach, attach_flags: t.attach_flags,
                         owner: t.owner,
                         type_flags: t.type_flags, owner_signature: None, water_surface: None,
@@ -5975,7 +5986,7 @@ impl Runtime {
             Some(crate::collide::MoveState {
                 pos: [thing.pos[0], thing.pos[1], thing.pos[2] - eye], sector, vel: thing.vel, remainder: [0.0; 3],
                 phys_flags: thing.phys_flags, kind: rt.types.get(index).copied().unwrap_or(0) as u32,
-                move_type: 2, collide: rt.template_collide.get(name).copied().unwrap_or(0),
+                move_type: 2, collide: rt.collide_type(index, rt.template_collide.get(name).copied().unwrap_or(0)),
                 flags: thing.flags, attach: thing.floor_attach, attach_flags: thing.attach_flags,
                 owner: thing.owner,
                 type_flags: thing.type_flags, owner_signature: None, water_surface: None,
@@ -6119,7 +6130,7 @@ impl Runtime {
             Some((crate::collide::MoveState {
                 pos: thing.pos, sector, vel, remainder: [0.0; 3], phys_flags: thing.phys_flags,
                 kind: rt.types.get(index).copied().unwrap_or(0) as u32,
-                move_type: rt.floor_parent_move(index), collide: rt.template_collide.get(name).copied().unwrap_or(0),
+                move_type: rt.floor_parent_move(index), collide: rt.collide_type(index, rt.template_collide.get(name).copied().unwrap_or(0)),
                 flags: thing.flags, attach: thing.floor_attach, attach_flags: thing.attach_flags,
                 owner: thing.owner,
                 type_flags: thing.type_flags, owner_signature: None, water_surface: None,
@@ -6815,7 +6826,7 @@ impl Runtime {
             phys_flags: body.phys_flags,
             kind: self.types.get(thing).copied().unwrap_or(2) as u32,
             move_type: 1,
-            collide: name.as_ref().and_then(|name| self.template_collide.get(name)).copied().unwrap_or(1),
+            collide: self.collide_type(thing, name.as_ref().and_then(|name| self.template_collide.get(name)).copied().unwrap_or(1)),
             flags: body.flags,
             attach_flags: body.attach_flags,
             attach: body.floor_attach,
@@ -7295,6 +7306,7 @@ impl Runtime {
                 | "getattachflags"
                 | "getphysicsflags"
                 | "setphysicsflags"
+                | "setcollidetype"
                 | "clearphysicsflags"
                 | "jkgetflags"
                 | "jksetflags"
@@ -8156,7 +8168,7 @@ impl Runtime {
         let name = self.templates.get(index);
         let mover = crate::collide::MoveState {
             pos: t.pos, sector, vel: t.vel, remainder: [0.0; 3], phys_flags: t.phys_flags,
-            kind: 2, move_type: 1, collide: name.and_then(|n| self.template_collide.get(n)).copied().unwrap_or(1),
+            kind: 2, move_type: 1, collide: self.collide_type(index, name.and_then(|n| self.template_collide.get(n)).copied().unwrap_or(1)),
             flags: t.flags, attach: t.floor_attach, attach_flags: t.attach_flags, owner: t.owner, type_flags: t.type_flags,
                 owner_signature: t.owner_signature,
             water_surface: None,
@@ -9644,12 +9656,10 @@ impl Runtime {
         let dir = if speed > 0.0 { thing.vel.map(|axis| axis / speed) } else { [0.0; 3] };
         let solids = self.solids.as_deref()?;
         let sector = usize::try_from(thing.sector).ok().filter(|s| *s < solids.sectors.len())?;
-        let collide = self
-            .templates
-            .get(projectile)
-            .and_then(|name| self.template_collide.get(name))
-            .copied()
-            .unwrap_or(1);
+        let collide = self.collide_type(
+            projectile,
+            self.templates.get(projectile).and_then(|name| self.template_collide.get(name)).copied().unwrap_or(1),
+        );
         let mover = crate::collide::MoveState {
             pos: thing.pos,
             sector,
@@ -9992,7 +10002,7 @@ impl Runtime {
             phys_flags: looker.phys_flags,
             kind: self.types.get(observer).copied().unwrap_or(2) as u32,
             move_type: 1,
-            collide: name.as_ref().and_then(|name| self.template_collide.get(name)).copied().unwrap_or(1),
+            collide: self.collide_type(observer, name.as_ref().and_then(|name| self.template_collide.get(name)).copied().unwrap_or(1)),
             flags: looker.flags,
             attach_flags: looker.attach_flags,
             attach: looker.floor_attach,
@@ -11348,7 +11358,7 @@ impl Runtime {
             move_type: name.map_or(1, |n| match self.template_move.get(n).map(String::as_str) {
                 Some("physics") => 1, Some("path") => 2, _ => 0,
             }),
-            collide: name.map_or(1, |n| self.template_collide.get(n).copied().unwrap_or(0)),
+            collide: self.collide_type(player.unwrap_or(usize::MAX), name.map_or(1, |n| self.template_collide.get(n).copied().unwrap_or(0))),
             phys_flags: thing.map_or(0x4a4f, |t| t.phys_flags),
             flags: thing.map_or(0, |t| t.flags),
             owner: None,
@@ -11388,7 +11398,7 @@ impl Runtime {
         let (surf_drag, static_drag) = self.template_drag.get(name).copied().unwrap_or((0.0, 0.0));
         let mut state = crate::collide::MoveState {
             pos: start, sector, vel: t.vel, remainder: [0.0; 3], phys_flags: t.phys_flags,
-            kind, move_type: 1, collide: self.template_collide.get(name).copied().unwrap_or(1),
+            kind, move_type: 1, collide: self.collide_type(index, self.template_collide.get(name).copied().unwrap_or(1)),
             flags: t.flags, attach: t.floor_attach, attach_flags: t.attach_flags, owner: t.owner, type_flags: t.type_flags,
                 owner_signature: t.owner_signature,
             water_surface: None,
@@ -11514,7 +11524,7 @@ impl Runtime {
         Some((crate::collide::MoveState {
             pos, sector, vel: thing.vel, remainder: [0.0; 3], phys_flags: thing.phys_flags,
             kind: rt.types.get(index).copied().unwrap_or(0) as u32, move_type,
-            collide: rt.template_collide.get(name).copied().unwrap_or(0), flags: thing.flags,
+            collide: rt.collide_type(index, rt.template_collide.get(name).copied().unwrap_or(0)), flags: thing.flags,
             attach: thing.floor_attach, attach_flags: thing.attach_flags, owner: thing.owner, type_flags: thing.type_flags,
                 owner_signature: thing.owner_signature,
             water_surface: None,
@@ -11567,7 +11577,7 @@ impl Runtime {
                     sector: usize::try_from(thing.sector).unwrap_or(state.sector), vel: thing.vel,
                     remainder: [0.0; 3], phys_flags: thing.phys_flags,
                     kind: rt.types.get(index).copied().unwrap_or(0) as u32,
-                    move_type: rt.floor_parent_move(index), collide: rt.template_collide.get(name).copied().unwrap_or(0),
+                    move_type: rt.floor_parent_move(index), collide: rt.collide_type(index, rt.template_collide.get(name).copied().unwrap_or(0)),
                     flags: thing.flags, attach: thing.floor_attach, attach_flags: thing.attach_flags,
                     owner: thing.owner,
                     type_flags: thing.type_flags, owner_signature: None, water_surface: None,
@@ -11720,7 +11730,7 @@ impl Runtime {
         let solid = crate::collide::ThingSolid {
             index: player, centre: origin, origin, radius: self.player_radius, z_min: origin[2], z_max: origin[2],
             sector: usize::try_from(thing.sector).unwrap_or(state.sector), half: None, yaw: thing.yaw,
-            angles: [thing.pitch, thing.yaw, thing.roll], mesh: None, thing_flags: thing.flags, collide: 1,
+            angles: [thing.pitch, thing.yaw, thing.roll], mesh: None, thing_flags: thing.flags, collide: self.collide_type(player, 1),
             owner: thing.owner,
             owner_signature: None, kind: 10, item: false,
         };
@@ -15068,7 +15078,7 @@ impl Runtime {
         {
             let mover = crate::collide::MoveState {
                 pos, sector: here, vel: thing.vel, remainder: [0.0; 3], phys_flags: thing.phys_flags,
-                kind: 3, move_type: 1, collide: self.template_collide.get(&template).copied().unwrap_or(0),
+                kind: 3, move_type: 1, collide: self.collide_type(i, self.template_collide.get(&template).copied().unwrap_or(0)),
                 flags: thing.flags, attach: None, attach_flags: 0, owner: thing.owner, type_flags: thing.type_flags, owner_signature: thing.owner_signature,
                     water_surface: None,
             };
@@ -16193,7 +16203,7 @@ impl Runtime {
                         remainder: [0.0; 3], phys_flags: thing.phys_flags,
                         kind: self.types.get(saved.child).copied().unwrap_or(0) as u32,
                         move_type: self.floor_parent_move(saved.child),
-                        collide: self.template_collide.get(name).copied().unwrap_or(0),
+                        collide: self.collide_type(saved.child, self.template_collide.get(name).copied().unwrap_or(0)),
                         flags: thing.flags, attach: Some(floor), attach_flags: saved.flags,
                         owner: thing.owner,
                         type_flags: thing.type_flags, owner_signature: None, water_surface: None,
@@ -17994,6 +18004,18 @@ impl Runtime {
             "setphysicsflags" => {
                 if let Some(thing) = self.thing_mut(idx(0)) {
                     thing.phys_flags |= idx(1) as u32;
+                }
+                Value::Nil
+            }
+            // `SetCollideType(thing, mode)` (`0x503cb0`): for a thing that exists, store the mode
+            // at `thing+0x28` when it is under 4. The verb's tail, `sithThing_SyncThing(thing, 2)`,
+            // rebuilds the renderer's copy and is left out.
+            "setcollidetype" => {
+                let (thing, mode) = (num(0).floor() as i64, num(1).floor() as i64);
+                if let (Ok(thing), Ok(mode)) = (usize::try_from(thing), u32::try_from(mode))
+                    && mode < 4
+                {
+                    self.thing_collide.insert(thing, mode);
                 }
                 Value::Nil
             }
@@ -22389,6 +22411,24 @@ mod tests {
         rt.call("StopAnim", &[handle]);
         rt.step(None, 1.0);
         assert_eq!(rt.surfaces[surface].light, 0.0, "a stopped ramp kept walking");
+    }
+
+    /// `SetCollideType(thing, mode)` (`0x503cb0`): the thing's own `collide` word (`thing+0x28`),
+    /// which a move state and a target entry read in place of the template's `collide=`. The verb
+    /// stores 0 to 3 only.
+    #[test]
+    fn set_collide_type_overrides_the_template_for_that_thing() {
+        let mut rt = door_runtime();
+        let before = Runtime::body_state(&rt, 0).unwrap().0.collide;
+        for refused in [-1.0, 4.0, 99.0] {
+            rt.call("SetCollideType", &[Value::Num(0.0), Value::Num(refused)]);
+        }
+        assert_eq!(Runtime::body_state(&rt, 0).unwrap().0.collide, before, "a mode outside 0..3 was stored");
+        rt.call("SetCollideType", &[Value::Num(0.0), Value::Num(0.0)]);
+        assert_eq!(Runtime::body_state(&rt, 0).unwrap().0.collide, 0);
+        rt.call("SetCollideType", &[Value::Num(0.0), Value::Num(2.0)]);
+        assert_eq!(Runtime::body_state(&rt, 0).unwrap().0.collide, 2);
+        assert_eq!(rt.thing_collide.keys().collect::<Vec<_>>(), [&0], "another thing keeps its template's mode");
     }
 
     #[test]

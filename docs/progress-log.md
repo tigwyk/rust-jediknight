@@ -12853,3 +12853,30 @@ exist changes nothing.
 Readings: 655 tests pass. The `--force healing`, `--force absorb`, `--cog-check` and `--pickup`
 checks pass headless. The route gate passes its oracle with 2 mismatches against the retail
 prefix, and the audio gate reads its one drift.
+
+## `SetCollideType` sets the thing's own collide word (backlog: tier 1, item 8)
+
+`SetCollideType(thing, mode)` (`0x503cb0`, registered at `0x501732`) pops an int and a thing and,
+when the thing exists and the int is under 4, stores it at `thing+0x28`. That word is the thing's
+`collide` mode: `sithThing_ParseThingArg` fills it from `collide=`, the mover's search flags read
+it (`sithCollision_SearchForSurfaceCollisions`, `004e86d0:42`) and so does the target-side sphere
+test (`sithIntersect_CheckSphereThingIntersection`, `005080d0:37,47`). The verb's tail calls
+`sithThing_SyncThing(thing, 2)`, which rebuilds the renderer's copy; the port leaves it out.
+
+Four shipped scripts use it for one purpose: a Dark Jedi's pull takes the player's weapon and
+creates a powerup in its place, which the script makes non-collidable
+(`SetCollideType(PulledWeapon, 0)`) for 0.3 s and then takeable again
+(`SetCollideType(GetParam(0), 1)`: `darkjedi_jerec`, `darkjedi_sariss`, `darkjedi_yun2`, and
+`kyle.cog` for the timer's message). The port had no arm, so the powerup was takeable at once.
+
+`Runtime::thing_collide` holds each thing's word, and `collide_type` answers it over the
+template's value. Every mover state the runtime builds goes through it, and so does the player's
+own dynamic entry. `SolidShapes::place`, which builds the target entries the player and the bolts
+can meet, takes the override as a second closure beside `created`, since that is the side a
+pickup reads: the port's sweep skips a target whose mode is 0 (`collide.rs:1786`). The tests
+assert the mode on a mover state and on a placed entry.
+
+Readings: 656 tests pass. The `--cog-check`, `--pickup`, `--use-item`, `--weapons` and `--save`
+checks pass headless. The route gate passes its oracle with 2 mismatches against the retail
+prefix, and the audio gate reads its one drift. The pull happens in boss fights, which no gate
+reaches.

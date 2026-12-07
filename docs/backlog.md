@@ -66,8 +66,8 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
    `0x4fef90`, over the `VERTICES` rows each sector block ships. `16a_randexplosions` (16a, 16b)
    places its explosions with them.
 7. **`SetParticleGrowthSpeed`** (ported): `0x504da0`; `force_heal` and `force_absorb` shrink their spheres with it.
-8. **`SetCollideType`** `0x503cb0`, in `decomp/`; `kyle.cog` and three boss cogs make a pulled weapon
-   takeable again with it. Size S.
+8. **`SetCollideType`** (ported): `0x503cb0`; the three Dark Jedi cogs and `kyle.cog` use it to keep a
+   pulled weapon's powerup untakeable for 0.3 s.
 9. **`SetFaceType`** `0x5006a0` (in `decomp/`) and **`SetSurfaceMat`** `0x500410` (not in `decomp/`) in
    `03_paddlepool`; **`SetThingCollideSize`** `0x505200` (in `decomp/`) in `class_sequencer`. Size S each.
 10. **The auto-switch default** (verified). `Runtime::auto_switch` starts at 1; `sithWeapon_InitDefaults`
