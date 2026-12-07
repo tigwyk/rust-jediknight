@@ -12944,13 +12944,24 @@ one face never draws twice.
 
 A level swap despawns every `LevelEntity` and a material index names another texture in the next
 level, so the system forgets its face entities and materials and forces one rebuild when the
-`World` resource changes.
+`World` resource changes. `World` is inserted at startup and by `swap_level`, and is never taken as
+`ResMut`, so that fires once per level load and not per frame.
+
+`SetSurfaceMat` takes a `material` symbol, which is a name: `03_paddlepool.cog` passes `texture0`,
+and `03katarn.jkl` binds it to `00fwater.mat`. The verb read the argument as a number, so the
+shipped call stored material 0. It now resolves a name through `Runtime::material_names`, as
+`MaterialAnim` does, and stores nothing for a name the level does not list.
 
 The entity's mesh is built once: a cel animation, a scroll or a light change on a changed face
 does not reach it, and it keeps a standard material when the level shader is on. That is a
-`shortcut:` in the system. Level 3, where `03_paddlepool` calls both verbs, has no gate, and the
-headless checks do not run the renderer, so the face on screen is not checked; a windowed run of
-that level is the remaining confirmation.
+`shortcut:` in the system.
+
+A windowed run of `03katarn` with a temporary hook that called both verbs on surface 4138 logged
+`SetSurfaceMat` returning 363, the surface moving to material 313, and one entity spawned for
+surface 4138, blended. The face was not seen on screen: the before and after frames matched at
+every `--shot-at` pose tried (around the face's centroid, above and below, with and without
+`--overview`). The poses showed sky or a dark room, so the camera was probably not in the pool
+room; finding its pose is the open part. The hook was removed.
 
 Readings: 657 tests pass. The `--cog-check`, `--save` and `--pickup` checks pass headless. The
 route gate passes its oracle with 2 mismatches against the retail prefix, and the audio gate

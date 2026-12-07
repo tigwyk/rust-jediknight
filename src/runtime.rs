@@ -17688,7 +17688,19 @@ impl Runtime {
                 let Some(material) = self.surface_material.get_mut(surface) else {
                     return Value::Num(-1.0);
                 };
-                let old = std::mem::replace(material, idx(1) as i32);
+                // A `material` symbol is a name (`SetSurfaceMat(adjoin3, texture0)` in
+                // `03_paddlepool.cog`), which the level resolves to its index, as `materialanim` does.
+                let Some(new) = match args.get(1) {
+                    Some(Value::Str(name)) => self
+                        .material_names
+                        .get(&name.trim().to_ascii_lowercase())
+                        .copied(),
+                    Some(value) => Some(value.num() as i32),
+                    None => None,
+                }.filter(|new| *new >= 0) else {
+                    return Value::Num(-1.0);
+                };
+                let old = std::mem::replace(material, new);
                 self.surface_swapped.insert(surface);
                 self.geomode_epoch = self.geomode_epoch.wrapping_add(1);
                 Value::Num(if old < 0 { -1.0 } else { old as f64 })
@@ -22549,6 +22561,13 @@ mod tests {
         assert_eq!(rt.geomode_epoch, 4, "one rebuild per stored change");
         assert_eq!(rt.surface_swapped.iter().collect::<Vec<_>>(), [&1, &2]);
         assert_eq!(rt.surface_face_set.iter().collect::<Vec<_>>(), [&2]);
+        // A `material` symbol is a name the level resolves, as `03_paddlepool.cog` passes `texture0`.
+        rt.material_names.insert("poolwater.6mat".into(), 5);
+        assert_eq!(rt.call("SetSurfaceMat", &[Value::Num(1.0), Value::Str(" PoolWater.6mat ".into())]), Value::Num(7.0));
+        assert_eq!(rt.surface_material[1], 5, "the name's index, not 0 from an unparsed string");
+        assert_eq!(rt.call("SetSurfaceMat", &[Value::Num(1.0), Value::Str("nowhere.6mat".into())]), Value::Num(-1.0));
+        assert_eq!(rt.surface_material[1], 5, "an unknown name stores nothing");
+        assert_eq!(rt.geomode_epoch, 5, "only the resolved name rebuilt");
         rt.surface_adjoin = vec![0, 1, 2, 3];
         rt.adjoin_flags = vec![0x3, 0x2, 0x3, 0x103];
         rt.call("SetSectorAdjoins", &[Value::Num(0.0), Value::Num(0.0)]);
