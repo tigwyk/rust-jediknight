@@ -22849,6 +22849,18 @@ mod tests {
         assert_eq!(rt.weapon_pending, 0);
         rt.weapon_pending = -1;
         assert_eq!(rt.sith_weapon_auto_select(player, 1, &mut recording_send(&log, &[(7, 500.0), (8, 500.0), (9, -1.0)])), 2);
+        // `sithWeapon_AutoSelect` sends the Cog `autoselect` with `kind` as the sender ref and
+        // applies no mask, so there `GetAutoSwitch()` is the player's word. A Cog with the four
+        // weapon scripts' arm (`selectMode == 1 && !(GetAutoSwitch() & 2)`: a low priority) answers
+        // high under the default of 3 and wins; under 1 it answers low and the other bin wins.
+        let mut arm = |rt: &mut Runtime, cog: i32, _: &'static str, sender_ref: i32, _: usize| match cog {
+            7 => 400.0,
+            _ if sender_ref == 1 && rt.auto_switch & 2 == 0 => 1.0,
+            _ => 500.0,
+        };
+        assert_eq!(rt.sith_weapon_auto_select(player, 1, &mut arm), 3, "autoSwitch 3: the arm stays open");
+        rt.auto_switch = 1;
+        assert_eq!(rt.sith_weapon_auto_select(player, 1, &mut arm), 2, "autoSwitch 1: the arm answers low");
     }
 
     /// `004d5997-004d59f3`: when every stop's Cog answers -1.0 the engine never reaches
