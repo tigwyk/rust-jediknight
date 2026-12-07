@@ -12886,7 +12886,8 @@ reaches.
 `SetFaceType(surface, bits)` (`0x5006a0`, registered at `0x4ffd30`) pops an int and a surface and
 ORs the int into `sithSurface + 0x18`. That word is the level row's fourth column, `faceflags`:
 `sithSurface_ReadSurfacesListText` (`004e5c00:130-137`) reads the third column, `surfflags`, into
-`+0x10` and the fourth into `+0x18`, where it also clears bit 2 unless `DAT_008ee668 & 1`. The
+`+0x10` and the fourth into `+0x18`, where it also clears the `0x4` bit unless
+`DAT_008ee668 & 1` (the port keeps the column as shipped). The
 port had one word, `surfflags`, and had skipped the fourth column. `jkl::Surface::faceflags` now
 carries it and `Runtime::surface_faceflags` holds it per surface; the verb ORs there and leaves
 `surface_flags` alone. An earlier draft of the arm ORed into `surface_flags`, which would have

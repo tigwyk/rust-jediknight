@@ -173,7 +173,8 @@ pub struct Surface {
     /// Raw `surfflags` word. Which bit marks a sky face is not yet established.
     pub surfflags: u32,
     /// Raw `faceflags` word (`sithSurface + 0x18`, the row's fourth column): what `SetFaceType`
-    /// (`0x5006a0`) ORs into. The loader clears its bit 2 unless `DAT_008ee668 & 1`.
+    /// (`0x5006a0`) ORs into. The loader clears its `0x4` bit unless `DAT_008ee668 & 1`; the port
+    /// keeps the column as shipped.
     pub faceflags: u32,
     pub geo: i32,
     pub adjoin: i32,

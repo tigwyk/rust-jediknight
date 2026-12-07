@@ -3011,10 +3011,13 @@ pub struct Runtime {
     /// `SetSurfaceFlags` is not implemented, so the level's own word is the whole answer.
     pub surface_flags: Vec<u32>,
     /// Each surface's material (`sithSurface + 0x34`): the level's, or what `SetSurfaceMat`
-    /// (`0x500410`) stored. The port's draw builds from the level and does not read it.
+    /// (`0x500410`) stored. shortcut: the draw builds its batches from the level and does not read
+    /// this, so a swapped material does not change on screen; upgrade when the batcher can move a
+    /// face between `(sector, material)` batches.
     pub surface_material: Vec<i32>,
     /// Each surface's `faceflags` word (`sithSurface + 0x18`), the level's or what `SetFaceType`
-    /// (`0x5006a0`) ORed in. The port's draw does not read it.
+    /// (`0x5006a0`) ORed in. shortcut: the draw does not read it, so a face the script marks
+    /// translucent is not drawn that way; upgrade with the material swap above.
     pub surface_faceflags: Vec<u32>,
     /// Last `touched` clock per linked surface (`sithSurface+0x58`, engine milliseconds).
     surface_touched_ms: BTreeMap<usize, u32>,
