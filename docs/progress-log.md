@@ -13133,3 +13133,35 @@ Readings: 661 tests pass. The `--cog-check`, `--save`, `--pickup`, `--weapons`, 
 `--force speed` checks pass headless. The route gate passes its oracle. The audio gate reads as it
 does on `main`: determinism passes and the fixture compare puts `shothit02.wav` 36 ticks early
 (#209). Nothing sets the flag in a headless check; the gate is covered by the unit test only.
+
+## Player look is read, not ported (backlog: tier 1, item 13)
+
+`sithControl_PlayerLook` (`0x4d8f40`) has no direct caller in `decomp/`, and a search of the image
+for its address finds none: the callback is registered by a `push` of its caller, not of itself.
+`jkControl_Startup` (`0x402860`) registers four callbacks through `sithControl_RegisterControlCallback`
+(`0x4d6c50`): `0x4d8520`, the weapon controls `0x4d5830`, the inventory controls `0x4d2920` and
+`0x4028e0`. `sithControl_Update` (`0x4d6c70`) runs them in that order and stops at the first that
+answers nonzero. The first (`0x4d8520`, `004d894f`) calls `PlayerLook(thing, dt)` on a live thing,
+then `sithControl_PlayerMovement` (`0x4d8a00`) or `sithControl_FreeCam` (`0x4d8c90`).
+
+What the two do with the mouse: axis 1 is the turn. `PlayerMovement` adds
+`sithControl_GetAxisNonTimeCorrected(1)` times `DAT_00836c10` and `GetKeyAsAxis(1)` times
+`maxthrust` to the body's yaw rate (`thing + 0x1e4`), which becomes the yaw (`+0x1ec`). Axis 8 is
+the look. `PlayerLook` adds `GetAxisNonTimeCorrected(8)` to the head pitch (`thing + 0x15c`,
+degrees) and `GetKeyAsAxis(8)` times `DAT_00522f04` times `dt`, clamps the sum to the thing's
+`+0x174` and `+0x178` (the template's `minheadpitch` and `maxheadpitch`) and calls
+`sithActor_SetHeadPYR` (`0x4ed280`). The camera (`sithCamera_Update` `0x4c56b0:73`) and the fired
+shot (`sithWeapon_FireProjectile` `0x4d5f20`, a `PreRotate34` by `+0x15c`) read that pitch.
+
+The port keeps one pitch (`Player::body.pitch`, written to the thing's pitch), clamped to the same
+two template values in radians, and its camera and its fire read it. In first person that is the
+same result, so nothing is ported. The earlier note that the port pitches the body where the engine
+pitches only the head was right about the storage and wrong about the effect.
+
+Not ported, and still open: the recentre (`PlayerLook`'s typeflag `2` path, which `PlayerMovement`
+sets while the forward axis is nonzero and the option word `DAT_008bd020` carries `0x10`), the look
+keys' rate, and the mouse scale, which the engine takes from the binding table (`DAT_00833b48`,
+built from `jk.cfg`) and the port from `LOOK_SENSITIVITY`. The route gate's scripted turns do not
+cover mouse look, and no windowed check was run.
+
+Readings: none new. No code changed.
