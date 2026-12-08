@@ -1176,6 +1176,14 @@ fn main() {
                 i += 1;
                 exit_after = args.get(i).and_then(|v| v.parse().ok());
             }
+            // `--difficulty 0|1|2`: Easy, Medium, Hard (`DAT_008ee670`), read by the loader's
+            // `thingflags` gate, `sithActor_SetDifficulty` and `GetDifficulty`.
+            "--difficulty" => {
+                if let Some(next) = args.get(i + 1).and_then(|v| v.parse::<i32>().ok()).filter(|d| (0..=2).contains(d)) {
+                    runtime::DIFFICULTY.store(next, std::sync::atomic::Ordering::Relaxed);
+                    i += 1;
+                }
+            }
             "--start" => {
                 start_in_level = true;
                 if let Some(next) = args.get(i + 1).filter(|a| !a.starts_with('-')) {
@@ -29296,24 +29304,31 @@ fn setup(
     // played) reads 10.5.
     for thing in 0..level.things.len() {
         let instance = sim.world.borrow().thing_class_cog.get(&thing).copied();
-        let Some(instance) = instance else { continue };
-        let index = instance as usize;
-        let script = &world.cogs[&sim.instances[index].0];
-        if script.messages().any(|message| message.name == "created") && script.label("created").is_some() {
-            let identity = runtime::SourceSender {
-                source_type: runtime::THING_SOURCE, source: thing as i32, sender_type: 0, sender: 0,
-            };
-            let own_sender = sim.instances[index].1.set_message_sender(Some(0), Some(&identity));
-            {
-                let mut rt = sim.world.borrow_mut();
-                rt.last_params.clear();
-                rt.last_params.extend_from_slice(&[0.0, 0.0]);
+        if let Some(instance) = instance {
+            let index = instance as usize;
+            let script = &world.cogs[&sim.instances[index].0];
+            if script.messages().any(|message| message.name == "created") && script.label("created").is_some() {
+                let identity = runtime::SourceSender {
+                    source_type: runtime::THING_SOURCE, source: thing as i32, sender_type: 0, sender: 0,
+                };
+                let own_sender = sim.instances[index].1.set_message_sender(Some(0), Some(&identity));
+                {
+                    let mut rt = sim.world.borrow_mut();
+                    rt.last_params.clear();
+                    rt.last_params.extend_from_slice(&[0.0, 0.0]);
+                }
+                let result = run_cog(&world.cogs, &mut sim, index, "created");
+                sim.instances[index].1.restore_message_sender(own_sender);
+                if let Err(error) = result && error != cog::SLEEPING {
+                    println!("trigger: `{}`'s `created` failed: {error}", sim.instances[index].0);
+                }
             }
-            let result = run_cog(&world.cogs, &mut sim, index, "created");
-            sim.instances[index].1.restore_message_sender(own_sender);
-            if let Err(error) = result && error != cog::SLEEPING {
-                println!("trigger: `{}`'s `created` failed: {error}", sim.instances[index].0);
-            }
+        }
+        // The same thing, after its `created`: an actor's health takes the difficulty's scale
+        // (`sithActor_SetDifficulty`, `0x4ecb70`). A restore opens through `sithOpenNormal`,
+        // which does not run this pass, and the saved health is already scaled.
+        if restoring.as_ref().is_none_or(|pending| pending.0.is_none()) {
+            sim.world.borrow_mut().sith_actor_set_difficulty(thing);
         }
     }
     // `sithOpenPostProcess` closes with `sithGamesave_Save` of the level's `_JKAUTO_` save. A

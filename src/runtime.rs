@@ -592,6 +592,9 @@ pub struct ThingState {
     /// Cog aliases use the same getter (`0x504e60`), setter (`0x504ef0`), and clearer (`0x504f80`).
     pub type_flags: u32,
     pub health: f32,
+    /// `thing + 0x134`, the health ceiling: the template's `maxhealth`, 0 when it has none. It is
+    /// scaled with `health`, so an actor at full health reads 1.0 on every difficulty.
+    pub max_health: f32,
     /// Position along the thing's keyframe path, fractional while moving.
     pub frame: f32,
     /// Where `MoveToFrame` is heading, and how fast.
@@ -968,10 +971,25 @@ impl SourceSender {
     }
 }
 
-/// The JKL `thingflags` difficulty bits: `0x1000` not in Easy, `0x2000` not in Medium, `0x4000`
-/// not in Hard. The loader does not create a placement the active difficulty excludes. The port
-/// runs Medium (`GetDifficulty` answers 1), so a row carrying this bit is not spawned.
-pub const TF_NOT_MEDIUM: u32 = 0x2000;
+/// The bit a row carries when it is not in `difficulty` (0 Easy, 1 Medium, 2 Hard).
+pub fn tf_not(difficulty: i32) -> u32 {
+    0x1000 << difficulty.clamp(0, 2)
+}
+
+/// What `sithActor_SetDifficulty` multiplies an actor's health by on `difficulty`: 0.8 on Easy,
+/// 1.2 on Hard, nothing on Medium.
+pub fn health_scale(difficulty: i32) -> Option<f32> {
+    match difficulty {
+        0 => Some(0.8),
+        2 => Some(1.2),
+        _ => None,
+    }
+}
+
+/// `DAT_008ee670`: the game's difficulty, 0 Easy, 1 Medium, 2 Hard. `jkPlayer_ReadConf` (`0x404ea0`)
+/// reads it from the player's `jk.cfg` and leaves 1 without one; the new-player menu sets it. The
+/// port takes it from `--difficulty` and is Medium by default.
+pub static DIFFICULTY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
 /// A template's `type=` word as the engine's `SithThingType` number.
 ///
 /// From `types_enums.h`: camera 1, actor 2, weapon 3, debris 4, item 5, explosion 6,
@@ -1148,6 +1166,8 @@ pub struct ThingSave {
     pub angles: [f32; 3],
     pub sector: i32,
     pub health: f32,
+    /// The health ceiling (`thing + 0x134`), when the thing has one. Absent for old snapshots.
+    pub max_health: Option<f32>,
     pub flags: u32,
     /// Absent for old snapshots and types the engine does not serialize.
     pub type_flags: Option<u32>,
@@ -1441,6 +1461,20 @@ impl Snapshot {
                 out.extend_from_slice(state);
             }
         }
+        // The health ceiling (`thing + 0x134`): a thing a difficulty scaled reloads scaled.
+        if self.things.iter().any(|thing| thing.max_health.is_some()) {
+            out.extend_from_slice(b"BKT2");
+            out.extend_from_slice(&(self.things.len() as u32).to_le_bytes());
+            for thing in &self.things {
+                match thing.max_health {
+                    Some(max) => {
+                        out.push(1);
+                        out.extend_from_slice(&max.to_le_bytes());
+                    }
+                    None => out.push(0),
+                }
+            }
+        }
         out
     }
 
@@ -1456,6 +1490,7 @@ impl Snapshot {
                 pos: [at.f32()?, at.f32()?, at.f32()?],
                 angles: [at.f32()?, at.f32()?, at.f32()?],
                 health: at.f32()?,
+                max_health: None,
                 sector: at.i32()?,
                 flags: at.u32()?,
                 type_flags: None,
@@ -1764,6 +1799,14 @@ impl Snapshot {
                     let state = at.take(len)?;
                     if !crate::save_puppet::validate(state, save.things.len()) { return None; }
                     save.puppet_state = Some(state.to_vec());
+                }
+                if data[at.at..].starts_with(b"BKT2") {
+                    at.take(4)?;
+                    let len = at.u32()? as usize;
+                    if len != save.things.len() { return None; }
+                    for thing in &mut save.things {
+                        thing.max_health = match at.u8()? { 0 => None, 1 => Some(at.f32()?), _ => return None };
+                    }
                 }
                 if at.at != data.len() { return None; }
             }
@@ -3431,6 +3474,11 @@ impl Runtime {
                 )
             })
             .collect();
+        let template_max_health: BTreeMap<String, f32> = level
+            .templates
+            .iter()
+            .filter_map(|t| level.template_f32(&t.name, "maxhealth").map(|h| (t.name.to_ascii_lowercase(), h)))
+            .collect();
         let template_types: BTreeMap<String, i32> = level
             .templates
             .iter()
@@ -3793,7 +3841,7 @@ impl Runtime {
         let excluded: Vec<bool> = level
             .things
             .iter()
-            .map(|t| t.template.is_empty() || t.flags & TF_NOT_MEDIUM != 0)
+            .map(|t| t.template.is_empty() || t.flags & tf_not(DIFFICULTY.load(std::sync::atomic::Ordering::Relaxed)) != 0)
             .collect();
         let mut runtime = Self {
             placed_things: Vec::new(),
@@ -3840,6 +3888,14 @@ impl Runtime {
                             .get(&t.template.to_ascii_lowercase())
                             .copied()
                             .unwrap_or(1.0)
+                    },
+                    max_health: if excluded[index] {
+                        0.0
+                    } else {
+                        template_max_health
+                            .get(&t.template.to_ascii_lowercase())
+                            .copied()
+                            .unwrap_or(0.0)
                     },
                     frame: 0.0,
                     target: None,
@@ -4996,6 +5052,7 @@ impl Runtime {
             flags: self.template_thingflags.get(template).copied().unwrap_or(0),
             type_flags: self.template_typeflags.get(template).copied().unwrap_or(0),
             health: self.template_health.get(template).copied().unwrap_or(1.0),
+            max_health: self.template_max_health.get(template).copied().unwrap_or(0.0),
             vel: self.template_vel.get(template).copied().unwrap_or([0.0; 3]),
             damage,
             // A created thing starts with its template's `physflags=`: the engine copies the word, so a
@@ -8505,12 +8562,7 @@ impl Runtime {
                     self.time + instinct.weight / 1000.0,
                 );
                 let chance = instinct.args.first().copied().unwrap_or(0.0) as f64;
-                let max_health = self
-                    .template_max_health
-                    .get(&ctx.template)
-                    .copied()
-                    .unwrap_or(ctx.health)
-                    .max(1.0);
+                let max_health = self.max_health(index, ctx.health).max(1.0);
                 if crate::cog::pseudo_random() < chance
                     && let Some(mode) = talk_mode(
                         self.ai_flags.get(&index).copied().unwrap_or(0),
@@ -8621,11 +8673,7 @@ impl Runtime {
                 if self.ai_withdraw.contains_key(&index) {
                     return false;
                 }
-                let max_health = self
-                    .template_max_health
-                    .get(&ctx.template)
-                    .copied()
-                    .unwrap_or(0.0);
+                let max_health = self.max_health(index, 0.0);
                 let fraction = instinct.weight;
                 let chance = instinct.args.first().copied().unwrap_or(0.0) as f64;
                 if max_health > 0.0
@@ -10781,12 +10829,7 @@ impl Runtime {
                 // (arg5 = 0.20), the damaged cadence (arg6 = 500 ms) and the self-destruct delay
                 // (arg7 = 10 s). The port has no articulated head, so a healthy turret fires from the
                 // body, uses the class's `sightdist` as the reach and no facing gate (fov 360).
-                let max_health = self
-                    .template_max_health
-                    .get(&ai_template)
-                    .copied()
-                    .unwrap_or(health)
-                    .max(1.0);
+                let max_health = self.max_health(index, health).max(1.0);
                 let damaged = arg(5) > 0.0 && health < max_health * arg(5);
                 if damaged {
                     // `FUN_0050a0f0`: the first damaged call arms `now + arg7`; once that passes the
@@ -13482,6 +13525,7 @@ impl Runtime {
             flags: self.template_thingflags.get(&key).copied().unwrap_or(0),
             type_flags: self.template_typeflags.get(&key).copied().unwrap_or(0),
             health,
+            max_health: 0.0,
             frame: 0.0,
             target: None,
             path: PathState::default(),
@@ -14049,6 +14093,41 @@ impl Runtime {
                 self.sith_weapon_send(cog, "selected", found, player);
             }
             self.cur_power = found;
+        }
+    }
+
+    /// `sithActor_SetDifficulty` (`0x4ecb70`) for a type-2 (actor) thing: the health and its
+    /// ceiling (`thing + 0x138` and `+ 0x134`) take 0.8 on Easy (`_DAT_005230a8`) and 1.2 on Hard
+    /// (`_DAT_005230a4`); Medium leaves them. `sithOpenPostProcess` (`0x4c4880`) calls it for every
+    /// actor at level open, so an actor a Cog creates later is never scaled.
+    pub(crate) fn sith_actor_set_difficulty(&mut self, thing: usize) {
+        let difficulty = DIFFICULTY.load(std::sync::atomic::Ordering::Relaxed);
+        self.sith_actor_set_difficulty_at(thing, difficulty);
+    }
+
+    /// The same for a named difficulty, so a test need not touch the setting other tests read.
+    pub(crate) fn sith_actor_set_difficulty_at(&mut self, thing: usize, difficulty: i32) {
+        if self.types.get(thing) != Some(&2) {
+            return;
+        }
+        let Some(scale) = health_scale(difficulty) else { return };
+        if let Some(thing) = self.things.get_mut(thing) {
+            thing.health *= scale;
+            thing.max_health *= scale;
+        }
+    }
+
+    /// `thing + 0x134`, the health ceiling: the thing's own; else its template's `maxhealth`, for a
+    /// thing built before the table had it; else `fallback`.
+    pub(crate) fn max_health(&self, index: usize, fallback: f32) -> f32 {
+        match self.things.get(index) {
+            Some(thing) if thing.max_health > 0.0 => thing.max_health,
+            _ => self
+                .templates
+                .get(index)
+                .and_then(|name| self.template_max_health.get(name))
+                .copied()
+                .unwrap_or(fallback),
         }
     }
 
@@ -15431,6 +15510,7 @@ impl Runtime {
             flags: self.template_thingflags.get(&explode).copied().unwrap_or(0),
             type_flags: self.template_typeflags.get(&explode).copied().unwrap_or(0),
             health,
+            max_health: 0.0,
             frame: 0.0,
             target: None,
             path: PathState::default(),
@@ -16174,6 +16254,7 @@ impl Runtime {
                     angles: [thing.pitch, thing.yaw, thing.roll],
                     sector: thing.sector,
                     health: thing.health,
+                    max_health: (thing.max_health > 0.0).then_some(thing.max_health),
                     flags: thing.flags,
                     type_flags: matches!(self.types.get(index), Some(2 | 3 | 6 | 9 | 10))
                         .then_some(thing.type_flags),
@@ -16295,6 +16376,7 @@ impl Runtime {
             thing.roll = saved.angles[2];
             thing.sector = saved.sector;
             thing.health = saved.health;
+            thing.max_health = saved.max_health.unwrap_or(0.0);
             thing.flags = saved.flags;
             if let Some(type_flags) = saved.type_flags {
                 thing.type_flags = type_flags;
@@ -17420,11 +17502,7 @@ impl Runtime {
             "healthing" => {
                 let amount = num(1) as f32;
                 let index = usize::try_from(idx(0)).unwrap_or(usize::MAX);
-                let max = self
-                    .templates
-                    .get(index)
-                    .map(|name| self.template_max_health.get(name).copied().unwrap_or(f32::MAX))
-                    .unwrap_or(f32::MAX);
+                let max = self.max_health(index, f32::MAX);
                 if amount > 0.0
                     && matches!(self.types.get(index).copied(), Some(2) | Some(10))
                     && let Some(thing) = self.thing_mut(idx(0))
@@ -19412,7 +19490,7 @@ impl Runtime {
             "vectory" => Value::Num(args.first().map(vec3).unwrap_or([0.0; 3])[1] as f64),
             "vectorz" => Value::Num(args.first().map(vec3).unwrap_or([0.0; 3])[2] as f64),
             "getlocalplayerthing" => Value::Num(self.player_thing() as f64),
-            "getdifficulty" => Value::Num(1.0),
+            "getdifficulty" => Value::Num(f64::from(DIFFICULTY.load(std::sync::atomic::Ordering::Relaxed))),
             // `sithInventory_IsInventoryActivated` (`0x4d2110`): a registered bin's activated bit.
             "isinvactivated" => Value::Num(
                 f64::from(u8::from(self.bin_flag(idx(1) as i32, 1) && self.inv_activated.get(&(idx(1) as i32)) == Some(&true))),
@@ -19554,7 +19632,7 @@ mod tests {
     fn slot_pool_reuses_excluded_and_placed_slots_and_respects_capacity() {
         let mut level = pool_level(3);
         level.things.push(crate::jkl::Thing { template: "actor".into(), sector: 0, ..Default::default() });
-        level.things.push(crate::jkl::Thing { template: "actor".into(), flags: TF_NOT_MEDIUM, ..Default::default() });
+        level.things.push(crate::jkl::Thing { template: "actor".into(), flags: tf_not(1), ..Default::default() });
         let mut rt = Runtime::new(&level);
         assert_eq!(rt.free_things, vec![2, 1]);
         assert_eq!(rt.created_thing_serial(0), None);
@@ -19857,7 +19935,7 @@ mod tests {
             cogs: Vec::new(),
         };
         level.things.push(placed([0.0; 3], 0));
-        level.things.push(placed([2.0, 0.0, 0.0], TF_NOT_MEDIUM));
+        level.things.push(placed([2.0, 0.0, 0.0], tf_not(1)));
         level.thing_capacity = 2;
         let mut rt = Runtime::new(&level);
         assert_eq!(rt.types, vec![2, 0], "the medium-excluded placement was still an actor");
@@ -20595,6 +20673,7 @@ mod tests {
                 flags: 0,
                 type_flags: 0,
                 health: 100.0,
+                max_health: 0.0,
                 frame: 0.0,
                 target: None,
                 path: PathState::default(),
@@ -22986,6 +23065,48 @@ mod tests {
         rt.time = 10.5;
         key(&mut rt, true);
         assert!(rt.power_active && sent(&mut rt).is_empty(), "the Cog's own wait holds the press");
+    }
+
+    /// `sithActor_SetDifficulty` (`0x4ecb70`): an actor's health takes 0.8 on Easy and 1.2 on Hard,
+    /// Medium leaves it, and a thing that is not an actor is never scaled. The loader's row gate
+    /// (`thingflags` `0x1000`/`0x2000`/`0x4000`) is the same setting.
+    #[test]
+    fn difficulty_scales_an_actor_and_gates_the_rows() {
+        assert_eq!((tf_not(0), tf_not(1), tf_not(2)), (0x1000, 0x2000, 0x4000));
+        for (difficulty, scale) in [(0, 0.8), (1, 1.0), (2, 1.2)] {
+            let mut level = pool_level(4);
+            level.templates.push(crate::jkl::Template {
+                name: "grunt".into(), base: None,
+                params: vec![("type".into(), "actor".into()), ("health".into(), "100".into()), ("maxhealth".into(), "100".into())],
+                model3d: None, sprite: None,
+            });
+            level.things.push(crate::jkl::Thing { template: "grunt".into(), sector: 0, ..Default::default() });
+            let mut rt = Runtime::new(&level);
+            assert_eq!((rt.things[0].health, rt.things[0].max_health), (100.0, 100.0), "the loader does not scale");
+            rt.sith_actor_set_difficulty_at(0, difficulty);
+            assert_eq!((rt.things[0].health, rt.things[0].max_health), (100.0 * scale, 100.0 * scale), "difficulty {difficulty}");
+            // A full actor reads 1.0 to retreat, talk and a turret.
+            assert_eq!(rt.max_health(0, 0.0), 100.0 * scale);
+            assert!((rt.things[0].health / rt.max_health(0, 1.0) - 1.0).abs() < 1e-5, "full health reads 1.0 on difficulty {difficulty}");
+            // A save carries the scaled ceiling: it reads the same after a restore. The port's
+            // restore path skips the scale itself (`main.rs`); the runtime function does not.
+            let bytes = rt.snapshot().to_bytes();
+            assert!(bytes.windows(4).any(|window| window == b"BKT2"), "a scaled actor writes its ceiling");
+            let restored = Snapshot::from_bytes(&bytes).expect("the port's own layout");
+            let mut reloaded = Runtime::new(&level);
+            reloaded.restore(&restored);
+            assert_eq!((reloaded.things[0].health, reloaded.things[0].max_health), (100.0 * scale, 100.0 * scale), "after a restore");
+            // Not an actor (the player is type 10): never scaled.
+            rt.types.insert(0, 10);
+            rt.sith_actor_set_difficulty_at(0, 0);
+            assert_eq!((rt.things[0].health, rt.things[0].max_health), (100.0 * scale, 100.0 * scale), "a non-actor is left alone");
+            // A thing with no ceiling of its own and no template ceiling falls back to what the
+            // caller has, which is the scaled health: that is not scaled a second time.
+            rt.things[0].max_health = 0.0;
+            assert!(!rt.snapshot().to_bytes().windows(4).any(|window| window == b"BKT2"), "no ceiling, no trailer");
+            rt.template_max_health.clear();
+            assert_eq!(rt.max_health(0, rt.things[0].health), rt.things[0].health);
+        }
     }
 
     /// `sithWeapon_SelectWeapon` (`0x4d52d0`): ask the incoming Cog `autoselect(-1)`, refuse on a

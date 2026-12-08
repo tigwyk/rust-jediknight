@@ -13073,3 +13073,38 @@ graph, not only on the constraints: two systems with no order between them both 
 and the scheduler's tie-break changes when the graph changes. Which pair was not located; the fix
 is an explicit `.before`/`.after` between them, found by constraining candidates until `main`'s
 empty-system variant passes.
+
+## Difficulty scales an actor's health and gates the rows (backlog: tier 1, item 12)
+
+`DAT_008ee670` is the game's difficulty, 0 Easy, 1 Medium, 2 Hard. `jkPlayer_ReadConf` (`0x404ea0`)
+sets it from the player's `jk.cfg` and leaves 1 without one. The port reads it from `--difficulty`
+into `runtime::DIFFICULTY` and is Medium by default.
+
+`sithActor_SetDifficulty` (`0x4ecb70`) multiplies an actor's health (`thing + 0x138`) and its
+ceiling (`+0x134`) by 0.8 on Easy (`_DAT_005230a8`) and 1.2 on Hard (`_DAT_005230a4`); Medium leaves
+them. Its one caller is `sithOpenPostProcess` (`0x4c4880`), which runs it over the level's things
+for type 2 in the same pass that sends `created`, so an actor a Cog creates later is never scaled.
+The port does the same in that pass, per thing after its `created` and whether or not it has a
+class Cog. Each thing carries its ceiling as `ThingState::max_health` (`+0x134`): the template's
+`maxhealth` at creation, scaled with the health. That is the ceiling `HealThing` clamps to and the
+one `retreat`, `talk` and a turret's damaged cadence divide by (`Runtime::max_health`), so an actor
+at full health reads 1.0 on every difficulty as it does in the engine. Scaling the health alone
+would have had every actor start at 0.8 on Easy and 1.2 on Hard. A snapshot carries the ceiling in
+a `BKT2` trailer, and the port's own restore path, which also runs this pass, does not scale a
+restored thing a second time. `TF_NOT_MEDIUM` is gone: the tests use `tf_not(1)`.
+
+The loader's row gate now follows the setting: a row carrying `0x1000` is not in Easy, `0x2000` not
+in Medium, `0x4000` not in Hard (`tf_not`). `GetDifficulty` answers it.
+
+Not ported, all readers of the same word found in `decomp/`: the per-difficulty AI class files
+(`sithAIClass_LoadEntry` `0x4f15c0` opens `<name><difficulty>`, as in `st2020.ai0` and `st2020.ai2`, before the plain name), the
+Easy and Hard aim assist (`sithWeapon_GetAimOrient` `0x4d5c60`, `sithWeapon_WeaponFireProjectile`
+`0x4d45a0`), the new-player menu's choice (`jkGuiPlayer_ShowNewPlayer` `0x410870`), and the
+`jk.cfg` read. `thing + 0x130` is the type-flags word, so the inventory controls' forced-release gate
+noted under item 11 tests a type flag, `0x200000`.
+
+Readings: 661 tests pass. The `--cog-check`, `--save`, `--pickup`, `--weapons` and `--force jump`
+checks pass headless at the default and with `--difficulty 0` and `--difficulty 2`. The route gate
+passes its oracle with 2 mismatches against the retail prefix. The audio gate reads as it does on
+`main` since #208: determinism passes and the fixture compare puts `shothit02.wav` 36 ticks early
+(#209).
