@@ -13134,7 +13134,7 @@ Readings: 661 tests pass. The `--cog-check`, `--save`, `--pickup`, `--weapons`, 
 does on `main`: determinism passes and the fixture compare puts `shothit02.wav` 36 ticks early
 (#209). Nothing sets the flag in a headless check; the gate is covered by the unit test only.
 
-## Player look is read, not ported (backlog: tier 1, item 13)
+## Player look is read; the head-pitch split is still open (backlog: tier 1, item 13)
 
 `sithControl_PlayerLook` (`0x4d8f40`) has no direct caller in `decomp/`, and a search of the image
 for its address finds none: the callback is registered by a `push` of its caller, not of itself.
@@ -13154,14 +13154,29 @@ degrees) and `GetKeyAsAxis(8)` times `DAT_00522f04` times `dt`, clamps the sum t
 shot (`sithWeapon_FireProjectile` `0x4d5f20`, a `PreRotate34` by `+0x15c`) read that pitch.
 
 The port keeps one pitch (`Player::body.pitch`, written to the thing's pitch), clamped to the same
-two template values in radians, and its camera and its fire read it. In first person that is the
-same result, so nothing is ported. The earlier note that the port pitches the body where the engine
-pitches only the head was right about the storage and wrong about the effect.
+two template values in radians, and its camera and its fire read it. For the camera and the shot
+that is the engine's result. It is not the engine's result for a Cog: the engine's player has a
+level body, so `GetThingLVec(player)` and `GetThingRot(player)` are level and report a pitch of
+0, where the port's answers carry the look pitch (`0x4d8f40` puts it on the head, `+0x15c`, and
+leaves the body alone). `weap_bryar.cog`, `weap_concrifle.cog`, `weap_fists.cog` and
+`weap_raildet.cog` fire with `ApplyForce(player, VectorScale(GetThingLVec(player), -80))`, the
+kick backwards, so in the port a shot made looking down pushes the player up and one made looking
+up pushes it down. The runtime reads a thing's pitch at about seventy places; the ones that take
+the player's are `GetThingLVec`, `GetThingRot` and `GetThingPYR`, the aim helpers and the
+look-at pair (`0x4d8f40`-style heads are not the body), the fire direction, the camera, and the AI
+that copies a target's orientation. The earlier note that the port pitches the body where the
+engine pitches only the head was right, and the split is a real divergence, not storage.
 
-Not ported, and still open: the recentre (`PlayerLook`'s typeflag `2` path, which `PlayerMovement`
-sets while the forward axis is nonzero and the option word `DAT_008bd020` carries `0x10`), the look
-keys' rate, and the mouse scale, which the engine takes from the binding table (`DAT_00833b48`,
-built from `jk.cfg`) and the port from `LOOK_SENSITIVITY`. The route gate's scripted turns do not
-cover mouse look, and no windowed check was run.
+**Open, in this order:**
+
+1. The split: keep the local player's thing pitch at 0, keep the look in `ThingState::head_pitch`
+   (degrees, the clamp the engine applies), and point the camera, the shot and the aim helpers at
+   the sum. Then `GetThingLVec(player)` is level, as in the engine.
+2. The recentre (`PlayerLook`'s typeflag `2` path, which `PlayerMovement` sets while the forward
+   axis is nonzero and the option word `DAT_008bd020` carries `0x10`).
+3. The look keys' rate (`DAT_00522f04`) and the mouse scale, which the engine takes from the
+   binding table (`DAT_00833b48`, built from `jk.cfg`) and the port from `LOOK_SENSITIVITY`.
+
+The route gate's scripted turns do not cover mouse look, and no windowed check was run.
 
 Readings: none new. No code changed.

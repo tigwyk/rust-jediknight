@@ -99,16 +99,18 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
     `st2020.ai0` and `st2020.ai2`, before the plain name), the
     Easy/Hard aim assist (`sithWeapon_GetAimOrient` `0x4d5c60`, `WeaponFireProjectile` `0x4d45a0`),
     the new-player menu's choice (`jkGuiPlayer_ShowNewPlayer` `0x410870`) and the player's `jk.cfg`.
-13. **Player look** (verified by reading; no port needed). The control callback `0x4d8520`, the first
-    one registered (`jkControl_Startup` `0x402860`), calls `sithControl_PlayerLook` (`0x4d8f40`) on
+13. **Player look** (read; **one divergence open**). The control callback `0x4d8520`, the first one
+    registered (`jkControl_Startup` `0x402860`), calls `sithControl_PlayerLook` (`0x4d8f40`) on
     every live thing. Mouse X is axis 1, which turns the body (`sithControl_PlayerMovement`
     `0x4d8a00`, the yaw rate at `thing + 0x1ec`). Mouse Y and the look keys are axis 8, which moves
     the head pitch (`thing + 0x15c`, degrees) and clamps it to `minheadpitch` / `maxheadpitch`
     (`+0x174`, `+0x178`). The camera (`sithCamera_Update` `0x4c56b0`) and the fired shot
-    (`sithWeapon_FireProjectile` `0x4d5f20`) read that head pitch. The port keeps the same pitch
-    as the body pitch, clamped by the same two template values, and its camera and fire read it, so
-    the first-person result is the same; only the drawn third-person pose would differ. **Open:**
-    the recentre (typeflag `2`, set while the forward axis is nonzero when the option word
+    (`sithWeapon_FireProjectile` `0x4d5f20`) read that head pitch. **Open:** the port keeps the
+    look pitch on the player's body, so `GetThingLVec(player)` and `GetThingRot(player)` carry it
+    where the engine's are level; the weapon Cogs' kick
+    (`ApplyForce(player, VectorScale(GetThingLVec(player), -80))`) then pushes the player up or
+    down. The fix is to keep the body level and hold the look in the head pitch. Also open: the
+    recentre (typeflag `2`, set while the forward axis is nonzero when the option word
     `DAT_008bd020` carries `0x10`), the look keys' rate (`DAT_00522f04`) and the mouse scale
     (`DAT_00833b54`, a `jk.cfg` binding); the port uses `LOOK_SENSITIVITY` for the last.
 
