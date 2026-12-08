@@ -26305,15 +26305,17 @@ fn power_keys(keys: Res<ButtonInput<KeyCode>>, sim: Option<ResMut<Sim>>, world: 
         let mut rt = handle.borrow_mut();
         // The engine reads the "force" key first (`0x4d2b8f`), then the two walks (`0x4d2f71`): a
         // walk the same frame deselects the power the key just activated and clears its word.
-        rt.power_key(player, keys.pressed(KeyCode::KeyF));
-        for key in [KeyCode::Quote, KeyCode::KeyE] {
-            if keys.just_pressed(key) {
-                rt.sith_inventory_select_power_prior(player);
+        // A forced player (`004d294d`) reads no walk either.
+        if rt.power_key(player, keys.pressed(KeyCode::KeyF)) {
+            for key in [KeyCode::Quote, KeyCode::KeyE] {
+                if keys.just_pressed(key) {
+                    rt.sith_inventory_select_power_prior(player);
+                }
             }
-        }
-        for key in [KeyCode::Semicolon, KeyCode::KeyQ] {
-            if keys.just_pressed(key) {
-                rt.sith_inventory_select_power_following(player);
+            for key in [KeyCode::Semicolon, KeyCode::KeyQ] {
+                if keys.just_pressed(key) {
+                    rt.sith_inventory_select_power_following(player);
+                }
             }
         }
     }

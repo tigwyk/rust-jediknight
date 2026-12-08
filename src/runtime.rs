@@ -14138,7 +14138,8 @@ impl Runtime {
     /// 0x14`, the one `ActivateBin` and `SetBinWait` set), sends `SendMessage(cog, activated, 1,
     /// bin, 3, player, 0)`. A release that finds it set clears it at once, then sends the same
     /// with `deactivated` (0x15) and a `0` in the slot the press has `1` in.
-    pub(crate) fn power_key(&mut self, player: usize, held: bool) {
+    /// Answers `false` for a forced player, whose frame reads no walk key either (`004d300c`).
+    pub(crate) fn power_key(&mut self, player: usize, held: bool) -> bool {
         // `004d294d`: a player with typeflag `0x200000` has the key read nothing. A held power is
         // released (`004d29d9`-`004d2a37`) with the same test the release below makes.
         // shortcut: the loop before it (`004d2964`-`004d29d7`) also releases the bins a key holds
@@ -14155,7 +14156,7 @@ impl Runtime {
                 }
             }
             if forced {
-                return;
+                return false;
             }
         }
         if held && !self.power_active {
@@ -14167,6 +14168,7 @@ impl Runtime {
                 self.send_slot(cog, "activated", bin, player, 1);
             }
         }
+        true
     }
     /// `sithCog_SendMessage(cog, msg, slot, senderRef, 3, player, 0)` through the frame's bus.
     fn send_slot(&mut self, cog: i32, msg: &'static str, sender_ref: i32, player: usize, slot: i32) {
@@ -23014,16 +23016,16 @@ mod tests {
         assert!(rt.power_active);
         key(&mut rt, true);
         assert!(sent(&mut rt).is_empty(), "a held key does not activate twice");
-        // `004d294d`: typeflag `0x200000` releases the held power and the key reads nothing. The
-        // word clears, so a still-held key presses again once the flag is gone.
+        // `004d294d`: typeflag `0x200000` releases the held power and the key reads nothing, the
+        // walks included. The word clears, so a still-held key presses again once the flag is gone.
         rt.things[player].type_flags |= 0x20_0000;
-        key(&mut rt, true);
+        assert!(!key(&mut rt, true));
         assert_eq!(sent(&mut rt), [("deactivated", Some((21, 0)))]);
         assert!(!rt.power_active);
-        key(&mut rt, true);
+        assert!(!key(&mut rt, true));
         assert!(sent(&mut rt).is_empty(), "a forced player activates nothing");
         rt.things[player].type_flags &= !0x20_0000;
-        key(&mut rt, true);
+        assert!(key(&mut rt, true));
         assert_eq!(sent(&mut rt), [("activated", Some((21, 1)))]);
 
         rt.sith_inventory_select_power_prior(player);

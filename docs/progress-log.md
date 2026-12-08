@@ -13113,16 +13113,17 @@ passes its oracle with 2 mismatches against the retail prefix. The audio gate re
 
 The player's inventory controls (the function has no name in `decomp/`; the disassembly runs from
 about `0x4d2b00`) begin with two gates on the local player. `test ah, 2` (`0x4d2944`) returns for a
-thing with typeflag `0x200`, which the port already had. `004d294d` tests the typeflag word
+dead thing (thing flags `0x200`), which the port already had. `004d294d` tests the typeflag word
 (`thing + 0x130`) for `0x200000`. When the bit is set the callback reads no key. It first walks the
 inventory table's rows (`004d2964`-`004d29d7`) and sends `deactivated` (0x15) to the Cog of each
 row a key holds active. It then clears the force key's word (`DAT_008339e4`, `004d29d9`) and sends
 `deactivated` to the current power's Cog when the bin is set, available and has one, and does the
 same for the item key's word (`DAT_008339e8`, `004d2a37`).
 
-`Runtime::power_key` now takes the same gate. A forced player's key reads nothing: a held power is
-released by the test the ordinary release makes, and a press activates nothing. When the flag
-clears, a key still held presses again, because the word was cleared. The weapon controls
+`Runtime::power_key` now takes the same gate and answers `false` for a forced player; `power_keys`
+then skips the two power walks, as `004d300c` does. A forced player's key reads nothing: a held
+power is released by the test the ordinary release makes, and a press activates nothing. When the
+flag clears, a key still held presses again, because the word was cleared. The weapon controls
 (`0x4d5830`) already had the matching gate.
 
 `shortcut:` the row walk and the item key are not ported. The port has no item key, so it holds no
