@@ -13134,7 +13134,7 @@ Readings: 661 tests pass. The `--cog-check`, `--save`, `--pickup`, `--weapons`, 
 does on `main`: determinism passes and the fixture compare puts `shothit02.wav` 36 ticks early
 (#209). Nothing sets the flag in a headless check; the gate is covered by the unit test only.
 
-## Player look is read; the head-pitch split is still open (backlog: tier 1, item 13)
+## Player look: the look is the head's and the body is level (backlog: tier 1, item 13)
 
 `sithControl_PlayerLook` (`0x4d8f40`) has no direct caller in `decomp/`, and a search of the image
 for its address finds none: the callback is registered by a `push` of its caller, not of itself.
@@ -13153,30 +13153,35 @@ degrees) and `GetKeyAsAxis(8)` times `DAT_00522f04` times `dt`, clamps the sum t
 `sithActor_SetHeadPYR` (`0x4ed280`). The camera (`sithCamera_Update` `0x4c56b0:73`) and the fired
 shot (`sithWeapon_FireProjectile` `0x4d5f20`, a `PreRotate34` by `+0x15c`) read that pitch.
 
-The port keeps one pitch (`Player::body.pitch`, written to the thing's pitch), clamped to the same
-two template values in radians, and its camera and its fire read it. For the camera and the shot
-that is the engine's result. It is not the engine's result for a Cog: the engine's player has a
-level body, so `GetThingLVec(player)` and `GetThingRot(player)` are level and report a pitch of
-0, where the port's answers carry the look pitch (`0x4d8f40` puts it on the head, `+0x15c`, and
-leaves the body alone). `weap_bryar.cog`, `weap_concrifle.cog`, `weap_fists.cog` and
-`weap_raildet.cog` fire with `ApplyForce(player, VectorScale(GetThingLVec(player), -80))`, the
-kick backwards, so in the port a shot made looking down pushes the player up and one made looking
-up pushes it down. The runtime reads a thing's pitch at about seventy places; the ones that take
-the player's are `GetThingLVec`, `GetThingRot` and `GetThingPYR`, the aim helpers and the
-look-at pair (`0x4d8f40`-style heads are not the body), the fire direction, the camera, and the AI
-that copies a target's orientation. The earlier note that the port pitches the body where the
-engine pitches only the head was right, and the split is a real divergence, not storage.
+The port used to keep one pitch (`Player::body.pitch`, written to the thing's pitch), clamped to
+the same two template values in radians. For the camera and the shot that was the engine's result.
+It was not for a Cog: the engine's player has a level body, so `GetThingLVec(player)` and
+`GetThingRot(player)` are level and report a pitch of 0, where the port's answers carried the
+look pitch. `weap_bryar.cog`, `weap_concrifle.cog`, `weap_fists.cog` and `weap_raildet.cog` fire
+with `ApplyForce(player, VectorScale(GetThingLVec(player), -80))`, the kick backwards, so a shot
+made looking down pushed the player up.
 
-**Open, in this order:**
+`publish_player` now writes the look pitch to `ThingState::head_pitch` (degrees, `thing + 0x15c`)
+and 0 to the thing's pitch, and the move phase reads the body's pitch back as the sum of the two,
+so a Cog's `SetThingRot` on the body still lands. `fire_player` in `main.rs` no longer writes the
+pitch. The shot follows: `sithWeapon_FireProjectile` (`0x4d5f20:36`) pre-rotates a type 2 or 10
+shooter's matrix by its head PYR, so the local player's shot takes the head pitch on top of the
+body's. The sum is the player's alone: an actor's AI writes one elevation to both words, and
+summing them would double every actor's shot. The camera still reads `Player::body.pitch`, which
+is the head pitch the engine's camera reads (`sithCamera_Update` `0x4c56b0:73`).
 
-1. The split: keep the local player's thing pitch at 0, keep the look in `ThingState::head_pitch`
-   (degrees, the clamp the engine applies), and point the camera, the shot and the aim helpers at
-   the sum. Then `GetThingLVec(player)` is level, as in the engine.
-2. The recentre (`PlayerLook`'s typeflag `2` path, which `PlayerMovement` sets while the forward
+**Open:**
+
+1. The recentre (`PlayerLook`'s typeflag `2` path, which `PlayerMovement` sets while the forward
    axis is nonzero and the option word `DAT_008bd020` carries `0x10`).
-3. The look keys' rate (`DAT_00522f04`) and the mouse scale, which the engine takes from the
+2. The look keys' rate (`DAT_00522f04`) and the mouse scale, which the engine takes from the
    binding table (`DAT_00833b48`, built from `jk.cfg`) and the port from `LOOK_SENSITIVITY`.
+3. The actor's own split: the AI keeps its elevation on the body too, where the engine keeps the
+   body level and aims with the head. No gate tells the two apart.
 
-The route gate's scripted turns do not cover mouse look, and no windowed check was run.
-
-Readings: none new. No code changed.
+Readings: 662 tests pass, with `the_players_look_is_on_its_head_and_its_body_stays_level` new
+(a 30 degree look publishes a level body and a 30 degree head, `GetThingLVec(player)` is level,
+and the shot leaves at 30 degrees, 40 with a Cog's 10 on the body). The `--cog-check`, `--save`,
+`--pickup`, `--weapons`, `--force jump` and `--force speed` checks pass headless. The route gate
+passes its oracle. The audio gate reads as it does on `main` (#209). The route gate's scripted
+turns do not cover mouse look, and no windowed check was run: the look in play is not verified.
