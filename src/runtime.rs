@@ -11413,7 +11413,7 @@ impl Runtime {
             if let Some(index) = rt.local_player() {
                 let thing = &mut rt.things[index];
                 body.yaw = thing.yaw.to_radians();
-                body.pitch = thing.pitch.to_radians();
+                body.pitch = (thing.pitch + thing.head_pitch).to_radians();
                 thing.vel = [body.vel[0], body.vel[1], body.vy];
                 body.published_vel = thing.vel;
                 thing.flags = state.flags;
@@ -12953,7 +12953,10 @@ impl Runtime {
         let thing = &mut self.things[index];
         thing.pos = [body.pos.x, body.pos.y, body.pos.z + body.eye];
         thing.yaw = body.yaw.to_degrees();
-        thing.pitch = body.pitch.to_degrees();
+        // `sithControl_PlayerLook` (`0x4d8f40`): the look pitch is the head's (`thing + 0x15c`) and
+        // the body is level, so `GetThingLVec(player)` and `GetThingRot(player)` are level.
+        thing.pitch = 0.0;
+        thing.head_pitch = body.pitch.to_degrees();
         thing.sector = body.sector as i32;
     }
 
@@ -13376,7 +13379,12 @@ impl Runtime {
         // The shot flies along the shooter's whole **orientation**, not just its yaw: the engine's
         // `senderOrient` carries pitch too (an actor's `headPYR` on top of it). Yaw alone meant every
         // shot left level, however the player was aiming.
-        let pitch = src.pitch;
+        // `sithWeapon_FireProjectile` (`0x4d5f20:36`) pre-rotates a type 2 or 10 shooter's matrix by
+        // its head PYR (`thing + 0x15c`). The local player keeps its look there and a level body
+        // (`sithControl_PlayerLook`, `0x4d8f40`), so its shot takes the head pitch on top; an actor's
+        // AI writes one elevation to both words, so it takes the body's alone.
+        let is_player = self.local_player() == Some(shooter as usize);
+        let pitch = if is_player { src.pitch + src.head_pitch } else { src.pitch };
         let (sin, cos) = yaw.to_radians().sin_cos();
         // The engine's basis is `forward = (-sin yaw, cos yaw)`, `right = (cos yaw, sin yaw)`; the
         // template velocity is in the shooter's own frame (`x` right, `y` forward).
@@ -21935,6 +21943,36 @@ mod tests {
         assert!(rt.things[shot].vel[2] < -2.5, "vel {:?}", rt.things[shot].vel);
     }
 
+    /// `sithControl_PlayerLook` (`0x4d8f40`) keeps the player's look on the head (`thing + 0x15c`)
+    /// and the body level. `sithWeapon_FireProjectile` (`0x4d5f20:36`) pre-rotates a type 2 or 10
+    /// shooter's matrix by that head PYR, and `GetThingLVec` reads the body alone.
+    #[test]
+    fn the_players_look_is_on_its_head_and_its_body_stays_level() {
+        let mut rt = door_runtime();
+        add_spawn_slots(&mut rt, 3);
+        rt.templates[0] = "walkplayer".into();
+        let bolt = "+bryarbolt".to_string();
+        rt.template_vel.insert(bolt.clone(), [0.0, 4.0, 0.0]);
+        rt.template_damage.insert(bolt.clone(), 1.0);
+
+        let mut body = PlayerBody::default();
+        body.pitch = 30f32.to_radians();
+        rt.publish_player(&body);
+        assert_eq!(rt.things[0].pitch, 0.0, "the body is level");
+        assert!((rt.things[0].head_pitch - 30.0).abs() < 1e-4, "the look is the head's: {}", rt.things[0].head_pitch);
+        assert_eq!(rt.call("GetThingLVec", &[Value::Num(0.0)]), Value::Vec([0.0, 1.0, 0.0]), "the body is level");
+
+        let shot = rt.fire(0, &bolt).expect("projectile");
+        let vel = rt.things[shot].vel;
+        assert!((vel[1] - 4.0 * 30f32.to_radians().cos()).abs() < 1e-3, "vel {vel:?}");
+        assert!((vel[2] - 4.0 * 30f32.to_radians().sin()).abs() < 1e-3, "vel {vel:?}");
+        // A Cog's own pitch on the body still aims the shot, on top of the head.
+        rt.things[0].pitch = 10.0;
+        let shot = rt.fire(0, &bolt).expect("projectile");
+        let vel = rt.things[shot].vel;
+        assert!((vel[2] - 4.0 * 40f32.to_radians().sin()).abs() < 1e-3, "vel {vel:?}");
+    }
+
     /// The AI's fire cadence is drawn from the same engine `rand()` stream the capture records, so
     /// seeding it makes the delay the capture's next draw (issue #16). The first draw after
     /// 811474043 is 0.5316467, and `sithAICmd_PrimaryFire` jitters the 750 ms delay by
@@ -28704,7 +28742,9 @@ mod tests {
             body.pos
         );
         assert!((thing.yaw - 90.0).abs() < 1e-3, "yaw {}", thing.yaw);
-        assert!((thing.pitch - body.pitch.to_degrees()).abs() < 1e-3, "pitch {}", thing.pitch);
+        // `sithControl_PlayerLook`: the look is the head's and the body is level.
+        assert_eq!(thing.pitch, 0.0, "pitch {}", thing.pitch);
+        assert!((thing.head_pitch - body.pitch.to_degrees()).abs() < 1e-3, "head pitch {}", thing.head_pitch);
         assert_eq!(thing.sector, body.sector as i32);
     }
 

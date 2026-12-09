@@ -13133,3 +13133,55 @@ Readings: 661 tests pass. The `--cog-check`, `--save`, `--pickup`, `--weapons`, 
 `--force speed` checks pass headless. The route gate passes its oracle. The audio gate reads as it
 does on `main`: determinism passes and the fixture compare puts `shothit02.wav` 36 ticks early
 (#209). Nothing sets the flag in a headless check; the gate is covered by the unit test only.
+
+## Player look: the look is the head's and the body is level (backlog: tier 1, item 13)
+
+`sithControl_PlayerLook` (`0x4d8f40`) has no direct caller in `decomp/`, and a search of the image
+for its address finds none: the callback is registered by a `push` of its caller, not of itself.
+`jkControl_Startup` (`0x402860`) registers four callbacks through `sithControl_RegisterControlCallback`
+(`0x4d6c50`): `0x4d8520`, the weapon controls `0x4d5830`, the inventory controls `0x4d2920` and
+`0x4028e0`. `sithControl_Update` (`0x4d6c70`) runs them in that order and stops at the first that
+answers nonzero. The first (`0x4d8520`, `004d894f`) calls `PlayerLook(thing, dt)` on a live thing,
+then `sithControl_PlayerMovement` (`0x4d8a00`) or `sithControl_FreeCam` (`0x4d8c90`).
+
+What the two do with the mouse: axis 1 is the turn. `PlayerMovement` adds
+`sithControl_GetAxisNonTimeCorrected(1)` times `DAT_00836c10` and `GetKeyAsAxis(1)` times
+`maxthrust` to the body's yaw rate (`thing + 0x1e4`), which becomes the yaw (`+0x1ec`). Axis 8 is
+the look. `PlayerLook` adds `GetAxisNonTimeCorrected(8)` to the head pitch (`thing + 0x15c`,
+degrees) and `GetKeyAsAxis(8)` times `DAT_00522f04` times `dt`, clamps the sum to the thing's
+`+0x174` and `+0x178` (the template's `minheadpitch` and `maxheadpitch`) and calls
+`sithActor_SetHeadPYR` (`0x4ed280`). The camera (`sithCamera_Update` `0x4c56b0:73`) and the fired
+shot (`sithWeapon_FireProjectile` `0x4d5f20`, a `PreRotate34` by `+0x15c`) read that pitch.
+
+The port used to keep one pitch (`Player::body.pitch`, written to the thing's pitch), clamped to
+the same two template values in radians. For the camera and the shot that was the engine's result.
+It was not for a Cog: the engine's player has a level body, so `GetThingLVec(player)` and
+`GetThingRot(player)` are level and report a pitch of 0, where the port's answers carried the
+look pitch. `weap_bryar.cog`, `weap_concrifle.cog`, `weap_fists.cog` and `weap_raildet.cog` fire
+with `ApplyForce(player, VectorScale(GetThingLVec(player), -80))`, the kick backwards, so a shot
+made looking down pushed the player up.
+
+`publish_player` now writes the look pitch to `ThingState::head_pitch` (degrees, `thing + 0x15c`)
+and 0 to the thing's pitch, and the move phase reads the body's pitch back as the sum of the two,
+so a Cog's `SetThingRot` on the body still lands. `fire_player` in `main.rs` no longer writes the
+pitch. The shot follows: `sithWeapon_FireProjectile` (`0x4d5f20:36`) pre-rotates a type 2 or 10
+shooter's matrix by its head PYR, so the local player's shot takes the head pitch on top of the
+body's. The sum is the player's alone: an actor's AI writes one elevation to both words, and
+summing them would double every actor's shot. The camera still reads `Player::body.pitch`, which
+is the head pitch the engine's camera reads (`sithCamera_Update` `0x4c56b0:73`).
+
+**Open:**
+
+1. The recentre (`PlayerLook`'s typeflag `2` path, which `PlayerMovement` sets while the forward
+   axis is nonzero and the option word `DAT_008bd020` carries `0x10`).
+2. The look keys' rate (`DAT_00522f04`) and the mouse scale, which the engine takes from the
+   binding table (`DAT_00833b48`, built from `jk.cfg`) and the port from `LOOK_SENSITIVITY`.
+3. The actor's own split: the AI keeps its elevation on the body too, where the engine keeps the
+   body level and aims with the head. No gate tells the two apart.
+
+Readings: 662 tests pass, with `the_players_look_is_on_its_head_and_its_body_stays_level` new
+(a 30 degree look publishes a level body and a 30 degree head, `GetThingLVec(player)` is level,
+and the shot leaves at 30 degrees, 40 with a Cog's 10 on the body). The `--cog-check`, `--save`,
+`--pickup`, `--weapons`, `--force jump` and `--force speed` checks pass headless. The route gate
+passes its oracle. The audio gate reads as it does on `main` (#209). The route gate's scripted
+turns do not cover mouse look, and no windowed check was run: the look in play is not verified.

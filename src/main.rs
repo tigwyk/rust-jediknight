@@ -26372,7 +26372,6 @@ fn fire_player(
     // the shoot direction is the player's yaw. The weapon is the runtime's, so a pickup
     // changes what fires.
     rt.things[index].yaw = player.body.yaw.to_degrees();
-    rt.things[index].pitch = player.body.pitch.to_degrees();
     let mut controls = runtime::WeaponControls { held, ..Default::default() };
     if !capture {
         const WEAPON_KEYS: [KeyCode; 10] = [
