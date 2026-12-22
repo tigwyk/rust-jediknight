@@ -20568,7 +20568,11 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
     ai_names.dedup();
     for name in &ai_names {
         if ai_classes.contains_key(name) { continue; }
-        if let Some(raw) = gobs.read(&format!("ai\\{name}")) {
+        // `sithAIClass_LoadEntry` (`0x4f15c0`) opens `<name><difficulty>` first, so Easy reads
+        // `st2020.ai0` and Hard `st2020.ai2`, and `<name>` when that file does not exist.
+        let difficulty = runtime::DIFFICULTY.load(std::sync::atomic::Ordering::Relaxed);
+        let file = gobs.read(&format!("ai\\{name}{difficulty}")).or_else(|| gobs.read(&format!("ai\\{name}")));
+        if let Some(raw) = file {
             let class: std::sync::Arc<str> = String::from_utf8_lossy(&raw).into_owned().into();
             if initial_static && static_ai_names.contains(name) {
                 std::sync::Arc::get_mut(&mut static_assets).unwrap().ai_classes.insert(name.clone(), class.clone());
