@@ -9461,7 +9461,7 @@ fn main() {
             let swing = || [cog::Value::Num(player as f64), cog::Value::Num(50.0), cog::Value::Num(0.3), cog::Value::Num(0.25)];
             rt.call("jkEnableSaber", &swing());
             rt.things[player].jk_flags |= 2;
-            rt.jk_saber_update_length(player);
+            rt.jk_saber_update_length(player, 0.0);
             let after = rt.things[actor_index].health;
             println!(
                 "hit: a saber sweep 0.2 units out takes the actor for 50 damage ({before:.0} -> {after:.0} health); a cleared bit, a disabled saber and a reach of 0.3 do not"
@@ -9470,17 +9470,17 @@ fn main() {
             assert!(after < before, "the saber did no damage");
             // Marker 5 clears the bit, and a cleared bit sweeps nothing.
             rt.things[player].jk_flags &= !2;
-            rt.jk_saber_update_length(player);
+            rt.jk_saber_update_length(player, 0.0);
             assert_eq!(rt.saber_record[&player].things.len(), 1, "a cleared collision bit swept again");
             // `jkDisableSaber` ends the swing whatever the bit says.
             rt.things[player].jk_flags |= 2;
             rt.call("jkDisableSaber", &[cog::Value::Num(player as f64)]);
-            rt.jk_saber_update_length(player);
+            rt.jk_saber_update_length(player, 0.0);
             assert_eq!(rt.saber_record[&player].things.len(), 1, "a disabled saber swept again");
             // And it does not reach across the room: four units is beyond a reach of 0.3.
             rt.call("jkEnableSaber", &swing());
             rt.things[player].pos = [actor_pos[0] - 4.0, actor_pos[1], actor_pos[2]];
-            rt.jk_saber_update_length(player);
+            rt.jk_saber_update_length(player, 0.0);
             assert!(rt.saber_record[&player].things.is_empty(), "the blade reached four units");
             // `jkDisableSaber` takes the blade away; `jkEnableSaber` puts it back. Nothing read the
             // flag before, so the drawn blade ignored both.

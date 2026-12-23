@@ -2995,9 +2995,15 @@ pub struct Runtime {
     /// `SkillTarget` returns the victim's class script's answer, which is where a force power's
     /// damage actually lives (`actor_pm.cog`: 10 for grip, 5 for deadly sight).
     pub class_skill: BTreeMap<i32, Vec<(i32, f32)>>,
-    /// `jkEnableSaber`/`jkDisableSaber`, and the saber camera the scripts switch to.
-    pub saber_enabled: bool,
+    /// The saber camera the scripts switch to.
     pub saber_cam: i32,
+    /// Each saber thing's blade length (`saber + 0xbc`), which `jkSaber_UpdateLength` (`0x40b6d0`)
+    /// grows to the `jkSetSaberInfo` length (`+0x94`) at 0.3 a second and shrinks at that rate.
+    pub saber_length: std::collections::BTreeMap<usize, f32>,
+    /// Whether the thing's current weapon was the saber on the previous tick: the engine's
+    /// weapon code requests the blade out (`thing + 0x2a8` bit 4) when it becomes one and in
+    /// (bit 8) when it stops; that code is outside `decomp/`, so the edge is watched here.
+    pub saber_armed: std::collections::BTreeMap<usize, bool>,
     /// `misc\items.dat`'s `max` column: inventory bin -> the ceiling `GetInvMax` answers. The engine
     /// keeps it in the bin record (`sithInventory_GetInventoryMaximum`); the loader fills it here,
     /// because the runtime has no file access.
@@ -4036,7 +4042,8 @@ impl Runtime {
             sync_created: Vec::new(),
             thing_capture_cog: BTreeMap::new(),
             class_skill: BTreeMap::new(),
-            saber_enabled: true,
+            saber_length: Default::default(),
+            saber_armed: Default::default(),
             saber_cam: 0,
             item_max: BTreeMap::new(),
             item_min: BTreeMap::new(),
@@ -5333,7 +5340,7 @@ impl Runtime {
                 world.borrow_mut().sith_puppet_update_thing_move(index);
                 world.borrow_mut().sith_puppet_idle_roll(index);
                 world.borrow_mut().sith_puppet_update_tracks(index, dt);
-                world.borrow_mut().jk_saber_update_length(index);
+                world.borrow_mut().jk_saber_update_length(index, dt);
                 if Some(index) == pass.player_at {
                     callback(true);
                 }
@@ -6870,9 +6877,54 @@ impl Runtime {
         }
     }
 
-    /// `jkSaber_UpdateLength`'s sweep half (`0x40b6d0:63-66`): the hilt's node (`+0x104c`, joint
-    /// 3) is swept every tick, and a `0x10` double blade's (`+0x1050`, joint 4) after it.
-    pub(crate) fn jk_saber_update_length(&mut self, thing: usize) {
+    /// `jkSaber_UpdateLength` (`0x40b6d0`). The length half (`:8-61`): a thing with no saber
+    /// record loses bit 0; a dead one (`0x200`) or a corpse (type 9) takes the retract bit (8).
+    /// Bit 4 grows the blade (`saber + 0xbc`) by `DAT_00836c0c * 0.3` (`_DAT_005220c4`) a frame,
+    /// bit 8 shrinks it by the same, each writing `thing + 0x1a4` as `(length / full) * 0.6`
+    /// (`_DAT_005220c8`; no reader of that thing word is in `decomp/`, and the port keeps none);
+    /// grown to the full length it clamps there, clears both and sets bit 0; shrunk to 0 or below
+    /// (`_DAT_005220b4`) it is 0, with both bits and bit 0 cleared. Bit `0x80` puts the blade out
+    /// at once. The sweep half (`:63-66`): the hilt's node
+    /// (`+0x104c`, joint 3) is swept every tick, and a `0x10` double blade's (`+0x1050`) after it.
+    pub(crate) fn jk_saber_update_length(&mut self, thing: usize, dt: f32) {
+        let Some(info) = self.saber.get(&thing).cloned() else {
+            if let Some(t) = self.things.get_mut(thing) {
+                t.jk_flags &= !1;
+            }
+            return;
+        };
+        {
+            let armed = Self::is_saber(&self.current_weapon());
+            if self.saber_armed.insert(thing, armed) != Some(armed) {
+                let t = &mut self.things[thing];
+                if armed { t.jk_flags |= 4; } else { t.jk_flags |= 8; }
+            }
+        }
+        if self.things[thing].flags & 0x200 != 0 || self.types.get(thing) == Some(&9) {
+            self.things[thing].jk_flags |= 8;
+        }
+        let flags = self.things[thing].jk_flags;
+        let length = self.saber_length.entry(thing).or_insert(0.0);
+        if flags & 4 != 0 {
+            *length += dt * 0.3;
+            if info.length <= *length {
+                *length = info.length;
+                self.things[thing].jk_flags = flags & !0xc | 1;
+            } else {
+                self.things[thing].jk_flags = flags & !8;
+            }
+        } else if flags & 8 != 0 {
+            *length -= dt * 0.3;
+            if *length <= 0.0 {
+                *length = 0.0;
+                self.things[thing].jk_flags = flags & !0xd;
+            } else {
+                self.things[thing].jk_flags = flags & !4;
+            }
+        } else if flags & 0x80 != 0 {
+            *length = info.length;
+            self.things[thing].jk_flags = flags & !0xc | 1;
+        }
         let Some(&[hilt, second]) = self
             .templates
             .get(thing)
@@ -16785,10 +16837,12 @@ impl Runtime {
     /// twins, which is what the user's note describes), and that is exactly how the view system poses
     /// it. `None` when no scripted camera with a non-player focus is current, which is the normal
     /// case: the view and the body share a yaw then.
-    /// Whether the player's saber should be drawn: armed by `jkSetSaberInfo` **and** not switched
-    /// off by `jkDisableSaber`, which the saber scripts call when the blade goes away.
+    /// Whether the player's saber should be drawn: armed by `jkSetSaberInfo` **and** lit, which is
+    /// `jkSaber_UpdateLength`'s bit 0 once the blade is out.
     pub fn saber_shown(&self, player: usize) -> bool {
-        self.saber_enabled && self.saber.contains_key(&player)
+        // `jkPlayer_renderSaberWeaponMesh` (`0x405520:22`) and `jkSaber_Draw` (`0x40b5e0:16`):
+        // `thing + 0x2a8` bit 0, which `jkSaber_UpdateLength` sets when the blade is fully out.
+        self.things.get(player).is_some_and(|t| t.jk_flags & 1 != 0) && self.saber.contains_key(&player)
     }
 
     /// What the camera's own shake adds to the view and to the aim, in level units and degrees.
@@ -18555,9 +18609,10 @@ impl Runtime {
             }
             // `jkSaber_Enable` (`0x40bfc0`): damage, reach and the third word go in the record,
             // which goes active with both hit lists empty. `jkSaber_Disable` (`0x40c020`) clears
-            // active. The blade's own flags draw it; this build draws on the enabled switch.
+            // active alone: the blade itself is `thing + 0x2a8`'s bits, which the length update
+            // keeps (`weap_saber.cog` disables on `selected`, `deselected`, `startup` and
+            // `newplayer`, and the blade still ignites when the weapon is drawn).
             "jkenablesaber" => {
-                self.saber_enabled = true;
                 self.saber_record.insert(
                     ti(0),
                     SaberRecord {
@@ -18573,7 +18628,6 @@ impl Runtime {
                 Value::Nil
             }
             "jkdisablesaber" => {
-                self.saber_enabled = false;
                 if let Some(record) = self.saber_record.get_mut(&ti(0)) {
                     record.active = false;
                 }
@@ -25524,6 +25578,21 @@ mod tests {
             std::sync::Arc::new(crate::tdo::Model { nodes: vec![crate::tdo::Node::default()], ..Default::default() }),
         );
         rt.saber_nodes.insert("walkplayer".into(), [0, -1]);
+        // `jkSetSaberInfo` armed the blade: with no saber record (`thing + 0x2a4`) the engine's
+        // `jkSaber_UpdateLength` returns before any sweep.
+        rt.saber.insert(
+            0,
+            SaberInfo {
+                side: String::new(),
+                tip: String::new(),
+                base_rad: 0.0,
+                tip_rad: 0.0,
+                length: 0.3,
+                wall_sparks: String::new(),
+                blood_sparks: String::new(),
+                saber_sparks: String::new(),
+            },
+        );
         rt.call("jkEnableSaber", &[Value::Num(0.0), Value::Num(50.0), Value::Num(0.3), Value::Num(0.25)]);
         rt.things[0].jk_flags |= 2;
         rt
@@ -25535,14 +25604,14 @@ mod tests {
     #[test]
     fn the_blade_sweeps_from_the_hilt_along_the_look_row_for_its_reach() {
         let mut rt = sweep_runtime(0.2);
-        rt.jk_saber_update_length(0);
+        rt.jk_saber_update_length(0, 0.0);
         assert_eq!(rt.saber_record[&0].surfaces.len(), 1, "the blade did not reach a wall 0.2 ahead");
         let surface = rt.saber_record[&0].surfaces[0];
-        rt.jk_saber_update_length(0);
+        rt.jk_saber_update_length(0, 0.0);
         assert_eq!(rt.saber_record[&0].surfaces, vec![surface], "the same wall joined the six twice");
         rt.saber_record.get_mut(&0).unwrap().surfaces.clear();
         rt.things[0].yaw = -90.0;
-        rt.jk_saber_update_length(0);
+        rt.jk_saber_update_length(0, 0.0);
         assert!(rt.saber_record[&0].surfaces.is_empty(), "a blade turned off the wall still hit it");
     }
 
@@ -25551,22 +25620,22 @@ mod tests {
     #[test]
     fn a_wall_beyond_the_reach_a_cleared_bit_and_a_disabled_saber_sweep_nothing() {
         let mut rt = sweep_runtime(0.4);
-        rt.jk_saber_update_length(0);
+        rt.jk_saber_update_length(0, 0.0);
         assert!(rt.saber_record[&0].surfaces.is_empty(), "the blade reached 0.4 with a reach of 0.3");
         let mut rt = sweep_runtime(0.2);
         rt.things[0].jk_flags &= !2;
-        rt.jk_saber_update_length(0);
+        rt.jk_saber_update_length(0, 0.0);
         assert!(rt.saber_record[&0].surfaces.is_empty(), "a cleared collision bit still swept");
         rt.things[0].jk_flags |= 2;
         rt.call("jkDisableSaber", &[Value::Num(0.0)]);
-        rt.jk_saber_update_length(0);
+        rt.jk_saber_update_length(0, 0.0);
         assert!(rt.saber_record[&0].surfaces.is_empty(), "a disabled saber still swept");
         // Marker 14's `0x40` empties both lists on the next sweep, before the gates read anything.
         let mut rt = sweep_runtime(0.2);
-        rt.jk_saber_update_length(0);
+        rt.jk_saber_update_length(0, 0.0);
         assert_eq!(rt.saber_record[&0].surfaces.len(), 1);
         rt.things[0].jk_flags = (rt.things[0].jk_flags & !2) | 0x40;
-        rt.jk_saber_update_length(0);
+        rt.jk_saber_update_length(0, 0.0);
         assert!(rt.saber_record[&0].surfaces.is_empty(), "marker 14 did not empty the lists");
         assert_eq!(rt.things[0].jk_flags & 0x40, 0, "the sweep did not consume marker 14's bit");
     }
@@ -25682,6 +25751,52 @@ mod tests {
         assert_eq!(rt.things[1].health, 50.0, "a typeflag-0x80 attacker was blocked");
     }
 
+    /// `jkSaber_UpdateLength`'s length half (`0x40b6d0:8-61`): 0.3 units of blade a second, lit
+    /// (`thing + 0x2a8` bit 0) only when fully out, dark at zero, in on a dead thing.
+    #[test]
+    fn a_blade_ignites_at_three_tenths_a_second_and_retracts_when_put_away() {
+        let mut rt = sweep_runtime(0.2);
+        let step = 1.0 / 30.0;
+        // A saber record alone lights nothing, and `jkEnableSaber` is the sweep's switch, not the blade's.
+        rt.jk_saber_update_length(0, step);
+        assert!(!rt.saber_shown(0), "a record alone lit the blade");
+        assert_eq!(rt.saber_record[&0].damage, 50.0, "the sweep is armed");
+        // The saber becomes the current weapon: the blade grows by 0.3 a second.
+        rt.weapon = Some("saber".into());
+        rt.jk_saber_update_length(0, step);
+        assert!(!rt.saber_shown(0) && (rt.saber_length[&0] - 0.01).abs() < 1e-6, "one step grows 0.3 / 30 = 0.01");
+        for _ in 0..28 {
+            rt.jk_saber_update_length(0, step);
+        }
+        assert!(!rt.saber_shown(0) && (rt.saber_length[&0] - 0.29).abs() < 1e-5, "twenty-nine steps are short of 0.3");
+        rt.jk_saber_update_length(0, step);
+        assert!(rt.saber_shown(0) && (rt.saber_length[&0] - 0.3).abs() < 1e-5, "the thirtieth step lights it at the full length");
+        // `jkDisableSaber` (`weap_saber.cog`'s `selected` and `deselected`) clears the sweep only.
+        rt.call("jkDisableSaber", &[Value::Num(0.0)]);
+        assert!(rt.saber_shown(0), "the disable put the blade away");
+        assert!(!rt.saber_record[&0].active, "the disable did not clear the sweep");
+        // Another weapon: the blade shrinks and goes dark at zero.
+        rt.weapon = Some("blaster".into());
+        for _ in 0..29 {
+            rt.jk_saber_update_length(0, step);
+        }
+        assert!(rt.saber_shown(0), "the blade went dark before it was in");
+        rt.jk_saber_update_length(0, step);
+        assert!(!rt.saber_shown(0) && rt.saber_length[&0] == 0.0, "the blade is in and dark");
+        assert_eq!(rt.things[0].jk_flags & 0xd, 0, "the request bits and the lit bit are clear");
+        // A dead saber thing retracts even while it is still the weapon.
+        rt.weapon = Some("saber".into());
+        for _ in 0..30 {
+            rt.jk_saber_update_length(0, step);
+        }
+        assert!(rt.saber_shown(0));
+        rt.things[0].flags |= 0x200;
+        for _ in 0..30 {
+            rt.jk_saber_update_length(0, step);
+        }
+        assert!(!rt.saber_shown(0), "a dead thing's blade stayed out");
+    }
+
     /// `weap_saber.cog` swings the body with `PlayKey(player, KYsabrr1.key, 1, 0x38)`, whose
     /// markers raise and clear the collision bit, so the hilt follows that track while it plays
     /// and the mode row otherwise.
@@ -25719,10 +25834,10 @@ mod tests {
             1,
             KeyTrack { key: "swing.key".into(), flags: 0x38, frame: 0.0, fade_out: None, paused: false },
         );
-        rt.jk_saber_update_length(0);
+        rt.jk_saber_update_length(0, 0.0);
         assert!(rt.saber_record[&0].surfaces.is_empty(), "the hilt followed the mode row while a body key played");
         rt.key_tracks.get_mut(&0).unwrap().remove(&1);
-        rt.jk_saber_update_length(0);
+        rt.jk_saber_update_length(0, 0.0);
         assert_eq!(rt.saber_record[&0].surfaces.len(), 1, "without the body key the hilt is the mode row's");
     }
 
@@ -28946,6 +29061,8 @@ mod tests {
                         saber_sparks: String::new(),
                     },
                 );
+                // Lit: `thing + 0x2a8` bit 0, as `jkSaber_UpdateLength` leaves a blade fully out.
+                rt.things[0].jk_flags |= 1;
             }
             rt.detect_chance(1, 0, 20.0)
         };

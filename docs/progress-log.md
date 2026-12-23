@@ -13185,3 +13185,41 @@ and the shot leaves at 30 degrees, 40 with a Cog's 10 on the body). The `--cog-c
 `--pickup`, `--weapons`, `--force jump` and `--force speed` checks pass headless. The route gate
 passes its oracle. The audio gate reads as it does on `main` (#209). The route gate's scripted
 turns do not cover mouse look, and no windowed check was run: the look in play is not verified.
+
+## The saber's blade ignites and retracts (backlog tier 1, item 1)
+
+**What changed.** `jkSaber_UpdateLength`'s length half (`0x40b6d0:8-61`) is ported beside the
+sweep half the port already had (`Runtime::jk_saber_update_length`, now taking the frame's `dt`):
+
+- A thing with no saber record (`thing + 0x2a4` null) loses `thing + 0x2a8` bit 0 and returns
+  before any sweep. A dead thing (`0x200`) or a corpse (type 9) takes the retract bit (8).
+- Bit 4 grows the blade (`saber + 0xbc`) by `DAT_00836c0c * 0.3` (`_DAT_005220c4`) a frame, bit 8
+  shrinks it by the same. Grown to the `jkSetSaberInfo` length (`+0x94`) it clamps there, clears
+  both and sets bit 0; shrunk to 0 or below (`_DAT_005220b4`) it is 0 with both bits and bit 0
+  cleared. Bit `0x80` puts it out at once. The engine also writes `thing + 0x1a4` as
+  `(length / full) * 0.6` (`_DAT_005220c8`); no reader of that thing word is in `decomp/`, so the
+  port keeps none.
+- The blade is drawn on bit 0 (`jkPlayer_renderSaberWeaponMesh` `0x405520:22`, `jkSaber_Draw`
+  `0x40b5e0:16`) and the AI's "saber on" reads the same bit: `Runtime::saber_shown`. So the blade
+  appears when it is fully out, `length / 0.3` seconds after the weapon becomes the saber (a
+  third of a second for `weap_saber.cog`'s 0.1), and goes dark when it is in.
+- `jkDisableSaber` (`0x40c020`) clears the sweep's record alone. `weap_saber.cog` calls it on
+  `startup`, `selected`, `deselected` and `newplayer`; the port had also hidden the blade with
+  it, so a drawn saber showed nothing until its first `fire`.
+
+**Inference, named.** The code that sets bits 4 and 8 (the weapon selection in `jkPlayer`) is
+outside `decomp/`. The port watches the edge itself: when the thing's current weapon becomes the
+saber it sets bit 4, when it stops being the saber it sets bit 8 (`Runtime::saber_armed`).
+
+**Readings.** 663 tests on `main` plus this change pass, with
+`a_blade_ignites_at_three_tenths_a_second_and_retracts_when_put_away` new: one step of 1/30 s
+grows 0.01, the thirtieth lights it, the disable keeps it lit and clears the sweep, another
+weapon takes it in and dark in thirty steps, a dead thing retracts under the same weapon. The
+sweep tests and the lit-saber detection test now arm a saber record and the lit bit, as the
+engine's gates need. The `--cog-check`, `--save`, `--pickup`, `--weapons`, `--ai`, `--boot`,
+`--walk all`, `--use-item` and `--items` checks pass headless at both difficulties; the route
+gate passes its oracle; the audio gate reads its one difference (tick 180, #209). No windowed
+check was run: the ignition is not seen on screen.
+
+**Still open in item 1:** the weapon thing itself (`sithWeapon_SyncPuppet`'s mount wait), the
+first-person hilt model, and a `0x80` writer.
