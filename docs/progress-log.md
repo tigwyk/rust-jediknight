@@ -13626,3 +13626,24 @@ gate passes its oracle; the audio gate reads its one difference (tick 180, #209)
 check was run: the ignition is not seen on screen.
 **Still open in item 1:** the weapon thing itself (`sithWeapon_SyncPuppet`'s mount wait), the
 first-person hilt model, and a `0x80` writer.
+## The frame's sounds play where the engine mixes them (issue #209)
+`sithUpdate` (`0x4c4c00`) calls `sithSoundMixer_Update` (`0x4dc2f0`) at `:25` and
+`sithCog_ProcessCogs` at `:38`. A sound the thing and AI updates queue is mixed in the same frame;
+a sound a Cog plays is mixed on the next.
+The port's `play_requested_sounds` had no order against `sith_update` or the four Cog systems, so
+Bevy's sort placed it either side, and adding any system to `Update` could move it (#209: an empty
+system shifted the level-1 replay by 36 ticks). The pair was found by constraining candidates
+until the empty system no longer moved the reading: `sith_update` and `play_requested_sounds`
+decide the 36 ticks, and the Cog systems decide one tick on a Cog's sound. With the queue still
+holding the last frame's requests, the class-sound bookkeeping heard modes that had already left,
+and the Ree-Yees's hit moved. The system now runs after `sith_update` and before the Cog systems.
+Three port oracles move with it, each read under the new order with and without an added empty
+system (identical):
+- `audiotrace/level1-audio-port.tsv`: `shothit02.wav` from tick 504 to 468, 72 ticks after its shot
+  at 396. Retail's own trace has the same flight: `trprsht1.wav` at 216, `shothit02.wav` at 288.
+- `audiotrace/level1-audio-schedule.tsv`: 15 rows one tick earlier; the Cog's `reeyee02.wav` stays
+  at 30.
+- `routetrace/level1-route-port.tsv`: `y` and `vel_y` of the rows at ticks 1296 to 1512, the
+  end-of-route settle, by at most 0.005.
+662 tests pass. The nine headless checks pass. The audio gate reads 1 drift and 0 failures for the
+first time since #208; the route gate 0 failures; the encounter gate 0 drifts, 0 failures.
