@@ -2989,9 +2989,6 @@ pub struct Runtime {
     /// `PlayMode`: which animation a script asked a thing to play.
     pub play_mode: std::collections::BTreeMap<usize, i32>,
     /// A row `sithPuppet_PlayMode` (`0x4e47d0`) started this step, `(thing, mode)`, for the app
-    /// to play in the puppet's mode slot (`puppet+0x1c`): the runtime knows a row's presence,
-    /// not its key's frames. `animate_actors` drains it.
-    pub mode_tracks: Vec<(usize, i32)>,
     /// `sithPuppet_UpdateThingMove`'s (`0x4e4380`) stride per puppet thing: the engine's animation
     /// index (`puppet+0x2c`) and the speed it returned, which `sithPuppet_UpdatePuppet` advances a
     /// stride key flagged `1` by.
@@ -4321,7 +4318,6 @@ impl Runtime {
             user_data: Default::default(),
             actor_weapon: Default::default(),
             play_mode: Default::default(),
-            mode_tracks: Vec::new(),
             key_tracks: BTreeMap::new(),
             puppet_stride: Default::default(),
             puppet_idle: BTreeMap::new(),
@@ -5176,7 +5172,6 @@ impl Runtime {
         self.play_key.remove(&index);
         self.key_base.remove(&index);
         self.play_mode.remove(&index);
-        self.mode_tracks.retain(|(thing, _)| *thing != index);
         self.key_tracks.remove(&index);
         self.puppet_stride.remove(&index);
         self.puppet_idle.remove(&index);
@@ -6089,7 +6084,6 @@ impl Runtime {
             self.sith_ai_free(i);
         }
         self.play_key.remove(&i);
-        self.mode_tracks.retain(|(thing, _)| *thing != i);
         self.key_tracks.remove(&i);
         self.puppet_idle.remove(&i);
         self.stride_track.remove(&i);
@@ -6922,8 +6916,7 @@ impl Runtime {
     /// `sithPuppet_PlayMode` (`0x4e47d0`): a thing with a puppet reads the row at
     /// `mode + block * 0x2b + 2` and answers -1 when the slot is empty. A row of any mode but the
     /// two fidgets stamps the fidget clock and empties the mode slot first (`:24-33`), cutting a
-    /// fidget short; the row's own track is an ordinary one, which `animate_actors` plays
-    /// (`last_hit`, `mode_tracks`), never the mode slot's. Answers a handle for `StopKey`, which
+    /// fidget short; the row's own track is an ordinary one (`last_hit`), never the mode slot's. Answers a handle for `StopKey`, which
     /// the cogs only test against -1 (`force_jump.cog`, `item_wrenchyellow.cog`); `play_mode`
     /// records the ask whether or not a row answered.
     fn sith_puppet_play_mode(&mut self, index: usize, mode: usize) -> i64 {
@@ -6970,8 +6963,7 @@ impl Runtime {
     ///
     /// A row's track holds the slot for its key's length plus the fade its `0x20` flag gives it at
     /// the end (`rdPuppet_AdvanceTrack` `0x43eaa0:48-53`: rate 4.0 from a level of 1.0, so
-    /// 0.25 s); the callback then empties the slot (`LAB_004e4b10`). `animate_actors` plays the
-    /// row (`mode_tracks`).
+    /// 0.25 s); the callback then empties the slot (`LAB_004e4b10`).
     /// shortcut: a row without `0x20` loops and holds the slot until the stride changes; the
     /// shipped `fidget` rows all carry it.
     fn sith_puppet_idle_roll(&mut self, index: usize) {
@@ -7004,7 +6996,6 @@ impl Runtime {
         {
             self.key_tracks.entry(index).or_default().insert(3, KeyTrack::start(None, key, flags));
             self.puppet_idle.entry(index).or_default().mode_slot = Some(3);
-            self.mode_tracks.push((index, row as i32));
         }
         if row == 0x21 {
             self.puppet_idle.entry(index).or_default().stamp_ms = now_ms;
@@ -8070,7 +8061,7 @@ impl Runtime {
     /// `-1`, the puppet has no `jump` row for its current block, and the hop comes from
     /// `sithPlayerActions_JumpWithVel` (`0x4fc270`) with the caller's `vel`, which scales
     /// `jumpspeed` (the `Jump` instinct passes 1.0, `0050abf0`; the `AIJump` verb its speed). With a
-    /// row the track is the app's to play (`mode_tracks`) and the body adds no velocity: the
+    /// row the track plays on the mode slot and the body adds no velocity: the
     /// track moves only a path mover (`sithPuppet_UpdatePuppet`, `004e3de0:95-125`). The
     /// 2000 ms lockout and the moving flag close it.
     fn ai_jump_move(&mut self, actor: usize, pos: [f32; 3], vel: f32) {
@@ -8078,12 +8069,9 @@ impl Runtime {
         self.ai_move.insert(actor, pos);
         // `sithAI_Jump` (`004eacf0:18-21`): `sithPuppet_PlayMode` reads the `0x1b` slot in the
         // thing's block (`puppet+8`: armed mode + 3 × move mode). With a row the track plays and
-        // no velocity is added, and the app plays it (`animate_actors` takes `mode_tracks`);
-        // without one it answers -1 and the hop comes from `sithPlayerActions_JumpWithVel`.
+        // no velocity is added; without one it answers -1 and the hop comes from `sithPlayerActions_JumpWithVel`.
         let has_jump_key = self.sith_puppet_play_mode(actor, 0x1b) >= 0;
-        if has_jump_key {
-            self.mode_tracks.push((actor, 0x1b));
-        } else {
+        if !has_jump_key {
             self.sith_player_actions_jump_with_vel(actor, vel);
         }
         self.ai_move_lock.insert(actor, self.time + 2.0);
@@ -26821,14 +26809,14 @@ mod tests {
         assert_eq!(rt.ai_move_lock.get(&1), Some(&2.0));
         assert_eq!(rt.ai_flags.get(&1), Some(&0x1));
         assert_eq!(rt.ai_move_speed.get(&1), Some(&2.0));
-        assert_eq!(rt.mode_tracks, vec![(1, 0x1b)], "a jump row starts the 0x1b track");
+        assert!(rt.key_tracks.get(&1).is_some_and(|tracks| tracks.contains_key(&0)), "a jump row starts the 0x1b track");
 
         // No `jump` row at all: PlayMode answers -1, and `jumpspeed` 1.5 goes straight up.
         let mut rt = blocked_actor_rt(stand);
         assert!(rt.emit_ai_event(1, 0x400, None));
         assert!((rt.things[1].vel[2] - 1.5).abs() < 1e-5, "vel {:?}", rt.things[1].vel);
         assert_eq!(rt.play_mode.get(&1), Some(&0x1b));
-        assert!(rt.mode_tracks.is_empty(), "no row, no track");
+        assert!(!rt.key_tracks.get(&1).is_some_and(|tracks| tracks.contains_key(&0)), "no row, no track");
         assert_eq!(rt.ai_move_lock.get(&1), Some(&2.0));
         assert_eq!(rt.ai_flags.get(&1), Some(&0x1));
 
@@ -26847,7 +26835,7 @@ mod tests {
         rt.armed_mode.insert(1, 1);
         assert!(rt.emit_ai_event(1, 0x400, None));
         assert_eq!(rt.things[1].vel[2], 0.0, "vel {:?}", rt.things[1].vel);
-        assert_eq!(rt.mode_tracks, vec![(1, 0x1b)], "the gun block's row starts the track");
+        assert!(rt.key_tracks.get(&1).is_some_and(|tracks| tracks.contains_key(&0)), "the gun block's row starts the track");
 
         // No puppet at all: `thing+0x128` is 0, PlayMode answers -1.
         let mut rt = blocked_actor_rt(stand);
@@ -26920,12 +26908,12 @@ mod tests {
         let state = crate::cog::random_state();
         rt.sith_puppet_idle_roll(1);
         assert_eq!(crate::cog::random_state(), state, "a roll at the stamp plus 30 000 ms");
-        assert!(rt.mode_tracks.is_empty());
+        assert!(!rt.key_tracks.get(&1).is_some_and(|tracks| tracks.contains_key(&0)), );
         // A millisecond later the low roll plays `fidget` and stamps.
         rt.time = 30.001;
         fidget();
         rt.sith_puppet_idle_roll(1);
-        assert_eq!(rt.mode_tracks, vec![(1, 0x21)], "the fidget row takes the mode slot");
+        assert!(rt.key_tracks.get(&1).is_some_and(|tracks| tracks.contains_key(&3)), "the fidget row takes the mode slot");
         assert_eq!(rt.puppet_idle[&1].stamp_ms, 30_001, "a fidget stamps the clock");
         assert_eq!(rt.puppet_idle[&1].mode_slot, Some(3), "the fidget track holds the mode slot");
         assert_eq!(rt.key_tracks[&1][&3].key, "idle1.key", "on its own slot, above the mode row's");
@@ -26946,7 +26934,7 @@ mod tests {
         rt.time = 60.002;
         fidget2();
         rt.sith_puppet_idle_roll(1);
-        assert_eq!(rt.mode_tracks, vec![(1, 0x21), (1, 0x22)], "the fidget2 row plays");
+        assert!(rt.key_tracks.get(&1).is_some_and(|tracks| tracks.contains_key(&3)), "the fidget2 row plays");
         assert_eq!(rt.puppet_idle[&1].stamp_ms, 30_001, "a fidget2 does not stamp");
         let until = 60.002_f32 + 1.0 + 0.25;
         assert_eq!(rt.puppet_idle[&1].mode_slot, Some(3));
@@ -26957,7 +26945,6 @@ mod tests {
         let state = crate::cog::random_state();
         rt.sith_puppet_idle_roll(1);
         assert_eq!(crate::cog::random_state(), stepped(state), "the high roll draws");
-        assert_eq!(rt.mode_tracks.len(), 2, "the high roll plays nothing");
         assert_eq!(rt.puppet_idle[&1].stamp_ms, 30_001);
         assert_eq!(rt.puppet_idle[&1].mode_slot, None, "the high roll takes nothing");
         // A change of stride entry stamps: a forward speed of 1 is `run` (`3`).
@@ -26979,7 +26966,7 @@ mod tests {
         rt.time = 120.0;
         fidget();
         rt.sith_puppet_idle_roll(1);
-        assert!(rt.mode_tracks.len() == 2, "an empty slot gives no track");
+        assert!(!rt.key_tracks.get(&1).is_some_and(|tracks| tracks.contains_key(&0)), "an empty slot gives no track");
         assert_eq!(rt.puppet_idle[&1].stamp_ms, 120_000, "the low roll stamps without a row");
         // A thing a path moves (`moveType` 2) has no idle arm, whatever its stride.
         let mut rt = idle_rt(pup, "path");
@@ -27001,7 +26988,7 @@ mod tests {
         rt.time = 31.001;
         fidget();
         rt.sith_puppet_idle_roll(1);
-        assert_eq!(rt.mode_tracks, vec![(1, 0x21)], "the base block's fidget row plays in block 1");
+        assert!(rt.key_tracks.get(&1).is_some_and(|tracks| tracks.contains_key(&3)), "the base block's fidget row plays in block 1");
 
         // `sithPuppet_PlayMode` (`0x4e47d0:24-33`): a row frees the mode slot, cutting a fidget,
         // and stamps the clock; an empty slot or a mode past `0x2a` does neither, and the two

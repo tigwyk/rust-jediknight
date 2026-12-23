@@ -23418,11 +23418,6 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
             (0..rt.things.len()).filter(|i| rt.things[*i].destroyed).collect()
         })
         .unwrap_or_default();
-    // The rows `sithPuppet_PlayMode` (`0x4e47d0`) started this step, taken once for the frame.
-    let mode_tracks: Vec<(usize, i32)> = sim
-        .as_deref()
-        .map(|sim| sim.world.borrow_mut().mode_tracks.drain(..).collect())
-        .unwrap_or_default();
     for actor in &mut actors.0 {
         if sim.as_deref().is_some_and(|sim| {
             let rt = sim.world.borrow();
@@ -23493,24 +23488,6 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
                 actor.drawing = Some((row.to_string(), rt_now + playtime));
             }
             actor.drawn_mode = armed;
-        }
-        // A row `sithPuppet_PlayMode` started takes the puppet's mode slot (`puppet+0x1c`) in
-        // place of a draw or holster row still in it (`0x4e47d0:24-36`) and plays once for its
-        // key's length: `sithAI_Jump`'s `jump` row, whose flags `0x38` play it at once.
-        for &(thing, mode) in &mode_tracks {
-            if thing != actor.thing {
-                continue;
-            }
-            let row = pup::MODE_NAMES.get(mode as usize).copied().unwrap_or_default();
-            if let Some((key, _)) = actor
-                .states
-                .get(&(row.to_string(), armed))
-                .or_else(|| actor.states.get(&(row.to_string(), 0)))
-                && let Some(clip) = world.keys.get(key)
-            {
-                let playtime = clip.frames.max(1) as f32 / clip.fps.max(1.0);
-                actor.drawing = Some((row.to_string(), rt_now + playtime));
-            }
         }
         // The state name, which is what decides the keyfile below. A scripted clip has no state
         // of its own, so it gets the empty name and always wins.
@@ -23633,7 +23610,7 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
             pose: tdo::Track<'a>,
         }
         let tracks: Option<Vec<Played>> = runtime.as_ref().and_then(|rt| {
-            ((state == stride || rt.key_tracks.get(&actor.thing).is_some_and(|tracks| tracks.contains_key(&0)))
+            ((state == stride || rt.key_tracks.get(&actor.thing).is_some_and(|tracks| tracks.contains_key(&0) || tracks.contains_key(&3)))
                 && !actor.dying
                 && scripted.is_none()
                 && restored.is_none()
@@ -33578,14 +33555,6 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
         let positions = app.world().resource::<Assets<Mesh>>().get(&mesh).unwrap().attribute(Mesh::ATTRIBUTE_POSITION).unwrap();
         let bevy::mesh::VertexAttributeValues::Float32x3(positions) = positions else { panic!("expected 3D positions") };
         assert!((positions[0][0] - model_scale()).abs() < 0.001, "actor must render its retained stand keyframe");
-        // A row `sithPuppet_PlayMode` (`0x4e47d0`) started - `sithAI_Jump`'s `0x1b` - takes the
-        // puppet's mode slot (`puppet+0x1c`): the actor plays `jump` for its key's length in
-        // place of its stride, and the slot holds the row and its end.
-        app.world().resource::<Sim>().world.borrow_mut().mode_tracks.push((0, 0x1b));
-        app.world_mut().run_system(animate).unwrap();
-        let actor = &app.world().resource::<Actors>().0[0];
-        assert_eq!(actor.state, "jump");
-        assert_eq!(actor.drawing.as_ref().map(|(row, until)| (row.as_str(), *until)), Some(("jump", 2.0)), "the mode slot");
         app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
             let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
             run_cog(&world.resource::<World>().cogs, &mut sim, index, "user0").unwrap();

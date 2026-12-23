@@ -13833,3 +13833,8 @@ The stride keys' markers now reach `sithPuppet`'s callback (`LAB_004e4b10`): wal
   runtime pose draws over the stride. `actor_state` and its test are deleted; a striding actor plays its
   stride whatever it is doing. Tests 664 pass; headless `--ai`, `--animate`, `--walk all`, `--hit` pass;
   the three gates are unchanged (route 0 failures, audio 1 drift, encounter 0 drifts), no oracle moved.
+- `Runtime::mode_tracks` is gone. The rows `sithPuppet_PlayMode` starts (mode slot 0) and the idle
+  roll (slot 3) are the runtime's tracks already, so `animate_actors` poses them from the tracks and
+  no longer takes a queue of rows to play as its own clips. The jump assertions of the runtime tests
+  read the slots. Tests 664 pass; headless `--ai`, `--animate`, `--walk all`, `--save`, `--boot` pass;
+  the three gates are unchanged and no oracle moved.
