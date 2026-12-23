@@ -12996,8 +12996,9 @@ impl Runtime {
     /// (`:26-27`), and the single-player game restores the last save or the level's `_JKAUTO_`
     /// save ([`Self::restore_requested`], which the app's `sith_player_restore` answers).
     ///
-    /// shortcut: `sithPhysics_ResetThingMovement` also zeroes the thrust and walk offsets, which
-    /// the port keeps in the walker's body; the restore replaces the whole thing.
+    /// `sithPhysics_ResetThingMovement` (`0x4f61a0`) zeroes the velocity, the angular velocity and
+    /// the thrust; the walker's own thrust is the app's per-frame input, which `read_controls`
+    /// withholds from a dead player while zeroing the body's walk velocity.
     pub(crate) fn sith_player_kill_player(&mut self) {
         let Some(i) = self.local_player() else { return };
         if self.things[i].flags & 0x400 != 0 {

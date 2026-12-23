@@ -31514,12 +31514,18 @@ fn read_controls(capture: Option<Res<CaptureDt>>,
     // The app owns the keys and the body's facing; the runtime owns the target, the fixed-rate
     // velocity integration and the jump. Keeping the walk in the body's frame is what the retail
     // `walk11_spawn` trace shows while the opening camera plays.
+    // A dead player reads no controls: its control handler's dead arm (`0x4d8882`) only waits for the
+    // restore key, and `sithPhysics_ResetThingMovement` (`0x4f61a0`) zeroed the velocity at the kill.
+    let dead = sim.as_deref().is_some_and(|s| s.world.borrow().player_dead);
+    if dead {
+        player.body.vel = [0.0; 2];
+    }
     let input = runtime::PlayerInput {
-        forward: intent.axis_forward,
-        strafe: intent.axis_slide,
+        forward: if dead { 0.0 } else { intent.axis_forward },
+        strafe: if dead { 0.0 } else { intent.axis_slide },
         multiplier: intent.multiplier,
-        crouch: intent.duck,
-        jump: intent.jump && player.body.grounded,
+        crouch: intent.duck && !dead,
+        jump: intent.jump && player.body.grounded && !dead,
         yaw: player.body.yaw,
         extra_speed: player.extra_speed,
     };

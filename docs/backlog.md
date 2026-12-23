@@ -120,13 +120,11 @@ rows that still name a remainder. Small ones first:
 
 | Item | Engine | Size |
 |---|---|---|
-| Music does not resume after a restore | `sithSoundMixer_ResumeMusic` `0x4db0f0` | S |
 | `SlideWall` ends after one lap when every corner lies on the first | `sithSurface_SlideWall` `0x4efb20` | S |
 | A puppet row without `0x20` loops and holds; the port ends at key + 0.25 s | `sithPuppet_UpdatePuppet` `0x4e3de0` | S |
 | An AI created without a class keeps the port's `None`; the engine clears control type `+0x14` | `sithAI_Create` `0x4e9cb0` | S |
 | `ResetThingMovement` also zeroes the thrust and walk offsets | `sithPhysics_ResetThingMovement` `0x4f61a0` | S |
 | The attach out-parameter of the AI walk test is dropped | `sithAI_CanWalk_ExplicitSector` `0x4eb640` | S |
-| The "is the counterpart itself" owner clause compares the slot, not the recorded serial | `sithCollision_SearchForThingCollisions` `0x4e8430` | M |
 | Per-message mask on COG links (roadmap "cog link filtering") | link dispatch | M |
 | Underwater horizontal drag keeps the walker's halved speed | `sithPhysics_UpdateUnderwaterThingPhysics` `0x4f6d80` | M |
 | The pit-fall arm runs in the body's move, not `sithPlayer_Update` | `sithPlayer_Update` `0x4c89d0` | M |
@@ -144,6 +142,8 @@ port has no netcode, so these are gaps only if multiplayer is wanted.
 
 ## Checked and not gaps
 
+- `sithSoundMixer_ResumeMusic` (`0x4db0f0`, after a restore): it only re-plays the MCI device when a song is
+  flagged playing and stopped at volume zero, and writes no state a script or the port's music state reads.
 - `GetAutoReload` (58 calls, every `pow_*.cog`): `sithWeapon_InitDefaults` sets it to 0, so the port's `0.0`
   is the engine's default. Only the option toggle is missing.
 - `GetAutoPickup`: the port starts at 1, the engine's default.
