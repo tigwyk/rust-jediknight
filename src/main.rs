@@ -30532,6 +30532,32 @@ fn apply_look(
     *pitch = (*pitch - dy * sens).clamp(limits.0, limits.1);
 }
 
+/// One frame of the engine's look key: `sithControl_PlayerLook` (`0x4d8f40`) adds
+/// `keyAxis * DAT_00522f04 (90 degrees) * dt` to the head pitch and clamps it to `minheadpitch`
+/// and `maxheadpitch`. `sithControl_GetKeyAsAxis` (`0x4d6eb0`) scales the `2` key's row by 4.0
+/// (`sithControl_DefaultInit`), so a held key turns 360 degrees a second. `axis` is the scaled
+/// key axis: 4.0 for the `2` key, -4.0 for a key bound against it. Radians, like the body's pitch.
+fn key_look(pitch: f32, axis: f32, dt: f32, min: f32, max: f32) -> f32 {
+    (pitch + axis.to_radians() * 90.0 * dt).clamp(min, max)
+}
+
+#[cfg(test)]
+mod look_key_tests {
+    use super::key_look;
+
+    /// A tenth of a second of the `2` key is 36 degrees; the key stops at the head's limit.
+    #[test]
+    fn the_look_key_turns_360_degrees_a_second_and_stops_at_the_head_limit() {
+        let deg = std::f32::consts::PI / 180.0;
+        let turn = key_look(0.0, 4.0, 0.1, -80.0 * deg, 80.0 * deg) / deg;
+        assert!((turn - 36.0).abs() < 1e-3, "a tenth of a second turned {turn:.3} degrees");
+        let held = key_look(60.0 * deg, 4.0, 1.0, -80.0 * deg, 80.0 * deg) / deg;
+        assert!((held - 80.0).abs() < 1e-3, "a held key stopped at {held:.3} degrees");
+        let back = key_look(-60.0 * deg, -4.0, 0.5, -80.0 * deg, 80.0 * deg) / deg;
+        assert!((back + 80.0).abs() < 1e-3, "the other way stopped at {back:.3} degrees");
+    }
+}
+
 /// `BK_INVERT_Y=1` restores retail's inverted vertical look.
 fn look_inverted() -> bool {
     std::env::var_os("BK_INVERT_Y").is_some()
@@ -31392,11 +31418,16 @@ fn read_controls(capture: Option<Res<CaptureDt>>,
     if held(KeyCode::ArrowRight) {
         player.body.yaw -= 1.5 * dt;
     }
-    if held(KeyCode::ArrowUp) {
-        player.body.pitch = (player.body.pitch + 1.0 * dt).min(1.4);
+    // The engine's keyboard look is one row: `sithControl_RegisterKeyboardBindings` binds control
+    // `0xe` (DIK `0x3`, the `2` key) to axis 8 with the scale 4.0, and `sithControl_PlayerLook`
+    // (`0x4d8f40`) adds `keyAxis * DAT_00522f04 (90) * dt` to the head pitch, clamped to the
+    // thing's head limits. The arrows are the port's own binding, on the same rate and limits.
+    let (pitch_min, pitch_max) = (player.rules.pitch_min, player.rules.pitch_max);
+    if held(KeyCode::Digit2) || held(KeyCode::ArrowUp) {
+        player.body.pitch = key_look(player.body.pitch, 4.0, dt, pitch_min, pitch_max);
     }
     if held(KeyCode::ArrowDown) {
-        player.body.pitch = (player.body.pitch - 1.0 * dt).max(-1.4);
+        player.body.pitch = key_look(player.body.pitch, -4.0, dt, pitch_min, pitch_max);
     }
 
     // Mouse look, while no screen is open. The cursor is locked then (see `grab_cursor`), which is what
