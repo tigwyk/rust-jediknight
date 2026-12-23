@@ -13838,3 +13838,66 @@ The stride keys' markers now reach `sithPuppet`'s callback (`LAB_004e4b10`): wal
   no longer takes a queue of rows to play as its own clips. The jump assertions of the runtime tests
   read the slots. Tests 664 pass; headless `--ai`, `--animate`, `--walk all`, `--save`, `--boot` pass;
   the three gates are unchanged and no oracle moved.
+- `sithWeapon_WeaponFireProjectile`'s player pre-sweep (`0x4d45a0:61-62`) now carries the engine's two
+  global gates: single player is a constant in the port, and Easy difficulty (`DIFFICULTY == 0`) skips
+  the sweep that raises AI event `0x1000`. Medium, the default, runs it, so no gate moves; the dodge
+  test holds both difficulties.
+- `sithCollision_SearchForCollisions`'s owner chain (`0x4e8430:79-88`) now matches "is the counterpart
+  itself" by serial as the engine does: the owner's recorded `+0x84` against the counterpart's own
+  `+0x74`. `ThingSolid::signature` comes from the registry (`SolidShapes::place`,
+  `Runtime::register_collision_thing`) and `MoveState::signature` from the mover's thing. The
+  `the_owner_chain_excludes_a_weapons_own_side` test holds a slot with no serial, the owner's and a
+  reused one. Tests 664 pass; headless `--ai`, `--hit`, `--weapons`, `--walk all`, `--save` pass; route
+  gate 0 failures, audio gate 1 drift, encounter gate 0 drifts, no oracle moved.
+- The AI classes load per difficulty (`sithAIClass_LoadEntry`, `0x4f15c0:27-31`): the loader opens
+  `ai\<name><difficulty>` (`st2020.ai0`, `st2020.ai2`; `Res2.gob` ships 48 `.ai0` and 126 `.ai2` files, no
+  `.ai1`) before the plain name, and caches a class in the static assets only from the plain name. The
+  registration test holds a `table.ai1` over `table.ai`. Tests 664 pass; headless `--ai`, `--hit`,
+  `--weapons`, `--walk all`, `--save` pass; the three gates are unchanged at Medium, no oracle moved.
+  The Medium run was also compared with Easy and Hard by `--ai --difficulty`, which passes on all three.
+- The aim assist is ported: `sithWeapon_GetAimOrient` (`0x4d5c60`) behind fire word `0x20`
+  (`004d5f20:55-66`; the option word `DAT_008bd098` is 1 by default). The verb `FireProjectile`
+  (`0x507650`) hands its eighth to tenth arguments on as the fire word and the cone; the things in view
+  out to 5.0 (`_DAT_008bd044`, type mask `0x404`) are searched with `first_thing_in_view`, and the one
+  that is not the shooter, lacks typeflag `0x100000`, is in the shooter's sight and lies furthest off
+  the axis takes the aim. The cone scales 0.5 on Hard and 1.5 on Easy (`_DAT_008bd054`, `_DAT_008bd050`),
+  doubled in water (`_DAT_008bd058`). The port's cone is planar about the shooter's yaw; the engine
+  searches the shot's whole orientation. New test
+  `an_assisted_shot_turns_to_the_actor_in_its_cone`. Tests 665 pass; headless `--ai`, `--hit`,
+  `--weapons`, `--walk all`, `--save` pass; route gate 0 failures, audio gate 1 drift, encounter gate
+  0 drifts, no oracle moved. Not played with a mouse.
+- `sithSoundMixer_ResumeMusic` (`0x4db0f0`) after a restore: the song is the mixer's own state, which
+  no save holds. An in-place restore already kept it (`Runtime::restore` leaves `music` alone); a
+  restore across levels now carries the song and its volume in `PendingRestore`'s second field and
+  puts them back when the loaded level has none. `pending_save_waits_for_level_and_remains_available_for_later_loads`
+  holds it. Three backlog rows are closed as checked rather than ported: an AI created without a
+  class (the port's control type is its AI block), `sithAI_CanWalk_ExplicitSector`'s attach
+  out-parameter (its one reader is a `jump` arm for events nothing emits), and this one's in-place half.
+- Backlog item 12's aim assist is ported (above). Tests 665 pass.
+- The swim is `sithPhysics_UpdateUnderwaterThingPhysics` (`0x4f6d80`), for an unattached body in an
+  underwater sector, taken once per frame before the move sweep: the frame's thrust at 0.6
+  (`_DAT_00523190`) onto the velocity, `ApplyDrag(vel, airdrag * 4)` (`_DAT_005231b4`), a component
+  under `1e-5` dropped, no maximum. The thrust is what `sithControl_PlayerMovement` (`0x4d8a00`) writes
+  to `thing + 0x1ec`, here the land target over the walk's drag; the wader's half still comes from the
+  floor's water flag. New test `step_player_swims_at_three_twentieths_of_the_walk` holds the discrete
+  settle (0.126 of the walk at a drag of 3.2, 60 frames a second) where the port gave the half. Tests
+  666 pass; headless `--walk player`, `--walk all`, `--ai`, `--fall`, `--save`, `--boot` pass; route
+  gate 0 failures, audio gate 1 drift, encounter gate 0 drifts, no oracle moved. Not swum on screen.
+- The pit fall runs where the engine runs it: `sithPlayer_Update`'s arm (`0x4c89d0:80-93`) is
+  `sith_player_pit_fall`, called from `sith_player_update` after the bins' `fire`, not from the walker's
+  move. Its gates are the engine's: the local player without typeflag `0x400000`, a physics mover,
+  `vel.z < -3.0` in a `0x40` sector; then the typeflag, thing flag `0x200`, the external camera, and the
+  palette field (`playerInfo + 0x24`) falling by `dt * 0.7` to `sithPlayer_KillPlayer`. The walker's
+  `fall_killed` and `fall_fade` are gone; `Runtime::fall_fade` holds the fade. New test
+  `a_pit_fall_kills_from_the_player_update_after_the_fade`. Tests 667 pass; headless `--fall`,
+  `--falldeath`, `--walk all`, `--walk player`, `--save`, `--boot` pass; route gate 0 failures, audio
+  gate 1 drift, encounter gate 0 drifts, no oracle moved.
+- `sithAICmd_SaberFighting`'s live head (`0040fabc-0040faec`): a dark Jedi with a saber and without
+  typeflag `0x40000` takes `sithPuppet_SetArmedMode(thing, 2)` and the saber's extend bit (`+0x2a8`,
+  `4`) on every pass of the handler, so its puppet reads the saber's block (`ky`-style `mode=2` rows).
+  The port keeps no blade length, so the arm does not wait for one. The dead arm above it in the
+  engine (`thingflags & 0x202`: the `victory` sound and row, mode word 4) is left out as dead content:
+  `sithAI_Process` (`0x4e9e20`) admits no `0x202` body. New test
+  `saberfighting_arms_a_live_body_with_its_saber_block`. Tests 668 pass; headless `--ai`, `--hit`,
+  `--weapons`, `--walk all`, `--boot` pass; route gate 0 failures, audio gate 1 drift, encounter gate
+  0 drifts, no oracle moved.

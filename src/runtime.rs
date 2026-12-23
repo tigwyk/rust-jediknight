@@ -10979,6 +10979,19 @@ impl Runtime {
             // branch, `jkSaber_Enable`'s unrecovered arguments, and the puppet track/sound ids (see
             // the ledger).
             if let Some(saber) = ai.as_ref().and_then(|class| class.instinct("SaberFighting")).cloned() {
+                // The live head (`0040fabc-0040faec`), before the handler's clock: with a saber
+                // (`thing + 0x2a4`) and without typeflag `0x40000`, a body whose blade is shorter
+                // than its maximum takes `sithPuppet_SetArmedMode(thing, 2)` and the saber's extend
+                // bit (`+0x2a8`, `4`), which `jkSaber_UpdateLength` grows at 0.3 units a second.
+                // The dead arm above it (`thingflags & 0x202`: the `victory` sound and row, mode
+                // word 4) is dead content: `sithAI_Process` (`0x4e9e20`) admits no `0x202` body.
+                // shortcut: the port keeps no blade length, so a live body arms every pass.
+                if self.saber.contains_key(&index)
+                    && self.things[index].type_flags & 0x40000 == 0
+                {
+                    self.armed_mode.insert(index, 2);
+                    self.things[index].jk_flags |= 4;
+                }
                 let due = self.ai_saber.get(&index).copied().unwrap_or(self.time);
                 if self.time >= due {
                     self.ai_saber.insert(index, self.time + 0.5);
@@ -28400,6 +28413,42 @@ mod tests {
         assert_eq!(saber_attack(&sariss, 0.2, 0.4, 0.6), Some((30.0, 0x12, 1400.0)));
         // 0.24 is past the first entry's 0.225, and the walk stops there.
         assert_eq!(saber_attack(&sariss, 0.24, 0.4, 0.0), None);
+    }
+
+    /// The live head of `sithAICmd_SaberFighting` (`0040fabc-0040faec`): a dark Jedi with a saber takes
+    /// armed mode 2 and the extend bit on every pass; typeflag `0x40000` keeps it out.
+    #[test]
+    fn saberfighting_arms_a_live_body_with_its_saber_block() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        rt.things = vec![base.clone(), base];
+        rt.templates = vec!["walkplayer".into(), "yun".into()];
+        rt.types = vec![10, 2];
+        rt.saber.insert(1, SaberInfo::default());
+        rt.ai.insert(
+            1,
+            crate::ai::Ai {
+                sightdist: 10.0,
+                fov: 180.0,
+                instincts: vec![crate::ai::Instinct {
+                    name: "SaberFighting".into(),
+                    weight: 0.0,
+                    args: vec![1.0, 0.25, 20.0, 1600.0],
+                }],
+                ..Default::default()
+            },
+        );
+        rt.ai_engage(1, 0);
+        rt.ai_flags.insert(1, 0x4);
+        rt.ai_tick(0, 1.0 / 30.0);
+        assert_eq!(rt.armed_mode.get(&1), Some(&2), "the dark Jedi did not arm its saber block");
+        assert_eq!(rt.things[1].jk_flags & 4, 4, "the extend bit");
+        // The typeflag that keeps the arm out.
+        rt.things[1].type_flags |= 0x40000;
+        rt.things[1].jk_flags &= !4;
+        rt.armed_mode.remove(&1);
+        rt.ai_tick(0, 1.0 / 30.0);
+        assert_eq!(rt.armed_mode.get(&1), None, "a `0x40000` body armed its saber");
     }
 
     /// The live half: a saber-armed dark Jedi inside range damages the player with `DAMAGE_SABER`,
