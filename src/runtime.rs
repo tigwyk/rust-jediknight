@@ -11148,12 +11148,17 @@ impl Runtime {
         // port's old seat compared the feet with a floor plane's perpendicular foot, which on a sloped
         // face (`06abarons`' pool bowl, surface 342) lifted a sphere resting on the slope out of its
         // sector, and every later move then failed `IsSphereInSector` and was undone (`walk5_spawn`).
+        // The halving reads the player thing's physflag `0x200000`, not the water it stands in.
+        let slow = {
+            let rt = world.borrow();
+            rt.local_player().and_then(|p| rt.things.get(p)).is_some_and(|t| t.phys_flags & 0x200000 != 0)
+        };
         let [along, across] = rules.speed(
             input.forward,
             input.strafe,
             input.multiplier,
             input.crouch,
-            body.water,
+            slow,
         );
         // A force-speed term adds to `maxThrust` in the engine, so it scales both axes.
         let force = if input.extra_speed > 0.0 {
@@ -11245,11 +11250,16 @@ impl Runtime {
             // physflag `0x100000` and no upward thrust of the body's own (the walker has no swim keys),
             // a rise slower than `dt * 0.2` (`0x5231bc`) is dropped and the body is lifted toward
             // 0.01 (`0x5231b8`) under the surface by at most `dt * 0.2`.
-            // shortcut: the horizontal half (drag, `thrust * 0.6`) stays the walker's halved speed.
+            // The thrust block (`:32-80`, physflag `0x1000`) does not run for `walkplayer`
+            // (`physflags=0x4a4f`): its thrust is `PlayerMovement`'s own each frame.
             // `sithPhysics_UpdateThing`'s routing (`0x4f5900:22-29`) tests the attach first: an
             // attached body keeps the floor hold even under water (it wades), and only an
             // unattached one takes the underwater model.
             let held = (was_wet && state.attach.is_none()).then(|| {
+                // The same `airdrag * 4` on the horizontal velocity (`0x4f6d80:115-116`).
+                let drag = (SUB * rules.air_drag * 4.0).min(1.0);
+                step_vel[0] -= step_vel[0] * drag;
+                step_vel[1] -= step_vel[1] * drag;
                 vy -= vy * (SUB * rules.air_drag * 4.0).min(1.0);
                 if vy.abs() <= 1e-5 {
                     vy = 0.0;
@@ -28705,8 +28715,11 @@ mod tests {
         );
     }
 
+    /// `sithControl_PlayerMovement` (`0x4d8a00:39-41`): the walk halves under the player's
+    /// physflag `0x200000`, and water on its own does not halve it (`walkplayer` carries
+    /// `physflags=0x4a4f`): a body wading on a water surface walks at its dry speed.
     #[test]
-    fn step_player_halves_the_walk_in_water() {
+    fn step_player_halves_the_walk_under_the_slow_physflag_not_in_water() {
         let solids = floor_room();
         let rules = crate::Rules::from_level(&Level::default());
         let input = PlayerInput {
@@ -28739,8 +28752,18 @@ mod tests {
         let wet_speed = speed(wet_rt, &mut wet);
         assert!(wet.water, "the body on a water surface is not wet");
         assert!(
-            (wet_speed - dry_speed * 0.5).abs() < dry_speed * 0.1,
+            (wet_speed - dry_speed).abs() < dry_speed * 0.1,
             "water walked at {wet_speed:.3} against {dry_speed:.3} dry"
+        );
+        // The physflag halves it, wet or dry.
+        let mut slow_rt = player_runtime();
+        let player = slow_rt.local_player().expect("a player");
+        slow_rt.things[player].phys_flags |= 0x200000;
+        let mut slow = walk_body(Vec3::new(1.5, 0.0, base));
+        let slow_speed = speed(slow_rt, &mut slow);
+        assert!(
+            (slow_speed - dry_speed * 0.5).abs() < dry_speed * 0.1,
+            "the slow physflag walked at {slow_speed:.3} against {dry_speed:.3} dry"
         );
     }
 

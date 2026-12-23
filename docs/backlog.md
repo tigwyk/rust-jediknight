@@ -125,7 +125,6 @@ rows that still name a remainder. Small ones first:
 | An AI created without a class keeps the port's `None`; the engine clears control type `+0x14` | `sithAI_Create` `0x4e9cb0` | S |
 | `ResetThingMovement` also zeroes the thrust and walk offsets | `sithPhysics_ResetThingMovement` `0x4f61a0` | S |
 | Per-message mask on COG links (roadmap "cog link filtering") | link dispatch | M |
-| Underwater horizontal drag keeps the walker's halved speed | `sithPhysics_UpdateUnderwaterThingPhysics` `0x4f6d80` | M |
 | Particle and explosion life is in seconds, not engine milliseconds | `sithParticle_Update` `0x4f1c30`, `sithExplosion_Update` `0x4fb860` | M |
 | A weapon mover without a separate weapon thing | `sithWeapon_FireProjectile` `0x4d5f20` | L |
 

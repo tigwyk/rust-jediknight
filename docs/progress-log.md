@@ -13280,3 +13280,30 @@ and the dead flag without a restore, and the next update restores. The `--cog-ch
 `--pickup`, `--weapons`, `--ai`, `--boot` and `--walk all` checks pass headless. The route gate
 passes its oracle and the audio gate reads its one difference (tick 180, #209). No gate falls
 into a pit, so the live death is unread; no windowed check was run.
+
+## Water slows the walker by its drag, not by a halved speed (backlog tier 2)
+
+**What changed.** Two stand-ins for `sithPhysics_UpdateUnderwaterThingPhysics` (`0x4f6d80`) are
+replaced by the engine's two facts:
+
+1. The walk is not halved in water. `sithControl_PlayerMovement` (`0x4d8a00:39-41`) halves
+   whatever is left only under the player's physflag `0x200000`, and `walkplayer` ships
+   `physflags=0x4a4f`. `Rules::speed` and `control::player_movement` took `body.water` as that
+   flag; they now take the physflag (`Rules::slow_water` in `read_controls`, the player thing's
+   word in `Runtime::step_player`). A body wading on a water surface walks at its dry speed.
+2. An unattached body under water has `airdrag * 4` (`_DAT_005231b4`, `ApplyDrag` `0x4f5d50`,
+   factor capped at 1) applied to the horizontal velocity too (`:115-116`), each sub-step. The
+   port had it on the vertical velocity alone and halved the walk instead.
+
+The thrust block (`:32-80`, physflag `0x1000`: drag on the thrust, `thrust += thrustRate * dt`,
+clamped to `maxThrust`) does not run for the player: `0x4a4f` has no `0x1000`, and its thrust is
+`PlayerMovement`'s own each frame. The `shortcut:` comment at the site is replaced by that
+statement.
+
+**Readings.** 663 tests pass, with `step_player_halves_the_walk_in_water` replaced by
+`step_player_halves_the_walk_under_the_slow_physflag_not_in_water`: on a water surface the body
+walks at its dry speed (within a tenth), and with physflag `0x200000` at half. The `--cog-check`,
+`--save`, `--pickup`, `--weapons`, `--ai`, `--boot`, `--walk all` and `--use-item` checks pass
+headless. The route gate passes its oracle, which includes the `06abarons` pool walks, and the
+audio gate reads its one difference (tick 180, #209). No check swims with an unattached body, so
+the horizontal drag in a deep swim is held by the code reading alone.

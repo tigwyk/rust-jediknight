@@ -30162,6 +30162,9 @@ pub(crate) struct Rules {
     /// `jkPlayer_DrawPov` divides the current speed by when it sizes the first-person weapon's sway
     /// (`thing + 0x21c`, the field `sithPhysics_ParseArg`'s `maxvel` keyword writes).
     max_vel: f32,
+    /// The player's physflag `0x200000` as `read_controls` last read it: the one state under which
+    /// `sithControl_PlayerMovement` (`0x4d8a00:39-41`) halves the walk.
+    pub(crate) slow_water: bool,
 
 }
 
@@ -30226,7 +30229,7 @@ impl Rules {
                 .or_else(|| level.template_f32("_actor", "maxvel"))
                 .filter(|v| *v > 0.0)
                 .unwrap_or(1.0),
-
+            slow_water: false,
         }
     }
 
@@ -30250,17 +30253,19 @@ impl Rules {
         self.extra_walk(extra_speed) * self.drag
     }
 
-    pub(crate) fn speed(&self, forward: f32, strafe: f32, multiplier: f32, crouch: bool, water: bool) -> [f32; 2] {
+    /// `slow` is the player's physflag `0x200000`, the one state that halves the walk
+    /// (`0x4d8a00:39-41`); water on its own does not, its drag slows the body instead.
+    pub(crate) fn speed(&self, forward: f32, strafe: f32, multiplier: f32, crouch: bool, slow: bool) -> [f32; 2] {
         // `move_multiplier` arrives as the engine ladder's value (`0x4d8a00:19-41`: 1.0, 2.0
         // FAST/always-run, ×0.5 SLOW/physflag `0x200000`); crouch *replaces* it with a half.
         let multiplier = if crouch { 0.5 } else { multiplier };
-        // Backing up is half speed; strafing is 0.7 of it; water halves everything.
+        // Backing up is half speed; strafing is 0.7 of it; the slow physflag halves everything.
         let forward = if forward < 0.0 { forward * 0.5 } else { forward };
         let strafe = strafe * 0.7;
-        let water = if water { 0.5 } else { 1.0 };
+        let slow = if slow { 0.5 } else { 1.0 };
         [
-            self.walk * multiplier * water * forward,
-            self.walk * multiplier * water * strafe,
+            self.walk * multiplier * slow * forward,
+            self.walk * multiplier * slow * strafe,
         ]
     }
 
@@ -31360,6 +31365,9 @@ fn read_controls(capture: Option<Res<CaptureDt>>,
         if let Some(index) = rt.templates.iter().position(|t| t.eq_ignore_ascii_case("walkplayer")) {
             // Force speed: the script's `SetActorExtraSpeed` term scales the walk speed.
             player.extra_speed = rt.things[index].extra_speed;
+            // `DAT_008bd020 & 2` aside, `sithControl_PlayerMovement` (`0x4d8a00:39-41`) halves the
+            // walk only under physflag `0x200000`; water on its own does not, the drag slows it.
+            player.rules.slow_water = rt.things[index].phys_flags & 0x200000 != 0;
         }
     }
 
@@ -31501,7 +31509,7 @@ fn read_controls(capture: Option<Res<CaptureDt>>,
         &slow_bindings,
         base_thrust,
         always_run,
-        player.body.water,
+        player.rules.slow_water,
     );
     // A **script camera** takes the body over — but only while its slot follows something other
     // than the player. The walk is built in the **body's** frame, not the script camera's:
