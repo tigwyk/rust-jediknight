@@ -13520,3 +13520,25 @@ Readings: 663 tests pass. The `--boot`, `--walk all`, `--cog-check`, `--save`, `
 `--weapons`, `--force jump` and `--ai` checks pass headless at the default and with
 `--difficulty 2`. The route gate passes its oracle. The audio gate reads as it does on `main`
 (#209). No level with deep water was played: the swimming half rests on the code and the test.
+## The pit-fall arm is where the engine has it (backlog: tier 2)
+
+The tracker's item said the port ran `sithPlayer_Update`'s pit-fall arm (`0x4c89d0:80-95`) in the
+body's move instead of that function. Read again, that is the same place: `sithPlayer_Update` is
+the local player's control callback, and `sithThing_Update` calls it (`004cc27a`,
+`call [eax + 0x24]`) for the thing it is updating, after that thing's move. The port's arm
+(`Runtime::step_player`) runs after the body's move as well, with the engine's tests and
+constants: no attachment, typeflag `0x400000` clear, falling faster than `_DAT_00522e50` (-3.0),
+sector flag `0x40`, then thing flag `0x200`, the external camera, a fade of `dt * _DAT_00522e54`
+(0.7) and `sithPlayer_KillPlayer` at zero. The velocity is divided by the square root of the
+port's physics scale, which undoes the scale the port's gravity carries.
+
+No code changed. The row left the backlog and the note on `sith_player_update` now says where
+the arm is.
+
+The same read found the roadmap's row 208 stale on another tier 2 item, the per-message mask
+on COG links. It is ported: #44 (`a814231`) added `Runtime::link_hears`, the mask test of
+`sithCog_SectorSendMessageEx` (`0x4dfd90`) and its thing and surface twins, and it runs at both
+dispatch sites, with `a_sector_link_hears_only_the_types_in_its_mask` holding it. Row 208 and the
+ledger line under it now say so. That closes the tier 2 list except the weapon mover without a
+separate weapon thing, the counterpart's serial (which waits on slot reuse) and the particle life
+countdown, whose site was not found.

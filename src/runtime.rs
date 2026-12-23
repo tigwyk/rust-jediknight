@@ -5585,7 +5585,9 @@ impl Runtime {
     /// Force mana has no tick of its own here: `force_well.cog`, the Cog `items.dat` binds to jedi
     /// rank (bin 20), adds `rank / 2` to bin 14 on each one-second pulse and caps it at `rank * 50`.
     ///
-    /// shortcut: the pit-fall arm runs in the body's move, where the falling velocity is live.
+    /// The pit-fall arm (`004c89d0:80-95`) is not here: `sithPlayer_Update` is the player's control
+    /// callback, run by `sithThing_Update` (`004cc27a`) for that thing after its move, which is
+    /// where the port has it too ([`Runtime::step_player`]).
     fn sith_player_update(&mut self, dt: f32) {
         self.decay_dynamic_tint(dt);
         // `ftol(dt * _DAT_00522e3c (256.0) - _DAT_00522e40 (-0.5))`: a rounded byte step.
