@@ -13185,3 +13185,28 @@ and the shot leaves at 30 degrees, 40 with a Cog's 10 on the body). The `--cog-c
 `--pickup`, `--weapons`, `--force jump` and `--force speed` checks pass headless. The route gate
 passes its oracle. The audio gate reads as it does on `main` (#209). The route gate's scripted
 turns do not cover mouse look, and no windowed check was run: the look in play is not verified.
+
+## The song resumes after a restore (backlog: tier 2)
+
+A song is the mixer's own state, not the world's: `sithSoundMixer_PlaySong` (`0x4dae60`) keeps
+its range in `DAT_008bbc74`, `DAT_008bbc70` and `DAT_00835fd0`, which no save carries. A restore
+stops it, and `sithSoundMixer_ResumeMusic(1)` (`0x4db0f0`), called after the restore by
+`sithPlayer_KillPlayer` (`0x4c91e0:43`) and `sithPlayer_debug_loadauto` (`0x4c8e10:23`), starts
+the same song again with `_DAT_00835fd8 = DAT_00836c18 - _DAT_00522f64`: 5.0 seconds before the
+moment of the restore. `sithUpdate` (`0x4c4c00:23`) calls it with `0` each tick, which resumes
+only 2000 ms after the stop and away from the range's end.
+
+The port's in-place restore put the snapshot's song back, the one set when the save was taken,
+and left the sink alone. It now keeps the song playing before the restore over the snapshot's
+(`restore_game`), sets `Runtime::music_resume` when both had one, and the music system seeks the
+sink 5 seconds back once (`music_follows_scripts`). shortcut: the 2000 ms wait of the per-tick
+call is not kept, since the port resumes at once as the two callers do; a restore that changes
+level is not covered, as the level's own scripts start its song.
+
+No test holds it: the seek is the audio sink's, which no headless check has. The `--save` check
+restores in place with no song set, so it exercises the flag's empty path only.
+
+Readings: 662 tests pass. The `--boot`, `--cog-check`, `--save`, `--pickup`, `--weapons`,
+`--force jump` and `--ai` checks pass headless at the default and with `--difficulty 2`. The route
+gate passes its oracle. The audio gate reads as it does on `main` (#209). The resume was not
+heard.
