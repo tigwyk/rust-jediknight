@@ -13148,6 +13148,7 @@ fn main() {
         .add_systems(Update, grant_level_powers)
         .add_systems(Update, force_grant_probe)
         .add_systems(Update, spend_force_point)
+        .add_systems(Update, pick_difficulty)
         .add_systems(Update, refresh_force_screen)
         .add_systems(Update, seed_force_screen_powers)
         .add_systems(Update, arm_for_capture);
@@ -14471,8 +14472,51 @@ fn restore_pending(
 }
 
 /// The screens recovered from the executable.
-#[derive(Resource, Deref)]
+#[derive(Resource, Deref, DerefMut)]
 struct Screens(menus::Menus);
+
+/// A difficulty row clicked on the New Player screen: 0 is Easy, 1 Medium, 2 Hard, in the rows'
+/// order on the screen.
+#[derive(Resource)]
+struct PickDifficulty(usize);
+
+/// `jkGuiPlayer_ShowNewPlayer` case 2 (`00410870:121-128`): on Ok, Easy checked is difficulty 0,
+/// otherwise Medium checked is 1 and Hard is 2 (`DAT_008ee670 = 2 - (DAT_00527370 != 0)`).
+fn new_player_difficulty(easy: bool, medium: bool) -> i32 {
+    if easy { 0 } else { 2 - i32::from(medium) }
+}
+
+/// Check the clicked difficulty row and clear the other two, as the screen's three check boxes
+/// behave. The state is the element's own `+0x10`, which is what the engine's words are and what
+/// the check box artwork reads.
+fn pick_difficulty(
+    mut commands: Commands,
+    pick: Option<Res<PickDifficulty>>,
+    mut screens: Option<ResMut<Screens>>,
+    mut overlay: Option<ResMut<Overlay>>,
+) {
+    let (Some(pick), Some(screens), Some(overlay)) = (pick, screens.as_deref_mut(), overlay.as_deref_mut()) else { return };
+    commands.remove_resource::<PickDifficulty>();
+    let Some(screen) = screens.screens.iter_mut().find(|s| s.base == 0x527108) else { return };
+    for (n, item) in screen.items.iter_mut().filter(|i| i.kind == menus::CHECKBOX).enumerate() {
+        item.bitmap = i32::from(n == pick.0);
+    }
+    overlay.dirty = true;
+    println!("new player: difficulty {}", ["easy", "medium", "hard"][pick.0.min(2)]);
+}
+
+#[cfg(test)]
+mod new_player_tests {
+    use super::new_player_difficulty;
+
+    #[test]
+    fn the_new_player_ok_reads_the_difficulty_rows() {
+        assert_eq!(new_player_difficulty(true, false), 0, "Easy");
+        assert_eq!(new_player_difficulty(true, true), 0, "Easy wins when both are checked");
+        assert_eq!(new_player_difficulty(false, true), 1, "Medium");
+        assert_eq!(new_player_difficulty(false, false), 2, "Hard, or nothing checked");
+    }
+}
 
 /// Every name the engine executable ships under: the Steam/GOG re-releases call it
 /// `JediKnight.EXE`, the original CD `JK.EXE`.
@@ -14494,7 +14538,15 @@ fn load_engine_exe(game: &std::path::Path) -> Option<Vec<u8>> {
 
 /// Read the engine executable: the menu element tables live in its `.data`.
 fn load_menus(game: &std::path::Path) -> Option<menus::Menus> {
-    menus::load(&load_engine_exe(game)?)
+    let mut menus = menus::load(&load_engine_exe(game)?)?;
+    // `jkGuiPlayer_ShowNewPlayer` opens with Medium checked (`DAT_00527370 = 1`, `DAT_0052730c = 0`,
+    // `00410870:85-88`): the Medium and Easy rows' own state fields. The image ships all three clear.
+    if let Some(screen) = menus.screens.iter_mut().find(|s| s.base == 0x527108) {
+        for (n, item) in screen.items.iter_mut().filter(|i| i.kind == menus::CHECKBOX).enumerate() {
+            item.bitmap = i32::from(n == 1);
+        }
+    }
+    Some(menus)
 }
 
 /// The engine's fonts, loaded in the order an element's `text_type` indexes them.
@@ -15530,6 +15582,21 @@ fn activate(
     if item.kind == menus::LISTBOX {
         return;
     }
+    // `jkGuiPlayer_ShowNewPlayer` case 2: the three difficulty rows are check boxes, and Ok
+    // starts the game at the difficulty they show.
+    if screen.base == 0x527108 && item.kind == menus::CHECKBOX {
+        let row = screen.items.iter().filter(|i| i.kind == menus::CHECKBOX).position(|i| std::ptr::eq(i, item));
+        if let Some(row) = row {
+            commands.insert_resource(PickDifficulty(row));
+        }
+        return;
+    }
+    if screen.base == 0x527108 && item.id == 1 {
+        let checked = |key: &str| screen.items.iter().any(|i| i.key == key && i.bitmap != 0);
+        let difficulty = new_player_difficulty(checked("GUI_EASY"), checked("GUI_MED"));
+        runtime::DIFFICULTY.store(difficulty, std::sync::atomic::Ordering::Relaxed);
+        println!("new player: Ok at difficulty {difficulty}");
+    }
     // Debug, step 1: Ok on the episode list opens that episode's level list. The screen name
     // `singleplayer` is shared by all three arrays, so the history entry must be its address.
     if screen.base == 0x536168 && item.id == 1 {
@@ -15719,9 +15786,21 @@ fn boot_gate(gobs: &gob::GobSet, menus: &menus::Menus) -> bool {
     let new_game = &single.items[index];
     let step = nav::step(single.base, new_game.id, &new_game.key);
     say(
-        step == nav::Step::NewGame,
+        step == nav::Step::Open(0x527108),
         format!("`{}` ({}) -> {step:?}", new_game.key, new_game.id),
     );
+    // New Player: the three difficulty rows are check boxes in the engine's order, and its Ok
+    // is the new game.
+    let Some(new_player) = menus.screens.iter().find(|s| s.base == 0x527108) else {
+        say(false, "0x527108 (New Player) is not a screen in this executable".into());
+        return ok;
+    };
+    let rows: Vec<&str> = new_player.items.iter().filter(|i| i.kind == menus::CHECKBOX).map(|i| i.key.as_str()).collect();
+    say(
+        rows == ["GUI_EASY", "GUI_MED", "GUI_HARD"],
+        format!("New Player's difficulty rows are {rows:?}"),
+    );
+    say(nav::step(new_player.base, 1, "GUI_OK") == nav::Step::NewGame, "New Player's Ok is the new game".into());
     let rows = single.rows();
     say(
         rows.contains(&index),
