@@ -6205,6 +6205,18 @@ fn main() {
         } else {
             println!("  scripted: this level has no second instinct class; the class swap is untested");
         }
+        let difficulty = runtime::DIFFICULTY.load(std::sync::atomic::Ordering::Relaxed);
+        println!(
+            "  difficulty {difficulty}: {} instinct class(es) read from their `.ai{difficulty}` variant",
+            VARIANT_CLASSES.load(std::sync::atomic::Ordering::Relaxed)
+        );
+        let variants = VARIANT_CLASSES.load(std::sync::atomic::Ordering::Relaxed);
+        if difficulty == 1 {
+            assert_eq!(variants, 0, "the medium difficulty read a variant class");
+        } else {
+            // `Res2.gob` ships 67 classes with a `.ai0` and a `.ai2` and level 1 names some of them.
+            assert!(variants > 0, "difficulty {difficulty} read no `.ai{difficulty}` variant class");
+        }
         println!("--- ai check passed ---");
         return;
     }
@@ -20566,15 +20578,22 @@ fn load(gobs: &gob::GobSet, level_name: &str, static_world: Option<(std::sync::A
         .collect();
     ai_names.sort();
     ai_names.dedup();
+    // `sithAIClass_LoadEntry` (`0x4f15c0:28-30`) opens `<class>.ai<difficulty>` first
+    // (`%s.ai%d`, `DAT_008ee670`: `st2020.ai0`, `st2020.ai2`) and the plain class only when that
+    // is missing. The static cache is the plain class's, so a difficulty's variant stays here.
+    let difficulty = runtime::DIFFICULTY.load(std::sync::atomic::Ordering::Relaxed);
     for name in &ai_names {
         if ai_classes.contains_key(name) { continue; }
-        if let Some(raw) = gobs.read(&format!("ai\\{name}")) {
-            let class: std::sync::Arc<str> = String::from_utf8_lossy(&raw).into_owned().into();
-            if initial_static && static_ai_names.contains(name) {
-                std::sync::Arc::get_mut(&mut static_assets).unwrap().ai_classes.insert(name.clone(), class.clone());
-            }
-            ai_classes.insert(name.clone(), class);
+        let variant = (difficulty != 1).then(|| format!("{name}{difficulty}"));
+        let variant_raw = variant.as_deref().and_then(|variant| gobs.read(&format!("ai\\{variant}")));
+        let Some(raw) = variant_raw.clone().or_else(|| gobs.read(&format!("ai\\{name}"))) else { continue };
+        let class: std::sync::Arc<str> = String::from_utf8_lossy(&raw).into_owned().into();
+        if variant_raw.is_some() {
+            VARIANT_CLASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if initial_static && static_ai_names.contains(name) {
+            std::sync::Arc::get_mut(&mut static_assets).unwrap().ai_classes.insert(name.clone(), class.clone());
         }
+        ai_classes.insert(name.clone(), class);
     }
 
     // The sound classes: what each shipped `.snd` names, and the fade radii it gives. Apart from
@@ -30031,6 +30050,8 @@ fn fall_death_rule(engine_vy: f32, sector_flags: u32) -> bool {
 /// `eyeoffset.z=0.037` x `MODEL_SCALE` = 0.037 for the camera, both traced to `sithThing.c`/`sithCamera.c`.
 /// These constants are the same two numbers so a level without the fields cannot disagree with one that
 /// has them; `BK_RADIUS`/`BK_EYE` still override per run for experiments.
+/// How many instinct classes the level loaders read from a difficulty's `.ai0` / `.ai2` variant.
+static VARIANT_CLASSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const PLAYER_RADIUS: f32 = 0.065;
 
 /// Temporary experiment hooks: the player's radius, eye offset and step, overridable per run so a scale

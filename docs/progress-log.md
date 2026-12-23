@@ -13347,3 +13347,27 @@ route gate passes its oracle and the audio gate reads its one difference (tick 1
 capture times a life to a frame, so the change in a life's last frame is held by the unit tests
 alone. `GetLifeLeft`'s engine function was not located in `decomp/`; its answer in seconds is
 the port's earlier reading, kept.
+
+## Each difficulty loads its own instinct classes (backlog tier 1, item 12)
+
+**What changed.** The level loader opens `<class>.ai<difficulty>` before the plain class, as
+`sithAIClass_LoadEntry` (`0x4f15c0:28-30`) does: `%s.ai%d` over `DAT_008ee670` (the port's
+`DIFFICULTY`), then the plain name when that file is missing. `Res2.gob` ships 67 classes with a
+`.ai0` and a `.ai2` (`st2020.ai0`, `rydefault.ai2`, `boc.ai0` among them); the medium difficulty
+has no variant file and reads the plain class. A difficulty's variant is kept in the level's own
+table and not in the static cache, which holds the plain classes.
+
+**Readings.** 663 tests pass. The `--ai` check prints how many classes came from the variant and
+holds it: 4 on level 1 at difficulties 0 and 2, 0 at 1, with the assertion that a non-medium
+difficulty reads at least one. The `--boot`, `--cog-check` and `--weapons` checks pass headless
+at each of the three difficulties. The route gate passes its oracle and the audio gate reads its
+one difference (tick 180, #209); both run at the default difficulty, so they do not exercise a
+variant. What the variant classes change in a fight was not measured.
+
+**Still open in item 12:** the Easy and Hard aim assist (`sithWeapon_GetAimOrient` `0x4d5c60`),
+the new-player menu's choice and the player's `jk.cfg`.
+
+**Checked, no code.** The puppet row's `0x20` hold (the `sith_puppet_idle_roll` shortcut): a row without `0x20`
+loops and holds the slot in the port, where the engine's idle roll plays it once; the shipped `fidget`
+rows all carry `0x20`, so no shipped row reaches the difference. `SlideWall`'s one-lap stop stays the
+recorded deliberate deviation (roadmap row 208) and leaves the backlog table.
