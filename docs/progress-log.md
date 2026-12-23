@@ -13185,3 +13185,28 @@ and the shot leaves at 30 degrees, 40 with a Cog's 10 on the body). The `--cog-c
 `--pickup`, `--weapons`, `--force jump` and `--force speed` checks pass headless. The route gate
 passes its oracle. The audio gate reads as it does on `main` (#209). The route gate's scripted
 turns do not cover mouse look, and no windowed check was run: the look in play is not verified.
+
+## An AI class reads the file for the difficulty (backlog: tier 1, item 12)
+
+`sithAIClass_LoadEntry` (`0x4f15c0`) formats its file name with `"%s%1d"`, the class name and
+`DAT_008ee670`, and opens that first: `st2020.ai0` on Easy and `st2020.ai2` on Hard. When that
+file does not exist it opens the plain name. Medium asks for `<name>1`; the game ships none, so
+Medium reads the plain file. The game ships an Easy file and a Hard file for each of 67 classes
+(`stdefault`, `grdefault`, `rydefault`, `jerec` and the rest) and no other suffix.
+
+The port read `ai\<name>` only, so every difficulty ran the Medium class. Two changes:
+
+- The loader opens `ai\<name><difficulty>` first and falls back to `ai\<name>`, keyed by the class
+  name as before.
+- `Runtime::ai_class_named_at` applies the same two opens to a table that holds both files.
+  `ai_class_named` reads the difficulty from `runtime::DIFFICULTY`; tests pass it, as they pass
+  `sith_actor_set_difficulty_at`, so no test writes the process-wide setting.
+
+Test `an_ai_class_reads_its_file_for_the_difficulty`: Easy and Hard read their files, Medium reads
+the plain one when there is no `<name>1`, a missing difficulty file falls back to the class, and a
+name is matched without case.
+
+Readings: 663 tests pass. The `--cog-check`, `--save`, `--pickup`, `--weapons` and `--force jump`
+checks pass headless at the default and with `--difficulty 0` and `--difficulty 2`. The route gate
+passes its oracle. The audio gate reads as it does on `main` (#209). No check prints which class
+file a live actor got, so the loader's half rests on the code and the unit test; none was played.
