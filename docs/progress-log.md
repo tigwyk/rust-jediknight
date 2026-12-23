@@ -13681,3 +13681,40 @@ reads a per-slot float (`thing + 0xd8`, slot stride `0x1dc`, `+0x20`) against 0.
 writes that float is not read yet. The audio gate's one-shot schedule step fails on `main` as well
 as here: every row sits one tick early against `tools/parity/audiotrace/level1-audio-schedule.tsv`,
 and `main` fails the replay oracle before it (#209).
+
+The rest of the callback. The float each sound case reads first is the track's blend level
+(`+0x18` of the slot's record in the thing's `rdPuppet`, stride `0x134`): 0 from
+`rdPuppet_AddTrack` (`0x43e780:54`), 1 from `rdPuppet_PlayTrack` (`0x43e920:13`), risen by the
+rate `+0x1c` under flag `0x4` and lowered under `0x8` by `rdPuppet_UpdateTracks` (`0x43ed70`),
+which also ends a faded track with message 0. A sound case plays only from 0.5 up. `KeyTrack`
+now carries `level` and `rate` for it, and `KeyTrack::start` is `sithPuppet_PlayKey`
+(`0x4e48b0`): a key flag `0x2` holds the end (`0x20`), `0x20` fades it (`0x80`), `0x4` pauses
+there, `0x1` stops the clock, `0x10` plays at once and without it the track fades in over 0.1 s
+(`rdPuppet_FadeInTrack`, rate 10), with flag `0x8` resetting a track already on that key. The
+port had stored a puppet row's flag word as the track's status, so a row's `0x20` held its end
+where the engine fades it; `an_end_pause_row_fades_out_in_a_quarter_second` now feeds the row
+flag `0x20`.
+
+The cases, each through `sithSoundClass_PlayModeRandom` (`0x4e6b70`) unless named:
+
+- 1, 2, 8, 9, footsteps: nothing for a thing with `thingflags & 0x20000` or of type 9, and
+  nothing unattached (`thing + 0x34`). The mode is `base * 4 + step + 6`, step 0 for 1 and 2, 2
+  for 8 and 3 for 9. `base` reads the seat (`thing + 0x58`): a world surface's flag word gives
+  1 for `0x10000`, 2 for `0x20000`, 3 for `0x40000`, 5 for `0x80000` and 0 with none of them; a
+  thing's own flag word gives 1 for `0x400000` and 4 for `0x800000`, else 0; no seat is 0. That
+  is the table `sithSoundClass_Startup` (`0x4e63e0`) builds at `0x54b40c`, read into
+  `SOUND_MODE_NAMES`: `lwalkhard` is 6 and `rrunearth` 25.
+- 6, 7, 13, the swim strokes, attached only: in water (`physflags & 0x100000`) 30, 31, 32,
+  else 33, 34, 35.
+- 10, attached only: 55, `corpsehit`.
+- 11, 12, attached only: `sithPlayerActions_JumpWithVel` with 1.0 and 2.0, and an actor sets
+  bit 1 of its AI mode word (`ai + 8`) after it.
+
+Held by `a_tracks_markers_play_the_sound_rows_from_half_blend`. 663 tests pass; the nine
+headless checks, the route gate (0 failures) and the encounter gate (0 drifts, 0 failures) read
+as before. The audio replay oracle passes; its tick 684 row carries the last shot at its marker
+(tick 678, gains 0.528 and 0.365), and `level1-audio-schedule.tsv`'s last two rows move from
+tick 672 to 679. The schedule step still fails on the one-tick-early drift every row carries,
+which is `main`'s too. Message 0 (a track's end) is not ported: the engine empties the idle
+mode slot (`thing + 0x12c`, `+0x1c`) when the ending track is the one that took it; the port
+times that slot by `PuppetIdle::mode_until`.
