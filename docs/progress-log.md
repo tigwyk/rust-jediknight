@@ -13185,3 +13185,21 @@ and the shot leaves at 30 degrees, 40 with a Cog's 10 on the body). The `--cog-c
 `--pickup`, `--weapons`, `--force jump` and `--force speed` checks pass headless. The route gate
 passes its oracle. The audio gate reads as it does on `main` (#209). The route gate's scripted
 turns do not cover mouse look, and no windowed check was run: the look in play is not verified.
+
+## The per-difficulty AI class files (backlog: tier 1, item 12)
+
+`sithAIClass_LoadEntry` (`0x4f15c0`) opens `<name><difficulty>` first, with `DAT_008ee670` in the
+name, and falls back to the plain name: `st2020.ai0` and `st2020.ai2` before `st2020.ai`. The class
+stays under the name it was asked for. The port opened only the plain name, so every difficulty
+played the middle one's classes.
+
+The class loader in `src/main.rs` now tries `ai\<name><difficulty>` and then `ai\<name>`, with the
+difficulty read once where the classes load. A class already loaded is left alone, as before.
+
+Readings: 662 tests pass. The `--ai`, `--cog-check`, `--save`, `--pickup`, `--weapons` and
+`--force jump` checks pass headless at the default and with `--difficulty 0` and `--difficulty 2`.
+The route gate passes its oracle. The audio gate reads as it does on `main` (#209). The install
+sweeps to 67 `.ai0` and 67 `.ai2` files. A temporary print, removed before the commit, showed the
+`--ai` run's level 1 loading `grdefault`, `rydefault`, `rybdefault` and `ryinitial` from `.ai0` at
+difficulty 0 and from `.ai2` at difficulty 2, and from none of them at the default. No headless
+check asserts a parameter of a difficulty file, and the later levels were not run.
