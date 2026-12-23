@@ -13312,3 +13312,7 @@ the horizontal drag in a deep swim is held by the code reading alone.
 "Cog links honour the symbol mask and nolink" (#43) already routes every thing, surface and sector
 message through `Runtime::link_hears`, the `sithCog_SectorSendMessageEx` (`0x4dfd90`) test of the
 sender type's bit against the link's `mask=`, with two tests holding it. Row 199's tail still says "unported": it is outside the rows this log may edit, and the next edit of that row should clear it.
+
+"A dead player reads no controls" also closed the backlog's `ResetThingMovement` thrust item (the
+walker's thrust is the withheld input). "An AI created without a class" is moved to checked: the port has no
+control type to clear.

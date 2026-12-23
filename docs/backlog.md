@@ -122,8 +122,6 @@ rows that still name a remainder. Small ones first:
 |---|---|---|
 | `SlideWall` ends after one lap when every corner lies on the first | `sithSurface_SlideWall` `0x4efb20` | S |
 | A puppet row without `0x20` loops and holds; the port ends at key + 0.25 s | `sithPuppet_UpdatePuppet` `0x4e3de0` | S |
-| An AI created without a class keeps the port's `None`; the engine clears control type `+0x14` | `sithAI_Create` `0x4e9cb0` | S |
-| `ResetThingMovement` also zeroes the thrust and walk offsets | `sithPhysics_ResetThingMovement` `0x4f61a0` | S |
 | Particle and explosion life is in seconds, not engine milliseconds | `sithParticle_Update` `0x4f1c30`, `sithExplosion_Update` `0x4fb860` | M |
 | A weapon mover without a separate weapon thing | `sithWeapon_FireProjectile` `0x4d5f20` | L |
 
@@ -143,6 +141,8 @@ port has no netcode, so these are gaps only if multiplayer is wanted.
 - `sithAI_CanWalk_ExplicitSector` (`0x4eb640`) attach out-parameter: the retail image has two call sites,
   `0x50ad1d` (`sithAI_CanWalk`, third argument 0) and `0x50ae71` in the `jump` handler (`0x50abf0`), which passes a
   stack local that no instruction between that call and the next one reads. No reachable caller uses the value.
+- `sithAI_Create` (`0x4e9cb0:16,30`) clearing control type `+0x14` for a thing without a class: the port keeps no
+  control type (an actor is a thing in `Runtime::ai`), so there is no word to clear and no reader of one.
 - `GetAutoReload` (58 calls, every `pow_*.cog`): `sithWeapon_InitDefaults` sets it to 0, so the port's `0.0`
   is the engine's default. Only the option toggle is missing.
 - `GetAutoPickup`: the port starts at 1, the engine's default.
