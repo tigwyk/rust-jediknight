@@ -13626,3 +13626,35 @@ state a script or the port's music state reads.
 **Checked.** `sithAI_CanWalk_ExplicitSector`'s (`0x4eb640`) attach out-parameter is left out on evidence: the retail
 image calls the function from `0x50ad1d` (`sithAI_CanWalk`, third argument 0) and `0x50ae71` in the
 `jump` handler (`0x50abf0`), where a stack local is passed and nothing reads it before the next call.
+
+## The pit-fall arm runs in `sithPlayer_Update` and kills on the next update (row 208, backlog tier 2)
+
+**What changed.** The pit arm of `sithPlayer_Update` (`0x4c89d0:93-113`) runs in
+`Runtime::sith_player_update`, where the engine runs it, after the weapon state and `SendFire`.
+The walker's step records the body's fall as it left it (`Runtime::player_fall`: downward speed in
+engine units, unattached, sector); the arm reads it. Before, the arm ran inside the body's move,
+from the walker's own fields (`PlayerBody::fall_killed`, `fall_fade`, both deleted).
+
+**Engine.** The arm admits an unattached (`thing + 0x34` null) physics mover (`thing + 0x10`,
+`moveType` 1) without typeflag `0x400000` whose velocity's z (`+0x1dc`) is below -3.0
+(`_DAT_00522e50`) in a sector whose flags carry `0x40` (`sector + 0x34`): it sets typeflag
+`0x400000`, thing flag `0x200`, and focuses the external camera. A player that already carries
+the typeflag has its palette request's fade (`effect + 0x24`) reduced by `dt * 0.7`
+(`_DAT_00522e54`), and `sithPlayer_KillPlayer` runs once it is zero or below. The fade is the
+request `sithPlayer_ResetPalEffects` allocated; `stdPalEffects_SetFade` has no caller in `decomp/`
+and the retail image holds no string with "Fade" (no verb reaches it), so the fade is 0 and the
+kill comes on the **next** update. The port started its fade at 1.0 and waited about 1.4 s. A
+restore resets the fade, as the fresh requests of `sithPlayer_NewPlayer` do.
+
+**Reading taken for `thing + 0x10`:** `moveType`. The same word is tested as `== 1` in
+`sithThing_EnterWater`, `sithThing_Update` and this arm, and as `== 2` in
+`sithThing_SetThingBasedOn`, which is a move type's company; `thing + 0xc` is the type (10 for a
+player, `sithPlayer_KillPlayer:47`). If it is the sector index instead, the engine's arm would
+only ever fire in sector 1, which the port has no reason to copy.
+
+**Readings.** 663 tests pass, with `the_pit_arm_flags_the_fall_then_kills_on_the_next_update`
+new: attached, slow and unflagged-sector falls set nothing; the flagged fall sets the typeflag
+and the dead flag without a restore, and the next update restores. The `--cog-check`, `--save`,
+`--pickup`, `--weapons`, `--ai`, `--boot` and `--walk all` checks pass headless. The route gate
+passes its oracle and the audio gate reads its one difference (tick 180, #209). No gate falls
+into a pit, so the live death is unread; no windowed check was run.
