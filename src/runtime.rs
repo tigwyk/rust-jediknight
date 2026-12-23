@@ -13306,8 +13306,8 @@ impl Runtime {
         }
         let aim = AiAim { dir, speed_scale, origin: eye, fire_class_row: fl & 0x300 == 0 };
         let shot = match dispatch {
-            Some(dispatch) => self.fire_toward(index as i64, &weapon, 0.0, None, Some(target), Some(aim), None, Some(&mut **dispatch)),
-            None => self.fire_toward(index as i64, &weapon, 0.0, None, Some(target), Some(aim), None, None),
+            Some(dispatch) => self.fire_toward(index as i64, &weapon, 0.0, None, Some(target), Some(aim), None, None, Some(&mut **dispatch)),
+            None => self.fire_toward(index as i64, &weapon, 0.0, None, Some(target), Some(aim), None, None, None),
         };
         match shot {
             Some(shot) => FireOutcome::Shot(shot),
@@ -13347,7 +13347,11 @@ impl Runtime {
             _ => None,
         };
         let offset = args.get(4).map(vec3).unwrap_or([0.0; 3]);
-        let shot = self.fire_toward(index as i64, &weapon, error, sound, None, None, Some(offset), dispatch);
+        // `FireProjectile(sender, template, sound, mode, offset, aimError, scale, flags, fov, dist)`:
+        // flags `0x20` lets `sithWeapon_GetAimOrient` aim the shot, inside the two angles.
+        let number = |argument: usize| args.get(argument).map_or(0.0, |v| v.num() as f32);
+        let assist = (number(7) as u32 & 0x20 != 0).then_some((number(8), number(9)));
+        let shot = self.fire_toward(index as i64, &weapon, error, sound, None, None, Some(offset), assist, dispatch);
         Value::Num(shot.map(|i| i as f64).unwrap_or(-1.0))
     }
 
@@ -13359,13 +13363,104 @@ impl Runtime {
         sound: Option<&str>,
         dispatch: Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
     ) -> Option<usize> {
-        self.fire_toward(shooter, template, error, sound, None, None, None, dispatch)
+        self.fire_toward(shooter, template, error, sound, None, None, None, None, dispatch)
     }
 
     /// [`Self::fire_with_spread`] with the thing the shooter has as a target (the AI's own target,
     /// recorded in the encounter chronology). A shot nothing names — the player's weapon, a scripted
     /// `FireProjectile` — passes `None`.
 
+    /// `sithWeapon_GetAimOrient` (`0x4d5c60`), the auto-aim: the thing a shot turns to, if any.
+    /// `FireProjectile` reaches it when its flags carry `0x20` and the `autoAim` option is on
+    /// (`DAT_008bd098`, 1 by default in `sithWeapon_Startup` `0x4d34b0`). A zero angle ends it.
+    /// On Easy both angles take 1.5 and on Hard 0.5 (`DAT_008bd050`, `DAT_008bd054`), and both take
+    /// 2 again while the death camera is current: `(DAT_0082f104 - 0x8ec380) / 0x4e0 == 1` is the
+    /// second camera entry, the type-4 one `sithPlayer_Update` (`0x4c89d0:84-86`) makes current
+    /// when the player starts to die (`DAT_008bd058`). The port reads its `player_dead`. The cone is
+    /// `sithAI_FirstThingInView` (`0x4eb790`) on the shooter's whole frame: a thing of type 2 or 10
+    /// (`0x404`) whose direction sits inside each angle's half-sine, within `DAT_008bd044` (5.0).
+    /// Of those the shot takes the one nearest the aim line: not the shooter, without typeflag
+    /// `0x100000`, farther than `DAT_008bd040` (0) and in line of sight, with the greatest
+    /// `|aim . direction|`; the first of two equals wins. The cone test is the one
+    /// `get_things_in_view` already holds from `sithAI_GetThingsInView`: in front, and inside each
+    /// angle's half-sine on its own axis.
+    ///
+    /// shortcut: the cone walks every thing, not `sithAI_FirstThingInView`'s sectors; the line of
+    /// sight test keeps the answer the same. The engine's doubling lasts from the camera switch to
+    /// the kill, the port's from its kill flag. `hfov` and `vfov` are the verb's `autoaimFov` and
+    /// `autoaimMaxDist`.
+    fn sith_weapon_get_aim_orient_at(
+        &self,
+        shooter: usize,
+        hfov: f32,
+        vfov: f32,
+        difficulty: i32,
+    ) -> Option<usize> {
+        if hfov == 0.0 || vfov == 0.0 {
+            return None;
+        }
+        let scale = match difficulty {
+            0 => 1.5,
+            2 => 0.5,
+            _ => 1.0,
+        } * if self.player_dead { 2.0 } else { 1.0 };
+        let (hfov, vfov) = (hfov * scale, vfov * scale);
+        if !(hfov >= 0.0 && vfov >= 0.0) {
+            return None;
+        }
+        let src = self.things.get(shooter)?;
+        let is_player = self.local_player() == Some(shooter);
+        let pitch = if is_player { src.pitch + src.head_pitch } else { src.pitch };
+        let (sin, cos) = src.yaw.to_radians().sin_cos();
+        let (sp, cp) = pitch.to_radians().sin_cos();
+        let lvec = [-sin * cp, cos * cp, sp];
+        let rvec = [cos, sin, 0.0];
+        let uvec = [sin * sp, -cos * sp, cp];
+        let (limit_h, limit_v) = ((hfov * 0.5).to_radians().sin(), (vfov * 0.5).to_radians().sin());
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let mut best: Option<usize> = None;
+        let mut best_dot = -1.0f32;
+        for (index, thing) in self.things.iter().enumerate() {
+            let ty = self.types.get(index).copied().unwrap_or(0);
+            if index == shooter
+                || thing.flags & 0x80202 != 0
+                || 0x404 & (1 << (ty & 0x1f)) == 0
+                || thing.type_flags & 0x10_0000 != 0
+            {
+                continue;
+            }
+            let direction = [
+                thing.pos[0] - src.pos[0],
+                thing.pos[1] - src.pos[1],
+                thing.pos[2] - src.pos[2],
+            ];
+            let length = dot(direction, direction).sqrt();
+            let look = dot(lvec, direction);
+            if !(length > 0.0 && length <= 5.0)
+                || look < 0.0
+                || dot(rvec, direction).abs() > limit_h * length
+                || dot(uvec, direction).abs() > limit_v * length
+                || !self.sith_collision_has_los(shooter, index, false)
+            {
+                continue;
+            }
+            let aim = look / length;
+            if best.is_none_or(|_| aim > best_dot) {
+                best = Some(index);
+                best_dot = aim;
+            }
+        }
+        best
+    }
+
+    /// `sithWeapon_WeaponFireProjectile` (`0x4d45a0`): the player's pre-sweep runs for a projectile
+    /// whose typeflags carry `0x200000` and on a difficulty other than Easy (`DAT_008ee670 != 0`).
+    /// On Easy no shot passes an actor event `0x1000`; on Medium and Hard each does.
+    fn sith_weapon_presweep_runs(&self, index: usize, difficulty: i32) -> bool {
+        self.things[index].type_flags & 0x200000 != 0 && difficulty != 0
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn fire_toward(
         &mut self,
         shooter: i64,
@@ -13375,6 +13470,7 @@ impl Runtime {
         target: Option<usize>,
         aim: Option<AiAim>,
         scripted: Option<[f32; 3]>,
+        assist: Option<(f32, f32)>,
         dispatch: Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
     ) -> Option<usize> {
         // Every shot the runtime spawns, counted where it is actually spawned. A check that samples
@@ -13402,7 +13498,23 @@ impl Runtime {
         // aimed 30 degrees up leaves with `speed * sin(30)` in z. `rotate_by_angles` is the engine's
         // `rdMatrix_Build34`, whose yaw starts at +Y; this world's camera yaw starts at +X, so the
         // rotation is written out here rather than reused.
-        let forward = match aim {
+        // `sithWeapon_GetAimOrient` (`0x4d5c60`) turns a scripted shot to the thing its cone picks.
+        let difficulty = DIFFICULTY.load(std::sync::atomic::Ordering::Relaxed);
+        let assisted = assist.and_then(|(hfov, vfov)| {
+            usize::try_from(shooter)
+                .ok()
+                .and_then(|shooter| self.sith_weapon_get_aim_orient_at(shooter, hfov, vfov, difficulty))
+        });
+        let magnitude = (speed[0] * speed[0] + speed[1] * speed[1] + speed[2] * speed[2]).sqrt();
+        let toward = assisted.map(|target| {
+            let to = self.things[target].pos;
+            let direction = [to[0] - pos[0], to[1] - pos[1], to[2] - pos[2]];
+            let length = (direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]).sqrt();
+            [direction[0] / length * magnitude, direction[1] / length * magnitude, direction[2] / length * magnitude]
+        });
+        let forward = match (toward, aim) {
+            (Some(toward), _) => toward,
+            (None, aim) => match aim {
             // `sithAI_FireWeapon` (`0x4eba10`) already applied its lead, lob and accuracy rules to
             // this direction off the eye; the yaw/pitch build below is the player's own aim.
             Some(a) => {
@@ -13426,6 +13538,7 @@ impl Runtime {
                 }
                 f
             }
+            },
         };
         let health = self.template_health.get(&template).copied().unwrap_or(1.0);
         let kind = self.template_types.get(&template).copied().unwrap_or(3);
@@ -13637,7 +13750,12 @@ impl Runtime {
         // runs once the projectile exists, exactly as the engine's does.
         // The projectile's typeflags decide whether the engine runs its player pre-sweep; read the
         // spawned thing after `created`, once the template String has moved into `self.templates`.
-        let pre_sweep = self.things[index].type_flags & 0x200000 != 0;
+        // The engine also asks for a difficulty other than Easy (`DAT_008ee670`): on Easy no shot
+        // passes an actor's event `0x1000`, and on Medium and Hard each does.
+        let pre_sweep = self.sith_weapon_presweep_runs(
+            index,
+            DIFFICULTY.load(std::sync::atomic::Ordering::Relaxed),
+        );
         if pre_sweep
             && usize::try_from(shooter).ok() == Some(self.player_thing())
             && let Some(actor) = self.sith_weapon_presweep_actor(index)
@@ -19655,6 +19773,49 @@ mod tests {
         assert_eq!(sight(&rt, "probe.ai", 2), 5.0, "a missing difficulty file falls back to the class");
     }
 
+    /// `sithWeapon_GetAimOrient` (`0x4d5c60`): the cone takes 1.5 on Easy and 0.5 on Hard, and the
+    /// shot turns to the thing it picks.
+    #[test]
+    fn the_auto_aim_cone_takes_the_difficulty_scale() {
+        let mut rt = door_runtime();
+        add_spawn_slots(&mut rt, 2);
+        rt.things[0].pos = [0.0, 0.0, 0.0];
+        rt.things[0].yaw = 0.0;
+        rt.things[0].pitch = 0.0;
+        rt.things[1].sector = rt.things[0].sector;
+        rt.things[1].destroyed = false;
+        rt.types[1] = 2;
+        // 20.6 degrees off the aim line: outside half of 30, inside half of 30 times 1.5.
+        rt.things[1].pos = [1.5, 4.0, 0.0];
+        assert_eq!(rt.sith_weapon_get_aim_orient_at(0, 30.0, 30.0, 1), None, "Medium");
+        assert_eq!(rt.sith_weapon_get_aim_orient_at(0, 30.0, 30.0, 0), Some(1), "Easy");
+        // 14 degrees: inside on Medium, outside half of 30 times 0.5.
+        rt.things[1].pos = [1.0, 4.0, 0.0];
+        assert_eq!(rt.sith_weapon_get_aim_orient_at(0, 30.0, 30.0, 1), Some(1), "Medium");
+        assert_eq!(rt.sith_weapon_get_aim_orient_at(0, 30.0, 30.0, 2), None, "Hard");
+        assert_eq!(rt.sith_weapon_get_aim_orient_at(0, 30.0, 0.0, 0), None, "a zero angle ends it");
+        // The dying player's camera doubles both: 20.6 degrees is inside Medium's cone then.
+        rt.things[1].pos = [1.5, 4.0, 0.0];
+        assert_eq!(rt.sith_weapon_get_aim_orient_at(0, 30.0, 30.0, 1), None, "a live player on Medium");
+        rt.player_dead = true;
+        assert_eq!(rt.sith_weapon_get_aim_orient_at(0, 30.0, 30.0, 1), Some(1), "the death camera's doubling");
+        rt.player_dead = false;
+        rt.things[1].pos = [0.0, 6.0, 0.0];
+        assert_eq!(rt.sith_weapon_get_aim_orient_at(0, 30.0, 30.0, 0), None, "beyond DAT_008bd044, 5.0");
+
+        // A shot the script flags `0x20` turns to it; tests run on Medium.
+        rt.things[1].pos = [1.0, 4.0, 0.0];
+        let bolt = "+bryarbolt".to_string();
+        rt.template_vel.insert(bolt.clone(), [0.0, 4.0, 0.0]);
+        rt.template_damage.insert(bolt.clone(), 12.0);
+        let shot = rt.fire_toward(0, &bolt, 0.0, None, None, None, None, Some((30.0, 30.0)), None).expect("projectile");
+        let vel = rt.things[shot].vel;
+        let length = (1.0 + 16.0f32).sqrt();
+        assert!((vel[0] - 4.0 / length).abs() < 1e-3 && (vel[1] - 16.0 / length).abs() < 1e-3, "vel {vel:?}");
+        let shot = rt.fire_toward(0, &bolt, 0.0, None, None, None, None, None, None).expect("projectile");
+        assert_eq!(rt.things[shot].vel, [0.0, 4.0, 0.0], "a shot without the flag keeps its aim");
+    }
+
     fn add_spawn_slots(rt: &mut Runtime, count: usize) {
         let start = rt.things.len();
         let end = start + count;
@@ -22150,7 +22311,7 @@ mod tests {
         rt.encounter_events_enabled = true;
 
         rt.time = 4.0;
-        let landed = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None, None, None).expect("projectile");
+        let landed = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None, None, None, None).expect("projectile");
         rt.note_shot_landed(landed);
         match rt.encounter_events.last() {
             Some(EncounterEvent::ShotLanded { t, target, .. }) => {
@@ -22161,7 +22322,7 @@ mod tests {
         }
 
         rt.time = 5.0;
-        let missed = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None, None, None).expect("projectile");
+        let missed = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None, None, None, None).expect("projectile");
         rt.note_shot_lost(missed);
         match rt.encounter_events.last() {
             Some(EncounterEvent::Miss { t, target, .. }) => {
@@ -22189,7 +22350,7 @@ mod tests {
         rt.things[0].flags |= 0x400;
         rt.flush_at_hand = true;
         rt.time = 4.0;
-        let shot = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None, None, None).expect("projectile");
+        let shot = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None, None, None, None).expect("projectile");
         rt.sith_thing_damage_thing(0, shot, 12.0, 0);
         assert_eq!(rt.pending_damage.len(), 1, "the player's hit waits for the host");
         rt.note_shot_lost(shot);
@@ -22219,7 +22380,7 @@ mod tests {
         rt.template_damage.insert(bolt.clone(), 12.0);
         rt.encounter_events_enabled = true;
         rt.time = 4.0;
-        let shot = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None, None, None).expect("projectile");
+        let shot = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None, None, None, None).expect("projectile");
         rt.life_left.insert(shot, 0.01);
         rt.step(None, 1.0 / 60.0);
         let miss = rt.encounter_events.iter().any(|event| {
@@ -27170,6 +27331,9 @@ mod tests {
         let bolt = clear.fire(0, "+bryarbolt").expect("the shot did not spawn");
         assert_eq!(clear.sith_weapon_presweep_actor(bolt), Some(1), "the pre-sweep did not find the actor");
         assert!(clear.ai_move.contains_key(&1), "the control dodged nothing in an empty room");
+        // `DAT_008ee670 != 0`: Medium and Hard run the pre-sweep, Easy never does.
+        assert!(clear.sith_weapon_presweep_runs(bolt, 1) && clear.sith_weapon_presweep_runs(bolt, 2), "the shipped bolt carries `0x200000`");
+        assert!(!clear.sith_weapon_presweep_runs(bolt, 0), "Easy raises no near-miss");
 
         let mut blocked = shot_dodge_runtime(0x200, 90.0, 0x20440d, 5.0);
         // A cog thing (type 7) between the actor at (2, 0, 0) and the player's muzzle at the origin,
