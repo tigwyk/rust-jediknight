@@ -13295,3 +13295,38 @@ Readings: 663 tests pass. The `--cog-check`, `--save`, `--pickup`, `--weapons` a
 checks pass headless at the default and with `--difficulty 0` and `--difficulty 2`. The route gate
 passes its oracle. The audio gate reads as it does on `main` (#209). No check prints whether a live
 shot was auto-aimed, so the verb's half rests on the code and the unit test; none was played.
+## Walking forward levels the player's look (backlog: tier 1, item 13)
+
+`sithControl_PlayerMovement` (`0x4d8a00`) ends its type 2 and 10 arm with a flag: when the forward
+axis is over `DAT_00522f28` (0.2), the option word `DAT_008bd020` carries `0x10`, and the thing's
+typeflags do not carry `0x10`, it sets typeflag `2`. `sithControl_DefaultInit` (`0x4d70c0`) gives
+the option word `0x24`, so mouse look and this are both on by default.
+
+`sithControl_PlayerLook` (`0x4d8f40`) acts on it. Its whole body sits under typeflag `1`, which
+`walkplayer` ships (`typeflags=0x1`). The mouse and key path adds to the head pitch
+(`thing + 0x15c`, degrees), clamps it to `+0x174` and `+0x178`, stores it through
+`sithActor_SetHeadPYR` and clears `2`. Otherwise, when `2` is set (or the centre key, 9, is held),
+the pitch walks to 0: `step = dt * DAT_00522f2c` (180 degrees a second), `-step` a frame or `-pitch`
+when that is the shorter, and when the step is within `DAT_00522f30` it stops, clears `2` and sets
+`0x10`. A moving step goes through `sithActor_SetHeadPYR` (`0x4ed280`), which clears `0x10`, as
+every change of look does. So one walk forward levels the view once; the next recentre waits for
+the player to move the view again.
+
+The port kept whatever pitch the mouse left. `Runtime::sith_control_player_look` now runs both
+steps in the engine's order at the end of the player's move phase (`PlayerLook` first, then the
+arming), on `Player::body.pitch`, which `publish_player` then writes to the head. A pitch that
+differs from the one published last frame is the changed look that clears `2` and `0x10`.
+
+`shortcut:` the option word has no screen, so `0x10` is always on, the engine's default. The centre
+key (9) is not bound.
+
+Test `walking_forward_recentres_the_players_look_once`: standing still and a forward axis of 0.2
+move nothing; walking arms the flag, then 30 degrees take eleven frames to level (nine of -3, one
+that snaps, one that marks it centred) and leave `0x11`; a changed look re-arms it; without
+typeflag `1` nothing happens.
+
+Readings: 663 tests pass. The `--cog-check`, `--save`, `--pickup`, `--weapons` and `--force jump`
+checks pass headless at the default and with `--difficulty 0` and `--difficulty 2`. The route gate
+passes its oracle with 2 mismatches against the retail prefix. The audio gate reads as it does on
+`main` (#209). The route's scripted walk starts level, so no check shows the recentre moving a
+view, and none was played.
