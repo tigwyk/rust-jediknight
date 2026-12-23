@@ -13448,3 +13448,11 @@ sector flag `0x40`, then thing flag `0x200`, the external camera, a fade of `dt 
 port's physics scale, which undoes the scale the port's gravity carries.
 No code changed. The row left the backlog and the note on `sith_player_update` now says where
 the arm is.
+
+The same read found the roadmap's row 208 stale on another tier 2 item, the per-message mask
+on COG links. It is ported: #44 (`a814231`) added `Runtime::link_hears`, the mask test of
+`sithCog_SectorSendMessageEx` (`0x4dfd90`) and its thing and surface twins, and it runs at both
+dispatch sites, with `a_sector_link_hears_only_the_types_in_its_mask` holding it. Row 208 and the
+ledger line under it now say so. That closes the tier 2 list except the weapon mover without a
+separate weapon thing, the counterpart's serial (which waits on slot reuse) and the particle life
+countdown, whose site was not found.
