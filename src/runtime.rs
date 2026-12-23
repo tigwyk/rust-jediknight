@@ -5526,7 +5526,6 @@ impl Runtime {
                     let mut runtime = world.borrow_mut();
                     spawn_dispatch(&mut runtime, events);
                 }
-                world.borrow_mut().jk_saber_update_length(index);
                 if Some(index) == pass.player_at {
                     callback(true);
                 }
@@ -7268,25 +7267,6 @@ impl Runtime {
             *length = info.length;
             self.things[thing].jk_flags = flags & !0xc | 1;
         }
-    /// The puppet-deferred shot leaves with its gates skipped — the stored `fl` carries the
-    /// engine's own bit 8. Answers whether it left.
-    fn fire_deferred(&mut self, index: usize, dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>) -> bool {
-        let Some((fl, err, mode, dtarget)) = self.ai_deferred_fire.remove(&index) else { return false };
-        let Some(dpos) = self.ai_thing_pos(dtarget) else { return false };
-        let accuracy = self.ai.get(&index).map(|c| c.accuracy);
-        if matches!(
-            self.sith_ai_fire_weapon(index, dtarget, dpos, 0.0, f32::MAX, -1.0, err, mode, fl, accuracy, dispatch),
-            FireOutcome::Refused
-        ) {
-            return false;
-        }
-        self.last_shot.insert(index, self.time);
-        true
-    }
-
-    /// `jkSaber_UpdateLength`'s sweep half (`0x40b6d0:63-66`): the hilt's node (`+0x104c`, joint
-    /// 3) is swept every tick, and a `0x10` double blade's (`+0x1050`, joint 4) after it.
-    pub(crate) fn jk_saber_update_length(&mut self, thing: usize) {
         let Some(&[hilt, second]) = self
             .templates
             .get(thing)
@@ -7301,6 +7281,21 @@ impl Runtime {
         if self.things[thing].jk_flags & 0x10 != 0 && second >= 0 {
             self.jk_saber_update_collision(thing, second as usize);
         }
+    }
+    /// The puppet-deferred shot leaves with its gates skipped — the stored `fl` carries the
+    /// engine's own bit 8. Answers whether it left.
+    fn fire_deferred(&mut self, index: usize, dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>) -> bool {
+        let Some((fl, err, mode, dtarget)) = self.ai_deferred_fire.remove(&index) else { return false };
+        let Some(dpos) = self.ai_thing_pos(dtarget) else { return false };
+        let accuracy = self.ai.get(&index).map(|c| c.accuracy);
+        if matches!(
+            self.sith_ai_fire_weapon(index, dtarget, dpos, 0.0, f32::MAX, -1.0, err, mode, fl, accuracy, dispatch),
+            FireOutcome::Refused
+        ) {
+            return false;
+        }
+        self.last_shot.insert(index, self.time);
+        true
     }
 
     /// `jkSaber_UpdateCollision` (`0x40b860`) up to its first solid. The ray starts at the hilt
@@ -20271,6 +20266,8 @@ mod tests {
         assert_eq!(sight(&rt, "Probe.AI", 2), 30.0, "a name is matched without case");
         rt.ai_classes.remove("probe.ai2");
         assert_eq!(sight(&rt, "probe.ai", 2), 5.0, "a missing difficulty file falls back to the class");
+    }
+
     /// `sithWeapon_GetAimOrient` (`0x4d5c60`): the cone takes 1.5 on Easy and 0.5 on Hard, and the
     /// shot turns to the thing it picks.
     #[test]
@@ -20312,6 +20309,8 @@ mod tests {
         assert!((vel[0] - 4.0 / length).abs() < 1e-3 && (vel[1] - 16.0 / length).abs() < 1e-3, "vel {vel:?}");
         let shot = rt.fire_toward(0, &bolt, 0.0, None, None, None, None, None, None).expect("projectile");
         assert_eq!(rt.things[shot].vel, [0.0, 4.0, 0.0], "a shot without the flag keeps its aim");
+    }
+
     /// `sithControl_PlayerLook`'s recentre (`0x4d8f40`): walking forward levels the look once.
     #[test]
     fn walking_forward_recentres_the_players_look_once() {
@@ -22976,7 +22975,7 @@ mod tests {
     #[test]
     fn a_bolt_that_times_out_is_reported_as_a_miss() {
         let mut rt = door_runtime();
-        add_spawn_slots(&mut rt, 1);
+        add_spawn_slots(&mut rt, 2);
         let bolt = "+bryarbolt".to_string();
         rt.template_vel.insert(bolt.clone(), [0.0, 4.0, 0.0]);
         rt.template_damage.insert(bolt.clone(), 12.0);
@@ -22984,7 +22983,7 @@ mod tests {
         rt.time = 4.0;
         let shot = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None, None, None, None).expect("projectile");
         rt.life_left.insert(shot, 0.01);
-        let shot = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None, None, None).expect("projectile");
+        let shot = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None, None, None, None).expect("projectile");
         rt.life_left.insert(shot, 10.0);
         rt.step(None, 1.0 / 60.0);
         let miss = rt.encounter_events.iter().any(|event| {
