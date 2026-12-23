@@ -9209,7 +9209,7 @@ fn main() {
         let solids = std::sync::Arc::new(collide::build(&world.level));
         let mut rt = sim_world.borrow_mut();
         // The bodies a bolt may meet, as the game's frame lists them (`SolidShapes::place`).
-        solids.set_things(SolidShapes::build(&world).place(&rt.things, &rt.templates, |i| rt.created_thing_serial(i).is_some(), |i| rt.thing_collide.get(&i).copied(), |i| rt.thing_size.get(&i).copied()));
+        solids.set_things(SolidShapes::build(&world).place(&rt.things, &rt.templates, |i| rt.created_thing_serial(i).is_some(), |i| rt.thing_collide.get(&i).copied(), |i| rt.thing_size.get(&i).copied(), |i| rt.signature.get(i).copied()));
         rt.solids = Some(solids.clone());
         let player = rt
             .templates
@@ -27028,7 +27028,7 @@ fn solid_things_at(
             if let Some(half) = shape.half {
                 let (sin, cos) = yaw.to_radians().sin_cos();
                 let (mx, my) = ((lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5);
-                Some(collide::ThingSolid {
+                Some(collide::ThingSolid { signature: 0,
                     index,
                     origin: pos,
                     centre: [
@@ -27052,7 +27052,7 @@ fn solid_things_at(
                     owner_signature: None,
                 })
             } else {
-                Some(collide::ThingSolid {
+                Some(collide::ThingSolid { signature: 0,
                     index,
                     centre: pos,
                     origin: pos,
@@ -27249,7 +27249,7 @@ impl SolidShapes {
     /// The solids for a runtime, whose things carry the moved positions and their own sectors.
     /// A runtime slot keeps its placement's shape only while that placement still occupies it;
     /// created occupants resolve through the template map (#83).
-    fn place(&self, things: &[crate::runtime::ThingState], templates: &[String], created: impl Fn(usize) -> bool, collide: impl Fn(usize) -> Option<u32>, size: impl Fn(usize) -> Option<f32>) -> Vec<collide::ThingSolid> {
+    fn place(&self, things: &[crate::runtime::ThingState], templates: &[String], created: impl Fn(usize) -> bool, collide: impl Fn(usize) -> Option<u32>, size: impl Fn(usize) -> Option<f32>, serial: impl Fn(usize) -> Option<u32>) -> Vec<collide::ThingSolid> {
         let resolved: Vec<Option<SolidShape>> = things
             .iter()
             .enumerate()
@@ -27288,12 +27288,15 @@ impl SolidShapes {
         );
         // `0x4e8430:84-88` reads a type-3 hit's owner chain under typeflag `0x1` alone, as
         // `Runtime::register_collision_thing` writes it for a made thing's first frame.
+        // Each entry carries its thing's own serial (`+0x74`) and the recorded owner's (`+0x84`).
         for solid in &mut solids {
+            solid.signature = serial(solid.index).unwrap_or(0);
             if let Some(thing) = things.get(solid.index)
                 && solid.kind == 3
                 && thing.type_flags & 1 != 0
             {
                 solid.owner = thing.owner;
+                solid.owner_signature = thing.owner_signature;
             }
         }
         solids
@@ -30843,7 +30846,7 @@ fn sith_update(
     // collides with its own template's shape, not the placement list's word for that index.
     if let (Some(solids), Some(shapes)) = (collisions.as_deref(), shapes.as_deref()) {
         let world = sim.world.borrow();
-        solids.0.set_things(shapes.place(&world.things, &world.templates, |i| world.created_thing_serial(i).is_some(), |i| world.thing_collide.get(&i).copied(), |i| world.thing_size.get(&i).copied()));
+        solids.0.set_things(shapes.place(&world.things, &world.templates, |i| world.created_thing_serial(i).is_some(), |i| world.thing_collide.get(&i).copied(), |i| world.thing_size.get(&i).copied(), |i| world.signature.get(i).copied()));
     }
     // 4. `sithAI_Process`. The route capture's `--no-ai`: retail runs the same route under
     // `disableai`, so the AI tick (and its encounter sampling) is skipped and the scripted
@@ -34134,7 +34137,7 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
         // then the bolt's `fleshhit=` thing is created, its `created` reading the hurt actor
         // (`:96-99`), then the bolt is destroyed.
         let mut room = collide::test_room();
-        room.set_things(vec![collide::ThingSolid {
+        room.set_things(vec![collide::ThingSolid { signature: 0,
             index: 1, centre: [0.0, 0.0, -0.9], origin: [0.0, 0.0, -0.9], radius: 0.1, z_min: -0.9, z_max: -0.7,
             sector: 0, half: None, yaw: 0.0, angles: [0.0; 3], mesh: None, thing_flags: 0, collide: 1, owner: None, owner_signature: None,
             kind: 2, item: false,
@@ -34568,7 +34571,7 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
                 wall_of: [(0, 0)].into_iter().collect(), face_of: [(0, 0)].into_iter().collect(),
                 surface_owner: vec![0], ..Default::default()
             };
-            let solid = |index: usize, centre: [f32; 3], kind: u32| collide::ThingSolid {
+            let solid = |index: usize, centre: [f32; 3], kind: u32| collide::ThingSolid { signature: 0,
                 index, centre, origin: centre, radius: 0.1, z_min: centre[2] - 0.1, z_max: centre[2] + 0.1,
                 sector: 0, half: None, yaw: 0.0, angles: [0.0; 3], mesh: None, thing_flags: 0, collide: 1,
                 kind, owner: None, owner_signature: None, item: false,
@@ -34943,7 +34946,7 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
         }
         let solids = collide::test_room();
         if blocked {
-            solids.set_things(vec![collide::ThingSolid {
+            solids.set_things(vec![collide::ThingSolid { signature: 0,
                 index: 1, centre: [0.4, 0.0, 0.0], origin: [0.4, 0.0, 0.0],
                 sector: 0, radius: 0.1, z_min: -0.1, z_max: 0.1, half: None,
                 yaw: 0.0, angles: [0.0; 3], mesh: None, thing_flags: 0,
@@ -35021,7 +35024,7 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
             });
         }
         let solids = collide::Solids { sectors: vec![Vec::new()], ..Default::default() };
-        solids.set_things(vec![collide::ThingSolid {
+        solids.set_things(vec![collide::ThingSolid { signature: 0,
             index: 1, centre: [0.5, 0.0, 0.1], origin: [0.5, 0.0, 0.1],
             sector: 0, radius: 0.125, z_min: 0.0, z_max: 0.2, half: None, yaw: 0.0,
             angles: [0.0; 3],
@@ -35096,13 +35099,13 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
         let solids = collide::Solids::default();
         let place = |blocker: [f32; 3]| {
             solids.set_things(vec![
-                collide::ThingSolid {
+                collide::ThingSolid { signature: 0,
                     index: 1, centre: [0.5, 0.0, 0.1875], origin: [0.5, 0.0, 0.1875],
                     sector: 0, radius: 0.125, z_min: 0.18, z_max: 0.19, half: None, yaw: 0.0,
                     angles: [0.0; 3],
                     mesh: None, thing_flags: 0, collide: 1, owner: None, owner_signature: None, kind: 5, item: true,
                 },
-                collide::ThingSolid {
+                collide::ThingSolid { signature: 0,
                     index: 2, centre: blocker, origin: blocker,
                     sector: 0, radius: 0.04, z_min: 0.05, z_max: 0.14, half: None, yaw: 0.0,
                     angles: [0.0; 3],
@@ -35371,10 +35374,10 @@ mod walker_tests {
         };
         let runtime_things = vec![thing_at(0.0), thing_at(5.0), thing_at(9.0)];
         let templates = vec!["crate".to_string(), "barrel".to_string(), "barrel".to_string()];
-        let solids = shapes.place(&runtime_things, &templates, |i| i != 0, |_| None, |_| None);
+        let solids = shapes.place(&runtime_things, &templates, |i| i != 0, |_| None, |_| None, |_| None);
         // A thing's own `collide` word (`SetCollideType`) replaces its template's in its entry, and
         // so does its own size word (`SetThingCollideSize`, `thing+0x30`).
-        let overridden = shapes.place(&runtime_things, &templates, |i| i != 0, |i| (i == 1).then_some(0), |i| (i == 1).then_some(0.9));
+        let overridden = shapes.place(&runtime_things, &templates, |i| i != 0, |i| (i == 1).then_some(0), |i| (i == 1).then_some(0.9), |_| None);
         assert_eq!(overridden.iter().find(|solid| solid.index == 1).map(|solid| solid.collide), Some(0), "the thing's own mode reached its entry");
         assert_eq!(overridden.iter().find(|solid| solid.index == 1).map(|solid| solid.radius), Some(0.9), "the thing's own size reached its entry");
         let entry = overridden.iter().find(|solid| solid.index == 1).unwrap();
@@ -35415,7 +35418,7 @@ mod walker_tests {
         };
         let things = vec![made(0x20000d), made(0xc), made(0x1)];
         let templates = vec!["bolt".to_string(), "shard".to_string(), "lamp".to_string()];
-        let solids = shapes.place(&things, &templates, |i| i != 0, |_| None, |_| None);
+        let solids = shapes.place(&things, &templates, |i| i != 0, |_| None, |_| None, |_| None);
         let chain = |name: &str| {
             solids.iter().find(|solid| templates[solid.index] == name).and_then(|solid| solid.owner)
         };
@@ -35600,7 +35603,7 @@ mod walker_tests {
         synced.faces = synced.floors.clone();
         synced.faces.extend(synced.walls.iter().cloned());
         // Over the lower floor, at the ledge's own height.
-        synced.set_things(vec![collide::ThingSolid {
+        synced.set_things(vec![collide::ThingSolid { signature: 0,
             index: 0,
             centre: [0.5, 0.0, 0.0],
             origin: [0.5, 0.0, 0.0],

@@ -4948,6 +4948,7 @@ impl Runtime {
             solid.owner_signature = (solid.kind == 3 && thing.type_flags & 1 != 0)
                 .then_some(thing.owner_signature)
                 .flatten();
+            solid.signature = self.signature.get(index).copied().unwrap_or(0);
             crate::collide::Solids::insert_thing_in(things, solid);
             crate::collide::Solids::sync_thing_pose_in(
                 things, index, thing.pos, sector, [thing.pitch, thing.yaw, thing.roll],
@@ -5396,6 +5397,7 @@ impl Runtime {
                     continue;
                 };
                 let mut state = crate::collide::MoveState {
+                    signature: self.signature.get(i).copied(),
                     pos: t.pos, sector, vel: t.vel, remainder: [0.0; 3],
                     phys_flags: t.phys_flags, kind: self.types.get(i).copied().unwrap_or(0) as u32,
                     move_type: 1, collide: 1, flags: t.flags, attach: t.floor_attach,
@@ -5744,7 +5746,7 @@ impl Runtime {
         let Ok(sector) = usize::try_from(t.sector) else { return };
         if sector >= solids.sectors.len() { return; }
         let height = self.thing_height(Some(i), radius);
-        let mut state = crate::collide::MoveState {
+        let mut state = crate::collide::MoveState { signature: None,
             pos: t.pos, sector, vel: t.vel, remainder: [0.0; 3],
             phys_flags: t.phys_flags, kind: 9, move_type: 1, collide: 1, flags: t.flags,
             attach: t.floor_attach, attach_flags: t.attach_flags, water_surface: None, owner: None, type_flags: t.type_flags,
@@ -6017,7 +6019,7 @@ impl Runtime {
                     let is_player = rt.local_player() == Some(index);
                     let eye = if is_player { rt.player_eye } else { 0.0 };
                     let radius = if is_player { rt.player_radius } else { rt.move_size(index) };
-                    Some((crate::collide::MoveState {
+                    Some((crate::collide::MoveState { signature: None,
                         pos: [t.pos[0], t.pos[1], t.pos[2] - eye], sector, vel: t.vel,
                         remainder: [0.0; 3], phys_flags: t.phys_flags,
                         kind: rt.types.get(index).copied().unwrap_or(0) as u32,
@@ -6082,7 +6084,7 @@ impl Runtime {
             if sector >= solids?.sectors.len() { return None; }
             let name = rt.templates.get(index).map(String::as_str).unwrap_or("");
             let eye = if rt.local_player() == Some(index) { rt.player_eye } else { 0.0 };
-            Some(crate::collide::MoveState {
+            Some(crate::collide::MoveState { signature: None,
                 pos: [thing.pos[0], thing.pos[1], thing.pos[2] - eye], sector, vel: thing.vel, remainder: [0.0; 3],
                 phys_flags: thing.phys_flags, kind: rt.types.get(index).copied().unwrap_or(0) as u32,
                 move_type: 2, collide: rt.collide_type(index, rt.template_collide.get(name).copied().unwrap_or(0)),
@@ -6226,7 +6228,7 @@ impl Runtime {
             if thing.phys_flags & 0x400000 == 0 && let Some(drive) = thrust.get(sector) {
                 for (value, drive) in vel.iter_mut().zip(drive) { *value += drive * dt; }
             }
-            Some((crate::collide::MoveState {
+            Some((crate::collide::MoveState { signature: None,
                 pos: thing.pos, sector, vel, remainder: [0.0; 3], phys_flags: thing.phys_flags,
                 kind: rt.types.get(index).copied().unwrap_or(0) as u32,
                 move_type: rt.floor_parent_move(index), collide: rt.collide_type(index, rt.template_collide.get(name).copied().unwrap_or(0)),
@@ -6917,7 +6919,7 @@ impl Runtime {
         let mut base = world.pos;
         let sector = solids.find_sector_in_radius(sector, body.pos, &mut base, 0.0, self.gates());
         let name = self.templates.get(thing).map(|name| name.to_ascii_lowercase());
-        let mover = crate::collide::MoveState {
+        let mover = crate::collide::MoveState { signature: None,
             pos: body.pos,
             sector,
             vel: body.vel,
@@ -7073,6 +7075,9 @@ impl Runtime {
             record.last_spark_ms = now;
         }
         self.things[made].owner = Some(attacker);
+        // The engine makes the sparks with `sithThing_CreateThingAtPos(..., parent)`, which also
+        // copies the parent's serial (`+0x74`) to `+0x84`: the owner chain compares them.
+        self.things[made].owner_signature = self.signature.get(attacker).copied();
     }
 
     /// Finish the thing update and report all moved things.
@@ -8268,7 +8273,7 @@ impl Runtime {
         let height = self.thing_height(Some(index), move_size);
         let maxstep = self.ai.get(&index).map_or(0.5, |class| class.maxstep);
         let name = self.templates.get(index);
-        let mover = crate::collide::MoveState {
+        let mover = crate::collide::MoveState { signature: None,
             pos: t.pos, sector, vel: t.vel, remainder: [0.0; 3], phys_flags: t.phys_flags,
             kind: 2, move_type: 1, collide: self.collide_type(index, name.and_then(|n| self.template_collide.get(n)).copied().unwrap_or(1)),
             flags: t.flags, attach: t.floor_attach, attach_flags: t.attach_flags, owner: t.owner, type_flags: t.type_flags,
@@ -9756,7 +9761,7 @@ impl Runtime {
             projectile,
             self.templates.get(projectile).and_then(|name| self.template_collide.get(name)).copied().unwrap_or(1),
         );
-        let mover = crate::collide::MoveState {
+        let mover = crate::collide::MoveState { signature: None,
             pos: thing.pos,
             sector,
             vel: thing.vel,
@@ -10090,7 +10095,7 @@ impl Runtime {
         let mut at = eye;
         let sector = solids.find_sector_in_radius(sector, looker.pos, &mut at, 0.0, self.gates());
         let name = self.templates.get(observer).map(|name| name.to_ascii_lowercase());
-        let mover = crate::collide::MoveState {
+        let mover = crate::collide::MoveState { signature: None,
             pos: looker.pos,
             sector,
             vel: looker.vel,
@@ -11439,6 +11444,7 @@ impl Runtime {
         let thing = player.and_then(|i| self.things.get(i));
         let name = player.and_then(|i| self.templates.get(i));
         crate::collide::MoveState {
+            signature: player.map(|i| self.signature.get(i).copied().unwrap_or(0)),
             pos, sector, vel, remainder: [0.0; 3], attach: body.attach,
             water_surface: body.water_surface,
             attach_flags: body.attach.map_or_else(
@@ -11488,6 +11494,7 @@ impl Runtime {
         };
         let (surf_drag, static_drag) = self.template_drag.get(name).copied().unwrap_or((0.0, 0.0));
         let mut state = crate::collide::MoveState {
+            signature: self.signature.get(index).copied(),
             pos: start, sector, vel: t.vel, remainder: [0.0; 3], phys_flags: t.phys_flags,
             kind, move_type: 1, collide: self.collide_type(index, self.template_collide.get(name).copied().unwrap_or(1)),
             flags: t.flags, attach: t.floor_attach, attach_flags: t.attach_flags, owner: t.owner, type_flags: t.type_flags,
@@ -11601,6 +11608,7 @@ impl Runtime {
         rt: &Runtime, index: usize,
     ) -> Option<(crate::collide::MoveState, f32, f32, f32, bool)> {
         let thing = &rt.things[index];
+        let signature = rt.signature.get(index).copied();
         let sector = usize::try_from(thing.sector).ok()?;
         let name = rt.templates.get(index).map(String::as_str).unwrap_or("");
         let is_player = rt.local_player() == Some(index);
@@ -11613,6 +11621,7 @@ impl Runtime {
             Some("physics") => 1, Some("path") => 2, _ => 0,
         };
         Some((crate::collide::MoveState {
+            signature,
             pos, sector, vel: thing.vel, remainder: [0.0; 3], phys_flags: thing.phys_flags,
             kind: rt.types.get(index).copied().unwrap_or(0) as u32, move_type,
             collide: rt.collide_type(index, rt.template_collide.get(name).copied().unwrap_or(0)), flags: thing.flags,
@@ -11663,7 +11672,7 @@ impl Runtime {
                 let is_player = rt.local_player() == Some(index);
                 let eye = if is_player { rt.player_eye } else { 0.0 };
                 let name = rt.templates.get(index).map(String::as_str).unwrap_or("");
-                let move_state = crate::collide::MoveState {
+                let move_state = crate::collide::MoveState { signature: None,
                     pos: [next[0], next[1], next[2] - eye],
                     sector: usize::try_from(thing.sector).unwrap_or(state.sector), vel: thing.vel,
                     remainder: [0.0; 3], phys_flags: thing.phys_flags,
@@ -11819,6 +11828,8 @@ impl Runtime {
         let Some(thing) = self.things.get(player) else { return };
         let origin = [thing.pos[0], thing.pos[1], thing.pos[2] - self.player_eye];
         let solid = crate::collide::ThingSolid {
+            // The player's own serial (`+0x74`), as the registry entry of a created thing carries it.
+            signature: self.signature.get(player).copied().unwrap_or(0),
             index: player, centre: origin, origin, radius: self.player_radius, z_min: origin[2], z_max: origin[2],
             sector: usize::try_from(thing.sector).unwrap_or(state.sector), half: None, yaw: thing.yaw,
             angles: [thing.pitch, thing.yaw, thing.roll], mesh: None, thing_flags: thing.flags, collide: self.collide_type(player, 1),
@@ -15328,7 +15339,7 @@ impl Runtime {
             && let Ok(here) = usize::try_from(sector)
             && here < solids.sectors.len()
         {
-            let mover = crate::collide::MoveState {
+            let mover = crate::collide::MoveState { signature: None,
                 pos, sector: here, vel: thing.vel, remainder: [0.0; 3], phys_flags: thing.phys_flags,
                 kind: 3, move_type: 1, collide: self.collide_type(i, self.template_collide.get(&template).copied().unwrap_or(0)),
                 flags: thing.flags, attach: None, attach_flags: 0, owner: thing.owner, type_flags: thing.type_flags, owner_signature: thing.owner_signature,
@@ -16457,7 +16468,7 @@ impl Runtime {
                         || floor.thing.is_some_and(|hit| hit.thing >= self.things.len()) { continue; }
                     let thing = &self.things[saved.child];
                     let name = self.templates.get(saved.child).map(String::as_str).unwrap_or("");
-                    let mut state = crate::collide::MoveState {
+                    let mut state = crate::collide::MoveState { signature: None,
                         pos: thing.pos, sector: usize::try_from(thing.sector).unwrap_or(0), vel: thing.vel,
                         remainder: [0.0; 3], phys_flags: thing.phys_flags,
                         kind: self.types.get(saved.child).copied().unwrap_or(0) as u32,
@@ -20419,7 +20430,7 @@ mod tests {
     #[test]
     fn path_blocked_by_thing_keeps_velocity_and_retries() {
         let solids = crate::collide::test_room();
-        solids.set_things(vec![crate::collide::ThingSolid {
+        solids.set_things(vec![crate::collide::ThingSolid { signature: 0,
             index: 1, centre: [0.4, 0.0, 0.0], origin: [0.4, 0.0, 0.0], radius: 0.1,
             z_min: -0.1, z_max: 0.1, sector: 0, half: None, yaw: 0.0, angles: [0.0; 3], mesh: None,
             thing_flags: 0, collide: 1, owner: None, owner_signature: None, kind: 10, item: false,
@@ -21126,7 +21137,7 @@ mod tests {
     fn a_solid_things_model_is_a_floor() {
         // A `collide=3` walkstruct-style slab: its model's top face is the floor (`0x5080d0` mesh
         // arm into `FindFloor`'s thing attach), thingflag `0x40` admits the `0x10`-gated search.
-        let slab = crate::collide::ThingSolid {
+        let slab = crate::collide::ThingSolid { signature: 0,
             index: 1,
             centre: [0.0, 0.0, 1.0],
             origin: [0.0, 0.0, 1.0],
@@ -21344,7 +21355,7 @@ mod tests {
             portals: vec![Vec::new()],
             ..Default::default()
         };
-        room.set_things(vec![crate::collide::ThingSolid {
+        room.set_things(vec![crate::collide::ThingSolid { signature: 0,
             index: 1,
             centre: [0.3, 0.0, 0.0],
             origin: [0.3, 0.0, 0.0],
@@ -21545,6 +21556,7 @@ mod tests {
     /// sphere at the thing's own position.
     fn body(index: usize, at: [f32; 3], radius: f32) -> crate::collide::ThingSolid {
         crate::collide::ThingSolid {
+            signature: 0,
             index, centre: at, origin: at, radius, z_min: at[2], z_max: at[2] + 0.18, sector: 0, half: None,
             yaw: 0.0, angles: [0.0; 3], mesh: None, thing_flags: 0, collide: 1, owner: None, owner_signature: None,
                 kind: 2, item: false,
@@ -26722,6 +26734,7 @@ mod tests {
     /// at the fixture's (2, 0, 0), the template's default hit radius, in the test room's sector.
     fn dodge_actor_volume() -> crate::collide::ThingSolid {
         crate::collide::ThingSolid {
+            signature: 0,
             index: 1,
             centre: [2.0, 0.0, 0.0],
             origin: [2.0, 0.0, 0.0],
@@ -27151,7 +27164,7 @@ mod tests {
         // The bolt takes the next free slot, so the cog keeps its own.
         add_spawn_slots(&mut blocked, 1);
         let room = std::sync::Arc::new(crate::collide::test_room());
-        room.set_things(vec![dodge_actor_volume(), crate::collide::ThingSolid {
+        room.set_things(vec![dodge_actor_volume(), crate::collide::ThingSolid { signature: 0,
             index: cog,
             centre: [1.0, 0.0, 0.0],
             origin: [1.0, 0.0, 0.0],
@@ -27561,7 +27574,7 @@ mod tests {
                 rt.things.push(cog);
                 rt.templates.push("+seacon".into());
                 rt.types.push(7);
-                room.set_things(vec![crate::collide::ThingSolid {
+                room.set_things(vec![crate::collide::ThingSolid { signature: 0,
                     index: 3,
                     centre: [1.5, 0.0, 0.0],
                     origin: [1.5, 0.0, 0.0],
@@ -28266,7 +28279,7 @@ mod tests {
         rt.types.push(7);
         rt.template_move.insert("testplatform".into(), "path".into());
         rt.template_height.insert("walkplayer".into(), 0.125);
-        let pose = |z| solids.set_things(vec![ThingSolid {
+        let pose = |z| solids.set_things(vec![ThingSolid { signature: 0,
             index: parent, centre: [0.0, 0.0, z], origin: [0.0, 0.0, z], radius: 0.75,
             z_min: z - 0.05, z_max: z, sector: 0, half: None, yaw: 0.0, angles: [0.0; 3],
             mesh: Some(vec![vec![Face {
@@ -28321,7 +28334,7 @@ mod tests {
         let mut rt = player_runtime();
         rt.things.push(rt.things[0].clone());
         rt.solids = Some(std::sync::Arc::new(solids.clone()));
-        solids.set_things(vec![ThingSolid {
+        solids.set_things(vec![ThingSolid { signature: 0,
             index: 1, centre: [0.0; 3], origin: [0.0; 3], radius: 0.2,
             z_min: -0.2, z_max: 0.2, sector: 0, half: None, yaw: 0.0, angles: [0.0; 3],
             mesh: None, thing_flags: 0, collide: 1, owner: None, owner_signature: None, kind: 7, item: false,
@@ -28340,7 +28353,7 @@ mod tests {
         let mut rt = player_runtime();
         add_spawn_slots(&mut rt, 1);
         rt.template_types.insert("blocker".into(), 7);
-        rt.collision_templates.insert("blocker".into(), ThingSolid {
+        rt.collision_templates.insert("blocker".into(), ThingSolid { signature: 0,
             index: 0, centre: [0.0; 3], origin: [0.0; 3], radius: 0.2,
             z_min: -0.2, z_max: 0.2, sector: 0, half: None, yaw: 0.0, angles: [0.0; 3],
             mesh: None, thing_flags: 0, collide: 1, owner: None, owner_signature: None, kind: 7, item: false,
@@ -28379,7 +28392,7 @@ mod tests {
         rt.types.insert(0, 7);
         rt.template_move.insert("testplatform".into(), "path".into());
         rt.template_height.insert("walkplayer".into(), 0.125);
-        solids.set_things(vec![ThingSolid {
+        solids.set_things(vec![ThingSolid { signature: 0,
             index: 0, centre: [0.0; 3], origin: [0.0; 3], radius: 0.75,
             z_min: -0.05, z_max: 0.0, sector: 0, half: None, yaw: 0.0, angles: [0.0; 3],
             mesh: Some(vec![vec![Face {
@@ -28421,7 +28434,7 @@ mod tests {
         rt.types.insert(0, 7);
         rt.template_move.insert("testplatform".into(), "path".into());
         rt.template_height.insert("walkplayer".into(), 0.125);
-        solids.set_things(vec![ThingSolid {
+        solids.set_things(vec![ThingSolid { signature: 0,
             index: 0, centre: [0.0; 3], origin: [0.0; 3], radius: 0.75,
             z_min: -0.05, z_max: 0.0, sector: 0, half: None, yaw: 0.0, angles: [0.0; 3],
             mesh: Some(vec![vec![Face {
@@ -28784,7 +28797,7 @@ mod tests {
         rt.templates.push("walkplayer".into());
         rt.types.push(2);
         rt.mass.insert(1, 150.0);
-        solids.set_things(vec![crate::collide::ThingSolid {
+        solids.set_things(vec![crate::collide::ThingSolid { signature: 0,
             index: 1, centre: [x, 0.0, 0.0], origin: [x, 0.0, 0.0], radius: 0.1,
             z_min: -0.1, z_max: 0.1, sector: 0, half: None, yaw: 0.0, angles: [0.0; 3], mesh: None,
             thing_flags: 0x80, collide: 1, kind: 2, owner: None, owner_signature: None, item: false,
@@ -28823,7 +28836,7 @@ mod tests {
             rt.template_hit.insert("_throwable".into(), (0.1, 0.1));
             rt.mass = [(0, 25.0), (1, 25.0)].into();
             rt.gravity = 0.0;
-            solids.set_things(rt.things.iter().enumerate().map(|(index, t)| crate::collide::ThingSolid {
+            solids.set_things(rt.things.iter().enumerate().map(|(index, t)| crate::collide::ThingSolid { signature: 0,
                 index, centre: t.pos, origin: t.pos, radius: 0.1, z_min: -0.1, z_max: 0.1, sector: 0,
                 half: None, yaw: t.yaw, angles: [t.pitch, t.yaw, t.roll], mesh: None, thing_flags: 0, collide: 1, kind: 4, owner: None, owner_signature: None,
                     item: false,
@@ -30996,7 +31009,7 @@ mod tests {
             "alignment=-1.0, rank=0.5\n\nSpecialAttack 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0\n",
         );
         rt.things[0].pos = [-0.4, 0.0, -0.93];
-        solids.set_things(vec![crate::collide::ThingSolid {
+        solids.set_things(vec![crate::collide::ThingSolid { signature: 0,
             index: 0, centre: [-0.4, 0.0, -0.93], origin: [-0.4, 0.0, -0.93], radius: 0.065,
             z_min: -1.0, z_max: -0.8, sector: 0, half: None, yaw: 0.0, angles: [0.0; 3], mesh: None,
             thing_flags: 0, collide: 1, kind: 10, owner: None, owner_signature: None, item: false,
@@ -31516,7 +31529,7 @@ mod tests {
                     min: 0.0, max: 20.0, volume: 1.0, flags: 0,
                 })])].into_iter().collect(),
             );
-            let target_solid = ThingSolid {
+            let target_solid = ThingSolid { signature: 0,
                 index: 1, centre: target_pos, origin: target_pos, radius: 0.2, z_min: -0.7,
                 z_max: -0.3, sector: 0, half: None, yaw: 0.0, angles: [0.0; 3], mesh: None,
                 thing_flags: 0, collide: 1, owner: None, owner_signature: None, kind: target_kind as u32, item: false,
@@ -32000,7 +32013,7 @@ mod tests {
         let room = std::sync::Arc::new(crate::collide::test_room());
         rt.solids = Some(room.clone());
         rt.types = vec![10, 2, 0, 0, 0, 0, 0, 0];
-        let volume = |index: usize, kind: u32, at: [f32; 3]| crate::collide::ThingSolid {
+        let volume = |index: usize, kind: u32, at: [f32; 3]| crate::collide::ThingSolid { signature: 0,
             index,
             centre: at,
             origin: at,
@@ -32068,7 +32081,7 @@ fn haslos_answers_by_the_nearest_record() {
         "a missing thing answered 1"
     );
     // A cog thing between the two hides the player.
-    rt.solids.as_ref().unwrap().set_things(vec![crate::collide::ThingSolid {
+    rt.solids.as_ref().unwrap().set_things(vec![crate::collide::ThingSolid { signature: 0,
         index: 2,
         centre: [0.0, 1.5, 0.0],
         origin: [0.0, 1.5, 0.0],
