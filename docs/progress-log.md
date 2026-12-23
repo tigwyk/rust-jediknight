@@ -13208,8 +13208,9 @@ Held by `a_puppet_flagged_actor_defers_its_shot`: a pass after the store does no
 does, and the store is empty afterwards. 662 tests pass. The `--ai`, `--weapons`, `--cog-check`,
 `--save`, `--pickup`, `--boot`, `--walk all`, `--use-item` and `--items` checks pass headless. The
 route gate passes its oracle and the encounter gate reads 0 drifts and 0 failures. The audio
-replay's oracle moved one field: `shothit02.wav` from tick 504 to 468, the Ree-Yees's shot at its
-marker.
+replay puts `shothit02.wav` at tick 468 where the fixture has 504. That is `main`'s reading too,
+since #208 (#209): the port's sound order depends on the scheduler's tie-break, so the gate stops
+there and says nothing about the marker. The fixtures are left as `main` has them.
 
 Not ported from the same callback: the footstep rows (1, 2, 8, 9), the sound rows (6, 7, 10, 13),
 the jump rows (11, 12, `sithPlayerActions_JumpWithVel` 1.0 and 2.0) and the track end (0). Each
@@ -13248,9 +13249,9 @@ The cases, each through `sithSoundClass_PlayModeRandom` (`0x4e6b70`) unless name
 
 Held by `a_tracks_markers_play_the_sound_rows_from_half_blend`. 663 tests pass; the nine
 headless checks, the route gate (0 failures) and the encounter gate (0 drifts, 0 failures) read
-as before. The audio replay oracle passes; its tick 684 row carries the last shot at its marker
-(tick 678, gains 0.528 and 0.365), and `level1-audio-schedule.tsv`'s last two rows move from
-tick 672 to 679. The schedule step still fails on the one-tick-early drift every row carries,
-which is `main`'s too. Message 0 (a track's end) is not ported: the engine empties the idle
+as before. The audio gate reads as it does on `main` (#209): the replay puts `shothit02.wav` at tick 468
+against the fixture's 504, and the gate stops at that compare. Behind it the schedule would read
+every row one tick early and the last shot at tick 678; neither is attributed, so neither fixture
+is edited. Message 0 (a track's end) is not ported: the engine empties the idle
 mode slot (`thing + 0x12c`, `+0x1c`) when the ending track is the one that took it; the port
 times that slot by `PuppetIdle::mode_until`.

@@ -13,5 +13,5 @@ tick	time_s	wav	gain	volume	distance	forward	min_radius	max_radius	max_volume	sn
 506	8.4333	landbasic01.wav	0.7500	1.0000	0.0000	1.0000	1.5000	2.5000	1.0000	ky.snd	landhard	sithSoundClass_PlayModeRandom (0x4e6b70)
 610	10.1667	trprsht1.wav	0.7500	1.0000	0.0906	0.4571	1.0000	4.0000	1.0000	rystr.snd	fire1	sithWeapon_WeaponFireProjectile (0x4d45a0) -> sithSoundMixer_PlaySoundThing (0x4dba60)
 610	10.1667	kbodyhit01.wav	0.4833	1.0000	0.0465	-0.0290	0.4500	1.8000	0.6500	exp_fleshy.snd	create	sithSoundClass_PlayModeRandom (0x4e6b70)
-679	11.3167	trprsht1.wav	0.5284	1.0000	0.1478	-0.9850	1.0000	4.0000	1.0000	rystr.snd	fire1	sithWeapon_WeaponFireProjectile (0x4d45a0) -> sithSoundMixer_PlaySoundThing (0x4dba60)
-679	11.3167	kbodyhit01.wav	0.3648	1.0000	0.0660	-0.8393	0.4500	1.8000	0.6500	exp_fleshy.snd	create	sithSoundClass_PlayModeRandom (0x4e6b70)
+672	11.2000	trprsht1.wav	0.5287	1.0000	0.1421	-0.9838	1.0000	4.0000	1.0000	rystr.snd	fire1	sithWeapon_WeaponFireProjectile (0x4d45a0) -> sithSoundMixer_PlaySoundThing (0x4dba60)
+672	11.2000	kbodyhit01.wav	0.3656	1.0000	0.0660	-0.8337	0.4500	1.8000	0.6500	exp_fleshy.snd	create	sithSoundClass_PlayModeRandom (0x4e6b70)
