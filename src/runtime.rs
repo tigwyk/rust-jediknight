@@ -2734,6 +2734,9 @@ pub struct Runtime {
     /// clears). Kept apart from `actor_flags` because the engine's AI bit `0x8` ("turning") collides
     /// with `AF_INVULNERABLE` `0x8` on the sithActor word.
     pub ai_flags: std::collections::BTreeMap<usize, u32>,
+    /// A thing's `lifeLeft` (`thing + 0x18`), engine milliseconds. `sithThing_Update` (`0x4cc1e0:24-29`)
+    /// takes the frame's whole milliseconds off it and destroys the thing when the frame is not
+    /// shorter than what is left. `SetLifeLeft` (`0x504480`) writes `ftol(seconds * 1000)`.
     pub life_left: std::collections::BTreeMap<usize, f32>,
     /// `sithActor_Update`'s air clock (`thing + 0x13c`, engine ms): time spent underwater.
     pub air_ms: std::collections::BTreeMap<usize, u32>,
@@ -5457,9 +5460,12 @@ impl Runtime {
         }
         // 1. The lifetime countdown (`0x4cc1e0:24-61`): `timer=`/`SetLifeLeft` reaching zero
         // calls the thing type's destroy function.
+        // The frame's milliseconds: `sithThing_Update`'s `param_2`, an integer count.
+        let frame_ms = (f64::from(dt) * 1000.0) as i64 as f32;
         if let Some(left) = self.life_left.get_mut(&i) {
-            *left -= dt;
-            if *left <= 0.0 {
+            if frame_ms < *left {
+                *left -= frame_ms;
+            } else {
                 self.life_left.remove(&i);
                 self.life_total.remove(&i);
                 let was_actor = self.types.get(i) == Some(&2);
@@ -5678,7 +5684,7 @@ impl Runtime {
     /// more life instead, so nothing vanishes in view; otherwise `sithThing_DestroyThing`.
     fn sith_actor_destroy_corpse(&mut self, i: usize) {
         if self.rendered_frame.get(&i).is_some_and(|frame| frame.wrapping_add(1) == self.update_frame) {
-            self.life_left.insert(i, 3.0);
+            self.life_left.insert(i, 3000.0);
             return;
         }
         self.sith_thing_destroy_thing(i);
@@ -5713,7 +5719,7 @@ impl Runtime {
             .unwrap_or(0.0);
         // `sithThing_Update` skips a life of 0, so such an item stays disabled.
         match (f64::from(respawn) * 1000.0) as i32 {
-            ms if ms > 0 => self.life_left.insert(item, ms as f32 / 1000.0),
+            ms if ms > 0 => self.life_left.insert(item, ms as f32),
             _ => self.life_left.remove(&item),
         };
     }
@@ -5761,7 +5767,7 @@ impl Runtime {
         if let Some(t) = self.things.get_mut(i) {
             t.phys_flags = t.phys_flags & 0xffff_d67f | 0x51;
         }
-        self.life_left.insert(i, 20.0);
+        self.life_left.insert(i, 20000.0);
     }
 
     /// The closing `sithPhysics_FindFloor(thing, 0)` of `sithActor_DestroyActor` (`0x4ed760`).
@@ -11904,7 +11910,7 @@ impl Runtime {
                         solid.radius = 0.0;
                     }
                 });
-                rt.life_left.insert(weapon, 0.55);
+                rt.life_left.insert(weapon, 550.0);
                 let at = rt.things[weapon].pos;
                 // `sithSoundClass_PlayModeFirst(thing, 2)` (`0x4e6b30`).
                 rt.queue_first_mode_sound(weapon, "activate", at, 1.0);
@@ -14905,9 +14911,11 @@ impl Runtime {
     /// so without it both would stay in the world forever.
     fn arm_life(&mut self, index: usize) {
         let Some(template) = self.templates.get(index).map(|t| t.to_ascii_lowercase()) else { return };
+        // `timer=` in seconds, stored as the engine stores it: whole milliseconds.
         if let Some(secs) = self.template_timer.get(&template).copied() {
-            self.life_left.insert(index, secs);
-            self.life_total.insert(index, secs);
+            let ms = (f64::from(secs) * 1000.0) as i64 as f32;
+            self.life_left.insert(index, ms);
+            self.life_total.insert(index, ms);
         }
     }
 
@@ -14972,7 +14980,7 @@ impl Runtime {
                 cloud.elements.truncate(cloud.elements.len() - shed as usize);
                 // `_DAT_00523130` 1/32767 and `_DAT_0052314c` 100.0.
                 let ms = (engine_frand() * 100.0) as i64 + 1;
-                self.life_left.insert(i, ms as f32 / 1000.0);
+                self.life_left.insert(i, ms as f32);
                 return;
             }
         }
@@ -14980,11 +14988,9 @@ impl Runtime {
     }
 
     /// `sithParticle_Update` (`0x4f1c30`), the control-type-7 arm of `sithThing_Update`.
-    ///
-    /// shortcut: `lifeLeft` is the port's seconds clock rounded to milliseconds, as for explosions.
     fn sith_particle_update(&mut self, index: usize, dt: f32) {
         let flags = self.things[index].type_flags;
-        let left_ms = (self.life_left.get(&index).copied().unwrap_or(0.0) * 1000.0).round().max(0.0) as u32;
+        let left_ms = self.life_left.get(&index).copied().unwrap_or(0.0).max(0.0) as u32;
         let Some(cloud) = self.particles.get_mut(&index) else { return };
         cloud.age += dt;
         if flags & 0x20 != 0 {
@@ -15033,13 +15039,10 @@ impl Runtime {
     }
 
     /// `sithExplosion_Update` (`0x4fb860`), the control-type-6 arm of `sithThing_Update`.
-    ///
-    /// shortcut: `lifeLeft` is the port's seconds clock rounded to milliseconds; upgrade when the
-    /// thing life clock is kept in the engine's integer milliseconds.
     fn sith_explosion_update(&mut self, index: usize) {
         let Some(template) = self.templates.get(index).map(|t| t.to_ascii_lowercase()) else { return };
         let Some(params) = self.template_explosion.get(&template).cloned() else { return };
-        let ms = |secs: f32| (secs * 1000.0).round().max(0.0) as u32;
+        let ms = |life: f32| life.max(0.0) as u32;
         let left = ms(self.life_left.get(&index).copied().unwrap_or(0.0));
         if self.things[index].type_flags & 2 != 0 && left <= params.blast_ms {
             self.sith_explosion_make_blast(index, &template, &params);
@@ -15165,8 +15168,8 @@ impl Runtime {
     fn sith_weapon_damage_weapon(&mut self, weapon: usize, amount: f32) {
         if self.things[weapon].type_flags & 0x200 != 0 && amount > 1.0 {
             let left = self.life_left.get(&weapon).copied().unwrap_or(0.0);
-            if left == 0.0 || left > 0.25 {
-                self.life_left.insert(weapon, 0.25);
+            if left == 0.0 || left > 250.0 {
+                self.life_left.insert(weapon, 250.0);
             }
         }
     }
@@ -18282,9 +18285,12 @@ impl Runtime {
                 }
                 Value::Nil
             }
-            "getlifeleft" => Value::Num(self.life_left.get(&ti(0)).copied().unwrap_or(0.0) as f64),
+            "getlifeleft" => Value::Num(self.life_left.get(&ti(0)).copied().unwrap_or(0.0) as f64 * 0.001),
             "setlifeleft" => {
-                self.life_left.insert(ti(0), num(1) as f32);
+                // `0x504480`: `ftol(flex * 1000)`, for a non-negative flex only.
+                if num(1) >= 0.0 {
+                    self.life_left.insert(ti(0), (num(1) * 1000.0) as i64 as f32);
+                }
                 Value::Nil
             }
             // `SetParticleGrowthSpeed(thing, speed)` (`0x504da0`): for a thing of type 11, the
@@ -19790,14 +19796,14 @@ mod tests {
             assert_eq!(rt.spawn_at("actor".into(), [0.0; 3], 0, [0.0; 3]), Some(expected));
         }
         rt.types[1] = 11;
-        rt.life_left.insert(1, 1.0);
+        rt.life_left.insert(1, 1000.0);
         rt.types[3] = 11;
         rt.life_left.insert(3, 0.0);
         rt.things[5].flags |= 2;
         rt.types[11] = 4;
-        rt.life_left.insert(11, 1.0);
+        rt.life_left.insert(11, 1000.0);
         rt.types[12] = 4;
-        rt.life_left.insert(12, 1.0);
+        rt.life_left.insert(12, 1000.0);
 
         assert_eq!(rt.spawn_at("dust".into(), [0.0; 3], 0, [0.0; 3]), None);
         assert_eq!(rt.spawn_at("debris".into(), [0.0; 3], 0, [0.0; 3]), None);
@@ -21056,7 +21062,7 @@ mod tests {
         thing.phys_flags = 0x225;
         rt.template_explode.insert("+grenade2".into(), "+grenade_exp".into());
         rt.template_types.insert("+grenade_exp".into(), 6);
-        rt.life_left.insert(grenade, 3.0);
+        rt.life_left.insert(grenade, 3000.0);
         for _ in 0..30 {
             rt.step(Some(&room), 1.0 / 30.0);
         }
@@ -21212,7 +21218,7 @@ mod tests {
         rt.things[0].vel = [0.0, 0.0, -3.0];
         rt.things[0].health = 100.0;
         rt.things[0].flags |= 0x80000;
-        rt.life_left.insert(0, 0.01);
+        rt.life_left.insert(0, 10.0);
         rt.step(None, 0.02);
         assert_eq!(rt.things[0].health, 100.0, "a corpse must not take landing damage");
         rt.things[0].flags &= !0x80000;
@@ -21373,8 +21379,8 @@ mod tests {
             "+grenade_exp".into(),
             ExplosionParams { range, force: 100.0, blast_ms: 700, maxlight: 0.8, light: 0.2, debris: Vec::new(), ..Default::default() },
         );
-        rt.life_left.insert(2, 0.8);
-        rt.life_total.insert(2, 0.8);
+        rt.life_left.insert(2, 800.0);
+        rt.life_total.insert(2, 800.0);
         let room = crate::collide::Solids {
             sectors: vec![Vec::new()],
             hull: vec![Vec::new()],
@@ -21415,7 +21421,7 @@ mod tests {
         assert_ne!(rt.things[2].type_flags & 2, 0);
         // The light ramps up over the 100 ms before the blast: elapsed 0 of 100.
         assert!((rt.things[2].light - 0.2).abs() < 1e-6);
-        rt.life_left.insert(2, 0.7);
+        rt.life_left.insert(2, 700.0);
         rt.sith_explosion_update(2);
         assert!(rt.things[1].health < 100.0, "the blast must damage the trooper");
         assert!(rt.things[1].vel[0] > 0.0, "the blast must push the trooper away: {:?}", rt.things[1].vel);
@@ -21423,7 +21429,7 @@ mod tests {
         // At the blast the light is full, then falls with the life left: 350 of 700 ms is half.
         assert!((rt.things[2].light - 1.0).abs() < 1e-6, "light {}", rt.things[2].light);
         let health = rt.things[1].health;
-        rt.life_left.insert(2, 0.35);
+        rt.life_left.insert(2, 350.0);
         rt.sith_explosion_update(2);
         assert_eq!(rt.things[1].health, health, "the blast fires once");
         assert!((rt.things[2].light - 0.6).abs() < 1e-6, "light {}", rt.things[2].light);
@@ -21436,7 +21442,7 @@ mod tests {
         let mut rt = blast_runtime(0.0);
         add_spawn_slots(&mut rt, 1);
         rt.template_explosion.get_mut("+grenade_exp").unwrap().debris = vec!["chip".into()];
-        rt.life_left.insert(2, 0.7);
+        rt.life_left.insert(2, 700.0);
         crate::cog::set_random_seed(0);
         let draws: Vec<f32> = (0..3)
             .map(|_| (crate::cog::pseudo_random() * 32768.0) as f32 * f32::from_bits(0x3800_0100) * 360.0)
@@ -21533,7 +21539,7 @@ mod tests {
         assert_eq!(rt.particles[&index].elements.len(), 5);
         assert!(!rt.things[index].destroyed);
         let left = rt.life_left[&index];
-        assert!((0.001..=0.101).contains(&left), "life left {left}");
+        assert!((1.0..=101.0).contains(&left), "life left {left}");
         rt.particles.get_mut(&index).unwrap().elements.truncate(3);
         rt.sith_particle_destroy_particle(index);
         assert!(rt.things[index].destroyed, "three left and three to shed: the cloud is destroyed");
@@ -21559,7 +21565,7 @@ mod tests {
 
         rt.particles.get_mut(&index).unwrap().elements[0].cel = 3;
         rt.particles.get_mut(&index).unwrap().elements[1].cel = 0;
-        rt.life_left.insert(index, 0.5);
+        rt.life_left.insert(index, 500.0);
         crate::cog::set_random_seed(0);
         crate::cog::pseudo_random();
         let one_draw = crate::cog::random_state();
@@ -22226,7 +22232,7 @@ mod tests {
         rt.encounter_events_enabled = true;
         rt.time = 4.0;
         let shot = rt.fire_toward(0, &bolt, 0.0, None, Some(9), None, None, None).expect("projectile");
-        rt.life_left.insert(shot, 0.01);
+        rt.life_left.insert(shot, 10.0);
         rt.step(None, 1.0 / 60.0);
         let miss = rt.encounter_events.iter().any(|event| {
             matches!(event, EncounterEvent::Miss { owner, target, .. } if *owner == 0 && *target == Some(9))
@@ -22554,7 +22560,7 @@ mod tests {
         rt.sith_render_render_thing(corpse, [0.0; 3]);
         rt.update_frame = 42;
         rt.sith_thing_destroy_by_type(corpse, &mut None);
-        assert_eq!(rt.life_left.get(&corpse), Some(&3.0));
+        assert_eq!(rt.life_left.get(&corpse), Some(&3000.0));
         assert_eq!(rt.things[corpse].flags & 2, 0, "a corpse in view was destroyed");
         rt.update_frame = 43;
         rt.sith_thing_destroy_by_type(corpse, &mut None);
@@ -22575,7 +22581,7 @@ mod tests {
         rt.surface_links = vec![(0, 0, 0)];
         rt.link_masks.insert((SURFACE_SOURCE, 0, 0, 0), 1 << 9);
         rt.seated_load = true;
-        rt.life_left.insert(0, 0.01);
+        rt.life_left.insert(0, 10.0);
         let solids = crate::collide::Solids {
             sectors: vec![Vec::new()],
             hull: vec![Vec::new()],
@@ -22647,7 +22653,7 @@ mod tests {
         rt.call("TakeItem", &[Value::Num(item as f64), Value::Num(player as f64)]);
         assert_ne!(rt.things[item].flags & 0x80000, 0, "the taken item was not disabled");
         assert!(!rt.things[item].destroyed);
-        assert_eq!(rt.life_left.get(&item), Some(&30.0));
+        assert_eq!(rt.life_left.get(&item), Some(&30000.0));
         rt.things[item].pos[0] += 1.0;
         rt.sith_thing_destroy_by_type(item, &mut None);
         assert_eq!(rt.things[item].flags & 0x80000, 0, "the item did not come back");
@@ -22673,7 +22679,7 @@ mod tests {
         let index = index as usize;
         // Just created: the first frame, for one eighth of half a second.
         assert_eq!(rt.sprite_cel(index, 8), 0);
-        rt.life_left.insert(index, 0.375);
+        rt.life_left.insert(index, 375.0);
         assert_eq!(rt.sprite_cel(index, 8), 2);
         // The last frame is still drawn at the moment the thing dies, not one past it.
         rt.life_left.insert(index, 0.0);
@@ -31399,13 +31405,13 @@ mod tests {
         rt.things[1].flags |= 0x80000;
         rt.things[1].sector = 7;
         rt.sector_flags[7] = crate::collide::SECTOR_UNDERWATER;
-        rt.life_left.insert(1, 0.15);
+        rt.life_left.insert(1, 150.0);
         let world = World::new(rt);
         let mut player_steps = 0;
         Runtime::sith_thing_update(&world, None, 0.1, |player| if player { player_steps += 1 });
         assert_eq!(player_steps, 0);
         assert!(world.borrow().air_ms.get(&1).is_none());
-        assert!((world.borrow().life_left[&1] - 0.05).abs() < 1e-5);
+        assert!((world.borrow().life_left[&1] - 50.0).abs() < 1e-2);
         world.borrow_mut().things[0].flags &= !0x80000;
         world.borrow_mut().things[1].flags &= !0x80000;
         Runtime::sith_thing_update(&world, None, 0.01, |player| if player { player_steps += 1 });
@@ -31479,7 +31485,7 @@ mod tests {
             let mut rt = arm_runtime();
             rt.types[1] = kind;
             setup(&mut rt);
-            rt.life_left.insert(1, 0.01);
+            rt.life_left.insert(1, 10.0);
             rt.step(None, 1.0 / 30.0);
             rt
         };
@@ -31487,7 +31493,7 @@ mod tests {
         assert_eq!(actor.types[1], 9, "an expired actor is not a corpse");
         assert_ne!(actor.things[1].flags & 0x200, 0);
         assert_eq!(actor.things[1].phys_flags & 0x51, 0x51);
-        assert_eq!(actor.life_left.get(&1), Some(&20.0), "a fresh corpse lives 20 000 ms");
+        assert_eq!(actor.life_left.get(&1), Some(&20_000.0), "a fresh corpse lives 20 000 ms");
         assert_eq!(actor.things[1].flags & 2, 0, "DestroyActor does not destroy");
 
         let weapon = expire(3, &|rt| {
@@ -31630,7 +31636,7 @@ mod tests {
             rt.types[1] = 4;
             rt.things[1].flags = flags;
             rt.thing_links.push((9, 0, 1));
-            rt.life_left.insert(1, 0.01);
+            rt.life_left.insert(1, 10.0);
             rt.step(None, 1.0 / 30.0);
             rt.pending_messages.iter().any(|(instance, msg, ..)| *instance == 9 && *msg == "removed")
         };
