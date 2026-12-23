@@ -167,8 +167,6 @@ port has no netcode, so these are gaps only if multiplayer is wanted.
 
 ## Checked and not gaps
 
-- `sithSoundMixer_ResumeMusic` (`0x4db0f0`, after a restore): it only re-plays the MCI device when a song is
-  flagged playing and stopped at volume zero, and writes no state a script or the port's music state reads.
 - `sithAI_CanWalk_ExplicitSector` (`0x4eb640`) attach out-parameter: the retail image has two call sites,
   `0x50ad1d` (`sithAI_CanWalk`, third argument 0) and `0x50ae71` in the `jump` handler (`0x50abf0`), which passes a
   stack local that no instruction between that call and the next one reads. No reachable caller uses the value.

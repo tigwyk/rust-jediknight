@@ -13590,3 +13590,7 @@ route gate passes its oracle and the audio gate reads its one difference (tick 1
 capture times a life to a frame, so the change in a life's last frame is held by the unit tests
 alone. `GetLifeLeft`'s engine function was not located in `decomp/`; its answer in seconds is
 the port's earlier reading, kept.
+
+**Correction.** The earlier note in this branch that moved `sithSoundMixer_ResumeMusic` to checked
+was wrong: `sithPlayer_KillPlayer` and `sithPlayer_debug_loadauto` resume the song 5 s before the
+restore (`DAT_00836c18 - _DAT_00522f64`), which #221 ports. The bullet is withdrawn here.
