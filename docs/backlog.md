@@ -99,6 +99,10 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
     class files are ported too (`sithAIClass_LoadEntry` `0x4f15c0` opens `<name><difficulty>`, as in
     `st2020.ai0` and `st2020.ai2`, before the plain name; 67 classes ship both). **Open:** the
     Easy/Hard aim assist (`sithWeapon_GetAimOrient` `0x4d5c60`, `WeaponFireProjectile` `0x4d45a0`),
+    takes 0.8 on Easy, 1.2 on Hard, at level open) and `GetDifficulty` read. **Open:** the per-difficulty
+    AI class files (`sithAIClass_LoadEntry` `0x4f15c0` opens `<name><difficulty>`, as in
+    `st2020.ai0` and `st2020.ai2`, before the plain name), the
+    the dying player's wider auto-aim cone (`DAT_008bd058`; the port reads its kill flag, not the death camera),
     the new-player menu's choice (`jkGuiPlayer_ShowNewPlayer` `0x410870`) and the player's `jk.cfg`.
 13. **Player look** (the head-pitch split ported; **not played**). The control callback `0x4d8520`, the first
     registered (`jkControl_Startup` `0x402860`), calls `sithControl_PlayerLook` (`0x4d8f40`) on
