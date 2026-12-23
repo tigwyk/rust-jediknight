@@ -13654,3 +13654,109 @@ first time since #208; the route gate 0 failures; the encounter gate 0 drifts, 0
   under this order: `shothit02.wav` at tick 468, 72 ticks after its shot at 396, and the one-shot
   schedule's rows. The engine function that moves them is the order itself, `sithUpdate` (`0x4c4c00`)
   mixing at `:25` before `sithCog_ProcessCogs` at `:38`.
+## A puppet actor's shot leaves at its fire track's marker (issue #156)
+`LAB_004e4b10` is the callback every track carries (`sithPuppet_PlayKey` `0x4e48b0:35-37`,
+`rdPuppet_AdvanceTrack` `0x43eaa0`). `decomp/` lacks it; this reads its disassembly in the shipped
+`JK.EXE`. Its jump table (`0x4e4e94`, fifteen rows for messages 0 to 14) sends message 3 to
+`sithAI_FireWeapon` (`0x4eba10`) when the thing's control type is an actor's (`thing + 0x14` = 2)
+and it has an AI record: the call passes `min 0, max 0, minDot 0` and the AI's stored error, mode
+and flags (`ai + 0x264..0x26c`). Those are what the `0x20000` branch of `sithAI_FireWeapon` stored
+(`004eba10:107-109`), with bit `8`, which skips the range gates; a stored word without it is
+refused by `max 0`. So the shot a puppet actor stores is the one that leaves at the marker.
+The port fired the stored shot on the actor's next fire pass. `sith_puppet_marker` now fires it at
+message 3 (`fire_deferred`), and the pass no longer does; the step flushes the shot's spawn events
+after `sith_puppet_update_tracks`. The shipped templates that carry the flag are the Ree-Yees, the
+Gamorrean, the Tusken, their fists, _swimactor-style swimmers, the mynok, the octopus, the
+kelldragon, Bossk and `stormtroop4`. `ryfire.key` carries marker 3 at frame 0, so the shot leaves as
+the track starts.
+Held by `a_puppet_flagged_actor_defers_its_shot`: a pass after the store does not fire, the marker
+does, and the store is empty afterwards. 662 tests pass. The `--ai`, `--weapons`, `--cog-check`,
+`--save`, `--pickup`, `--boot`, `--walk all`, `--use-item` and `--items` checks pass headless. The
+route gate passes its oracle and the encounter gate reads 0 drifts and 0 failures. The audio
+replay's oracle moved one field: `shothit02.wav` from tick 504 to 468, the Ree-Yees's shot at its
+marker.
+Not ported from the same callback: the footstep rows (1, 2, 8, 9), the sound rows (6, 7, 10, 13),
+the jump rows (11, 12, `sithPlayerActions_JumpWithVel` 1.0 and 2.0) and the track end (0). Each
+reads a per-slot float (`thing + 0xd8`, slot stride `0x1dc`, `+0x20`) against 0.5 first, and what
+writes that float is not read yet. The audio gate's one-shot schedule step fails on `main` as well
+as here: every row sits one tick early against `tools/parity/audiotrace/level1-audio-schedule.tsv`,
+and `main` fails the replay oracle before it (#209).
+
+The rest of the callback. The float each sound case reads first is the track's blend level
+(`+0x18` of the slot's record in the thing's `rdPuppet`, stride `0x134`): 0 from
+`rdPuppet_AddTrack` (`0x43e780:54`), 1 from `rdPuppet_PlayTrack` (`0x43e920:13`), risen by the
+rate `+0x1c` under flag `0x4` and lowered under `0x8` by `rdPuppet_UpdateTracks` (`0x43ed70`),
+which also ends a faded track with message 0. A sound case plays only from 0.5 up. `KeyTrack`
+now carries `level` and `rate` for it, and `KeyTrack::start` is `sithPuppet_PlayKey`
+(`0x4e48b0`): a key flag `0x2` holds the end (`0x20`), `0x20` fades it (`0x80`), `0x4` pauses
+there, `0x1` stops the clock, `0x10` plays at once and without it the track fades in over 0.1 s
+(`rdPuppet_FadeInTrack`, rate 10), with flag `0x8` resetting a track already on that key. The
+port had stored a puppet row's flag word as the track's status, so a row's `0x20` held its end
+where the engine fades it; `an_end_pause_row_fades_out_in_a_quarter_second` now feeds the row
+flag `0x20`.
+
+The cases, each through `sithSoundClass_PlayModeRandom` (`0x4e6b70`) unless named:
+
+- 1, 2, 8, 9, footsteps: nothing for a thing with `thingflags & 0x20000` or of type 9, and
+  nothing unattached (`thing + 0x34`). The mode is `base * 4 + step + 6`, step 0 for 1 and 2, 2
+  for 8 and 3 for 9. `base` reads the seat (`thing + 0x58`): a world surface's flag word gives
+  1 for `0x10000`, 2 for `0x20000`, 3 for `0x40000`, 5 for `0x80000` and 0 with none of them; a
+  thing's own flag word gives 1 for `0x400000` and 4 for `0x800000`, else 0; no seat is 0. That
+  is the table `sithSoundClass_Startup` (`0x4e63e0`) builds at `0x54b40c`, read into
+  `SOUND_MODE_NAMES`: `lwalkhard` is 6 and `rrunearth` 25.
+- 6, 7, 13, the swim strokes, attached only: in water (`physflags & 0x100000`) 30, 31, 32,
+  else 33, 34, 35.
+- 10, attached only: 55, `corpsehit`.
+- 11, 12, attached only: `sithPlayerActions_JumpWithVel` with 1.0 and 2.0, and an actor sets
+  bit 1 of its AI mode word (`ai + 8`) after it.
+
+Held by `a_tracks_markers_play_the_sound_rows_from_half_blend`. 663 tests pass; the nine
+headless checks, the route gate (0 failures) and the encounter gate (0 drifts, 0 failures) read
+as before. The audio replay oracle passes; its tick 684 row carries the last shot at its marker
+(tick 678, gains 0.528 and 0.365), and `level1-audio-schedule.tsv`'s last two rows move from
+tick 672 to 679. The schedule step still fails on the one-tick-early drift every row carries,
+which is `main`'s too. Message 0 (a track's end) is not ported: the engine empties the idle
+mode slot (`thing + 0x12c`, `+0x1c`) when the ending track is the one that took it; the port
+times that slot by `PuppetIdle::mode_until`.
+as before. On #233's order the audio gate's one move is this branch's own: the last Ree-Yees shot and its
+hit (`trprsht1.wav`, `kbodyhit01.wav`) read tick 678 where `level1-audio-schedule.tsv` had 671.
+The shot now leaves when the fire track starts, at its marker, instead of on a later fire pass;
+those two rows move to 678. The replay's tick 684 row carries the same shot's gains (0.528 and
+0.365) within the compare's tolerance.
+
+Message 0 is a track's end. The engine's idle mode slot (`thing + 0x12c`, `+0x1c`) holds the
+handle of the fidget track that took it (`sithPuppet_UpdatePuppet`'s idle arm, `0x4e3de0:39-92`);
+`sithPuppet_PlayMode` (`0x4e47d0:24-33`) and the stride change (`0x4e4a20:19-26`) remove that
+track and empty the slot, and `LAB_004e4b10`'s message 0 empties it when the ending track is the
+one holding it. The port timed the slot with `PuppetIdle::mode_until`, the key's length plus
+0.25 s. The fidget now plays through `KeyTrack::start` on slot 3 and `mode_slot` names it, so the
+slot frees when the track ends, with its markers on the way.
+`a_standing_puppet_fidgets_after_thirty_seconds` advances the tracks and reads message 0 free
+the slot.
+
+## The frame's sounds play where the engine mixes them (issue #209)
+
+`sithUpdate` (`0x4c4c00`) calls `sithSoundMixer_Update` (`0x4dc2f0`) at `:25` and
+`sithCog_ProcessCogs` at `:38`. A sound the thing and AI updates queue is mixed in the same frame;
+a sound a Cog plays is mixed on the next.
+
+The port's `play_requested_sounds` had no order against `sith_update` or the four Cog systems, so
+Bevy's sort placed it either side, and adding any system to `Update` could move it (#209: an empty
+system shifted the level-1 replay by 36 ticks). The pair was found by constraining candidates
+until the empty system no longer moved the reading: `sith_update` and `play_requested_sounds`
+decide the 36 ticks, and the Cog systems decide one tick on a Cog's sound. With the queue still
+holding the last frame's requests, the class-sound bookkeeping heard modes that had already left,
+and the Ree-Yees's hit moved. The system now runs after `sith_update` and before the Cog systems.
+
+Three port oracles move with it, each read under the new order with and without an added empty
+system (identical):
+
+- `audiotrace/level1-audio-port.tsv`: `shothit02.wav` from tick 504 to 468, 72 ticks after its shot
+  at 396. Retail's own trace has the same flight: `trprsht1.wav` at 216, `shothit02.wav` at 288.
+- `audiotrace/level1-audio-schedule.tsv`: 15 rows one tick earlier; the Cog's `reeyee02.wav` stays
+  at 30.
+- `routetrace/level1-route-port.tsv`: `y` and `vel_y` of the rows at ticks 1296 to 1512, the
+  end-of-route settle, by at most 0.005.
+
+662 tests pass. The nine headless checks pass. The audio gate reads 1 drift and 0 failures for the
+first time since #208; the route gate 0 failures; the encounter gate 0 drifts, 0 failures.
