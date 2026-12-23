@@ -13219,8 +13219,10 @@ passes `0x20`; the Dark Jedi scripts pass `0` or `0x60`. Otherwise it calls
 The port took the first road every time: `fire_projectile` read neither `autoaimFov` nor
 `autoaimMaxDist`, so no scripted shot was ever aimed for the player. What the engine does:
 - A zero angle ends it. On Easy both angles take 1.5 (`DAT_008bd050`) and on Hard 0.5
-  (`DAT_008bd054`); Medium leaves them. On the episode's second level both take 2 again
-  (`DAT_008bd058`).
+  (`DAT_008bd054`); Medium leaves them. Both take 2 again while the death camera is current
+  (`DAT_008bd058`): `(DAT_0082f104 - 0x8ec380) / 0x4e0 == 1` names the second camera entry, the
+  type-4 one `sithPlayer_Update` (`0x4c89d0:84-86`) makes current when the player starts to die.
+  An earlier draft read that as the level's place in the episode; it is the camera.
 - The two script arguments are the horizontal and the vertical **angle** of a cone, not an angle and
   a distance: they are `sithAI_FirstThingInView`'s third and fourth parameters. Its distance limit
   is the constant `DAT_008bd044`, 5.0, and its mask `0x404` takes a type 2 or 10 thing.
@@ -13231,8 +13233,8 @@ The port took the first road every time: `fire_projectile` read neither `autoaim
 angles and turns the shot to what it picks. `fire_projectile` passes the two arguments when the
 verb's flags carry `0x20`. The cone test is the one `get_things_in_view` already holds.
 `shortcut:` the cone walks every thing and not `sithAI_FirstThingInView`'s sector walk; the line of
-sight test keeps the answer the same. The runtime is not told its level's place in the episode, so
-`aim_assist_level` stays 0 and no level gets the second-level doubling. The `autoAim` option has no
+sight test keeps the answer the same. The engine's doubling lasts from the camera switch to the
+kill; the port reads its `player_dead` flag, which its kill sets. The `autoAim` option has no
 switch; it is on, which is the engine's default.
 **The near-miss event.** `sithWeapon_WeaponFireProjectile` (`0x4d45a0`) raises AI event `0x1000` on
 the actor ahead of the player's shot, for a projectile with typeflag `0x200000`, when
@@ -13246,5 +13248,13 @@ Tests: `the_auto_aim_cone_takes_the_difficulty_scale` (20.6 degrees off the line
 cone and inside Easy's; 14 degrees is inside Medium's and outside Hard's; a zero angle and a thing
 beyond 5.0 find nothing; a flagged shot turns to the thing and an unflagged one keeps its aim) and
 two lines in `a_shot_dodge_needs_a_clear_line_to_the_projectile` for the near-miss gate.
+Tests: `the_auto_aim_cone_takes_the_difficulty_scale` (20.6 degrees off the line is outside
+Medium's cone and inside Easy's; 14 degrees is inside Medium's and outside Hard's; a dying player's
+doubling takes the first of those; a zero angle and a thing beyond 5.0 find nothing; a flagged shot
+turns to the thing and an unflagged one keeps its aim) and two lines in
+`a_shot_dodge_needs_a_clear_line_to_the_projectile` for the near-miss gate.
+
+Readings: 663 tests pass. The `--cog-check`, `--save`, `--pickup`, `--weapons` and `--force jump`
+checks pass headless at the default and with `--difficulty 0` and `--difficulty 2`. The route gate
 passes its oracle. The audio gate reads as it does on `main` (#209). No check prints whether a live
 shot was auto-aimed, so the verb's half rests on the code and the unit test; none was played.

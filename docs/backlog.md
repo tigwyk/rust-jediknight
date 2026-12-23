@@ -97,7 +97,6 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
     takes 0.8 on Easy, 1.2 on Hard, at level open) and `GetDifficulty` read. The per-difficulty AI
     class files are ported (#213): `sithAIClass_LoadEntry` `0x4f15c0` opens `<name><difficulty>`, as in
     `st2020.ai0` and `st2020.ai2`, before the plain name. **Open:**
-    the second level's wider auto-aim cone (`DAT_008bd058`; the runtime is not told its level's place),
     the new-player menu's choice (`jkGuiPlayer_ShowNewPlayer` `0x410870`) and the player's `jk.cfg`.
 13. **Player look** (the head-pitch split ported; **not played**). The control callback `0x4d8520`, the first
     registered (`jkControl_Startup` `0x402860`), calls `sithControl_PlayerLook` (`0x4d8f40`) on
