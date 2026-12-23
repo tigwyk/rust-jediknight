@@ -2363,8 +2363,6 @@ pub struct PlayerBody {
     pub vel: [f32; 2],
     pub step_rollover: f32,
     pub last_move: f32,
-    pub fall_killed: bool,
-    pub fall_fade: f32,
     /// The body's facing in radians.
     pub yaw: f32,
     /// The aim's pitch in radians.
@@ -2399,8 +2397,6 @@ impl Default for PlayerBody {
             vel: [0.0; 2],
             step_rollover: 0.0,
             last_move: 0.0,
-            fall_killed: false,
-            fall_fade: 1.0,
             yaw: 0.0,
             pitch: 0.0,
             eye: crate::PLAYER_EYE,
@@ -3364,6 +3360,12 @@ pub struct Runtime {
     /// The last hold time `DeactivateBin` reported, kept so a caller can inspect it after
     /// the entry has been popped.
     pub last_hold: f32,
+    /// The local player's fall as its last move left it, for `sithPlayer_Update`'s pit arm
+    /// (`0x4c89d0`): the downward speed in engine units, whether the body is unattached, its sector.
+    pub player_fall: Option<(f32, bool, usize)>,
+    /// The player's palette request fade (`stdPalEffects_SetFade`, `effect + 0x24`): the pit arm
+    /// counts it down by `dt * 0.7` and kills at zero or below. Nothing in the engine sets it.
+    pub player_fade: f32,
     /// `AddDynamicTint`'s player palette tint: the damage flash adds to it and `sithPlayer_Update`
     /// decays it 0.4/s. Scripts share the same channels (`force_seeing`, powerup flashes).
     pub tint: [f32; 3],
@@ -4490,6 +4492,8 @@ impl Runtime {
                 })
                 .collect(),
             last_hold: 0.0,
+            player_fall: None,
+            player_fade: 0.0,
             tint: [0.0; 3],
             dynamic_add: [0; 3],
             color_effects: BTreeMap::new(),
@@ -5583,6 +5587,11 @@ impl Runtime {
     /// The pit-fall arm (`004c89d0:80-95`) is not here: `sithPlayer_Update` is the player's control
     /// callback, run by `sithThing_Update` (`004cc27a`) for that thing after its move, which is
     /// where the port has it too ([`Runtime::step_player`]).
+    /// The pit arm (`:93-113`): an unattached physics mover without typeflag `0x400000`, falling
+    /// faster than 3 u/s (`_DAT_00522e50` -3.0) in a `0x40` sector, takes typeflag `0x400000` and
+    /// thing flag `0x200`, and the external camera takes the view. A player that carries the
+    /// typeflag has its palette fade fall by `dt * 0.7` (`_DAT_00522e54`) and dies
+    /// ([`Self::sith_player_kill_player`]) once it is zero or below.
     fn sith_player_update(&mut self, dt: f32) {
         self.decay_dynamic_tint(dt);
         // `ftol(dt * _DAT_00522e3c (256.0) - _DAT_00522e40 (-0.5))`: a rounded byte step.
@@ -5594,6 +5603,22 @@ impl Runtime {
         }
         self.sith_weapon_update_actor_weapon_state();
         self.sith_inventory_send_fire();
+        let Some(p) = self.local_player() else { return };
+        let fall = self.player_fall.unwrap_or((0.0, false, 0));
+        let physics = self.templates.get(p).is_some_and(|n| self.template_move.get(n).is_some_and(|m| m == "physics"));
+        let falling = crate::fall_death_rule(fall.0, self.sector_flags.get(fall.2).copied().unwrap_or(0));
+        if self.things[p].type_flags & 0x40_0000 == 0 {
+            if fall.1 && physics && falling {
+                self.things[p].type_flags |= 0x40_0000;
+                self.things[p].flags |= 0x200;
+                self.sith_camera_external_camera(p);
+            }
+        } else {
+            self.player_fade -= dt * 0.7;
+            if self.player_fade <= 0.0 {
+                self.sith_player_kill_player();
+            }
+        }
     }
 
     /// `sithInventory_SendFire` (`0x4d3020`): every bin with a positive activation delay whose next
@@ -11413,36 +11438,10 @@ impl Runtime {
         });
         body.last_move = achieved_len;
         body.grounded = body.attach.is_some() || landed || body.vy == 0.0;
-        // `sithPlayer_Update`'s pit arm (`0x4c89d0`): an unattached player without typeflag
-        // `0x400000`, falling faster than 3 u/s (`_DAT_00522e50` -3.0) in a `0x40` sector, takes
-        // typeflag `0x400000` and thing flag `0x200`; the palette effect's fade then falls by
-        // `dt * 0.7` (`_DAT_00522e54`) and `sithPlayer_KillPlayer` runs once it reaches zero.
-        // The external camera takes the view ([`Runtime::sith_camera_external_camera`]).
-        {
-            let mut rt = world.borrow_mut();
-            let player = rt.local_player();
-            let typeflags = player.map_or(0, |p| rt.things[p].type_flags);
-            if typeflags & 0x40_0000 == 0
-                && body.attach.is_none()
-                && let Some(p) = player
-                && crate::fall_death_rule(
-                    -body.vy / crate::physics_scale().max(1.0).sqrt(),
-                    rt.sector_flags.get(body.sector).copied().unwrap_or(0),
-                )
-            {
-                rt.things[p].type_flags |= 0x40_0000;
-                rt.things[p].flags |= 0x200;
-                body.fall_killed = true;
-                println!("fall death: the player fell out of the level; the palette starts to fade");
-                rt.sith_camera_external_camera(p);
-            }
-            if body.fall_killed {
-                body.fall_fade -= dt * 0.7;
-                if body.fall_fade <= 0.0 {
-                    rt.sith_player_kill_player();
-                }
-            }
-        }
+        // `sithPlayer_Update` (`0x4c89d0`) reads the fall after the move, in its own slot
+        // ([`Runtime::sith_player_update`]).
+        world.borrow_mut().player_fall =
+            Some((-body.vy / crate::physics_scale().max(1.0).sqrt(), body.attach.is_none(), body.sector));
         // Water halves movement: the engine reads the surface under the feet (`SITH_SURFACE_WATER`
         // 0x20000 / `VERYDEEPWATER` 0x100000) and the sector's own `SITH_SECTOR_UNDERWATER` — the
         // bit `SetSectorFlags(sector, 2)` sets for the shipped "passthru layer" water. It is read
@@ -21178,8 +21177,6 @@ mod tests {
             vel: [0.0; 2],
             step_rollover: 0.0,
             last_move: 0.0,
-            fall_killed: false,
-            fall_fade: 1.0,
             yaw: 0.0,
             pitch: 0.0,
             eye: crate::PLAYER_EYE,
@@ -21655,6 +21652,36 @@ mod tests {
         assert!(rt.player_dead && rt.restore_requested);
         assert_eq!(rt.things[0].health, health);
         assert_eq!(rt.things[0].head_pitch, 0.0);
+    }
+
+    /// `sithPlayer_Update`'s pit arm (`0x4c89d0:93-113`): an unattached physics mover falling
+    /// faster than 3 u/s in a `0x40` sector takes typeflag `0x400000` and flag `0x200`; the next
+    /// update counts the palette fade (0, nothing sets it) down by `dt * 0.7` and kills.
+    #[test]
+    fn the_pit_arm_flags_the_fall_then_kills_on_the_next_update() {
+        let (mut rt, player) = selection_runtime();
+        let name = rt.templates[player].clone();
+        rt.template_move.insert(name.clone(), "physics".into());
+        rt.sector_flags = vec![crate::collide::SECTOR_FALLDEATH];
+        // Attached, or slow, or on an ordinary sector: no flag.
+        rt.player_fall = Some((3.5, false, 0));
+        rt.sith_player_update(0.03);
+        assert_eq!(rt.things[player].type_flags & 0x40_0000, 0, "an attached body is not a pit fall");
+        rt.player_fall = Some((2.0, true, 0));
+        rt.sith_player_update(0.03);
+        assert_eq!(rt.things[player].type_flags & 0x40_0000, 0, "2 u/s is under the 3 u/s gate");
+        rt.sector_flags = vec![0];
+        rt.player_fall = Some((3.5, true, 0));
+        rt.sith_player_update(0.03);
+        assert_eq!(rt.things[player].type_flags & 0x40_0000, 0, "the sector does not flag the fall");
+        // The fall.
+        rt.sector_flags = vec![crate::collide::SECTOR_FALLDEATH];
+        rt.sith_player_update(0.03);
+        assert_ne!(rt.things[player].type_flags & 0x40_0000, 0, "the pit arm did not flag the fall");
+        assert_ne!(rt.things[player].flags & 0x200, 0, "the fall did not mark the player dead");
+        assert!(!rt.restore_requested, "the flagging update does not kill");
+        rt.sith_player_update(0.03);
+        assert!(rt.restore_requested, "the fade 0 - 0.021 killed on the next update");
     }
 
     /// `sithWeapon_SyncPuppet` (`0x4d6320`) from `sithPlayer_PlayerKilledAction` (`004c9150:12-16`)
