@@ -12976,11 +12976,6 @@ fn main() {
                 .unwrap_or_else(|| game.join("saves")),
         ))
         .insert_resource(Overlay::new(boot_menu).with_pending(pending_id))
-        .edit_schedule(Update, |schedule| {
-            schedule.set_build_settings(bevy::ecs::schedule::ScheduleBuildSettings {
-                ..Default::default()
-            });
-        })
         .insert_resource(world)
         .insert_resource(MusicDir(game.join("MUSIC")))
         .insert_resource(MusicState::default())
@@ -13111,19 +13106,7 @@ fn main() {
                     // runtime reads the pose `route_replay`'s warp publishes, and a tick ahead of the
                     // warp made the first sample a moved actor (the encounter trace lost actor 272).
                     sith_update.after(share_collider).after(route_replay),
-
-                    // `sithSoundMixer_Update` (`0x4dc2f0`) is called from inside `sithUpdate`
-                    // (`0x4c4c8a`), so the frame's requests play after its simulation. Without this
-                    // the two had no order, and a queue still holding the last frame's requests
-                    // made the class-sound bookkeeping hear modes that had already left (#209).
-                    // and before the Cog systems, which are `sithUpdate`'s last slot
-                    // (`0x4c4c00:38`), after the mixer: a sound a Cog plays is heard next frame.
-                    play_requested_sounds
-                        .after(sith_update)
-                        .before(run_pulses_and_timers)
-                        .before(resume_sleeping_labels)
-                        .before(deliver_thing_messages)
-                        .before(deliver_cog_messages),
+                    play_requested_sounds,
                     music_follows_scripts,
                     show_taken.after(sith_update),
                     animate_actors,
