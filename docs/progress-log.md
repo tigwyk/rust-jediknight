@@ -13251,9 +13251,17 @@ as before. On #233's order the audio gate's one move is this branch's own: the l
 hit (`trprsht1.wav`, `kbodyhit01.wav`) read tick 678 where `level1-audio-schedule.tsv` had 671.
 The shot now leaves when the fire track starts, at its marker, instead of on a later fire pass;
 those two rows move to 678. The replay's tick 684 row carries the same shot's gains (0.528 and
-0.365) within the compare's tolerance. Message 0 (a track's end) is not ported: the engine empties the idle
-mode slot (`thing + 0x12c`, `+0x1c`) when the ending track is the one that took it; the port
-times that slot by `PuppetIdle::mode_until`.
+0.365) within the compare's tolerance.
+
+Message 0 is a track's end. The engine's idle mode slot (`thing + 0x12c`, `+0x1c`) holds the
+handle of the fidget track that took it (`sithPuppet_UpdatePuppet`'s idle arm, `0x4e3de0:39-92`);
+`sithPuppet_PlayMode` (`0x4e47d0:24-33`) and the stride change (`0x4e4a20:19-26`) remove that
+track and empty the slot, and `LAB_004e4b10`'s message 0 empties it when the ending track is the
+one holding it. The port timed the slot with `PuppetIdle::mode_until`, the key's length plus
+0.25 s. The fidget now plays through `KeyTrack::start` on slot 3 and `mode_slot` names it, so the
+slot frees when the track ends, with its markers on the way.
+`a_standing_puppet_fidgets_after_thirty_seconds` advances the tracks and reads message 0 free
+the slot.
 
 ## The frame's sounds play where the engine mixes them (issue #209)
 
