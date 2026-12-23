@@ -19811,7 +19811,6 @@ mod tests {
         assert!((vel[0] - 4.0 / length).abs() < 1e-3 && (vel[1] - 16.0 / length).abs() < 1e-3, "vel {vel:?}");
         let shot = rt.fire_toward(0, &bolt, 0.0, None, None, None, None, None, None).expect("projectile");
         assert_eq!(rt.things[shot].vel, [0.0, 4.0, 0.0], "a shot without the flag keeps its aim");
->>>>>>> 1c0e724 (The auto-aim and its difficulty scale)
     }
 
     fn add_spawn_slots(rt: &mut Runtime, count: usize) {

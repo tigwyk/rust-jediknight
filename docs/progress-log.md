@@ -13240,6 +13240,8 @@ the actor ahead of the player's shot, for a projectile with typeflag `0x200000`,
 `DAT_008ee670` is not 0**. The pre-sweep was already ported and ran on every difficulty; it now
 skips Easy. Easy is the one difficulty where nothing an actor can see coming makes it dodge, and
 the one with the widest cone.
+skips Easy, where `dodge`'s shot-passing path never runs.
+
 Tests: `the_auto_aim_cone_takes_the_difficulty_scale` (20.6 degrees off the line is outside Medium's
 cone and inside Easy's; 14 degrees is inside Medium's and outside Hard's; a zero angle and a thing
 beyond 5.0 find nothing; a flagged shot turns to the thing and an unflagged one keeps its aim) and
