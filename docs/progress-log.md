@@ -13793,3 +13793,33 @@ headless checks (`--ai`, `--animate`, `--winding`, `--boot`, `--walk all`, `--sa
 `--weapons`, `--cog-check`, `--use-item`, `--items`) pass. The audio gate reads 1 drift and 0
 failures, the route gate 0 failures and the encounter gate 0 drifts. The branch carries #233. No
 windowed run.
+
+## The stride row is a runtime track, so stances blend and footsteps play
+
+`sithPuppet_sub_4E4A20` (`0x4e4a20:19-37`): a change of the stride's table entry fades the stride track
+(`puppet + 0x14`) out over 0.1 s (`rdPuppet_FadeOutTrack`) and plays the new row's key on the first free
+slot (`sithPuppet_PlayKey`). The port's `Runtime::sith_puppet_stride_entry` does the same on slots 2 (the
+stride) and 1, and `Runtime::stride_track` names the slot. A row flagged `1` starts paused, as
+`sithPuppet_PlayKey` leaves it, and `sithPuppet_UpdatePuppet` (`0x4e3de0:44-52`) moves it by the distance
+the body covered, `|speed| * dt * 280` frames (`_DAT_00522fbc` is 280.0). `rdPuppet_UpdateTracks`
+(`0x43ed70`) advances an unpaused track by its key's frames a second and runs every track's fade; the port
+now does the same, where a paused track skipped the whole step. This is the constant the *puppet clip
+timing* backlog row calls unrecovered.
+
+`animate_actors` poses a striding body from the runtime's tracks (`tdo::build_joint_matrices`,
+`0x43eeb0`) when no script, death or restored save owns its clip, so a change of stance shows the old
+stride fading under the new one. Frames step on integers except during a fade, so a still body builds no
+mesh. The fire and hit rows remain the app's own clips.
+
+The stride keys' markers now reach `sithPuppet`'s callback (`LAB_004e4b10`): walking and running play
+`lwalkhard` / `lrunhard` / `rrunhard` from the thing's `.snd` class at the keys' own frames.
+
+- New test `a_stride_change_fades_the_old_track_and_advances_by_distance`.
+- Port oracles refreshed in this change, each moved field a `sounds` column or an event row carrying a
+  stride key's marker sound (`kwalk01`, `kylerun01`, `kylerun02`, `ptcldroidwalk01`) from
+  `sithSoundClass_PlayModeRandom` (`0x4e6b70`) through the marker callback (`0x4e4b10`):
+  `tools/parity/routetrace/level1-route-port.tsv`, `tools/parity/audiotrace/level1-audio-port.tsv`,
+  `level1-audio-door-port.tsv`, `level1-audio-schedule.tsv`.
+- `cargo test` 665 passed. Headless `--ai`, `--animate`, `--walk all`, `--walk player`, `--force jump`,
+  `--boot` pass. Route gate 0 failures; audio gate 1 drift (the known tick-180 retail row), 0 failures,
+  every schedule event re-derived; encounter gate 0 drifts, 0 failures. No windowed run.

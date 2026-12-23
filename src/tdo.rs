@@ -337,6 +337,7 @@ fn key_entry<'k>(
 
 /// One track of a puppet as `rdPuppet_BuildJointMatrices` reads it: the key, the track's frame
 /// clock (fractional) and its blend level.
+#[derive(Clone, Copy)]
 pub struct Track<'a> {
     pub key: &'a crate::key::Key,
     pub frame: f32,
