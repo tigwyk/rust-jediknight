@@ -13921,3 +13921,12 @@ The stride keys' markers now reach `sithPuppet`'s callback (`LAB_004e4b10`): wal
   `sith_player_kill_player` shortcut now names only the thrust, which the per-frame input carries.
   New test `a_teleport_clears_the_walk_offset`. Tests 670 pass; headless `--save` passes; route gate
   0 failures, no oracle moved.
+- The route oracle on the rebuilt #234: the player's stride row is a runtime track, and its keys'
+  markers now reach `sithPuppet`'s callback (`LAB_004e4b10`), which plays the class's footstep rows
+  through `sithSoundClass_PlayModeRandom` (`0x4e6b70`); the stride moves by the distance the body
+  covered (`sithPuppet_UpdatePuppet`, `0x4e3de0:44-52`). So `routetrace/level1-route-port.tsv` is
+  this branch's replay: against `main`'s fixture only the `sounds` column differs, by the
+  footsteps (`kwalk01.wav`, `kylerun01/02.wav`, `walkmetaldry01.wav`) on the rows where the player
+  walks; every position, velocity, sector and state field is `main`'s. The first landing's refresh
+  of the settle rows (`y`, `vel_y`, ticks 1296 to 1512) was written on an older `main` and is not
+  carried: those fields are unchanged here.
