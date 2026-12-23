@@ -87,11 +87,12 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
     `SelectPowerFollowing` `0x4d1b90`: the old power's Cog hears `deselected`, the new one
     `selected`. The "force" key (control `0x20`, DIK `0x21`, F) sends the current power's Cog
     `activated` on the press and `deactivated` on the release, from the player's inventory controls
-    (`0x4d2920`-`0x4d3013`, unnamed in `decomp/`). **Open in that function:** the item keys (control
-    `0x19`/`0x1a`, `sithInventory_FindNextTypeID` to the next item and `SelectItem` `0x4d1440`; the
-    "item" key `0x1b`, DIK `0x1c`, Enter), and the per-bin keys (`0x2a + n`, one per bin with flag
-    `0x100`, from `sithInventory_KeybindInit` `0x4d3120`), which have no default DIK bind. The port
-    has no current-item slot.
+    (`0x4d2920`-`0x4d3013`, unnamed in `decomp/`). The item keys are ported too: control `0x19` (R
+    or `]`) is `sithInventory_FindNextTypeID` `0x4d1180` and `SelectItem` `0x4d1440`, `0x1a` (`[`)
+    is the walk back, and the "item" key `0x1b` (Enter) sends the current item's Cog `activated` and
+    `deactivated`; `Runtime::cur_item` is the slot. **Open in that function:** the per-bin keys
+    (`0x2a + n`, one per bin with flag `0x100`, from `sithInventory_KeybindInit` `0x4d3120`), which
+    have no default DIK bind.
 12. **Difficulty** (ported in part). `--difficulty 0|1|2` sets `runtime::DIFFICULTY` (`DAT_008ee670`),
     which the loader's `thingflags` gate, `sithActor_SetDifficulty` `0x4ecb70` (an actor's health
     takes 0.8 on Easy, 1.2 on Hard, at level open) and `GetDifficulty` read. **Open:** the per-difficulty
