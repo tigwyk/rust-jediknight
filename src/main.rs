@@ -34592,7 +34592,7 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
                     });
                     rt.things[0].attach_flags = 1;
                 }
-                rt.life_left.insert(0, 0.01);
+                rt.life_left.insert(0, 10.0);
                 rt.template_soundclass.insert("actor".into(), "actor.snd".into());
                 let row = runtime::SoundClassRow {
                     wav: "hurt.wav".into(), class: "actor.snd".into(), event: "landhurt".into(),

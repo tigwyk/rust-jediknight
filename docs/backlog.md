@@ -159,6 +159,7 @@ rows that still name a remainder. Small ones first:
 | Underwater horizontal drag keeps the walker's halved speed | `sithPhysics_UpdateUnderwaterThingPhysics` `0x4f6d80` | M |
 | Particle and explosion life is in seconds, not engine milliseconds | `sithParticle_Update` `0x4f1c30`, `sithExplosion_Update` `0x4fb860` | M |
 | No weapon thing of the shooter's own: an unplaced shot now leaves the shooter's position as `sithWeapon_WeaponFireProjectile` leaves it (`004d45a0:26-29`), but the weapon thing's own position, mount and puppet (`sithWeapon_SyncPuppet`'s model) are not modelled | `sithWeapon_FireProjectile` `0x4d5f20` | L |
+| A weapon mover without a separate weapon thing | `sithWeapon_FireProjectile` `0x4d5f20` | L |
 
 The AI awareness remainders (`0x4f2c30` adjoin centre, row 210) wait on the user's choice.
 
@@ -171,8 +172,6 @@ port has no netcode, so these are gaps only if multiplayer is wanted.
 
 ## Checked and not gaps
 
-- `sithSoundMixer_ResumeMusic` (`0x4db0f0`, after a restore): it only re-plays the MCI device when a song is
-  flagged playing and stopped at volume zero, and writes no state a script or the port's music state reads.
 - `sithAI_CanWalk_ExplicitSector` (`0x4eb640`) attach out-parameter: the retail image has two call sites,
   `0x50ad1d` (`sithAI_CanWalk`, third argument 0) and `0x50ae71` in the `jump` handler (`0x50abf0`), which passes a
   stack local that no instruction between that call and the next one reads. No reachable caller uses the value.
