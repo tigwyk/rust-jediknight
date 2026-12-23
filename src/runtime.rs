@@ -5333,6 +5333,12 @@ impl Runtime {
                 world.borrow_mut().sith_puppet_update_thing_move(index);
                 world.borrow_mut().sith_puppet_idle_roll(index);
                 world.borrow_mut().sith_puppet_update_tracks(index, dt);
+                // A track's marker can fire an actor's stored shot; its spawn events go out here.
+                let events = std::mem::take(&mut world.borrow_mut().sync_created);
+                if !events.is_empty() && let Some(spawn_dispatch) = spawn_dispatch.as_deref_mut() {
+                    let mut runtime = world.borrow_mut();
+                    spawn_dispatch(&mut runtime, events);
+                }
                 world.borrow_mut().jk_saber_update_length(index);
                 if Some(index) == pass.player_at {
                     callback(true);
@@ -6858,9 +6864,19 @@ impl Runtime {
     /// (`thing + 0x2a8` bit 1) and 14 has the next sweep start its hit lists again (bit 6); every
     /// saber swing key in the shipped game carries a 4 and a 5. Message 0 is a track's end.
     ///
-    /// shortcut: the other messages (the walk and fire rows, the sound rows, the jump and death
-    /// rows) do nothing here; their cases are in the handler's disassembly, which `decomp/` lacks.
+    /// Message 3 is an actor's shot: `sithAI_FireWeapon` (`0x4eba10`) with the stored error, mode
+    /// and flags (`ai + 0x264..0x26c`), which is the deferred shot the `0x20000` branch stored.
+    /// A stored word without bit `8` answers `min 0, max 0` and is refused, so only a stored shot
+    /// leaves.
+    ///
+    /// shortcut: the other messages (the walk and fire sound rows, the footsteps, the jump rows,
+    /// the track end) do nothing here. Their cases are in the handler's disassembly, which
+    /// `decomp/` lacks, and each reads a per-slot float (`thing + 0xd8`, slot stride `0x1dc`,
+    /// `+0x20`) against 0.5 whose source is not read yet.
     fn sith_puppet_marker(&mut self, thing: usize, _slot: u8, message: u32) {
+        if message == 3 && self.ai.contains_key(&thing) {
+            self.fire_deferred(thing, &mut None);
+        }
         let Some(t) = self.things.get_mut(thing) else { return };
         match message {
             4 => t.jk_flags |= 2,
@@ -6868,6 +6884,22 @@ impl Runtime {
             14 => t.jk_flags |= 0x40,
             _ => {}
         }
+    }
+
+    /// The puppet-deferred shot leaves with its gates skipped — the stored `fl` carries the
+    /// engine's own bit 8. Answers whether it left.
+    fn fire_deferred(&mut self, index: usize, dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>) -> bool {
+        let Some((fl, err, mode, dtarget)) = self.ai_deferred_fire.remove(&index) else { return false };
+        let Some(dpos) = self.ai_thing_pos(dtarget) else { return false };
+        let accuracy = self.ai.get(&index).map(|c| c.accuracy);
+        if matches!(
+            self.sith_ai_fire_weapon(index, dtarget, dpos, 0.0, f32::MAX, -1.0, err, mode, fl, accuracy, dispatch),
+            FireOutcome::Refused
+        ) {
+            return false;
+        }
+        self.last_shot.insert(index, self.time);
+        true
     }
 
     /// `jkSaber_UpdateLength`'s sweep half (`0x40b6d0:63-66`): the hilt's node (`+0x104c`, joint
@@ -10749,23 +10781,8 @@ impl Runtime {
             // range, and its `minDot` facing test — so one line per refusal is enough to tell an AI
             // that is asleep from one that is merely still turning.
             let fire_trace = std::env::var("BK_AI_TRACE").is_ok_and(|v| v == "2");
-            // The puppet-deferred shot (`sithAI_FireWeapon`'s `0x20000` branch) leaves with its
-            // gates skipped — the stored `fl` carries the engine's own bit 8. The engine fires it
-            // when the fire track reaches its marker; the port's stand-in is this next pass,
-            // before any readiness or sight gate, like the marker itself.
-            if let Some((fl, err, mode, dtarget)) = self.ai_deferred_fire.remove(&index)
-                && let Some(dpos) = self.ai_thing_pos(dtarget)
-            {
-                let accuracy = ai.as_ref().map(|c| c.accuracy);
-                if !matches!(
-                    self.sith_ai_fire_weapon(index, dtarget, dpos, 0.0, f32::MAX, -1.0, err, mode, fl, accuracy, &mut dispatch),
-                    FireOutcome::Refused
-                ) {
-                    self.last_shot.insert(index, self.time);
-                    fired += 1;
-                }
-            }
-
+            // A puppet-deferred shot (`sithAI_FireWeapon`'s `0x20000` branch) is not fired here:
+            // the engine fires it when the fire track passes its marker (`LAB_004e4b10`, message 3).
             // `sithAICmd_PrimaryFire` (`0x509e40`) calls `sithAI_FireWeapon` when its word lets it
             // and its clock is due, sight or no sight: the refresh inside answers for the line, and
             // a refusal takes the handler's failed-attempt arm below. Its accept word `2` is the
@@ -32423,8 +32440,8 @@ fn haslos_answers_by_the_nearest_record() {
 
     /// A thing flagged `0x20000` (a puppet actor) does not fire inline: the engine stores the
     /// shot (`fl|8`, error, mode) and plays the fire track, and the bolt leaves when the track
-    /// reaches its fire marker. The port has no marker clock, so the deferred shot leaves on the
-    /// actor's next fire pass — no shipped level-1/2 template carries the flag.
+    /// reaches its fire marker (`LAB_004e4b10`, message 3). The Ree-Yees, the Gamorrean and the
+    /// Tusken carry the flag.
     #[test]
     fn a_puppet_flagged_actor_defers_its_shot() {
         let mut rt = fire_chain_runtime(
@@ -32438,10 +32455,14 @@ fn haslos_answers_by_the_nearest_record() {
         assert_eq!(rt.shots_fired, 0, "the puppet actor fired inline");
         assert!(rt.ai_deferred_fire.contains_key(&1), "the shot was not stored");
         assert_eq!(rt.play_mode.get(&1), Some(&(8)), "the fire track was not played");
-        // The marker stand-in: the stored shot leaves on the next pass with its gates skipped.
+        // No fire pass fires it: the engine's PrimaryFire only stores.
         rt.things[1].ai_wait = 0.0;
         rt.ai_tick(0, 0.1);
+        assert_eq!(rt.shots_fired, 0, "a pass fired the deferred shot");
+        // The marker fires it with its gates skipped.
+        rt.sith_puppet_marker(1, 0, 3);
         assert_eq!(rt.shots_fired, 1, "the deferred shot never left");
+        assert!(!rt.ai_deferred_fire.contains_key(&1), "the marker kept the stored shot");
         // The puppet flag is still set, so the actor's own cadence defers its next shot again —
         // the engine's marker loop does the same while `0x20000` stays on the thing.
     }
