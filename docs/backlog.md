@@ -122,7 +122,6 @@ rows that still name a remainder. Small ones first:
 |---|---|---|
 | `SlideWall` ends after one lap when every corner lies on the first | `sithSurface_SlideWall` `0x4efb20` | S |
 | A puppet row without `0x20` loops and holds; the port ends at key + 0.25 s | `sithPuppet_UpdatePuppet` `0x4e3de0` | S |
-| Particle and explosion life is in seconds, not engine milliseconds | `sithParticle_Update` `0x4f1c30`, `sithExplosion_Update` `0x4fb860` | M |
 
 The AI awareness remainders (`0x4f2c30` adjoin centre, row 210) wait on the user's choice.
 

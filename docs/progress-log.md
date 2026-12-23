@@ -13321,3 +13321,29 @@ control type to clear.
 offset, roadmap row 188's until-column) is moved to checked. The stand-in runs only for a shooter with no
 `fireoffset=`, and a scan of the 35 shipped `.jkl` template sections in the retail GOBs shows every armed
 actor template carries one (186 of 314 actor templates lack it: the unarmed ones).
+
+## The thing life clock is in engine milliseconds (backlog tier 2)
+
+**What changed.** `Runtime::life_left` and `life_total` hold `lifeLeft` (`thing + 0x18`) in engine
+milliseconds, as the engine does, instead of seconds.
+
+- `sithThing_Update` (`0x4cc1e0:24-29`): the frame's whole milliseconds (`param_2`) are taken off
+  a life they are shorter than; otherwise the thing's destroy function runs. The port subtracted
+  `dt` in seconds and destroyed at zero or below.
+- `sithExplosion_Update` (`0x4fb860`) and `sithParticle_Update` (`0x4f1c30`) read the life and
+  the blast time as the same integer milliseconds; the port converted its seconds and rounded.
+- `SetLifeLeft` (`0x504480`) writes `ftol(seconds * 1000)` for a non-negative flex;
+  `GetLifeLeft` answers the life in seconds.
+- `timer=` (`arm_life`), the corpse's 3000 ms, the item's `ftol(respawn * 1000)`, the weapon's
+  250 ms and the cloud's shed life keep their engine values; `template_timer` stays in seconds
+  as the template states it.
+
+The two `shortcut:` comments are gone. The tests that pinned seconds pin the milliseconds: a
+fresh corpse 20 000, the taken item 30 000, the corpse deferral 3000, the shed cloud 1 to 101.
+
+**Readings.** 663 tests pass. The `--cog-check`, `--save`, `--pickup`, `--weapons`, `--ai`,
+`--boot`, `--walk all`, `--use-item` and `--items` checks pass headless at both difficulties. The
+route gate passes its oracle and the audio gate reads its one difference (tick 180, #209). No
+capture times a life to a frame, so the change in a life's last frame is held by the unit tests
+alone. `GetLifeLeft`'s engine function was not located in `decomp/`; its answer in seconds is
+the port's earlier reading, kept.
