@@ -13901,3 +13901,23 @@ The stride keys' markers now reach `sithPuppet`'s callback (`LAB_004e4b10`): wal
   `saberfighting_arms_a_live_body_with_its_saber_block`. Tests 668 pass; headless `--ai`, `--hit`,
   `--weapons`, `--walk all`, `--boot` pass; route gate 0 failures, audio gate 1 drift, encounter gate
   0 drifts, no oracle moved.
+- The look recentre, live play only. `sithControl_PlayerMovement` (`0x4d8a00:88-91`) sets the typeflag
+  `2` while the forward axis is above `0.2`, the config word carries `0x10` (on by default:
+  `sithControl_DefaultInit` `0x4d70c0` writes `0x24`) and the latch `0x10` is clear;
+  `sithControl_PlayerLook` (`004d8f40:59-81`) then steps the look pitch toward zero by at most
+  `180 * dt` degrees (`_DAT_00522f2c`) and, when the step is within `_DAT_00522f30` (`1e-5`), clears
+  `2` and sets `0x10`. `control::recentre_arm` / `recentre_pitch` hold that arithmetic; the flags
+  live in `PlayerBody::look_flags` and the app applies them after it reads the movement keys.
+  The engine clears the latch in `sithActor_SetHeadPYR` (`004ed280:18`); the port does not yet.
+  New test `recentre_walks_the_pitch_to_centre_and_latches`. Tests 669 pass; headless `--ai`,
+  `--walk all`, `--weapons`, `--boot` pass; route gate 0 failures, audio gate 1 drift, encounter
+  gate 0 drifts, no oracle moved. Not played: the feel waits on a windowed run. The restore path
+  (`sith_player_restore`, the engine's `sithPlayer_NewPlayer` and `sithPlayer_KillPlayer`) clears the
+  latch, as `sithActor_SetHeadPYR` (`004ed280:18`) does; a level start builds a fresh body.
+
+- `Runtime::teleport_player` also clears the walk offset (`step_rollover`): `sithPhysics_ResetThingMovement`
+  (`0x4f61a0`) zeroes `+0x1f8` with the velocity, and the app's restore warps the body through this
+  entry, so a stair step half done before a warp no longer finishes after it. The
+  `sith_player_kill_player` shortcut now names only the thrust, which the per-frame input carries.
+  New test `a_teleport_clears_the_walk_offset`. Tests 670 pass; headless `--save` passes; route gate
+  0 failures, no oracle moved.

@@ -13482,6 +13482,7 @@ impl Runtime {
     /// `sithPhysics_ResetThingMovement` (`0x4f61a0`) zeroes the velocity, the angular velocity and
     /// the thrust; the walker's own thrust is the app's per-frame input, which `read_controls`
     /// withholds from a dead player while zeroing the body's walk velocity.
+    /// The walk offset (`+0x1f8`) clears where the app's restore warps the body (`Runtime::teleport_player`).
     pub(crate) fn sith_player_kill_player(&mut self) {
         let Some(i) = self.local_player() else { return };
         if self.things[i].flags & 0x400 != 0 {
@@ -16443,6 +16444,9 @@ impl Runtime {
         body.pos = Vec3::from(pos);
         body.vy = 0.0;
         body.vel = [0.0; 2];
+        // `sithPhysics_ResetThingMovement` (`0x4f61a0`) zeroes the walk offsets (`+0x1f8`) with
+        // the velocity; a stair step half done before the warp does not finish after it.
+        body.step_rollover = 0.0;
         body.grounded = true;
         if let Some(sector) = sector {
             body.sector = sector;
@@ -22003,6 +22007,18 @@ mod tests {
             Some(1),
             "the corpse did not attach to the slab before the disabled movement step",
         );
+    }
+
+    /// `sithPhysics_ResetThingMovement` (`0x4f61a0`) zeroes the walk offsets (`+0x1f8`) with the
+    /// velocity, so a warp does not carry a stair step half done to the new place.
+    #[test]
+    fn a_teleport_clears_the_walk_offset() {
+        let world = World::new(door_runtime());
+        let mut body = walk_body(Vec3::new(0.0, 0.0, 0.0));
+        body.vel = [3.0, 0.0];
+        body.step_rollover = 0.04;
+        world.borrow_mut().teleport_player(&mut body, [1.0, 1.0, 0.0], Some(0));
+        assert_eq!((body.vel, body.step_rollover), ([0.0, 0.0], 0.0));
     }
 
     /// `sithPlayer_KillPlayer` (`0x4c91e0`): the pit death deals no damage; the head pitch resets
