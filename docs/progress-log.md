@@ -13501,3 +13501,30 @@ both difficulties.
 **Open.** The mover builders that have no serial to give (`sweep_path`, `rotate_riders`,
 `sith_ai_can_walk`, the saber and weapon searches) pass `None`, and the clause matches the slot
 alone there, as before. No windowed check was run.
+
+## A dead player reads no controls (row 208, backlog tier 2)
+
+**What changed.** `read_controls` withholds the walk, the duck and the jump from a dead player and
+zeroes the body's walk velocity each frame (`Runtime::player_dead`). Before, the keys still moved
+the body between the kill and the restore.
+
+**Engine.** The player control handler's dead arm (`0x4d8882`) waits for `DAT_0083583c`, the
+3000 ms `sithPlayer_PlayerKilledAction` set, prints the restore prompt, and restores on the
+activate or fire key: it builds no thrust. `sithPlayer_KillPlayer` (`0x4c91e0`) and
+`sithPlayer_PlayerKilledAction` (`0x4c9150`) both run `sithPhysics_ResetThingMovement`
+(`0x4f61a0`), which zeroes the velocity, the angular velocity and the thrust. The port's runtime
+zeroes `vel` and `rot_vel`; its thrust is the app's per-frame input, so the reset of the thrust is
+the withheld input, and the body's walk velocity is the walker's own copy of the velocity. The
+`shortcut:` comment on `sith_player_kill_player` is replaced by that statement. The vertical
+velocity is left to the walker's gravity: the engine's dead player is still a physics thing and
+falls.
+
+**Readings.** 662 tests pass. The `--cog-check`, `--save`, `--pickup`, `--weapons`, `--ai`,
+`--boot` and `--walk all` checks pass headless. The route gate passes its oracle and the audio
+gate reads its one difference (tick 180, #209). No check dies on purpose, so the dead frame
+itself is unread: that needs a windowed death, which was not run.
+
+**Backlog.** "Music does not resume after a restore" (`sithSoundMixer_ResumeMusic` `0x4db0f0`) is
+moved to "Checked and not gaps": the function only re-plays the MCI device when a song is
+flagged playing (`DAT_00835fd0`) and stopped at volume zero (`_DAT_00835fcc`), and touches no
+state a script or the port's music state reads.
