@@ -5103,11 +5103,20 @@ impl Runtime {
     /// The text of the `.ai` class a name refers to, as the class table holds it: the table is keyed
     /// by the file name, and a name without the extension resolves to the same class.
     fn ai_class_named(&self, name: &str) -> Option<&str> {
+        self.ai_class_named_at(name, DIFFICULTY.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// `sithAIClass_LoadEntry` (`0x4f15c0`): a class opens as `<name><difficulty>` first, so Easy
+    /// reads `st2020.ai0` and Hard `st2020.ai2`, and as `<name>` when that file does not exist.
+    /// Medium looks for `<name>1`, which the game does not ship, and so reads `<name>`.
+    fn ai_class_named_at(&self, name: &str, difficulty: i32) -> Option<&str> {
         let name = name.trim().to_ascii_lowercase();
-        self.ai_classes
-            .get(&name)
-            .or_else(|| name.strip_suffix(".ai").and_then(|n| self.ai_classes.get(n)))
-            .map(AsRef::as_ref)
+        let stem = name.strip_suffix(".ai");
+        let find = |name: String| self.ai_classes.get(&name).map(AsRef::as_ref);
+        find(format!("{name}{difficulty}"))
+            .or_else(|| stem.and_then(|n| find(format!("{n}.ai{difficulty}"))))
+            .or_else(|| self.ai_classes.get(&name).map(AsRef::as_ref))
+            .or_else(|| stem.and_then(|n| self.ai_classes.get(n)).map(AsRef::as_ref))
     }
 
     /// `sithAI_Create` (`0x4e9cb0`): a thing whose control type (`thing+0x14`, set by the `aiclass=`
@@ -19675,6 +19684,30 @@ fn vector(args: &[Value], op: fn(f64, f64) -> f64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `sithAIClass_LoadEntry` (`0x4f15c0`): `<name><difficulty>` before `<name>`.
+    #[test]
+    fn an_ai_class_reads_its_file_for_the_difficulty() {
+        let mut rt = door_runtime();
+        rt.ai_classes.remove("probe.ai");
+        let sight = |rt: &Runtime, name: &str, difficulty: i32| {
+            let raw = rt.ai_class_named_at(name, difficulty).expect("a class");
+            crate::ai::parse(raw).sightdist
+        };
+        // The game ships an Easy file and a Hard file, and none for Medium.
+        for difficulty in [0, 2] {
+            let file = format!("probe.ai{difficulty}");
+            rt.ai_classes.insert(file, format!("sightdist={}\n", 10.0 + 10.0 * difficulty as f32).into());
+        }
+        assert_eq!(sight(&rt, "probe.ai", 0), 10.0, "Easy reads `probe.ai0`");
+        assert_eq!(sight(&rt, "probe.ai", 2), 30.0, "Hard reads `probe.ai2`");
+        assert!(rt.ai_class_named_at("probe.ai", 1).is_none(), "Medium has no file yet");
+        rt.ai_classes.insert("probe.ai".into(), "sightdist=5\n".into());
+        assert_eq!(sight(&rt, "probe.ai", 1), 5.0, "Medium finds no `probe.ai1` and reads `probe.ai`");
+        assert_eq!(sight(&rt, "Probe.AI", 2), 30.0, "a name is matched without case");
+        rt.ai_classes.remove("probe.ai2");
+        assert_eq!(sight(&rt, "probe.ai", 2), 5.0, "a missing difficulty file falls back to the class");
+    }
 
     fn add_spawn_slots(rt: &mut Runtime, count: usize) {
         let start = rt.things.len();
