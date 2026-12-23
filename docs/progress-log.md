@@ -13654,3 +13654,30 @@ first time since #208; the route gate 0 failures; the encounter gate 0 drifts, 0
   under this order: `shothit02.wav` at tick 468, 72 ticks after its shot at 396, and the one-shot
   schedule's rows. The engine function that moves them is the order itself, `sithUpdate` (`0x4c4c00`)
   mixing at `:25` before `sithCog_ProcessCogs` at `:38`.
+## A puppet actor's shot leaves at its fire track's marker (issue #156)
+`LAB_004e4b10` is the callback every track carries (`sithPuppet_PlayKey` `0x4e48b0:35-37`,
+`rdPuppet_AdvanceTrack` `0x43eaa0`). `decomp/` lacks it; this reads its disassembly in the shipped
+`JK.EXE`. Its jump table (`0x4e4e94`, fifteen rows for messages 0 to 14) sends message 3 to
+`sithAI_FireWeapon` (`0x4eba10`) when the thing's control type is an actor's (`thing + 0x14` = 2)
+and it has an AI record: the call passes `min 0, max 0, minDot 0` and the AI's stored error, mode
+and flags (`ai + 0x264..0x26c`). Those are what the `0x20000` branch of `sithAI_FireWeapon` stored
+(`004eba10:107-109`), with bit `8`, which skips the range gates; a stored word without it is
+refused by `max 0`. So the shot a puppet actor stores is the one that leaves at the marker.
+The port fired the stored shot on the actor's next fire pass. `sith_puppet_marker` now fires it at
+message 3 (`fire_deferred`), and the pass no longer does; the step flushes the shot's spawn events
+after `sith_puppet_update_tracks`. The shipped templates that carry the flag are the Ree-Yees, the
+Gamorrean, the Tusken, their fists, _swimactor-style swimmers, the mynok, the octopus, the
+kelldragon, Bossk and `stormtroop4`. `ryfire.key` carries marker 3 at frame 0, so the shot leaves as
+the track starts.
+Held by `a_puppet_flagged_actor_defers_its_shot`: a pass after the store does not fire, the marker
+does, and the store is empty afterwards. 662 tests pass. The `--ai`, `--weapons`, `--cog-check`,
+`--save`, `--pickup`, `--boot`, `--walk all`, `--use-item` and `--items` checks pass headless. The
+route gate passes its oracle and the encounter gate reads 0 drifts and 0 failures. The audio
+replay's oracle moved one field: `shothit02.wav` from tick 504 to 468, the Ree-Yees's shot at its
+marker.
+Not ported from the same callback: the footstep rows (1, 2, 8, 9), the sound rows (6, 7, 10, 13),
+the jump rows (11, 12, `sithPlayerActions_JumpWithVel` 1.0 and 2.0) and the track end (0). Each
+reads a per-slot float (`thing + 0xd8`, slot stride `0x1dc`, `+0x20`) against 0.5 first, and what
+writes that float is not read yet. The audio gate's one-shot schedule step fails on `main` as well
+as here: every row sits one tick early against `tools/parity/audiotrace/level1-audio-schedule.tsv`,
+and `main` fails the replay oracle before it (#209).
