@@ -13479,6 +13479,7 @@ serial, and against the counterpart's own serial (`+0x74`) where the counterpart
 itself. The port compared the slot alone in the second clause, so a reused owner slot still read
 as the owner there. `ThingSolid` gained `signature`, `MoveState` gained an optional `signature`,
 and `owner_chain_skips` takes the counterpart's serial.
+
 **What the audio gate found.** With the clause in place and nothing else changed, the audio gate
 went from one difference to two: the trooper's shots at ticks 72 and 108 were gone and a body hit
 (`kbodyhit01.wav`) appeared later. Disabling only the clause, in a throwaway build, restored the
@@ -13490,11 +13491,13 @@ those carrying the serials the gate reads one difference again, the tick-180 can
 `main` reads (#209). The route gate passes its oracle throughout. The `--force` harness now loads
 the `items.dat` flag word, as level setup does, because the force scripts activate bins and
 `ActivateBin` acts only on a registered one.
+
 **Readings.** 662 tests pass, with `the_owner_chain_excludes_a_weapons_own_side` extended: the
 owner with another serial in the same slot is a stranger, and a weapon that recorded no serial
 meets the slot's thing. The `--cog-check`, `--save`, `--pickup`, `--weapons`, `--muzzle`,
 `--force jump`, `--ai`, `--boot`, `--walk all`, `--use-item` and `--items` checks pass headless at
 both difficulties.
+
 **Open.** The mover builders that have no serial to give (`sweep_path`, `rotate_riders`,
 `sith_ai_can_walk`, the saber and weapon searches) pass `None`, and the clause matches the slot
 alone there, as before. No windowed check was run.
