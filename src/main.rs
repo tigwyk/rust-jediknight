@@ -23626,8 +23626,9 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
             (clock % (last + 1.0)).floor() as i32
         };
         // A stride with no script, death or restored save over it is the runtime's track
-        // (`sithPuppet_sub_4E4A20`), posed with whatever else the puppet plays: a mode row,
-        // the last stride fading out. The frames step on integers, as the clip does, except
+        // (`sithPuppet_sub_4E4A20`), posed with whatever else the puppet plays: a mode row
+        // (`sithPuppet_PlayMode`: hit, flinch, jump), the last stride fading out. A mode row on
+        // the slot makes the pose the runtime's whatever clip the app counted on. The frames step on integers, as the clip does, except
         // while a track fades, so a still body builds no mesh.
         let runtime = sim.as_deref().map(|sim| sim.world.borrow());
         struct Played<'a> {
@@ -23635,7 +23636,7 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
             pose: tdo::Track<'a>,
         }
         let tracks: Option<Vec<Played>> = runtime.as_ref().and_then(|rt| {
-            (state == stride
+            ((state == stride || rt.key_tracks.get(&actor.thing).is_some_and(|tracks| tracks.contains_key(&0)))
                 && !actor.dying
                 && scripted.is_none()
                 && restored.is_none()

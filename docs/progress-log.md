@@ -13823,3 +13823,7 @@ The stride keys' markers now reach `sithPuppet`'s callback (`LAB_004e4b10`): wal
 - `cargo test` 665 passed. Headless `--ai`, `--animate`, `--walk all`, `--walk player`, `--force jump`,
   `--boot` pass. Route gate 0 failures; audio gate 1 drift (the known tick-180 retail row), 0 failures,
   every schedule event re-derived; encounter gate 0 drifts, 0 failures. No windowed run.
+- Follow-up in the same branch: a mode row on the runtime's slot (`sithPuppet_PlayMode`: hit, flinch,
+  jump) also makes `animate_actors` pose from the runtime's tracks, over whatever clip the app had
+  counted on. Tests 665 pass; headless `--ai`, `--animate`, `--walk all`, `--force jump` pass; route
+  gate 0 failures, audio gate 1 drift and 0 failures, encounter gate 0 drifts.
