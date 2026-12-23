@@ -22135,6 +22135,9 @@ struct Actor {
     parts: Vec<(Handle<Mesh>, i32, (f32, f32))>,
     /// The frame number last written, so a still frame is not rebuilt.
     drawn: i32,
+    /// The runtime's tracks as last posed, `(slot, frame, level in 256ths)`, when the pose came
+    /// from them; empty after a pose from `drawn`.
+    tracks_drawn: Vec<(u8, i32, u16)>,
     /// Which keyfile `drawn` belongs to, so a state change forces a rebuild on the same frame.
     drawn_key: String,
     /// Whether the death animation has been started.
@@ -22377,6 +22380,7 @@ fn spawn_models(
                 parts: std::mem::take(&mut actor_parts),
                 drawn: i32::MIN,
                 drawn_key: animate.unwrap_or_default(),
+                tracks_drawn: Vec::new(),
                 dying: false,
                 drawn_at: Vec3::from(thing.pos),
                 drawn_yaw: None,
@@ -22545,6 +22549,19 @@ fn model_mesh_posed_aim(
     model_mesh_posed_with(model, material, tex_size, key, head_pitch, false)
 }
 
+/// `model_mesh_posed_aim` with the pose from the runtime's blended tracks
+/// (`tdo::build_joint_matrices`).
+fn model_mesh_posed_tracks(
+    model: &tdo::Model,
+    material: i32,
+    tex_size: (f32, f32),
+    tracks: &[tdo::Track],
+    head_pitch: f32,
+) -> Mesh {
+    let mut world = tdo::build_joint_matrices(model, tracks);
+    posed_mesh(model, material, tex_size, &mut world, head_pitch)
+}
+
 /// The shared body of `model_mesh_posed_aim` and `model_mesh_posed_rot`.
 fn model_mesh_posed_with(
     model: &tdo::Model,
@@ -22563,6 +22580,17 @@ fn model_mesh_posed_with(
     } else {
         tdo::pose_nodes(model, clip, at)
     };
+    posed_mesh(model, material, tex_size, &mut world, head_pitch)
+}
+
+/// The posed mesh under already-built node transforms: the head pitch, then the geometry.
+fn posed_mesh(
+    model: &tdo::Model,
+    material: i32,
+    tex_size: (f32, f32),
+    world: &mut [tdo::Xform],
+    head_pitch: f32,
+) -> Mesh {
     if head_pitch != 0.0 {
         for (i, node) in world.iter_mut().enumerate() {
             let Some(name) = model.node_name(i) else { continue };
@@ -23390,11 +23418,6 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
             (0..rt.things.len()).filter(|i| rt.things[*i].destroyed).collect()
         })
         .unwrap_or_default();
-    // The rows `sithPuppet_PlayMode` (`0x4e47d0`) started this step, taken once for the frame.
-    let mode_tracks: Vec<(usize, i32)> = sim
-        .as_deref()
-        .map(|sim| sim.world.borrow_mut().mode_tracks.drain(..).collect())
-        .unwrap_or_default();
     for actor in &mut actors.0 {
         if sim.as_deref().is_some_and(|sim| {
             let rt = sim.world.borrow();
@@ -23432,10 +23455,11 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
         if dead.contains(&actor.thing) {
             actor.dying = true;
         }
-        // An actor that just fired plays its puppet's `fire` track: the engine's
-        // `sithPuppet_UpdateThingMove` picks the action track over the stride, and an actor that
-        // keeps walking while shooting is the sliding soldier the trace made obvious.
-        let (firing, hit, armed, rt_now) = sim
+        // The engine draws a shot or a flinch only through the puppet's own mode row
+        // (`sithAI_FireWeapon` `0x4eba10` for an actor with typeflag `0x20000`,
+        // `sithActor_DamageActor` on its roll), which the runtime plays on its mode slot and the
+        // runtime pose below draws over the stride.
+        let (armed, rt_now) = sim
             .as_deref()
             .map(|sim| {
                 let rt = sim.world.borrow();
@@ -23444,10 +23468,9 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
                 // `sithPuppet_SetArmedMode`: `PrimaryFire`'s event-`0x100` arm (`0x509e40`) calls
                 // it with the engaged bit, and a script's `SetArmedMode` writes it outright.
                 let armed = rt.armed_mode.get(&actor.thing).map_or(0, |mode| *mode as usize);
-                let armed = armed + 3 * rt.movement_mode.get(&actor.thing).copied().unwrap_or(0) as usize;
-                (rt.just_fired(actor.thing), rt.just_hit(actor.thing), armed, rt.time)
+                (armed + 3 * rt.movement_mode.get(&actor.thing).copied().unwrap_or(0) as usize, rt.time)
             })
-            .unwrap_or((false, false, 0, 0.0));
+            .unwrap_or((0, 0.0));
         // The yaw drawn this frame, for `actors_follow_runtime`'s trace.
         let yaw_now = pose.unwrap_or(0.0);
         actor.drawn_yaw = Some(yaw_now);
@@ -23465,24 +23488,6 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
                 actor.drawing = Some((row.to_string(), rt_now + playtime));
             }
             actor.drawn_mode = armed;
-        }
-        // A row `sithPuppet_PlayMode` started takes the puppet's mode slot (`puppet+0x1c`) in
-        // place of a draw or holster row still in it (`0x4e47d0:24-36`) and plays once for its
-        // key's length: `sithAI_Jump`'s `jump` row, whose flags `0x38` play it at once.
-        for &(thing, mode) in &mode_tracks {
-            if thing != actor.thing {
-                continue;
-            }
-            let row = pup::MODE_NAMES.get(mode as usize).copied().unwrap_or_default();
-            if let Some((key, _)) = actor
-                .states
-                .get(&(row.to_string(), armed))
-                .or_else(|| actor.states.get(&(row.to_string(), 0)))
-                && let Some(clip) = world.keys.get(key)
-            {
-                let playtime = clip.frames.max(1) as f32 / clip.fps.max(1.0);
-                actor.drawing = Some((row.to_string(), rt_now + playtime));
-            }
         }
         // The state name, which is what decides the keyfile below. A scripted clip has no state
         // of its own, so it gets the empty name and always wins.
@@ -23503,10 +23508,7 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
         }) {
             row
         } else {
-            actor_state(firing, hit, stride, |name| {
-                actor.states.contains_key(&(name.to_string(), armed))
-                    || actor.states.contains_key(&(name.to_string(), 0))
-            })
+            stride
         };
         let next = match &scripted {
             Some((key, _, _)) => key.clone(),
@@ -23597,6 +23599,65 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
         } else {
             (clock % (last + 1.0)).floor() as i32
         };
+        // A stride with no script, death or restored save over it is the runtime's track
+        // (`sithPuppet_sub_4E4A20`), posed with whatever else the puppet plays: a mode row
+        // (`sithPuppet_PlayMode`: hit, flinch, jump), the last stride fading out. A mode row on
+        // the slot makes the pose the runtime's whatever clip the app counted on. The frames step on integers, as the clip does, except
+        // while a track fades, so a still body builds no mesh.
+        let runtime = sim.as_deref().map(|sim| sim.world.borrow());
+        struct Played<'a> {
+            slot: u8,
+            pose: tdo::Track<'a>,
+        }
+        let tracks: Option<Vec<Played>> = runtime.as_ref().and_then(|rt| {
+            ((state == stride || rt.key_tracks.get(&actor.thing).is_some_and(|tracks| tracks.contains_key(&0) || tracks.contains_key(&3)))
+                && !actor.dying
+                && scripted.is_none()
+                && restored.is_none()
+                && rt.stride_track.contains_key(&actor.thing))
+            .then(|| {
+                rt.key_tracks
+                    .get(&actor.thing)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, track)| track.level > 0.0)
+                    .filter_map(|(slot, track)| {
+                        let fading = track.flags & 0xc != 0;
+                        Some(Played {
+                            slot: *slot,
+                            pose: tdo::Track {
+                                key: rt.keys.get(&track.key)?,
+                                frame: if fading { track.frame } else { track.frame.floor() },
+                                level: track.level,
+                            },
+                        })
+                    })
+                    .collect()
+            })
+        });
+        if let Some(tracks) = tracks.as_ref().filter(|tracks| !tracks.is_empty()) {
+            let drawn: Vec<(u8, i32, u16)> = tracks
+                .iter()
+                .map(|track| (track.slot, track.pose.frame.floor() as i32, (track.pose.level * 256.0) as u16))
+                .collect();
+            if drawn != actor.tracks_drawn {
+                actor.tracks_drawn = drawn;
+                actor.drawn = frame;
+                for (handle, material, tex_size) in &actor.parts {
+                    if let Some(mut slot) = meshes.get_mut(handle) {
+                        *slot = model_mesh_posed_tracks(
+                            model,
+                            *material,
+                            *tex_size,
+                            &tracks.iter().map(|track| track.pose).collect::<Vec<_>>(),
+                            head_pitch,
+                        );
+                    }
+                }
+            }
+            continue;
+        }
+        actor.tracks_drawn.clear();
         if frame == actor.drawn {
             continue;
         }
@@ -23643,25 +23704,6 @@ fn draw_row(from: usize, to: usize) -> Option<&'static str> {
 /// when it is entered, whatever key it shares with the stride it replaces.
 fn clip_restarts(own_track: bool, state: &str, drawn_state: &str, drawn_key: &str, next: &str) -> bool {
     (own_track && drawn_state != state) || drawn_key != next
-}
-
-/// The state an actor plays: its action track while it is shooting or reeling, else the stride the
-/// runtime chose (`Runtime::puppet_stride`, `sithPuppet_UpdateThingMove`).
-///
-/// The engine plays the action track (`fire`, `hit`) over the locomotion one, and the port falls
-/// back to the stride when the puppet ships no such row — a droid with no `fire` row still walks and
-/// shoots, it just does not animate the shot. `has` is the puppet's own state list, which keeps this
-/// a pure function the tests can drive without a Bevy world.
-fn actor_state(firing: bool, hit: bool, stride: &'static str, has: impl Fn(&str) -> bool) -> &'static str {
-    // The engine's order: a hit reaction interrupts everything but death, and `fire` outranks the
-    // stride (`sithPuppet_UpdateThingMove`).
-    if hit && has("hit") {
-        return "hit";
-    }
-    if firing && has("fire") {
-        return "fire";
-    }
-    stride
 }
 
 /// Which keyfile an actor plays: its `stand` loop, or its `death` animation once dead (a
@@ -32561,32 +32603,6 @@ mod scene_tint_tests {
     }
 }
 
-#[cfg(test)]
-mod actor_state_tests {
-    use super::actor_state;
-
-    /// A shooting actor plays its `fire` track; a puppet without one falls back to the stride
-    /// rather than to nothing.
-    /// The view model has to land **inside the frame and in front of the near plane**; a scale or a
-    /// distance that puts it off the edge is how this went wrong twice.
-    #[test]
-    fn shooting_picks_the_fire_track_when_the_puppet_has_one() {
-        let stormtrooper = |name: &str| ["stand", "walk", "run", "fire"].contains(&name);
-        let droid = |name: &str| ["stand", "walk"].contains(&name);
-        assert_eq!(actor_state(false, false, "stand", stormtrooper), "stand");
-        assert_eq!(actor_state(true, false, "stand", stormtrooper), "fire");
-        // A puppet with no `fire` row keeps its own state: it shoots without animating the shot.
-        assert_eq!(actor_state(true, false, "stand", droid), "stand");
-        // Movement still loses to the action track, which is the engine's ordering.
-        assert_eq!(actor_state(false, false, "run", stormtrooper), "run");
-        assert_eq!(actor_state(true, false, "run", stormtrooper), "fire");
-        // A hit interrupts a shot and a stride; a puppet with no `hit` row is unaffected.
-        assert_eq!(actor_state(false, true, "stand", stormtrooper), "stand");
-        let flinching = |name: &str| ["stand", "walk", "run", "fire", "hit"].contains(&name);
-        assert_eq!(actor_state(false, true, "stand", flinching), "hit");
-        assert_eq!(actor_state(true, true, "run", flinching), "hit");
-    }
-}
 
 #[cfg(test)]
 mod registration_tests {
@@ -33539,14 +33555,6 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
         let positions = app.world().resource::<Assets<Mesh>>().get(&mesh).unwrap().attribute(Mesh::ATTRIBUTE_POSITION).unwrap();
         let bevy::mesh::VertexAttributeValues::Float32x3(positions) = positions else { panic!("expected 3D positions") };
         assert!((positions[0][0] - model_scale()).abs() < 0.001, "actor must render its retained stand keyframe");
-        // A row `sithPuppet_PlayMode` (`0x4e47d0`) started - `sithAI_Jump`'s `0x1b` - takes the
-        // puppet's mode slot (`puppet+0x1c`): the actor plays `jump` for its key's length in
-        // place of its stride, and the slot holds the row and its end.
-        app.world().resource::<Sim>().world.borrow_mut().mode_tracks.push((0, 0x1b));
-        app.world_mut().run_system(animate).unwrap();
-        let actor = &app.world().resource::<Actors>().0[0];
-        assert_eq!(actor.state, "jump");
-        assert_eq!(actor.drawing.as_ref().map(|(row, until)| (row.as_str(), *until)), Some(("jump", 2.0)), "the mode slot");
         app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
             let index = sim.instances.iter().position(|(name, _)| name == "probe.cog").unwrap();
             run_cog(&world.resource::<World>().cogs, &mut sim, index, "user0").unwrap();
@@ -35438,6 +35446,7 @@ mod rules_tests {
             parts: Vec::new(),
             drawn: i32::MIN,
             drawn_key: String::new(),
+            tracks_drawn: Vec::new(),
             dying: false,
             drawn_at: Vec3::ZERO,
             drawn_vis: Quat::IDENTITY,

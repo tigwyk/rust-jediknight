@@ -13760,3 +13760,173 @@ system (identical):
 
 662 tests pass. The nine headless checks pass. The audio gate reads 1 drift and 0 failures for the
 first time since #208; the route gate 0 failures; the encounter gate 0 drifts, 0 failures.
+
+## Poses come from `rdPuppet_BuildJointMatrices`: entries interpolate and tracks blend
+
+`rdPuppet_BuildJointMatrices` (`0x43eeb0`) poses a puppet from the tracks it plays. Per node
+(`:143-290`): each playing track (flag `0x2`) takes the key's entry at or before the track's frame
+and moves it by the fraction of a frame past that entry, its position by the entry's delta under
+flag `0x1` and its rotation by its rotation delta under `0x2` (`:169-181`). The entry is taken
+from the node's rest pose, its angles wound acutely, and it is weighed by the track's level when
+that is under 1. The deltas are summed and divided by the levels' sum when that passes 1; the rest
+goes back on, the node's own rotation is pre-multiplied, and `rdThing_AccumulateMatrices` composes
+the chain. Tracks also group by a second per-node word (`+8` or `+0xc`, chosen by the key's mask
+`+0x2c`): the highest group is the pose and the other fills what its levels leave under 1. That
+word is not read in the `.3do` loader, so this port has the one group.
+
+`tdo::build_joint_matrices` is the port, over `Track { key, frame, level }`, and every pose now
+goes through it: `pose_nodes` and `pose_nodes_rot_only` are one full-level track. So a key's
+entries interpolate where they stepped, and a key entry keeps its rotation delta
+(`Frame::rot_delta`, the continuation line's last three numbers). Held by
+`tracks_blend_by_level_and_interpolate_their_entries` on the engine's arithmetic: a track at 1
+stands as its entry, at 0.25 it is the quarter, two tracks at 0.5 and 1 divide by 1.5, and a track
+at 0 poses nothing.
+
+What is not wired: the stride rows (`walk`, `run`, the stance rows) are played by the app's
+`animate_actors` from its own state, not as runtime tracks, so in play only one track ever poses
+a body and the blend has nothing to blend with. The runtime's tracks (`PlayKey`, the fire row, the
+fidget) reach it. Making the stride rows tracks is the step that gives fades between stances.
+
+Read headless, `ky.3do` posed from `kyrun0.key` and written with `--shot`: `main` draws frame
+2.0 and 2.5 alike; this draws 2.0 as before and 2.5 between its entries. 663 tests pass. The
+headless checks (`--ai`, `--animate`, `--winding`, `--boot`, `--walk all`, `--save`, `--pickup`,
+`--weapons`, `--cog-check`, `--use-item`, `--items`) pass. The audio gate reads 1 drift and 0
+failures, the route gate 0 failures and the encounter gate 0 drifts. The branch carries #233. No
+windowed run.
+
+## The stride row is a runtime track, so stances blend and footsteps play
+
+`sithPuppet_sub_4E4A20` (`0x4e4a20:19-37`): a change of the stride's table entry fades the stride track
+(`puppet + 0x14`) out over 0.1 s (`rdPuppet_FadeOutTrack`) and plays the new row's key on the first free
+slot (`sithPuppet_PlayKey`). The port's `Runtime::sith_puppet_stride_entry` does the same on slots 2 (the
+stride) and 1, and `Runtime::stride_track` names the slot. A row flagged `1` starts paused, as
+`sithPuppet_PlayKey` leaves it, and `sithPuppet_UpdatePuppet` (`0x4e3de0:44-52`) moves it by the distance
+the body covered, `|speed| * dt * 280` frames (`_DAT_00522fbc` is 280.0). `rdPuppet_UpdateTracks`
+(`0x43ed70`) advances an unpaused track by its key's frames a second and runs every track's fade; the port
+now does the same, where a paused track skipped the whole step. This is the constant the *puppet clip
+timing* backlog row calls unrecovered.
+
+`animate_actors` poses a striding body from the runtime's tracks (`tdo::build_joint_matrices`,
+`0x43eeb0`) when no script, death or restored save owns its clip, so a change of stance shows the old
+stride fading under the new one. Frames step on integers except during a fade, so a still body builds no
+mesh. The fire and hit rows remain the app's own clips.
+
+The stride keys' markers now reach `sithPuppet`'s callback (`LAB_004e4b10`): walking and running play
+`lwalkhard` / `lrunhard` / `rrunhard` from the thing's `.snd` class at the keys' own frames.
+
+- New test `a_stride_change_fades_the_old_track_and_advances_by_distance`.
+- Port oracles refreshed in this change, each moved field a `sounds` column or an event row carrying a
+  stride key's marker sound (`kwalk01`, `kylerun01`, `kylerun02`, `ptcldroidwalk01`) from
+  `sithSoundClass_PlayModeRandom` (`0x4e6b70`) through the marker callback (`0x4e4b10`):
+  `tools/parity/routetrace/level1-route-port.tsv`, `tools/parity/audiotrace/level1-audio-port.tsv`,
+  `level1-audio-door-port.tsv`, `level1-audio-schedule.tsv`.
+- `cargo test` 665 passed. Headless `--ai`, `--animate`, `--walk all`, `--walk player`, `--force jump`,
+  `--boot` pass. Route gate 0 failures; audio gate 1 drift (the known tick-180 retail row), 0 failures,
+  every schedule event re-derived; encounter gate 0 drifts, 0 failures. No windowed run.
+- Follow-up in the same branch: a mode row on the runtime's slot (`sithPuppet_PlayMode`: hit, flinch,
+  jump) also makes `animate_actors` pose from the runtime's tracks, over whatever clip the app had
+  counted on. Tests 665 pass; headless `--ai`, `--animate`, `--walk all`, `--force jump` pass; route
+  gate 0 failures, audio gate 1 drift and 0 failures, encounter gate 0 drifts.
+- The app's own `fire` and `hit` clips are gone. The engine draws a shot only for an actor with
+  typeflag `0x20000` (`sithAI_FireWeapon`, `0x4eba10:47-52,105-110`, mode 8 or `0x12` on the deferred
+  shot) and a flinch only on `sithActor_DamageActor`'s roll, both on the runtime's mode slot, which the
+  runtime pose draws over the stride. `actor_state` and its test are deleted; a striding actor plays its
+  stride whatever it is doing. Tests 664 pass; headless `--ai`, `--animate`, `--walk all`, `--hit` pass;
+  the three gates are unchanged (route 0 failures, audio 1 drift, encounter 0 drifts), no oracle moved.
+- `Runtime::mode_tracks` is gone. The rows `sithPuppet_PlayMode` starts (mode slot 0) and the idle
+  roll (slot 3) are the runtime's tracks already, so `animate_actors` poses them from the tracks and
+  no longer takes a queue of rows to play as its own clips. The jump assertions of the runtime tests
+  read the slots. Tests 664 pass; headless `--ai`, `--animate`, `--walk all`, `--save`, `--boot` pass;
+  the three gates are unchanged and no oracle moved.
+- `sithWeapon_WeaponFireProjectile`'s player pre-sweep (`0x4d45a0:61-62`) now carries the engine's two
+  global gates: single player is a constant in the port, and Easy difficulty (`DIFFICULTY == 0`) skips
+  the sweep that raises AI event `0x1000`. Medium, the default, runs it, so no gate moves; the dodge
+  test holds both difficulties.
+- `sithCollision_SearchForCollisions`'s owner chain (`0x4e8430:79-88`) now matches "is the counterpart
+  itself" by serial as the engine does: the owner's recorded `+0x84` against the counterpart's own
+  `+0x74`. `ThingSolid::signature` comes from the registry (`SolidShapes::place`,
+  `Runtime::register_collision_thing`) and `MoveState::signature` from the mover's thing. The
+  `the_owner_chain_excludes_a_weapons_own_side` test holds a slot with no serial, the owner's and a
+  reused one. Tests 664 pass; headless `--ai`, `--hit`, `--weapons`, `--walk all`, `--save` pass; route
+  gate 0 failures, audio gate 1 drift, encounter gate 0 drifts, no oracle moved.
+- The AI classes load per difficulty (`sithAIClass_LoadEntry`, `0x4f15c0:27-31`): the loader opens
+  `ai\<name><difficulty>` (`st2020.ai0`, `st2020.ai2`; `Res2.gob` ships 48 `.ai0` and 126 `.ai2` files, no
+  `.ai1`) before the plain name, and caches a class in the static assets only from the plain name. The
+  registration test holds a `table.ai1` over `table.ai`. Tests 664 pass; headless `--ai`, `--hit`,
+  `--weapons`, `--walk all`, `--save` pass; the three gates are unchanged at Medium, no oracle moved.
+  The Medium run was also compared with Easy and Hard by `--ai --difficulty`, which passes on all three.
+- The aim assist is ported: `sithWeapon_GetAimOrient` (`0x4d5c60`) behind fire word `0x20`
+  (`004d5f20:55-66`; the option word `DAT_008bd098` is 1 by default). The verb `FireProjectile`
+  (`0x507650`) hands its eighth to tenth arguments on as the fire word and the cone; the things in view
+  out to 5.0 (`_DAT_008bd044`, type mask `0x404`) are searched with `first_thing_in_view`, and the one
+  that is not the shooter, lacks typeflag `0x100000`, is in the shooter's sight and lies furthest off
+  the axis takes the aim. The cone scales 0.5 on Hard and 1.5 on Easy (`_DAT_008bd054`, `_DAT_008bd050`),
+  doubled in water (`_DAT_008bd058`). The port's cone is planar about the shooter's yaw; the engine
+  searches the shot's whole orientation. New test
+  `an_assisted_shot_turns_to_the_actor_in_its_cone`. Tests 665 pass; headless `--ai`, `--hit`,
+  `--weapons`, `--walk all`, `--save` pass; route gate 0 failures, audio gate 1 drift, encounter gate
+  0 drifts, no oracle moved. Not played with a mouse.
+- `sithSoundMixer_ResumeMusic` (`0x4db0f0`) after a restore: the song is the mixer's own state, which
+  no save holds. An in-place restore already kept it (`Runtime::restore` leaves `music` alone); a
+  restore across levels now carries the song and its volume in `PendingRestore`'s second field and
+  puts them back when the loaded level has none. `pending_save_waits_for_level_and_remains_available_for_later_loads`
+  holds it. Three backlog rows are closed as checked rather than ported: an AI created without a
+  class (the port's control type is its AI block), `sithAI_CanWalk_ExplicitSector`'s attach
+  out-parameter (its one reader is a `jump` arm for events nothing emits), and this one's in-place half.
+- Backlog item 12's aim assist is ported (above). Tests 665 pass.
+- The swim is `sithPhysics_UpdateUnderwaterThingPhysics` (`0x4f6d80`), for an unattached body in an
+  underwater sector, taken once per frame before the move sweep: the frame's thrust at 0.6
+  (`_DAT_00523190`) onto the velocity, `ApplyDrag(vel, airdrag * 4)` (`_DAT_005231b4`), a component
+  under `1e-5` dropped, no maximum. The thrust is what `sithControl_PlayerMovement` (`0x4d8a00`) writes
+  to `thing + 0x1ec`, here the land target over the walk's drag; the wader's half still comes from the
+  floor's water flag. New test `step_player_swims_at_three_twentieths_of_the_walk` holds the discrete
+  settle (0.126 of the walk at a drag of 3.2, 60 frames a second) where the port gave the half. Tests
+  666 pass; headless `--walk player`, `--walk all`, `--ai`, `--fall`, `--save`, `--boot` pass; route
+  gate 0 failures, audio gate 1 drift, encounter gate 0 drifts, no oracle moved. Not swum on screen.
+- The pit fall runs where the engine runs it: `sithPlayer_Update`'s arm (`0x4c89d0:80-93`) is
+  `sith_player_pit_fall`, called from `sith_player_update` after the bins' `fire`, not from the walker's
+  move. Its gates are the engine's: the local player without typeflag `0x400000`, a physics mover,
+  `vel.z < -3.0` in a `0x40` sector; then the typeflag, thing flag `0x200`, the external camera, and the
+  palette field (`playerInfo + 0x24`) falling by `dt * 0.7` to `sithPlayer_KillPlayer`. The walker's
+  `fall_killed` and `fall_fade` are gone; `Runtime::fall_fade` holds the fade. New test
+  `a_pit_fall_kills_from_the_player_update_after_the_fade`. Tests 667 pass; headless `--fall`,
+  `--falldeath`, `--walk all`, `--walk player`, `--save`, `--boot` pass; route gate 0 failures, audio
+  gate 1 drift, encounter gate 0 drifts, no oracle moved.
+- `sithAICmd_SaberFighting`'s live head (`0040fabc-0040faec`): a dark Jedi with a saber and without
+  typeflag `0x40000` takes `sithPuppet_SetArmedMode(thing, 2)` and the saber's extend bit (`+0x2a8`,
+  `4`) on every pass of the handler, so its puppet reads the saber's block (`ky`-style `mode=2` rows).
+  The port keeps no blade length, so the arm does not wait for one. The dead arm above it in the
+  engine (`thingflags & 0x202`: the `victory` sound and row, mode word 4) is left out as dead content:
+  `sithAI_Process` (`0x4e9e20`) admits no `0x202` body. New test
+  `saberfighting_arms_a_live_body_with_its_saber_block`. Tests 668 pass; headless `--ai`, `--hit`,
+  `--weapons`, `--walk all`, `--boot` pass; route gate 0 failures, audio gate 1 drift, encounter gate
+  0 drifts, no oracle moved.
+- The look recentre, live play only. `sithControl_PlayerMovement` (`0x4d8a00:88-91`) sets the typeflag
+  `2` while the forward axis is above `0.2`, the config word carries `0x10` (on by default:
+  `sithControl_DefaultInit` `0x4d70c0` writes `0x24`) and the latch `0x10` is clear;
+  `sithControl_PlayerLook` (`004d8f40:59-81`) then steps the look pitch toward zero by at most
+  `180 * dt` degrees (`_DAT_00522f2c`) and, when the step is within `_DAT_00522f30` (`1e-5`), clears
+  `2` and sets `0x10`. `control::recentre_arm` / `recentre_pitch` hold that arithmetic; the flags
+  live in `PlayerBody::look_flags` and the app applies them after it reads the movement keys.
+  The engine clears the latch in `sithActor_SetHeadPYR` (`004ed280:18`); the port does not yet.
+  New test `recentre_walks_the_pitch_to_centre_and_latches`. Tests 669 pass; headless `--ai`,
+  `--walk all`, `--weapons`, `--boot` pass; route gate 0 failures, audio gate 1 drift, encounter
+  gate 0 drifts, no oracle moved. Not played: the feel waits on a windowed run. The restore path
+  (`sith_player_restore`, the engine's `sithPlayer_NewPlayer` and `sithPlayer_KillPlayer`) clears the
+  latch, as `sithActor_SetHeadPYR` (`004ed280:18`) does; a level start builds a fresh body.
+
+- `Runtime::teleport_player` also clears the walk offset (`step_rollover`): `sithPhysics_ResetThingMovement`
+  (`0x4f61a0`) zeroes `+0x1f8` with the velocity, and the app's restore warps the body through this
+  entry, so a stair step half done before a warp no longer finishes after it. The
+  `sith_player_kill_player` shortcut now names only the thrust, which the per-frame input carries.
+  New test `a_teleport_clears_the_walk_offset`. Tests 670 pass; headless `--save` passes; route gate
+  0 failures, no oracle moved.
+- The route oracle on the rebuilt #234: the player's stride row is a runtime track, and its keys'
+  markers now reach `sithPuppet`'s callback (`LAB_004e4b10`), which plays the class's footstep rows
+  through `sithSoundClass_PlayModeRandom` (`0x4e6b70`); the stride moves by the distance the body
+  covered (`sithPuppet_UpdatePuppet`, `0x4e3de0:44-52`). So `routetrace/level1-route-port.tsv` is
+  this branch's replay: against `main`'s fixture only the `sounds` column differs, by the
+  footsteps (`kwalk01.wav`, `kylerun01/02.wav`, `walkmetaldry01.wav`) on the rows where the player
+  walks; every position, velocity, sector and state field is `main`'s. The first landing's refresh
+  of the settle rows (`y`, `vel_y`, ticks 1296 to 1512) was written on an older `main` and is not
+  carried: those fields are unchanged here.

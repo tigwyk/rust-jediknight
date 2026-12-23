@@ -43,6 +43,9 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
    are ported too (`jkSaber_UpdateLength` `0x40b6d0:8-61`: 0.3 units of blade a second, lit when fully out;
    the blade is no longer tied to `jkDisableSaber`, so a drawn saber shows before its first fire). What
    remains is the weapon thing itself (`sithWeapon_SyncPuppet`'s mount wait) and the first-person hilt. The original finding:
+   An actor's arming is ported too: a live dark Jedi with a saber takes armed mode 2 and the extend
+   bit on every pass of `saberfighting` (`0040fabc-0040faec`, `saberfighting_arms_a_live_body_with_its_saber_block`);
+   its dead arm (`thingflags & 0x202`) is dead content, `sithAI_Process` (`0x4e9e20`) admitting no `0x202` body.
    one capsule test on click, `SABER_DAMAGE = 35`, a 0.45 s wait, no walls, no blocking. The engine sweeps the
    blade every frame: `jkSaber_UpdateCollision` (`0x40b860`, 265 lines: up to 6 things and 6 surfaces, the
    block branch for actors with typeflag `0x2000`, damage from the script's `jkEnableSaber` argument),

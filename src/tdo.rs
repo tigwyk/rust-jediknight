@@ -294,47 +294,142 @@ fn pose_nodes_with(
     // the names are the mapping. Index order only agrees by luck (`3do/at.3do` happens
     // to match `atstand.key` row for row).
     let by_index = key.map(|k| k.nodes.len() == model.nodes.len()).unwrap_or(false);
-    let mut out: Vec<Option<Xform>> = vec![None; model.nodes.len()];
+    let tracks = key.map(|key| [Track { key, frame, level: 1.0 }]);
+    let locals: Vec<([f32; 3], [f32; 3])> = (0..model.nodes.len())
+        .map(|i| {
+            let tracks: &[Track] = tracks.as_ref().map(|tracks| &tracks[..]).unwrap_or(&[]);
+            match tracks.is_empty() {
+                // The key lists its nodes **alphabetically by mesh name** (`K_Hip`, `K_Lcalf`, …)
+                // while the model lists its meshes in authoring order (`k_torso`, `k_neck`, …),
+                // so the names are the mapping. Index order only agrees by luck (`3do/at.3do`
+                // happens to match `atstand.key` row for row), and is the last resort.
+                true => (model.nodes[i].pos, model.nodes[i].rot),
+                false => {
+                    let (mut pos, rot) = blended_local(model, i, tracks, by_index.then_some(i));
+                    if rot_only {
+                        pos = model.nodes[i].pos;
+                    }
+                    (pos, rot)
+                }
+            }
+        })
+        .collect();
+    compose_chain(model, &locals)
+}
 
-    // Parents can follow their children in the node table, so resolve depth-first.
+/// A key's entry for one node at a frame: the node is found by the model node's name, else by
+/// its mesh's name, else, when the two files describe the same node list, by row.
+fn key_entry<'k>(
+    key: &'k crate::key::Key,
+    name: Option<&str>,
+    mesh_name: Option<&str>,
+    row: Option<usize>,
+    frame: f32,
+) -> Option<&'k crate::key::Frame> {
+    let node = name
+        .and_then(|name| key.nodes.iter().find(|n| n.mesh.eq_ignore_ascii_case(name)))
+        .or_else(|| {
+            mesh_name.and_then(|name| key.nodes.iter().find(|n| n.mesh.eq_ignore_ascii_case(name)))
+        })
+        .or_else(|| row.and_then(|i| key.nodes.get(i)))?;
+    node.at(frame)
+}
+
+/// One track of a puppet as `rdPuppet_BuildJointMatrices` reads it: the key, the track's frame
+/// clock (fractional) and its blend level.
+#[derive(Clone, Copy)]
+pub struct Track<'a> {
+    pub key: &'a crate::key::Key,
+    pub frame: f32,
+    pub level: f32,
+}
+
+/// `stdMath_NormalizeAngleAcute`: an angle in degrees wound into (-180, 180].
+fn normalize_acute(degrees: f32) -> f32 {
+    let mut d = degrees % 360.0;
+    if d > 180.0 {
+        d -= 360.0;
+    } else if d <= -180.0 {
+        d += 360.0;
+    }
+    d
+}
+
+/// `rdPuppet_BuildJointMatrices` (`0x43eeb0`) for the tracks a puppet plays. Per node, each
+/// playing track poses it: the entry at or before the track's frame, its position moved by
+/// `delta * (frame - entry)` under flag `0x1` and its rotation by `rot_delta` under `0x2`
+/// (`:169-181`). The pose is taken relative to the node's rest, its angles wound acutely, and
+/// weighed by the track's level when that is under 1 (`:188-195`). The deltas are summed
+/// (`:233-278`) and the sum is divided by the levels' sum when that passes 1 (`:283-290`); the
+/// rest pose goes back on and the chain above the node is composed, as for one key.
+pub fn build_joint_matrices(model: &Model, tracks: &[Track]) -> Vec<Xform> {
+    let locals: Vec<([f32; 3], [f32; 3])> =
+        (0..model.nodes.len()).map(|i| blended_local(model, i, tracks, None)).collect();
+    compose_chain(model, &locals)
+}
+
+/// One node's local pose under the tracks: [`build_joint_matrices`]'s sum, with `row` as the
+/// entry lookup's last resort (a key whose node list is the model's).
+fn blended_local(
+    model: &Model,
+    i: usize,
+    tracks: &[Track],
+    row: Option<usize>,
+) -> ([f32; 3], [f32; 3]) {
+    let node = &model.nodes[i];
+    let (mut dp, mut dr) = ([0.0f32; 3], [0.0f32; 3]);
+    let mut levels = 0.0f32;
+    for track in tracks.iter().filter(|track| track.level > 0.0) {
+        let Some(f) = key_entry(
+            track.key,
+            model.node_name(i),
+            model.node_mesh_name(i),
+            row,
+            track.frame,
+        ) else {
+            continue;
+        };
+        let k = track.frame - f.frame as f32;
+        let weight = if track.level < 1.0 { track.level } else { 1.0 };
+        for axis in 0..3 {
+            let pos = f.pos[axis] + if f.flags & 1 != 0 { f.delta[axis] * k } else { 0.0 };
+            let rot = f.rot[axis] + if f.flags & 2 != 0 { f.rot_delta[axis] * k } else { 0.0 };
+            dp[axis] += weight * (pos - node.pos[axis]);
+            dr[axis] += weight * normalize_acute(rot - node.rot[axis]);
+        }
+        levels += track.level;
+    }
+    if levels > 1.0 {
+        let scale = 1.0 / levels;
+        for axis in 0..3 {
+            dp[axis] *= scale;
+            dr[axis] *= scale;
+        }
+    }
+    let mut pos = node.pos;
+    let mut rot = node.rot;
+    for axis in 0..3 {
+        pos[axis] += dp[axis];
+        rot[axis] += dr[axis];
+    }
+    (pos, rot)
+}
+
+/// `rdThing_AccumulateMatrices`: each node's local pose placed in its parent's frame, parents
+/// resolved first even when they follow their children in the node table.
+fn compose_chain(model: &Model, locals: &[([f32; 3], [f32; 3])]) -> Vec<Xform> {
+    let mut out: Vec<Option<Xform>> = vec![None; model.nodes.len()];
     fn resolve(
         i: usize,
         model: &Model,
-        key: Option<&crate::key::Key>,
-        frame: f32,
-        by_index: bool,
-        rot_only: bool,
+        locals: &[([f32; 3], [f32; 3])],
         out: &mut Vec<Option<Xform>>,
     ) -> Xform {
         if let Some(done) = out[i] {
             return done;
         }
         let node = model.nodes[i].clone();
-        let entry = key.and_then(|k| {
-            let by_name = model
-                .node_name(i)
-                .and_then(|name| k.nodes.iter().find(|n| n.mesh.eq_ignore_ascii_case(name)))
-                .or_else(|| {
-                    model
-                        .node_mesh_name(i)
-                        .and_then(|name| k.nodes.iter().find(|n| n.mesh.eq_ignore_ascii_case(name)))
-                })
-                .and_then(|n| n.at(frame));
-            by_name.or_else(|| {
-                // No name to match (a `$$$DUMMY` node): fall back to row order, which is
-                // right exactly when the two files describe the same node list.
-                if by_index {
-                    k.nodes.get(i).and_then(|n| n.at(frame))
-                } else {
-                    None
-                }
-            })
-        });
-        // The node's local pose: the keyframe for this frame, or its own rest pose.
-        let (pos, rot) = match entry {
-            Some(f) => (if rot_only { node.pos } else { f.pos }, f.rot),
-            None => (node.pos, node.rot),
-        };
+        let (pos, rot) = locals[i];
         let local = local_matrix(pos, rot);
         let pivot = node.pivot;
         let rotated_pivot = [
@@ -354,16 +449,15 @@ fn pose_nodes_with(
             Some(p) => {
                 let pp = model.nodes[p].pivot;
                 place = [place[0] - pp[0], place[1] - pp[1], place[2] - pp[2]];
-                resolve(p, model, key, frame, by_index, rot_only, out).then(&Xform { rot: local.rot, pos: place })
+                resolve(p, model, locals, out).then(&Xform { rot: local.rot, pos: place })
             }
             None => Xform { rot: local.rot, pos: place },
         };
         out[i] = Some(world);
         world
     }
-
     for i in 0..model.nodes.len() {
-        resolve(i, model, key, frame, by_index, rot_only, &mut out);
+        resolve(i, model, locals, &mut out);
     }
     out.into_iter().map(Option::unwrap_or_default).collect()
 }
@@ -714,6 +808,7 @@ FACE NORMALS
             pos: [x, 0.0, 0.0],
             rot: [0.0; 3],
             delta: [0.0; 3],
+            rot_delta: [0.0; 3],
         };
         let key = crate::key::Key {
             frames: 1,
@@ -737,6 +832,64 @@ FACE NORMALS
         let posed = pose_nodes(&model, Some(&key), 0.0);
         assert_eq!(posed[0].pos, [3.0, 0.0, 0.0], "K_A's row did not reach node 0");
         assert_eq!(posed[1].pos, [2.0, 0.0, 0.0], "K_B's row did not reach node 1");
+    }
+
+    /// `rdPuppet_BuildJointMatrices` (`0x43eeb0`): each track poses the node from its rest, its
+    /// entry moved by its deltas over the fraction of a frame past it (`flags` `0x3`), weighed by
+    /// its level under 1; the sum is divided by the levels' sum once that passes 1.
+    #[test]
+    fn tracks_blend_by_level_and_interpolate_their_entries() {
+        let mut model = Model::default();
+        model.nodes.push(Node {
+            mesh: -1,
+            parent: -1,
+            pos: [1.0, 0.0, 0.0],
+            rot: [10.0, 0.0, 0.0],
+            pivot: [0.0; 3],
+            name: "K_A".into(),
+        });
+        let entry = |frame: u32, flags: u32, x: f32, pitch: f32, delta: [f32; 3], rot_delta: [f32; 3]| {
+            crate::key::Frame {
+                frame,
+                flags,
+                pos: [x, 0.0, 0.0],
+                rot: [pitch, 0.0, 0.0],
+                delta,
+                rot_delta,
+            }
+        };
+        let key = |frame: u32, flags: u32, x: f32, pitch: f32, delta, rot_delta| crate::key::Key {
+            nodes: vec![crate::key::Node {
+                mesh: "K_A".into(),
+                frames: vec![entry(frame, flags, x, pitch, delta, rot_delta)],
+                declared_entries: 1,
+            }],
+            ..Default::default()
+        };
+        // Rest is x 1. The walk's entry (frame 0, `0x3`) is x 2, pitch 20, moving 1 in x and 10
+        // in pitch a frame: at frame 0.5 that is x 2.5 and pitch 25, so 1.5 and 15 off the rest.
+        let walk = key(0, 3, 2.0, 20.0, [1.0, 0.0, 0.0], [10.0, 0.0, 0.0]);
+        let hit = key(0, 0, -1.0, 190.0, [0.0; 3], [0.0; 3]);
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        // One track at level 1: the entry as it stands, 1.5 off the rest.
+        let posed = build_joint_matrices(&model, &[Track { key: &walk, frame: 0.5, level: 1.0 }]);
+        assert!(near(posed[0].pos[0], 2.5), "a full track: {}", posed[0].pos[0]);
+        // Fading in at 0.25, the quarter of that: 1 + 0.25 * 1.5.
+        let posed = build_joint_matrices(&model, &[Track { key: &walk, frame: 0.5, level: 0.25 }]);
+        assert!(near(posed[0].pos[0], 1.375), "a quarter blend: {}", posed[0].pos[0]);
+        // The hit (x -1, 2 off the rest) at level 1 under the walk at 0.5: the deltas weigh
+        // 0.75 and -2, their levels 1.5, so (0.75 - 2) / 1.5 off the rest.
+        let posed = build_joint_matrices(
+            &model,
+            &[
+                Track { key: &walk, frame: 0.5, level: 0.5 },
+                Track { key: &hit, frame: 0.0, level: 1.0 },
+            ],
+        );
+        assert!(near(posed[0].pos[0], 1.0 + (0.75 - 2.0) / 1.5), "two tracks: {}", posed[0].pos[0]);
+        // A track at level 0 poses nothing.
+        let posed = build_joint_matrices(&model, &[Track { key: &walk, frame: 0.5, level: 0.0 }]);
+        assert!(near(posed[0].pos[0], 1.0), "a silent track: {}", posed[0].pos[0]);
     }
 
     /// A two-node puppet whose parent is stored *after* its child, both with pivots —
