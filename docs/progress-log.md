@@ -13307,3 +13307,8 @@ walks at its dry speed (within a tenth), and with physflag `0x200000` at half. T
 headless. The route gate passes its oracle, which includes the `06abarons` pool walks, and the
 audio gate reads its one difference (tick 180, #209). No check swims with an unattached body, so
 the horizontal drag in a deep swim is held by the code reading alone.
+
+**Checked, no code.** The backlog's "per-message mask on COG links" and row 199's "still unported" were stale:
+"Cog links honour the symbol mask and nolink" (#43) already routes every thing, surface and sector
+message through `Runtime::link_hears`, the `sithCog_SectorSendMessageEx` (`0x4dfd90`) test of the
+sender type's bit against the link's `mask=`, with two tests holding it. Row 199's tail still says "unported": it is outside the rows this log may edit, and the next edit of that row should clear it.
