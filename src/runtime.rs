@@ -7927,9 +7927,10 @@ impl Runtime {
             if AI_AWARE_FLOOR < reach {
                 let adjoins = self.sector_adjoins[sector as usize].clone();
                 for (next, dist) in adjoins {
-                    // shortcut: the arrival point is the event position; the engine passes the
-                    // adjoin's centre (`iVar2 + 0x1c`, `004f2c30:50`, stored at `004f2c30:37-39`)
-                    // and the port's adjoin table has no centre. Upgrade when a handler reads it.
+                    // The arrival point is the event position. The engine passes `surface + 0x1c`
+                    // (`004f2c30:50`, stored at `004f2c30:37-39`), which is the `rdFace`'s vertex
+                    // count (`puVar3[2]`, `sithSurface_ReadSurfacesListText` `0x4e5c00:249`), not a
+                    // position; there is no engine value for the port to match.
                     self.sith_ai_awareness_process_event(rec, next, pos, pos, reach, reach - dist, source);
                 }
             }
