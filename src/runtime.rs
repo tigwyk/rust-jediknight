@@ -3331,11 +3331,6 @@ pub struct Runtime {
     /// The engine registers the verb as `jkendlevel` (`jkCog.c`), and a level's final script
     /// is what calls it.
     pub level_complete: bool,
-    /// The open level's place in the episode's level list (`(DAT_0082f104 - 0x8ec380) / 0x4e0`),
-    /// which `sithWeapon_GetAimOrient` reads to widen its cone on the second level.
-    /// shortcut: nothing tells the runtime its level's place, so this stays 0 until the level
-    /// list is ported.
-    pub aim_assist_level: usize,
     /// `DAT_0082f0a8`, set by `sithMain_SetEndLevel` (`0x4c4bf0`) and never cleared: the main loop's
     /// "leave this level" flag. The app clears [`Self::level_complete`] in a capture run to stay in the
     /// level it booted, so this is the latch a trace reads to show the level's own script finished it.
@@ -4424,7 +4419,6 @@ impl Runtime {
             ai_flee: BTreeMap::new(),
             ai_classes: BTreeMap::new(),
             level_complete: false,
-            aim_assist_level: 0,
             end_level_called: false,
             autosave: false,
             music: None,
@@ -13371,7 +13365,9 @@ impl Runtime {
     /// `FireProjectile` reaches it when its flags carry `0x20` and the `autoAim` option is on
     /// (`DAT_008bd098`, 1 by default in `sithWeapon_Startup` `0x4d34b0`). A zero angle ends it.
     /// On Easy both angles take 1.5 and on Hard 0.5 (`DAT_008bd050`, `DAT_008bd054`), and both take
-    /// 2 again on the second level of the episode (`DAT_008bd058`). The cone is
+    /// 2 again while the death camera is current: `(DAT_0082f104 - 0x8ec380) / 0x4e0 == 1` is the
+    /// second camera entry, the type-4 one `sithPlayer_Update` (`0x4c89d0:84-86`) makes current
+    /// when the player starts to die (`DAT_008bd058`). The port reads its `player_dead`. The cone is
     /// `sithAI_FirstThingInView` (`0x4eb790`) on the shooter's whole frame: a thing of type 2 or 10
     /// (`0x404`) whose direction sits inside each angle's half-sine, within `DAT_008bd044` (5.0).
     /// Of those the shot takes the one nearest the aim line: not the shooter, without typeflag
@@ -13381,7 +13377,8 @@ impl Runtime {
     /// angle's half-sine on its own axis.
     ///
     /// shortcut: the cone walks every thing, not `sithAI_FirstThingInView`'s sectors; the line of
-    /// sight test keeps the answer the same. `hfov` and `vfov` are the verb's `autoaimFov` and
+    /// sight test keeps the answer the same. The engine's doubling lasts from the camera switch to
+    /// the kill, the port's from its kill flag. `hfov` and `vfov` are the verb's `autoaimFov` and
     /// `autoaimMaxDist`.
     fn sith_weapon_get_aim_orient_at(
         &self,
@@ -13397,7 +13394,7 @@ impl Runtime {
             0 => 1.5,
             2 => 0.5,
             _ => 1.0,
-        } * if self.aim_assist_level == 1 { 2.0 } else { 1.0 };
+        } * if self.player_dead { 2.0 } else { 1.0 };
         let (hfov, vfov) = (hfov * scale, vfov * scale);
         if !(hfov >= 0.0 && vfov >= 0.0) {
             return None;
@@ -19764,6 +19761,12 @@ mod tests {
         assert_eq!(rt.sith_weapon_get_aim_orient_at(0, 30.0, 30.0, 1), Some(1), "Medium");
         assert_eq!(rt.sith_weapon_get_aim_orient_at(0, 30.0, 30.0, 2), None, "Hard");
         assert_eq!(rt.sith_weapon_get_aim_orient_at(0, 30.0, 0.0, 0), None, "a zero angle ends it");
+        // The dying player's camera doubles both: 20.6 degrees is inside Medium's cone then.
+        rt.things[1].pos = [1.5, 4.0, 0.0];
+        assert_eq!(rt.sith_weapon_get_aim_orient_at(0, 30.0, 30.0, 1), None, "a live player on Medium");
+        rt.player_dead = true;
+        assert_eq!(rt.sith_weapon_get_aim_orient_at(0, 30.0, 30.0, 1), Some(1), "the death camera's doubling");
+        rt.player_dead = false;
         rt.things[1].pos = [0.0, 6.0, 0.0];
         assert_eq!(rt.sith_weapon_get_aim_orient_at(0, 30.0, 30.0, 0), None, "beyond DAT_008bd044, 5.0");
 
