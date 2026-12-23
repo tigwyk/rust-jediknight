@@ -31,7 +31,11 @@ pub struct Frame {
     pub flags: u32,
     pub pos: [f32; 3],
     pub rot: [f32; 3],
+    /// The continuation line's first three numbers, added per frame under flag `0x1`.
     pub delta: [f32; 3],
+    /// Its last three, the rotation's own, added per frame under flag `0x2`
+    /// (`rdPuppet_BuildJointMatrices`, `0x43eeb0:169-181`).
+    pub rot_delta: [f32; 3],
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -44,9 +48,9 @@ pub struct Node {
 }
 
 impl Node {
-    /// The pose at a fractional frame: the last entry at or before it. Posing steps
-    /// between entries without interpolating, which is what a 15 fps puppet looks like
-    /// when the renderer runs faster than the animation.
+    /// The pose at a fractional frame: the last entry at or before it. The engine moves that
+    /// entry by its deltas over the frames past it (`rdPuppet_BuildJointMatrices`,
+    /// `0x43eeb0:169-181`), which `tdo::blended_local` does with what this answers.
     pub fn at(&self, frame: f32) -> Option<&Frame> {
         self.frames.iter().rev().find(|f| f.frame as f32 <= frame).or_else(|| self.frames.first())
     }
@@ -196,8 +200,11 @@ pub fn parse(text: &str) -> Key {
             // A continuation line: six bare numbers are the previous entry's delta.
             if tokens.len() == 6 {
                 if let (Some(delta), Some(node)) = (six(&tokens), key.nodes.last_mut()) {
-                    if let Some(frame) = node.frames.last_mut() {
+                    if let Some(rot_delta) = six(&tokens[3..])
+                        && let Some(frame) = node.frames.last_mut()
+                    {
                         frame.delta = delta;
+                        frame.rot_delta = rot_delta;
                     }
                 }
             }
@@ -215,7 +222,7 @@ pub fn parse(text: &str) -> Key {
             Some(n) => n,
             None => continue,
         };
-        node.frames.push(Frame { frame, flags, pos, rot, delta: [0.0; 3] });
+        node.frames.push(Frame { frame, flags, pos, rot, delta: [0.0; 3], rot_delta: [0.0; 3] });
     }
 
     // Files that declare the frame count but no per-node block still describe a length.

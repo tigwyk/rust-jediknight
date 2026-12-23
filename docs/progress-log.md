@@ -13760,3 +13760,36 @@ system (identical):
 
 662 tests pass. The nine headless checks pass. The audio gate reads 1 drift and 0 failures for the
 first time since #208; the route gate 0 failures; the encounter gate 0 drifts, 0 failures.
+
+## Poses come from `rdPuppet_BuildJointMatrices`: entries interpolate and tracks blend
+
+`rdPuppet_BuildJointMatrices` (`0x43eeb0`) poses a puppet from the tracks it plays. Per node
+(`:143-290`): each playing track (flag `0x2`) takes the key's entry at or before the track's frame
+and moves it by the fraction of a frame past that entry, its position by the entry's delta under
+flag `0x1` and its rotation by its rotation delta under `0x2` (`:169-181`). The entry is taken
+from the node's rest pose, its angles wound acutely, and it is weighed by the track's level when
+that is under 1. The deltas are summed and divided by the levels' sum when that passes 1; the rest
+goes back on, the node's own rotation is pre-multiplied, and `rdThing_AccumulateMatrices` composes
+the chain. Tracks also group by a second per-node word (`+8` or `+0xc`, chosen by the key's mask
+`+0x2c`): the highest group is the pose and the other fills what its levels leave under 1. That
+word is not read in the `.3do` loader, so this port has the one group.
+
+`tdo::build_joint_matrices` is the port, over `Track { key, frame, level }`, and every pose now
+goes through it: `pose_nodes` and `pose_nodes_rot_only` are one full-level track. So a key's
+entries interpolate where they stepped, and a key entry keeps its rotation delta
+(`Frame::rot_delta`, the continuation line's last three numbers). Held by
+`tracks_blend_by_level_and_interpolate_their_entries` on the engine's arithmetic: a track at 1
+stands as its entry, at 0.25 it is the quarter, two tracks at 0.5 and 1 divide by 1.5, and a track
+at 0 poses nothing.
+
+What is not wired: the stride rows (`walk`, `run`, the stance rows) are played by the app's
+`animate_actors` from its own state, not as runtime tracks, so in play only one track ever poses
+a body and the blend has nothing to blend with. The runtime's tracks (`PlayKey`, the fire row, the
+fidget) reach it. Making the stride rows tracks is the step that gives fades between stances.
+
+Read headless, `ky.3do` posed from `kyrun0.key` and written with `--shot`: `main` draws frame
+2.0 and 2.5 alike; this draws 2.0 as before and 2.5 between its entries. 663 tests pass. The
+headless checks (`--ai`, `--animate`, `--winding`, `--boot`, `--walk all`, `--save`, `--pickup`,
+`--weapons`, `--cog-check`, `--use-item`, `--items`) pass. The audio gate reads 1 drift and 0
+failures, the route gate 0 failures and the encounter gate 0 drifts. The branch carries #233. No
+windowed run.

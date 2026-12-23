@@ -26700,6 +26700,7 @@ mod tests {
                         pos: [0.0, -0.5, 0.0],
                         rot: [0.0; 3],
                         delta: [0.0; 3],
+                        rot_delta: [0.0; 3],
                     }],
                     declared_entries: 1,
                 }],
