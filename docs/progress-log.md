@@ -13456,3 +13456,19 @@ dispatch sites, with `a_sector_link_hears_only_the_types_in_its_mask` holding it
 ledger line under it now say so. That closes the tier 2 list except the weapon mover without a
 separate weapon thing, the counterpart's serial (which waits on slot reuse) and the particle life
 countdown, whose site was not found.
+## An unplaced shot leaves the shooter's position (backlog: tier 2)
+`sithWeapon_WeaponFireProjectile` (`0x4d45a0:26-29`) creates the projectile at the firing thing's
+position (`+0xb8`) and moves it by the offset only when that is not the zero vector (`:49-53`). A
+scripted `FireProjectile` passes its fourth argument, and an actor's own shot names
+`sithAI_FireWeapon`'s fire point, so the one path with no offset is the port's: a weapon bin with
+no Cog, fired through `player_fire`. There the port put the shot one unit ahead of the body at
+`z + 0.1`, a stand-in for a weapon thing it does not have, and the note on it said it was wrong on
+a stair. It now leaves the shot where the engine creates it, at the shooter's position.
+The weapon thing itself (its position in the hand, the mount wait's puppet, `sithWeapon_SyncPuppet`)
+is still not modelled; the backlog row says so.
+Test `an_unplaced_shot_is_created_at_the_shooters_position`. The tail of
+`a_projectiles_damage_decays_in_flight` became its own test,
+`a_weapon_without_the_decay_flag_keeps_its_damage_until_set_weapon_flags`, with the minimum damage
+it had relied on from the first half.
+Readings: 664 tests pass. The `--boot`, `--walk all`, `--muzzle`, `--cog-check`, `--save`,
+(#209).

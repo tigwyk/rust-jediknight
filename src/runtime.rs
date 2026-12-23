@@ -13653,8 +13653,6 @@ impl Runtime {
             // `pos + orient * thing[0x17c]` — the same point the sight direction came from.
             a.origin
         } else {
-            let len = (forward[0] * forward[0] + forward[1] * forward[1]).sqrt().max(1e-4);
-            let ahead = [forward[0] / len, forward[1] / len];
             // `rdMatrix_TransformVector34(offset, orient)` — the offset rides the shooter's whole
             // oriented basis, pitch included: `lvec` forward, `rvec` right, `uvec` up.
             let oriented = |[x, y, z]: [f32; 3]| {
@@ -13690,17 +13688,12 @@ impl Runtime {
                     // The real offset, even when it sits inside the shooter's body: the search skips
                     // the owner, so nothing needs the old "push it out" distance.
                     Some(offset) => oriented(offset),
-                    // `sithWeapon_FireProjectile` (`0x4d5f20`) spawns at the **weapon thing's** position,
-                    // adding the offset only when it is not the sentinel — and a shipper's weapon thing sits
-                    // in the actor's hand. This build has no separate weapon thing, so the fallback is a
-                    // stand-in: one unit ahead of the body at `z + 0.1`. It is wrong on a stair (level 3's
-                    // tuskens fire into the next riser); the ledger's *AI projectile spawn* row carries
-                    // the engine rule.
-                    None => [
-                        pos[0] + ahead[0] * 1.0,
-                        pos[1] + ahead[1] * 1.0,
-                        pos[2] + 0.1,
-                    ],
+                    // A shot no script and no template places is left where
+                    // `sithWeapon_WeaponFireProjectile` created it: at the shooter's position
+                    // (`004d45a0:26-29`, no move at `:49-53`). The old stand-in, one unit ahead of the
+                    // body at `z + 0.1`, fired into the next riser on a stair (level 3's tuskens). An
+                    // actor's own shot does not come this way: `sithAI_FireWeapon` names its fire point.
+                    None => pos,
                 },
             }
         };
@@ -22298,6 +22291,32 @@ mod tests {
         rt.step(None, 10.0);
         assert_eq!(rt.things[shot].damage, 10.0);
         // A weapon without the decay flag keeps its damage.
+    }
+
+    /// `sithWeapon_WeaponFireProjectile` (`004d45a0:26-29`): a shot that no script and no template
+    /// places is created at the shooter's position and not moved (`:49-53`).
+    #[test]
+    fn an_unplaced_shot_is_created_at_the_shooters_position() {
+        let mut rt = door_runtime();
+        add_spawn_slots(&mut rt, 2);
+        let bolt = "+bryarbolt".to_string();
+        rt.template_vel.insert(bolt.clone(), [0.0, 4.0, 0.0]);
+        rt.template_damage.insert(bolt.clone(), 12.0);
+        rt.things[0].pos = [3.0, -2.0, 1.5];
+        rt.things[0].yaw = -90.0;
+        let shot = rt.fire(0, &bolt).expect("projectile");
+        assert_eq!(rt.things[shot].pos, [3.0, -2.0, 1.5], "the shot was moved off the shooter");
+    }
+
+    #[test]
+    fn a_weapon_without_the_decay_flag_keeps_its_damage_until_set_weapon_flags() {
+        let mut rt = door_runtime();
+        add_spawn_slots(&mut rt, 2);
+        let bolt = "+bryarbolt".to_string();
+        rt.template_vel.insert(bolt.clone(), [0.0, 4.0, 0.0]);
+        rt.template_damage.insert(bolt.clone(), 30.0);
+        rt.template_min_damage.insert(bolt.clone(), 10.0);
+        rt.template_rate.insert(bolt.clone(), 15.0);
         rt.template_typeflags.insert(bolt.clone(), 0);
         let steady = rt.fire(0, &bolt).expect("projectile");
         rt.step(None, 5.0);
