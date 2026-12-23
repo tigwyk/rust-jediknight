@@ -2694,9 +2694,9 @@ pub struct PuppetIdle {
     pub entry: (u32, i32),
     /// `puppet+0x20`: the fidget clock, the engine's whole milliseconds.
     pub stamp_ms: u32,
-    /// `puppet+0x1c`: the mode slot's track ends here, in the port's seconds; the slot is free
-    /// before it. Only the idle arm's fidgets take the slot; any other row empties it.
-    pub mode_until: f32,
+    /// `puppet+0x1c`: the track that holds the mode slot, or none. Only the idle arm's fidgets
+    /// take the slot; any other row empties it, and so does that track's end (message 0).
+    pub mode_slot: Option<u8>,
 }
 
 pub struct Runtime {
@@ -6841,7 +6841,7 @@ impl Runtime {
             let idle = self.puppet_idle.entry(index).or_default();
             idle.entry = entry;
             idle.stamp_ms = (self.time * 1000.0) as u32;
-            idle.mode_until = 0.0;
+            self.idle_slot_free(index);
         }
         if !changed {
             return speed;
@@ -6914,9 +6914,20 @@ impl Runtime {
         if mode != 0x21 && mode != 0x22 {
             let idle = self.puppet_idle.entry(index).or_default();
             idle.stamp_ms = (self.time * 1000.0) as u32;
-            idle.mode_until = 0.0;
+            self.idle_slot_free(index);
         }
         0
+    }
+
+    /// The idle mode slot (`puppet + 0x1c`), emptied: the fidget track on it is removed, as
+    /// `sithPuppet_PlayMode` (`0x4e47d0:24-33`) and the stride change (`0x4e4a20:19-26`) do, and
+    /// its end empties it in turn (`LAB_004e4b10`, message 0). The fidget takes slot 3, above the
+    /// mode row's slot 0.
+    fn idle_slot_free(&mut self, index: usize) {
+        let slot = self.puppet_idle.get_mut(&index).and_then(|idle| idle.mode_slot.take());
+        if let Some(slot) = slot && let Some(tracks) = self.key_tracks.get_mut(&index) {
+            tracks.remove(&slot);
+        }
     }
 
     /// `sithPuppet_UpdatePuppet`'s idle arm (`0x4e3de0:39-92`), after the stride of a thing physics
@@ -6942,7 +6953,7 @@ impl Runtime {
             .and_then(|name| self.template_move.get(name))
             .is_some_and(|m| m == "physics");
         let Some(idle) = self.puppet_idle.get(&index).copied().filter(|_| physics) else { return };
-        if idle.entry.1 != 1 || self.time < idle.mode_until {
+        if idle.entry.1 != 1 || idle.mode_slot.is_some() {
             return;
         }
         let now_ms = (self.time * 1000.0) as u32;
@@ -6958,11 +6969,13 @@ impl Runtime {
             return;
         };
         let key = self.puppet_row(index, row).cloned();
-        if let Some((key, _, _, _)) = key
-            && let Some(len) = self.key_lengths.get(&key).copied()
+        // `sithPuppet_PlayKey` on the row, its handle into the mode slot (`0x4e3de0:39-92`); an
+        // empty row answers -1 and takes nothing.
+        if let Some((key, flags, _, _)) = key
+            && self.keys.contains_key(&key)
         {
-            let until = self.time + len + 0.25;
-            self.puppet_idle.entry(index).or_default().mode_until = until;
+            self.key_tracks.entry(index).or_default().insert(3, KeyTrack::start(None, key, flags));
+            self.puppet_idle.entry(index).or_default().mode_slot = Some(3);
             self.mode_tracks.push((index, row as i32));
         }
         if row == 0x21 {
@@ -7109,10 +7122,15 @@ impl Runtime {
     /// Messages 11 and 12 are a hop of 1.0 and 2.0 (`sithPlayerActions_JumpWithVel`), and an
     /// actor sets its mode word's bit 1 (`ai + 8`) after it.
     ///
-    /// shortcut: message 0 (a track's end) does nothing here. The engine empties the idle mode
-    /// slot (`thing + 0x12c`, `+0x1c`) when the ending track is the one that took it; the port
-    /// times that slot by `PuppetIdle::mode_until` instead.
+    /// Message 0, a track's end, empties the idle mode slot (`thing + 0x12c`, `+0x1c`) when the
+    /// ending track is the fidget that took it.
+
     fn sith_puppet_marker(&mut self, thing: usize, slot: u8, message: u32) {
+        // Message 0, a track's end: it empties the idle mode slot when it was the one holding it.
+        if message == 0 && self.puppet_idle.get(&thing).is_some_and(|idle| idle.mode_slot == Some(slot)) {
+            self.puppet_idle.get_mut(&thing).expect("just read").mode_slot = None;
+            return;
+        }
         if message == 3 && self.ai.contains_key(&thing) {
             self.fire_deferred(thing, &mut None);
             return;
@@ -16550,8 +16568,8 @@ impl Runtime {
                 if self.templates.get(index).is_some_and(|n| self.template_puppet.contains(n)) {
                     if let Some(idle) = self.puppet_idle.get_mut(&index) {
                         idle.entry = (0, 0);
-                        idle.mode_until = 0.0;
                     }
+                    self.idle_slot_free(index);
                     self.sith_puppet_play_mode(index, 7);
                 }
             }
@@ -26841,7 +26859,9 @@ mod tests {
         }
         let pup = "stand\twalker.key\t0x00\t0\t0\nfidget\tidle1.key\t0x20\t0\t0\nfidget2\tidle2.key\t0x20\t0\t0\nhit\twalkerhit.key\t0x28\t0\t0\n";
         let mut rt = idle_rt(pup, "physics");
+        rt.keys.insert("idle1.key".into(), crate::key::Key { frames: 20, fps: 10.0, ..Default::default() });
         rt.key_lengths.insert("idle1.key".into(), 2.0);
+        rt.keys.insert("idle2.key".into(), crate::key::Key { frames: 10, fps: 10.0, ..Default::default() });
         rt.key_lengths.insert("idle2.key".into(), 1.0);
         rt.sith_puppet_update_thing_move(1);
         assert_eq!(rt.puppet_idle[&1].entry, (0, 1), "the stand entry of the land block");
@@ -26859,8 +26879,9 @@ mod tests {
         rt.sith_puppet_idle_roll(1);
         assert_eq!(rt.mode_tracks, vec![(1, 0x21)], "the fidget row takes the mode slot");
         assert_eq!(rt.puppet_idle[&1].stamp_ms, 30_001, "a fidget stamps the clock");
+        assert_eq!(rt.puppet_idle[&1].mode_slot, Some(3), "the fidget track holds the mode slot");
+        assert_eq!(rt.key_tracks[&1][&3].key, "idle1.key", "on its own slot, above the mode row's");
         let until = 30.001_f32 + 2.0 + 0.25;
-        assert_eq!(rt.puppet_idle[&1].mode_until, until, "the key's length plus the fade");
         // The slot is held until the track ends, and the clock for 30 s after that stamp.
         rt.time = until - 0.001;
         let state = crate::cog::random_state();
@@ -26869,6 +26890,10 @@ mod tests {
         rt.time = until + 0.001;
         rt.sith_puppet_idle_roll(1);
         assert_eq!(crate::cog::random_state(), state, "a roll inside the 30 s");
+        // The track's end frees the slot: message 0 from `rdPuppet_UpdateTracks`, after the key and
+        // its fade.
+        assert_eq!(rt.sith_puppet_update_tracks(1, 3.0), [(3, 0)], "the fidget track ended");
+        assert_eq!(rt.puppet_idle[&1].mode_slot, None, "the fidget's end frees the mode slot");
         // The middle roll plays `fidget2` and leaves the stamp, so the roll repeats once it ends.
         rt.time = 60.002;
         fidget2();
@@ -26876,8 +26901,9 @@ mod tests {
         assert_eq!(rt.mode_tracks, vec![(1, 0x21), (1, 0x22)], "the fidget2 row plays");
         assert_eq!(rt.puppet_idle[&1].stamp_ms, 30_001, "a fidget2 does not stamp");
         let until = 60.002_f32 + 1.0 + 0.25;
-        assert_eq!(rt.puppet_idle[&1].mode_until, until);
-        // The high roll draws, plays nothing and stamps nothing.
+        assert_eq!(rt.puppet_idle[&1].mode_slot, Some(3));
+        // The high roll draws, plays nothing and stamps nothing, once the fidget2 track has ended.
+        assert_eq!(rt.sith_puppet_update_tracks(1, 3.0), [(3, 0)]);
         rt.time = until + 0.001;
         nothing();
         let state = crate::cog::random_state();
@@ -26885,7 +26911,7 @@ mod tests {
         assert_eq!(crate::cog::random_state(), stepped(state), "the high roll draws");
         assert_eq!(rt.mode_tracks.len(), 2, "the high roll plays nothing");
         assert_eq!(rt.puppet_idle[&1].stamp_ms, 30_001);
-        assert_eq!(rt.puppet_idle[&1].mode_until, until);
+        assert_eq!(rt.puppet_idle[&1].mode_slot, None, "the high roll takes nothing");
         // A change of stride entry stamps: a forward speed of 1 is `run` (`3`).
         rt.things[1].vel = [0.0, -1.0, 0.0];
         rt.time = 70.0;
@@ -26918,6 +26944,7 @@ mod tests {
 
         // A block inherits the row through `basedon=`: armed mode 1, based on 0, still fidgets.
         let mut rt = idle_rt(&format!("{pup}mode=1, basedon=0\nfire\tshot.key\t0x00\t0\t0\n"), "physics");
+        rt.keys.insert("idle1.key".into(), crate::key::Key { frames: 20, fps: 10.0, ..Default::default() });
         rt.key_lengths.insert("idle1.key".into(), 2.0);
         rt.armed_mode.insert(1, 1);
         rt.time = 1.0;
@@ -26932,17 +26959,19 @@ mod tests {
         // and stamps the clock; an empty slot or a mode past `0x2a` does neither, and the two
         // fidgets stamp nothing.
         let mut rt = idle_rt(pup, "physics");
+        rt.keys.insert("idle1.key".into(), crate::key::Key { frames: 20, fps: 10.0, ..Default::default() });
         rt.key_lengths.insert("idle1.key".into(), 2.0);
         rt.sith_puppet_update_thing_move(1);
         rt.time = 40.0;
         fidget();
         rt.sith_puppet_idle_roll(1);
-        assert_eq!(rt.puppet_idle[&1].mode_until, 40.0_f32 + 2.25);
+        assert_eq!(rt.puppet_idle[&1].mode_slot, Some(3));
         assert_eq!(rt.sith_puppet_play_mode(1, 0x1b), -1, "this puppet has no jump row");
-        assert_eq!(rt.puppet_idle[&1].mode_until, 40.0_f32 + 2.25, "an empty slot leaves the slot");
+        assert_eq!(rt.puppet_idle[&1].mode_slot, Some(3), "an empty slot leaves the slot");
         assert_eq!(rt.puppet_idle[&1].stamp_ms, 40_000);
         assert_eq!(rt.sith_puppet_play_mode(1, 0xc), 0, "the hit row answers a handle");
-        assert_eq!(rt.puppet_idle[&1].mode_until, 0.0, "a row empties the mode slot");
+        assert_eq!(rt.puppet_idle[&1].mode_slot, None, "a row empties the mode slot");
+        assert!(!rt.key_tracks.get(&1).is_some_and(|tracks| tracks.contains_key(&3)), "the fidget track is gone");
         assert_eq!(rt.puppet_idle[&1].stamp_ms, 40_000, "at the time of the roll");
         assert_eq!(rt.sith_puppet_play_mode(1, 0x2b), -1, "a mode past 0x2a");
         rt.time = 41.0;
@@ -27031,13 +27060,13 @@ mod tests {
         assert!(!rt.just_hit(1));
         // A fatal blow rolls nothing: the kill resets the tracks and plays the `death` row.
         let mut rt = hurt_rt(true);
-        rt.puppet_idle.insert(1, PuppetIdle { entry: (0, 1), stamp_ms: 0, mode_until: 99.0 });
+        rt.puppet_idle.insert(1, PuppetIdle { entry: (0, 1), stamp_ms: 0, mode_slot: Some(3) });
         let state = crate::cog::random_state();
         rt.damage_typed_from(1, 200.0, DAMAGE_IMPACT, 0);
         assert_eq!(crate::cog::random_state(), state, "a fatal blow rolls nothing");
         assert!(!rt.just_hit(1));
         assert_eq!(rt.play_mode.get(&1), Some(&7), "the death row played");
-        assert_eq!(rt.puppet_idle[&1].mode_until, 0.0, "the reset emptied the mode slot");
+        assert_eq!(rt.puppet_idle[&1].mode_slot, None, "the reset emptied the mode slot");
         assert_eq!(rt.puppet_idle[&1].stamp_ms, 5_000, "the death row stamped the clock");
         assert_eq!(rt.puppet_idle[&1].entry, (0, 0), "the reset cleared the stride entry");
     }
