@@ -13342,3 +13342,30 @@ two skipped bins, the walk back and its wrap, `selected`, `deselected` and the f
 the item key's press and release, a bin the player lacks, and the forced player's release.
 passes its oracle. The audio gate reads as it does on `main` (#209). No headless check presses an
 item key; none was played, and no shipped `items.dat` row was checked for flag `2`.
+## The look key (backlog: tier 1, item 13)
+`sithControl_PlayerLook` (`0x4d8f40`) reads axis 8 twice. The rows flagged `8` go through
+`sithControl_GetAxisNonTimeCorrected` (`0x4d6f80`) and `stdControl_ReadAxisRaw` (`0x42ea80`),
+which reads the analog delta a key never sets. The rest go through `sithControl_GetKeyAsAxis`
+(`0x4d6eb0`): each row's `stdControl_ReadKeyAsAxis` times the row's scale, summed. The player's
+head pitch (`thing + 0x15c`) takes that sum times `DAT_00522f04` (90 degrees) times the frame time,
+then clamps to `minheadpitch` and `maxheadpitch` (`+0x174`, `+0x178`).
+`stdControl_ReadKeyAsAxis` (`0x42ead0`) is the share of the frame the key was held:
+`stdControl_ReadControls` (`0x42e560`) sets a key's counter to the milliseconds it has been down
+this frame, never more than the frame's, and the reader multiplies by `DAT_0053eee4`
+(`1.0 / frame ms`). A held key reads 1.
+`sithControl_RegisterKeyboardBindings` (`0x4d7d40`) binds two controls to axis 8:
+`BindAxis(8, 0xd, 8)` with the scale 0.4 and `BindAxis(8, 0xe, 0)` with the scale 4.0
+(`sithControl_DefaultInit` `0x4d70c0`). Control `0xd` is DIK `0x2` (the `1` key) and its row is
+flagged `8`, so a key drives nothing through it. Control `0xe` is DIK `0x3` (the `2` key): a held
+`2` adds `4 x 90 = 360` degrees a second of head pitch, upward. That is the engine's whole default
+keyboard look; the shipped install has no `jk.cfg` to rebind it.
+The port had its own: the arrow keys at 1 radian a second, clamped to 1.4 radians. The `2` key now
+turns at the engine's rate, clamped to the thing's head limits (`minheadpitch` / `maxheadpitch`),
+and the arrows use the same rate and limits, so there is one keyboard look.
+Test `the_look_key_turns_360_degrees_a_second_and_stops_at_the_head_limit`: a tenth of a second is
+36 degrees, and a held key stops at 80 degrees either way.
+Readings: 663 tests pass. The `--cog-check`, `--save`, `--pickup`, `--weapons`, `--force jump`
+and `--ai` checks pass headless at the default and with `--difficulty 0` and `--difficulty 2`. The
+route gate passes its oracle. The audio gate reads as it does on `main` (#209). No headless check
+holds a look key, so the key was not played, and no windowed check was run. The `2` key also
+selects weapon bin 2, as the engine's control `0xe` does.
