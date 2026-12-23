@@ -23460,10 +23460,11 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
         if dead.contains(&actor.thing) {
             actor.dying = true;
         }
-        // An actor that just fired plays its puppet's `fire` track: the engine's
-        // `sithPuppet_UpdateThingMove` picks the action track over the stride, and an actor that
-        // keeps walking while shooting is the sliding soldier the trace made obvious.
-        let (firing, hit, armed, rt_now) = sim
+        // The engine draws a shot or a flinch only through the puppet's own mode row
+        // (`sithAI_FireWeapon` `0x4eba10` for an actor with typeflag `0x20000`,
+        // `sithActor_DamageActor` on its roll), which the runtime plays on its mode slot and the
+        // runtime pose below draws over the stride.
+        let (armed, rt_now) = sim
             .as_deref()
             .map(|sim| {
                 let rt = sim.world.borrow();
@@ -23472,10 +23473,9 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
                 // `sithPuppet_SetArmedMode`: `PrimaryFire`'s event-`0x100` arm (`0x509e40`) calls
                 // it with the engaged bit, and a script's `SetArmedMode` writes it outright.
                 let armed = rt.armed_mode.get(&actor.thing).map_or(0, |mode| *mode as usize);
-                let armed = armed + 3 * rt.movement_mode.get(&actor.thing).copied().unwrap_or(0) as usize;
-                (rt.just_fired(actor.thing), rt.just_hit(actor.thing), armed, rt.time)
+                (armed + 3 * rt.movement_mode.get(&actor.thing).copied().unwrap_or(0) as usize, rt.time)
             })
-            .unwrap_or((false, false, 0, 0.0));
+            .unwrap_or((0, 0.0));
         // The yaw drawn this frame, for `actors_follow_runtime`'s trace.
         let yaw_now = pose.unwrap_or(0.0);
         actor.drawn_yaw = Some(yaw_now);
@@ -23531,10 +23531,7 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
         }) {
             row
         } else {
-            actor_state(firing, hit, stride, |name| {
-                actor.states.contains_key(&(name.to_string(), armed))
-                    || actor.states.contains_key(&(name.to_string(), 0))
-            })
+            stride
         };
         let next = match &scripted {
             Some((key, _, _)) => key.clone(),
@@ -23730,25 +23727,6 @@ fn draw_row(from: usize, to: usize) -> Option<&'static str> {
 /// when it is entered, whatever key it shares with the stride it replaces.
 fn clip_restarts(own_track: bool, state: &str, drawn_state: &str, drawn_key: &str, next: &str) -> bool {
     (own_track && drawn_state != state) || drawn_key != next
-}
-
-/// The state an actor plays: its action track while it is shooting or reeling, else the stride the
-/// runtime chose (`Runtime::puppet_stride`, `sithPuppet_UpdateThingMove`).
-///
-/// The engine plays the action track (`fire`, `hit`) over the locomotion one, and the port falls
-/// back to the stride when the puppet ships no such row — a droid with no `fire` row still walks and
-/// shoots, it just does not animate the shot. `has` is the puppet's own state list, which keeps this
-/// a pure function the tests can drive without a Bevy world.
-fn actor_state(firing: bool, hit: bool, stride: &'static str, has: impl Fn(&str) -> bool) -> &'static str {
-    // The engine's order: a hit reaction interrupts everything but death, and `fire` outranks the
-    // stride (`sithPuppet_UpdateThingMove`).
-    if hit && has("hit") {
-        return "hit";
-    }
-    if firing && has("fire") {
-        return "fire";
-    }
-    stride
 }
 
 /// Which keyfile an actor plays: its `stand` loop, or its `death` animation once dead (a
@@ -32648,32 +32626,6 @@ mod scene_tint_tests {
     }
 }
 
-#[cfg(test)]
-mod actor_state_tests {
-    use super::actor_state;
-
-    /// A shooting actor plays its `fire` track; a puppet without one falls back to the stride
-    /// rather than to nothing.
-    /// The view model has to land **inside the frame and in front of the near plane**; a scale or a
-    /// distance that puts it off the edge is how this went wrong twice.
-    #[test]
-    fn shooting_picks_the_fire_track_when_the_puppet_has_one() {
-        let stormtrooper = |name: &str| ["stand", "walk", "run", "fire"].contains(&name);
-        let droid = |name: &str| ["stand", "walk"].contains(&name);
-        assert_eq!(actor_state(false, false, "stand", stormtrooper), "stand");
-        assert_eq!(actor_state(true, false, "stand", stormtrooper), "fire");
-        // A puppet with no `fire` row keeps its own state: it shoots without animating the shot.
-        assert_eq!(actor_state(true, false, "stand", droid), "stand");
-        // Movement still loses to the action track, which is the engine's ordering.
-        assert_eq!(actor_state(false, false, "run", stormtrooper), "run");
-        assert_eq!(actor_state(true, false, "run", stormtrooper), "fire");
-        // A hit interrupts a shot and a stride; a puppet with no `hit` row is unaffected.
-        assert_eq!(actor_state(false, true, "stand", stormtrooper), "stand");
-        let flinching = |name: &str| ["stand", "walk", "run", "fire", "hit"].contains(&name);
-        assert_eq!(actor_state(false, true, "stand", flinching), "hit");
-        assert_eq!(actor_state(true, true, "run", flinching), "hit");
-    }
-}
 
 #[cfg(test)]
 mod registration_tests {

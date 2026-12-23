@@ -13827,3 +13827,9 @@ The stride keys' markers now reach `sithPuppet`'s callback (`LAB_004e4b10`): wal
   jump) also makes `animate_actors` pose from the runtime's tracks, over whatever clip the app had
   counted on. Tests 665 pass; headless `--ai`, `--animate`, `--walk all`, `--force jump` pass; route
   gate 0 failures, audio gate 1 drift and 0 failures, encounter gate 0 drifts.
+- The app's own `fire` and `hit` clips are gone. The engine draws a shot only for an actor with
+  typeflag `0x20000` (`sithAI_FireWeapon`, `0x4eba10:47-52,105-110`, mode 8 or `0x12` on the deferred
+  shot) and a flinch only on `sithActor_DamageActor`'s roll, both on the runtime's mode slot, which the
+  runtime pose draws over the stride. `actor_state` and its test are deleted; a striding actor plays its
+  stride whatever it is doing. Tests 664 pass; headless `--ai`, `--animate`, `--walk all`, `--hit` pass;
+  the three gates are unchanged (route 0 failures, audio 1 drift, encounter 0 drifts), no oracle moved.
