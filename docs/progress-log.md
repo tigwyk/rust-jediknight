@@ -13219,3 +13219,11 @@ and `--ai` checks pass headless at the default and with `--difficulty 0` and `--
 route gate passes its oracle. The audio gate reads as it does on `main` (#209). No headless check
 holds a look key, so the key was not played, and no windowed check was run. The `2` key also
 selects weapon bin 2, as the engine's control `0xe` does.
+
+The mouse scale beside it was read and left alone. `sithControl_PlayerMovement` (`0x4d8a00:51`)
+sets the body's yaw rate to `sithControl_GetAxisNonTimeCorrected(1) * DAT_00836c10`, which
+`sithTime_Advance` (`0x4dd640:27`) sets to `1 / dt`: a mouse count turns the body 1 degree. The
+head takes axis 8's row `0xd` raw, scale 0.4 (`sithControl_DefaultInit`): 0.4 degrees a count.
+The port's `LOOK_SENSITIVITY` is 0.126 degrees a count for both. What rescales the engine's rows is
+not in `decomp/` (the `jkGuiMouse` functions), the shipped install carries no `jk.cfg`, and
+DirectInput's counts are not winit's deltas, so the port's feel was not changed on those numbers.
