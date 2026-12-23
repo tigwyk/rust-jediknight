@@ -13210,3 +13210,39 @@ Readings: 663 tests pass. The `--cog-check`, `--save`, `--pickup`, `--weapons` a
 checks pass headless at the default and with `--difficulty 0` and `--difficulty 2`. The route gate
 passes its oracle. The audio gate reads as it does on `main` (#209). No check prints which class
 file a live actor got, so the loader's half rests on the code and the unit test; none was played.
+## The auto-aim and its difficulty scale (backlog: tier 1, item 12)
+`sithWeapon_FireProjectile` (`0x4d5f20:54`) copies the shooter's orientation and skips the auto-aim
+when the `autoAim` option is off (`DAT_008bd098`), when the verb's flags lack `0x20`, or in
+multiplayer without `0x40`. The option is 1 in `sithWeapon_Startup` (`0x4d34b0`). `weap_bryar.cog`
+passes `0x20`; the Dark Jedi scripts pass `0` or `0x60`. Otherwise it calls
+`sithWeapon_GetAimOrient` (`0x4d5c60`).
+The port took the first road every time: `fire_projectile` read neither `autoaimFov` nor
+`autoaimMaxDist`, so no scripted shot was ever aimed for the player. What the engine does:
+- A zero angle ends it. On Easy both angles take 1.5 (`DAT_008bd050`) and on Hard 0.5
+  (`DAT_008bd054`); Medium leaves them. On the episode's second level both take 2 again
+  (`DAT_008bd058`).
+- The two script arguments are the horizontal and the vertical **angle** of a cone, not an angle and
+  a distance: they are `sithAI_FirstThingInView`'s third and fourth parameters. Its distance limit
+  is the constant `DAT_008bd044`, 5.0, and its mask `0x404` takes a type 2 or 10 thing.
+- Of the cone's things, the shot turns (`rdMatrix_LookAt`) to the one nearest the aim line: not
+  the shooter, without typeflag `0x100000`, farther than `DAT_008bd040` (0), in line of sight
+  (`sithCollision_HasLOS`), with the greatest aim-dot; the first of two equals wins.
+`Runtime::sith_weapon_get_aim_orient_at` is that function; `fire_toward` takes an optional pair of
+angles and turns the shot to what it picks. `fire_projectile` passes the two arguments when the
+verb's flags carry `0x20`. The cone test is the one `get_things_in_view` already holds.
+`shortcut:` the cone walks every thing and not `sithAI_FirstThingInView`'s sector walk; the line of
+sight test keeps the answer the same. The runtime is not told its level's place in the episode, so
+`aim_assist_level` stays 0 and no level gets the second-level doubling. The `autoAim` option has no
+switch; it is on, which is the engine's default.
+**The near-miss event.** `sithWeapon_WeaponFireProjectile` (`0x4d45a0`) raises AI event `0x1000` on
+the actor ahead of the player's shot, for a projectile with typeflag `0x200000`, when
+`DAT_00832628` is 0 (not multiplayer, the word the chat and the multi tally read) **and
+`DAT_008ee670` is not 0**. The pre-sweep was already ported and ran on every difficulty; it now
+skips Easy. Easy is the one difficulty where nothing an actor can see coming makes it dodge, and
+the one with the widest cone.
+Tests: `the_auto_aim_cone_takes_the_difficulty_scale` (20.6 degrees off the line is outside Medium's
+cone and inside Easy's; 14 degrees is inside Medium's and outside Hard's; a zero angle and a thing
+beyond 5.0 find nothing; a flagged shot turns to the thing and an unflagged one keeps its aim) and
+two lines in `a_shot_dodge_needs_a_clear_line_to_the_projectile` for the near-miss gate.
+passes its oracle. The audio gate reads as it does on `main` (#209). No check prints whether a live
+shot was auto-aimed, so the verb's half rests on the code and the unit test; none was played.
