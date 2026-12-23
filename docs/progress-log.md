@@ -13185,3 +13185,27 @@ and the shot leaves at 30 degrees, 40 with a Cog's 10 on the body). The `--cog-c
 `--pickup`, `--weapons`, `--force jump` and `--force speed` checks pass headless. The route gate
 passes its oracle. The audio gate reads as it does on `main` (#209). The route gate's scripted
 turns do not cover mouse look, and no windowed check was run: the look in play is not verified.
+
+## Under water the drag quadruples and the thrust does not change (backlog: tier 2)
+
+`sithPhysics_UpdateUnderwaterThingPhysics` (`0x4f6d80`), which `sithPhysics_UpdateThing`
+(`0x4f5900:22-29`) gives only to a body with no attachment, applies `sithPhysics_ApplyDrag` to the
+velocity with `airdrag * 4` (`_DAT_005231b4`, `0x4f6d80:103-105`), then adds the walk's accumulated
+thrust as it is. `sithControl_PlayerMovement` (`0x4d8a00`) scales that thrust by the run, slow and
+crouch ladder and by nothing for water.
+
+The port halved the walk's speed whenever the body was wet, attached or not, and kept the step's
+drag. That was wrong twice over. A body walking on a water surface is attached, so it wades at its
+land speed: `Rules::speed` has no water factor now. A body floating free in water takes
+`airdrag * 4` as its drag with the land thrust (`underwater_step`), which settles at
+`thrust * (1 - 4 dt) / 4` and gets there in a few sub-steps: 4.08 u/s of thrust rests at 0.94 u/s,
+where the old model's 0.6 u/s took a second to reach.
+
+Tests: `step_player_wades_at_land_speed_on_a_water_floor` (the old test's expectation turned
+round) and `an_unattached_body_in_water_takes_four_times_the_drag_and_the_land_thrust`, whose
+numbers are the step's own arithmetic.
+
+Readings: 663 tests pass. The `--boot`, `--walk all`, `--cog-check`, `--save`, `--pickup`,
+`--weapons`, `--force jump` and `--ai` checks pass headless at the default and with
+`--difficulty 2`. The route gate passes its oracle. The audio gate reads as it does on `main`
+(#209). No level with deep water was played: the swimming half rests on the code and the test.

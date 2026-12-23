@@ -8456,8 +8456,8 @@ fn main() {
         println!("controls: forward follows the camera and strafe is to its right on {checked} yaw/pitch pairs");
         // The engine's speed ratios, asserted once so a change to `speed` shows up here.
         let rules = Rules::from_level(&world.level);
-        let [along, _] = rules.speed(1.0, 0.0, 1.0, false, false);
-        let [_, across] = rules.speed(0.0, 1.0, 1.0, false, false);
+        let [along, _] = rules.speed(1.0, 0.0, 1.0, false);
+        let [_, across] = rules.speed(0.0, 1.0, 1.0, false);
         println!("controls: forward {along:.2} u/s, strafe {across:.2} ({:.0}%)", across / along * 100.0);
         assert!((across / along - 0.7).abs() < 0.02, "strafe is not 70% of forward");
 
@@ -8662,11 +8662,11 @@ fn main() {
         }
         println!("feel: released at {held:.2} u/s, 0.1 s later {:.2}", vel[0]);
         assert!(vel[0] < held * 0.9 && vel[0] > 0.0, "the walk does not slide to a stop");
-        let [along, _] = rules.speed(1.0, 0.0, 1.0, false, false);
-        let [_, strafe] = rules.speed(0.0, 1.0, 1.0, false, false);
-        let [back, _] = rules.speed(-1.0, 0.0, 1.0, false, false);
-        let [run, _] = rules.speed(1.0, 0.0, 2.0, false, false);
-        let [crouch, _] = rules.speed(1.0, 0.0, 1.0, true, false);
+        let [along, _] = rules.speed(1.0, 0.0, 1.0, false);
+        let [_, strafe] = rules.speed(0.0, 1.0, 1.0, false);
+        let [back, _] = rules.speed(-1.0, 0.0, 1.0, false);
+        let [run, _] = rules.speed(1.0, 0.0, 2.0, false);
+        let [crouch, _] = rules.speed(1.0, 0.0, 1.0, true);
         println!(
             "feel: forward {along:.2}, strafe {strafe:.2} ({:.0}%), back {back:.2} ({:.0}%), run {run:.2} ({:.0}%), crouch {crouch:.2} ({:.0}%)",
             strafe / along * 100.0,
@@ -30249,17 +30249,18 @@ impl Rules {
         self.extra_walk(extra_speed) * self.drag
     }
 
-    pub(crate) fn speed(&self, forward: f32, strafe: f32, multiplier: f32, crouch: bool, water: bool) -> [f32; 2] {
+    pub(crate) fn speed(&self, forward: f32, strafe: f32, multiplier: f32, crouch: bool) -> [f32; 2] {
         // `move_multiplier` arrives as the engine ladder's value (`0x4d8a00:19-41`: 1.0, 2.0
         // FAST/always-run, ×0.5 SLOW/physflag `0x200000`); crouch *replaces* it with a half.
+        // Water is no factor here: under water the thrust is the land one and the drag
+        // quadruples (the walker's step in `Runtime`).
         let multiplier = if crouch { 0.5 } else { multiplier };
-        // Backing up is half speed; strafing is 0.7 of it; water halves everything.
+        // Backing up is half speed; strafing is 0.7 of it.
         let forward = if forward < 0.0 { forward * 0.5 } else { forward };
         let strafe = strafe * 0.7;
-        let water = if water { 0.5 } else { 1.0 };
         [
-            self.walk * multiplier * water * forward,
-            self.walk * multiplier * water * strafe,
+            self.walk * multiplier * forward,
+            self.walk * multiplier * strafe,
         ]
     }
 
@@ -35223,20 +35224,16 @@ mod rules_tests {
         // adds a `thing + 0x144` term no recovered parser sees. The derivation is retired on the ledger.
         assert!((rules.walk - 1.2).abs() < 1e-4, "walk {}", rules.walk);
         // FAST doubles; crouch replaces that with a half; backwards is half; strafe 0.7.
-        assert_eq!(rules.speed(1.0, 0.0, 1.0, false, false), [rules.walk, 0.0]);
-        assert_eq!(rules.speed(1.0, 0.0, 2.0, false, false), [rules.walk * 2.0, 0.0]);
+        assert_eq!(rules.speed(1.0, 0.0, 1.0, false), [rules.walk, 0.0]);
+        assert_eq!(rules.speed(1.0, 0.0, 2.0, false), [rules.walk * 2.0, 0.0]);
         // SLOW's halved ladder value survives the trip as a value (the review fix).
-        assert_eq!(rules.speed(1.0, 0.0, 0.5, false, false), [rules.walk * 0.5, 0.0]);
-        assert_eq!(rules.speed(1.0, 0.0, 1.0, true, false), [rules.walk * 0.5, 0.0]);
-        assert_eq!(rules.speed(-1.0, 0.0, 1.0, false, false), [-rules.walk * 0.5, 0.0]);
-        let strafe = rules.speed(0.0, 1.0, 1.0, false, false);
+        assert_eq!(rules.speed(1.0, 0.0, 0.5, false), [rules.walk * 0.5, 0.0]);
+        assert_eq!(rules.speed(1.0, 0.0, 1.0, true), [rules.walk * 0.5, 0.0]);
+        assert_eq!(rules.speed(-1.0, 0.0, 1.0, false), [-rules.walk * 0.5, 0.0]);
+        let strafe = rules.speed(0.0, 1.0, 1.0, false);
         assert!((strafe[1] - rules.walk * 0.7).abs() < 1e-4, "strafe {}", strafe[1]);
         // Crouch wins over the ladder: the engine assigns 0.5 rather than multiplying.
-        assert_eq!(rules.speed(1.0, 0.0, 2.0, true, false), [rules.walk * 0.5, 0.0]);
-        // Water halves whatever the other keys decided: crouching in water is a quarter.
-        assert_eq!(rules.speed(1.0, 0.0, 1.0, false, true), [rules.walk * 0.5, 0.0]);
-        assert_eq!(rules.speed(1.0, 0.0, 1.0, true, true), [rules.walk * 0.25, 0.0]);
-        assert_eq!(rules.speed(1.0, 0.0, 2.0, false, true), [rules.walk, 0.0]);
+        assert_eq!(rules.speed(1.0, 0.0, 2.0, true), [rules.walk * 0.5, 0.0]);
     }
 
     /// The view model has to land **inside the frame and in front of the near plane**; a scale or a
