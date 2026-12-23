@@ -26175,10 +26175,10 @@ fn sith_player_restore(
         let path = jkauto_path(&dir.0, &here);
         restore_game(&path, &mut sim, world.as_deref(), &here, (&mut *pending_level, &mut *pending), last.as_deref_mut())
     });
-    // The pit fade (`playerInfo + 0x24`) is part of the restored player block.
-    if restored && let Some(player) = player.as_mut() {
-        player.body.fall_killed = false;
-        player.body.fall_fade = 1.0;
+    // `sithPlayer_NewPlayer` runs `sithPlayer_ResetPalEffects`: fresh requests, so no fade carries
+    // over a restore.
+    if restored {
+        sim.world.borrow_mut().player_fade = 0.0;
     }
 }
 
@@ -29871,8 +29871,6 @@ fn setup(
             vel: [0.0; 2],
             step_rollover: 0.0,
             last_move: 0.0,
-            fall_killed: false,
-            fall_fade: 1.0,
             yaw: player_yaw,
             pitch: 0.0,
             eye: eye_height,
