@@ -107,10 +107,11 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
     (`sithWeapon_FireProjectile` `0x4d5f20`) read that head pitch. The port now does the same:
     the look lives in `ThingState::head_pitch`, the player's body is level (so `GetThingLVec` and
     `GetThingRot` are level, and the weapon Cogs' kick is horizontal), and the shot takes the head
-    pitch. **Open:** the recentre (typeflag `2`, set while the forward axis is nonzero when the
-    option word `DAT_008bd020` carries `0x10`), the look keys' rate (`DAT_00522f04`), the mouse
-    scale (`DAT_00833b54`, a `jk.cfg` binding; the port uses `LOOK_SENSITIVITY`), and an actor's
-    own elevation, which the AI still keeps on the body.
+    pitch. The recentre is ported too (`Runtime::sith_control_player_look`: walking forward levels
+    the look once, at 180 degrees a second, as the option word's default `0x24` asks). **Open:**
+    the look keys' rate (`DAT_00522f04`), the mouse scale (`DAT_00833b54`, a `jk.cfg` binding; the
+    port uses `LOOK_SENSITIVITY`), the option word itself, which has no screen, and an actor's own
+    elevation, which the AI still keeps on the body.
 
 ## Tier 2: the tracker's own items
 
