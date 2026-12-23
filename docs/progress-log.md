@@ -13244,3 +13244,7 @@ itself is unread: that needs a windowed death, which was not run.
 moved to "Checked and not gaps": the function only re-plays the MCI device when a song is
 flagged playing (`DAT_00835fd0`) and stopped at volume zero (`_DAT_00835fcc`), and touches no
 state a script or the port's music state reads.
+
+**Checked.** `sithAI_CanWalk_ExplicitSector`'s (`0x4eb640`) attach out-parameter is left out on evidence: the retail
+image calls the function from `0x50ad1d` (`sithAI_CanWalk`, third argument 0) and `0x50ae71` in the
+`jump` handler (`0x50abf0`), where a stack local is passed and nothing reads it before the next call.
