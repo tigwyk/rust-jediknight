@@ -122,9 +122,14 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
     `keyAxis * DAT_00522f04 (90 degrees) * dt` to the head pitch, and the one default key row
     (`0x4d7d40`: control `0xe`, the `2` key, scale 4.0) turns 360 degrees a second to the thing's
     head limits. **Open:** the recentre (typeflag `2`, set while the forward axis is nonzero when
-    the option word `DAT_008bd020` carries `0x10`), the mouse scale (`DAT_00833b54`, a `jk.cfg`
-    binding; the port uses `LOOK_SENSITIVITY`), and an actor's own elevation, which the AI still
-    keeps on the body.
+    the option word `DAT_008bd020` carries `0x10`), the mouse scale, and an actor's own elevation,
+    which the AI still keeps on the body. The mouse scale is read, not ported: the engine's default
+    rows turn the body 1 degree a count (`sithControl_PlayerMovement` `0x4d8a00`:
+    `GetAxisNonTimeCorrected(1) * DAT_00836c10`, and `sithTime_Advance` `0x4dd640` sets that to
+    `1 / dt`) and the head 0.4 degrees a count (axis 8's row `0xd`, scale 0.4). What rescales them
+    is not in `decomp/` (the `jkGuiMouse` functions), the shipped install has no `jk.cfg`, and the
+    engine counts DirectInput's deltas, not winit's; the port keeps `LOOK_SENSITIVITY` until the
+    user says whether the defaults should set its feel.
 
 ## Tier 2: the tracker's own items
 
