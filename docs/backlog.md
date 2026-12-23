@@ -160,7 +160,15 @@ rows that still name a remainder. Small ones first:
 | Underwater horizontal drag keeps the walker's halved speed | `sithPhysics_UpdateUnderwaterThingPhysics` `0x4f6d80` | M |
 | No weapon thing of the shooter's own: an unplaced shot now leaves the shooter's position as `sithWeapon_WeaponFireProjectile` leaves it (`004d45a0:26-29`), but the weapon thing's own position, mount and puppet (`sithWeapon_SyncPuppet`'s model) are not modelled | `sithWeapon_FireProjectile` `0x4d5f20` | L |
 
-The AI awareness remainders (`0x4f2c30` adjoin centre, row 210) wait on the user's choice.
+The AI awareness remainder (row 210) is read to one open question. `sithAIAwareness_ProcessEvent`
+(`0x4f2c30:37-52`) re-broadcasts an event through each surface of the sector's list
+(`sector + 0x2c`, `+0x10` next) to the surface's adjoined sector (`+0x4`) at strength less the mirror
+surface's `dist` (`+0x18`), passing `surface + 0x1c` as the event's position. That word is not a
+position by any read yet: `+0x14` is the surface's `rdFace` (`sithSurface_ReadSurfacesListText`
+`0x4e5c00:86-98`), so `+0x1c` is `rdFace + 8`, which `rdFace_NewEntry` (`0x46d1a0`) leaves unset and
+the reader dereferences as a pointer (`0x4e5c00:177`). **Question:** what writes `rdFace + 8`, and is
+the word `ProcessEvent` stores (`ai + 0x1e4..`, read back as a vector) a position or a pointer? Until
+that is read, the port's re-broadcast keeps the event's own position as the arrival point.
 
 ## Tier 3: multiplayer only
 
