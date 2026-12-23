@@ -10970,9 +10970,10 @@ impl Runtime {
                 let dz = shooting_at[2] - from[2];
                 let flat = (sx * sx + sy * sy).sqrt().max(1e-4);
                 let elevation = dz.atan2(flat).to_degrees();
-                thing.pitch = elevation.clamp(-60.0, 60.0);
-                // `sithAI_SetLookFrame`: the head pitch is clamped by the actor's own
-                // `minheadpitch`/`maxheadpitch` (degrees in the shipped templates).
+                // `sithAI_SetLookFrame` (`0x4eab80`): the aim frame's z is then zeroed, so the body
+                // stays level, and the pitch is the head's alone. It is written only for a thing
+                // whose typeflags carry `1`: `greedo` and the `reeyees` family ship it, `_humanactor`
+                // (`0x80000`) does not, and an actor without it aims level.
                 let min = self
                     .templates
                     .get(index)
@@ -10985,7 +10986,9 @@ impl Runtime {
                     .and_then(|name| self.template_maxheadpitch.get(name))
                     .copied()
                     .unwrap_or(80.0);
-                thing.head_pitch = elevation.clamp(min, max);
+                if thing.type_flags & 1 != 0 {
+                    thing.head_pitch = elevation.clamp(min, max);
+                }
                 // `sithAICmd_PrimaryFire` (`0x509e40`): a shot that finds the burst counter
                 // non-zero spends one of it and calls again in `intArg[9]`; a shot that finds it
                 // zero is the burst's last — the counter restarts at `fltArg[8]` and the wait is
@@ -13381,10 +13384,10 @@ impl Runtime {
         // shot left level, however the player was aiming.
         // `sithWeapon_FireProjectile` (`0x4d5f20:36`) pre-rotates a type 2 or 10 shooter's matrix by
         // its head PYR (`thing + 0x15c`). The local player keeps its look there and a level body
-        // (`sithControl_PlayerLook`, `0x4d8f40`), so its shot takes the head pitch on top; an actor's
-        // AI writes one elevation to both words, so it takes the body's alone.
-        let is_player = self.local_player() == Some(shooter as usize);
-        let pitch = if is_player { src.pitch + src.head_pitch } else { src.pitch };
+        // (`sithControl_PlayerLook`, `0x4d8f40`), and an actor does the same
+        // (`sithAI_SetLookFrame`, `0x4eab80`), so every shooter's shot takes the head pitch on top
+        // of a level body.
+        let pitch = src.pitch + src.head_pitch;
         let (sin, cos) = yaw.to_radians().sin_cos();
         // The engine's basis is `forward = (-sin yaw, cos yaw)`, `right = (cos yaw, sin yaw)`; the
         // template velocity is in the shooter's own frame (`x` right, `y` forward).

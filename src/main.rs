@@ -5926,7 +5926,8 @@ fn main() {
         rt.ai_last_seen.remove(&actor);
         let (back, _) = shots(&mut rt, behind);
         // A target standing **above** the actor: the aim has to point up or the bolt passes under
-        // the ledge. `sithActor_UpdateAimJoints` aims in three dimensions, and the shot flies along
+        // the ledge. `sithAI_SetLookFrame` (`0x4eab80`) aims the head in three dimensions, and the
+        // shot flies along
         // that aim (round 109), so this is what makes a raised player hittable.
         // The ledge sits at+0.6: inside the class standoff's sight, above the actor.
         let ledge = [at[0] + 0.6, at[1], at[2] + 2.5];
@@ -5954,7 +5955,7 @@ fn main() {
             &[cog::Value::Num(actor as f64), cog::Value::Num(player as f64)],
         );
         let fired_at_ledge = rt.ai_tick(player, 1.0);
-        let aim_pitch = rt.things[actor].pitch;
+        let aim_pitch = rt.things[actor].pitch + rt.things[actor].head_pitch;
         let rising = rt
             .things
             .iter()
@@ -5966,6 +5967,23 @@ fn main() {
         if fired_at_ledge > 0 {
             assert!(aim_pitch > 10.0, "the actor aimed {aim_pitch:.1} deg, not up at the ledge");
             assert!(rising > 0, "no shot climbed toward the target above the actor");
+            // `sithAI_SetLookFrame` (`0x4eab80`): the body stays level and the head carries the aim,
+            // and only for a thing whose typeflags carry `1`. The control proves the shot repeats.
+            assert_eq!(rt.things[actor].pitch, 0.0, "the actor's body took the aim elevation");
+            rt.things[actor].type_flags &= !1;
+            rt.things[actor].head_pitch = 0.0;
+            rt.things[actor].ai_wait = 0.0;
+            rt.time += 1.0;
+            rt.ai_tick(player, 1.0 / 30.0);
+            let bare = rt.things[actor].head_pitch;
+            rt.things[actor].type_flags |= 1;
+            rt.things[actor].ai_wait = 0.0;
+            rt.time += 1.0;
+            rt.ai_tick(player, 1.0 / 30.0);
+            let armed = rt.things[actor].head_pitch;
+            println!("  head: without typeflag 1 the actor aims {bare:.1} deg; with it, {armed:.1} deg");
+            assert!(armed > 10.0, "the shot did not repeat, so the typeflag gate is unproven");
+            assert_eq!(bare, 0.0, "an actor without typeflag `1` aimed with its head");
         }
         rt.things[player].pos = inside;
         rt.ai_fire_target.remove(&actor);
