@@ -13285,3 +13285,27 @@ typeflag `1` nothing happens.
 passes its oracle with 2 mismatches against the retail prefix. The audio gate reads as it does on
 `main` (#209). The route's scripted walk starts level, so no check shows the recentre moving a
 view, and none was played.
+## An actor's body stays level and its head carries the aim (backlog: tier 1, item 13)
+`sithAI_SetLookFrame` (`0x4eab80`) takes a look point. It stores the vector from the thing to it in
+the AI's aim frame, normalised. When the length is not zero and the thing's typeflags carry `1`, it
+takes the arcsine of the z part, clamps it to the thing's `+0x174` and `+0x178` (`minheadpitch`,
+`maxheadpitch`) and, when that differs from the head pitch, stores it through
+`sithActor_SetHeadPYR` (`0x4ed280`). Then it zeroes the aim frame's z and normalises again: the
+body faces the target and stays level.
+Which actors carry the typeflag is shipped data. In level 1, `walkplayer`, `greedo`, `reeyeesgun`,
+`reeyeesfist` and `reeyeescw` do; `_humanactor` (`0x80000`) and `_civilian` (`0x180000`) do not,
+so an actor that only inherits from them aims level and cannot hit a target above it.
+The port wrote the elevation to both words, with a second clamp of 60 degrees on the body's. That
+tilted every body-orientation reader: the look vector the sight cone and the circle test use, and
+`GetThingLVec` and `GetThingRot` for an aiming actor. It now writes the head only, and only under
+the typeflag; the body's pitch stays what it was. `fire_toward` takes `pitch + head_pitch` for
+every shooter, since a level body adds nothing.
+The `--ai` check's ledge shot holds it: the actor's body is at 0, it aims 0 degrees without
+typeflag `1` and 76.3 degrees with it, and the bolt climbs.
+`shortcut:` an actor's shot still leaves from a fire point built with the body's pitch alone
+(`sith_ai_fire_point`); with a level body that is the engine's own point.
+Readings: 662 tests pass. The `--ai`, `--cog-check`, `--save`, `--pickup`, `--weapons` and
+`--force jump` checks pass headless, the last five at the default and with `--difficulty 0` and
+`--difficulty 2`. The route gate passes its oracle. The audio gate reads as it does on `main`
+(#209). The encounter gate was not run: it opens a window. Which actors in the other levels carry
+the typeflag was read from level 1's files only.
