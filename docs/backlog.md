@@ -118,6 +118,11 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
     the look keys' rate (`DAT_00522f04`), the mouse scale (`DAT_00833b54`, a `jk.cfg` binding; the
     port uses `LOOK_SENSITIVITY`), the option word itself, which has no screen, and an actor's own
     elevation, which the AI still keeps on the body.
+    pitch. **Open:** the recentre (typeflag `2`, set while the forward axis is nonzero when the
+    option word `DAT_008bd020` carries `0x10`), the look keys' rate (`DAT_00522f04`), the mouse
+    scale (`DAT_00833b54`, a `jk.cfg` binding; the port uses `LOOK_SENSITIVITY`). An actor's own
+    elevation is ported too (`sithAI_SetLookFrame` `0x4eab80`: the body stays level, the head
+    carries the aim, and only for a template whose typeflags carry `1`).
 
 ## Tier 2: the tracker's own items
 
