@@ -160,7 +160,7 @@ rows that still name a remainder. Small ones first:
 | The pit-fall arm runs in the body's move, not `sithPlayer_Update` | `sithPlayer_Update` `0x4c89d0` | M |
 | Underwater horizontal drag keeps the walker's halved speed | `sithPhysics_UpdateUnderwaterThingPhysics` `0x4f6d80` | M |
 | Particle and explosion life is in seconds, not engine milliseconds | `sithParticle_Update` `0x4f1c30`, `sithExplosion_Update` `0x4fb860` | M |
-| A weapon mover without a separate weapon thing | `sithWeapon_FireProjectile` `0x4d5f20` | L |
+| No weapon thing of the shooter's own: an unplaced shot now leaves the shooter's position as `sithWeapon_WeaponFireProjectile` leaves it (`004d45a0:26-29`), but the weapon thing's own position, mount and puppet (`sithWeapon_SyncPuppet`'s model) are not modelled | `sithWeapon_FireProjectile` `0x4d5f20` | L |
 
 The AI awareness remainders (`0x4f2c30` adjoin centre, row 210) wait on the user's choice.
 
