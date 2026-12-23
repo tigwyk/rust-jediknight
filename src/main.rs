@@ -26334,11 +26334,22 @@ fn power_keys(keys: Res<ButtonInput<KeyCode>>, sim: Option<ResMut<Sim>>, world: 
                     rt.sith_inventory_select_power_prior(player);
                 }
             }
-            for key in [KeyCode::Semicolon, KeyCode::KeyQ] {
+            for key in [KeyCode::Backquote, KeyCode::KeyQ] {
                 if keys.just_pressed(key) {
                     rt.sith_inventory_select_power_following(player);
                 }
             }
+            // `sithControl_RegisterKeyboardBindings`: control `0x19` (the next item) is DIK `0x13`
+            // (R) or `0x1b` (`]`), `0x1a` (the previous item) is `0x1a` (`[`), and `0x1b` (the
+            // item key) is `0x1c` (Enter).
+            if keys.just_pressed(KeyCode::KeyR) || keys.just_pressed(KeyCode::BracketRight) {
+                let found = rt.sith_inventory_find_next_type_id(rt.cur_item, 2);
+                rt.sith_inventory_select_item(player, found);
+            }
+            if keys.just_pressed(KeyCode::BracketLeft) {
+                rt.sith_inventory_select_item_prior(player);
+            }
+            rt.item_key(player, keys.pressed(KeyCode::Enter));
         }
     }
     let level = &*world;
@@ -32667,9 +32678,9 @@ mod registration_tests {
             })
             .insert_resource(ButtonInput::<KeyCode>::default())
             .add_systems(Update, power_keys);
-        // F ("force") and `;` (control `0x1f`) in one frame.
+        // F ("force") and `` ` `` (control `0x1f`, DIK `0x28`) in one frame.
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyF);
-        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Semicolon);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Backquote);
         app.update();
         let (cur_power, power_active) = { let rt = handle.borrow(); (rt.cur_power, rt.power_active) };
         assert_eq!((cur_power, power_active), (22, false), "the key first, then the walk cleared its word");

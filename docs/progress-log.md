@@ -13309,3 +13309,36 @@ Readings: 662 tests pass. The `--ai`, `--cog-check`, `--save`, `--pickup`, `--we
 `--difficulty 2`. The route gate passes its oracle. The audio gate reads as it does on `main`
 (#209). The encounter gate was not run: it opens a window. Which actors in the other levels carry
 the typeflag was read from level 1's files only.
+## The item keys (backlog: tier 1, item 11)
+The player's inventory controls (unnamed in `decomp/`, `0x4d2920`-`0x4d3013`) read three item keys
+after the force key:
+- Control `0x19` (`004d2e43`-`004d2ea9`) steps to the next item: `sithInventory_FindNextTypeID`
+  (`0x4d1180`) from the current item, with the mask `2`, then `sithInventory_SelectItem`
+  (`0x4d1440`).
+- Control `0x1a` (`004d2eab`-`004d2f6b`) walks back: the bins below the current item, then from
+  199 down to the one above it, for a bin with flag `2` that is available; with none it calls
+  `SelectItem(player, -1)`, which changes nothing.
+- Control `0x1b` (`004d2aa7`-`004d2b8f`) is the item key, the force key's shape on the current
+  item: `activated` with a `1` in the slot on the press, behind the bin's availability and its wait
+  time, and `deactivated` with a `0` on the release. The word is `DAT_008339e8`; the force key's is
+  `DAT_008339e4`, which an earlier note had the other way round.
+`sithInventory_SelectItem` takes a bin that is registered (flag `1`) and available. The old item's
+Cog hears `deselected`; while the force key is held it also hears `deactivated` and that key's word
+clears. The new item's Cog hears `selected`. `sithInventory_FindNextTypeID` returns the first bin
+after the current one, wrapping to the bins before it, whose flags carry the mask and `1` and that
+is available, or -1.
+`sithControl_RegisterKeyboardBindings` gives the three their keys: `0x19` is DIK `0x13` (R) or
+`0x1b` (`]`), `0x1a` is `0x1a` (`[`), `0x1b` is `0x1c` (Enter). The port binds those. The same
+table showed a slip beside them: control `0x1f`, the walk to the following power, is DIK `0x28`,
+the grave key, where the port had the semicolon. That is corrected.
+The forced player's release (`004d2964`-`004d29d7`) walks the control table's rows and releases
+each one a key holds, the item key's row among them. `power_key` now does that through
+`release_item`, and its shortcut note is gone.
+`shortcut:` `cur_item` is not saved. The per-bin keys (`0x2a + n`, `sithInventory_KeybindInit`
+`0x4d3120`) have no default DIK bind and are not bound. The walks step once per press, where the
+engine steps once per key repeat.
+Test `items_are_selected_and_the_item_key_reaches_the_current_one`: the next item and its wrap, the
+two skipped bins, the walk back and its wrap, `selected`, `deselected` and the force key's release,
+the item key's press and release, a bin the player lacks, and the forced player's release.
+passes its oracle. The audio gate reads as it does on `main` (#209). No headless check presses an
+item key; none was played, and no shipped `items.dat` row was checked for flag `2`.
