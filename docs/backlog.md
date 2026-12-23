@@ -123,7 +123,6 @@ rows that still name a remainder. Small ones first:
 | `SlideWall` ends after one lap when every corner lies on the first | `sithSurface_SlideWall` `0x4efb20` | S |
 | A puppet row without `0x20` loops and holds; the port ends at key + 0.25 s | `sithPuppet_UpdatePuppet` `0x4e3de0` | S |
 | Particle and explosion life is in seconds, not engine milliseconds | `sithParticle_Update` `0x4f1c30`, `sithExplosion_Update` `0x4fb860` | M |
-| A weapon mover without a separate weapon thing | `sithWeapon_FireProjectile` `0x4d5f20` | L |
 
 The AI awareness remainders (`0x4f2c30` adjoin centre, row 210) wait on the user's choice.
 
@@ -141,7 +140,13 @@ port has no netcode, so these are gaps only if multiplayer is wanted.
 - `sithAI_CanWalk_ExplicitSector` (`0x4eb640`) attach out-parameter: the retail image has two call sites,
   `0x50ad1d` (`sithAI_CanWalk`, third argument 0) and `0x50ae71` in the `jump` handler (`0x50abf0`), which passes a
   stack local that no instruction between that call and the next one reads. No reachable caller uses the value.
-- `sithAI_Create` (`0x4e9cb0:16,30`) clearing control type `+0x14` for a thing without a class: the port keeps no
+- `sithWeapon_FireProjectile` (`0x4d5f20`) spawning at the weapon thing when the offset is the sentinel:
+  the port's stand-in (`body + forward`, `z + 0.1`, `Runtime`'s projectile spawn) runs only for a shooter
+  whose template has no `fireoffset=`, inherited or own. A scan of the 35 shipped `.jkl` template sections
+  in the retail GOBs finds 314 actor templates: the 186 without a `fireoffset` are the unarmed ones (fists,
+  civilians, droids), and every armed one (the stormtroopers, `tuskan`, `reeyees`, `greedo`, the turrets,
+  the probes) carries it. No shipped shooter reaches the stand-in.
+- `sithAI_Create` (`0x4e9cb0:16,30)` clearing control type `+0x14` for a thing without a class: the port keeps no
   control type (an actor is a thing in `Runtime::ai`), so there is no word to clear and no reader of one.
 - `GetAutoReload` (58 calls, every `pow_*.cog`): `sithWeapon_InitDefaults` sets it to 0, so the port's `0.0`
   is the engine's default. Only the option toggle is missing.

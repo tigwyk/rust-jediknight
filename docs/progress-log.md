@@ -13316,3 +13316,8 @@ sender type's bit against the link's `mask=`, with two tests holding it. Row 199
 "A dead player reads no controls" also closed the backlog's `ResetThingMovement` thrust item (the
 walker's thrust is the withheld input). "An AI created without a class" is moved to checked: the port has no
 control type to clear.
+
+**Checked, no code.** "A weapon mover without a separate weapon thing" (the `0x4d5f20` sentinel
+offset, roadmap row 188's until-column) is moved to checked. The stand-in runs only for a shooter with no
+`fireoffset=`, and a scan of the 35 shipped `.jkl` template sections in the retail GOBs shows every armed
+actor template carries one (186 of 314 actor templates lack it: the unarmed ones).
