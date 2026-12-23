@@ -11400,6 +11400,10 @@ impl Runtime {
             let rt = world.borrow();
             body.water = rt.in_water(solids, body.sector, feet, &rt.sector_flags);
         }
+        // The look this frame's controls asked for, before the read-back below replaces it with the
+        // thing's published pitch: the two differ when the player moved the view.
+        let incoming_pitch = body.pitch;
+        let mut published_pitch = incoming_pitch;
         if std::env::var_os("BK_WALK_TRACE").is_some() {
             eprintln!(
                 "walk trace: water {} sector {} (gate flags {:#x})",
@@ -11414,12 +11418,16 @@ impl Runtime {
                 let thing = &mut rt.things[index];
                 body.yaw = thing.yaw.to_radians();
                 body.pitch = (thing.pitch + thing.head_pitch).to_radians();
+                published_pitch = body.pitch;
                 thing.vel = [body.vel[0], body.vel[1], body.vy];
                 body.published_vel = thing.vel;
                 thing.flags = state.flags;
                 thing.phys_flags = state.phys_flags;
                 thing.floor_attach = state.attach;
                 thing.attach_flags = state.attach_flags;
+            }
+            if let Some(index) = rt.local_player() {
+                rt.sith_control_player_look(index, incoming_pitch, published_pitch, &mut body.pitch, dt, input.forward);
             }
             rt.publish_player(body);
             body.published_pose = rt.local_player().map(|i| (rt.things[i].pos, body.sector));
@@ -12943,6 +12951,53 @@ impl Runtime {
             && self.templates.get(index).is_some_and(|n| self.template_puppet.contains(n))
         {
             self.sith_puppet_play_mode(index, 0x14);
+        }
+    }
+
+    /// `sithControl_PlayerLook`'s recentre (`0x4d8f40`) and the flag `sithControl_PlayerMovement`
+    /// (`0x4d8a00`) sets for it, in the engine's order: the callback runs `PlayerLook` first.
+    ///
+    /// With the option word's `0x10` (`DAT_008bd020`, `0x24` by default in `sithControl_DefaultInit`
+    /// `0x4d70c0`), a forward axis over 0.2 sets typeflag `2`, unless `0x10` is set. A player whose
+    /// typeflags carry `1` (`walkplayer` ships `typeflags=0x1`) and `2` walks its head pitch to 0 by
+    /// `dt * 180` degrees a frame and snaps at the end; then `2` is cleared and `0x10` set.
+    /// `sithActor_SetHeadPYR` (`0x4ed280`) clears `0x10` and the look path clears `2`, so a changed
+    /// look re-arms the recentre: here a pitch that differs from the published one.
+    pub(crate) fn sith_control_player_look(
+        &mut self,
+        player: usize,
+        incoming_pitch: f32,
+        published_pitch: f32,
+        pitch: &mut f32,
+        dt: f32,
+        forward: f32,
+    ) {
+        let Some(thing) = self.things.get_mut(player) else { return };
+        if (incoming_pitch - published_pitch).abs() > 1e-4 {
+            thing.type_flags &= !(2 | 0x10);
+        }
+        let types = thing.type_flags;
+        if types & 1 != 0 && types & 2 != 0 {
+            let current = pitch.to_degrees();
+            let step = dt * 180.0;
+            let away = -current;
+            let mut delta = -step;
+            if -step <= away {
+                delta = away;
+                if step < away {
+                    delta = step;
+                }
+            }
+            if delta.abs() <= 1e-5 {
+                *pitch = 0.0;
+                thing.type_flags = types & !2 | 0x10;
+            } else {
+                *pitch = (current + delta).to_radians();
+                thing.type_flags = types & !0x10;
+            }
+        }
+        if forward > 0.2 && thing.type_flags & 0x10 == 0 {
+            thing.type_flags |= 2;
         }
     }
 
@@ -19621,6 +19676,57 @@ fn vector(args: &[Value], op: fn(f64, f64) -> f64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `sithControl_PlayerLook`'s recentre (`0x4d8f40`): walking forward levels the look once.
+    #[test]
+    fn walking_forward_recentres_the_players_look_once() {
+        let mut rt = door_runtime();
+        rt.things[0].type_flags = 1;
+        let mut pitch = 30f32.to_radians();
+        let deg = |pitch: f32| (pitch.to_degrees() * 1000.0).round() / 1000.0;
+        let frame = |rt: &mut Runtime, pitch: &mut f32, forward: f32| {
+            let was = *pitch;
+            rt.sith_control_player_look(0, was, was, pitch, 1.0 / 60.0, forward);
+        };
+        // Standing still, and a forward axis of exactly 0.2: no flag and no move.
+        for _ in 0..10 {
+            frame(&mut rt, &mut pitch, 0.0);
+            frame(&mut rt, &mut pitch, 0.2);
+        }
+        assert_eq!((deg(pitch), rt.things[0].type_flags), (30.0, 1));
+        // Walking: the first frame only arms the flag, then the look walks 3 degrees a frame to 0.
+        frame(&mut rt, &mut pitch, 1.0);
+        assert_eq!((deg(pitch), rt.things[0].type_flags), (30.0, 3), "armed");
+        let mut steps = 0;
+        while rt.things[0].type_flags & 2 != 0 {
+            frame(&mut rt, &mut pitch, 1.0);
+            steps += 1;
+            assert!(steps < 20, "still recentring at {} degrees", pitch.to_degrees());
+        }
+        // Nine frames of -3, one that snaps the last 3, and one that marks it centred.
+        assert_eq!((deg(pitch), steps), (0.0, 11));
+        assert_eq!(rt.things[0].type_flags, 0x11, "centred: `0x10` set and `2` cleared");
+        // Still walking: it stays level and nothing arms a second recentre.
+        for _ in 0..10 {
+            frame(&mut rt, &mut pitch, 1.0);
+        }
+        assert_eq!((deg(pitch), rt.things[0].type_flags), (0.0, 0x11));
+        // A changed look clears both bits and walking arms the recentre again.
+        pitch = 12f32.to_radians();
+        rt.sith_control_player_look(0, pitch, 0.0, &mut pitch, 1.0 / 60.0, 1.0);
+        assert_eq!(rt.things[0].type_flags, 3, "a changed look re-armed it");
+        for _ in 0..6 {
+            frame(&mut rt, &mut pitch, 1.0);
+        }
+        assert_eq!((deg(pitch), rt.things[0].type_flags), (0.0, 0x11));
+        // Below the look's own typeflag `1` the engine reads no recentre.
+        pitch = 30f32.to_radians();
+        rt.things[0].type_flags = 0;
+        for _ in 0..10 {
+            frame(&mut rt, &mut pitch, 1.0);
+        }
+        assert_eq!(deg(pitch), 30.0);
+    }
 
     fn add_spawn_slots(rt: &mut Runtime, count: usize) {
         let start = rt.things.len();
