@@ -3128,9 +3128,16 @@ pub struct Runtime {
     /// which `sithInventory_SelectPower` (`0x4d3330`) sets. `sithInventory_ResetInventory`
     /// (`0x4d2560`) starts a new game at 0.
     pub cur_power: i32,
-    /// `DAT_008339e8`: the "force" key (`0x20`) is held and its `activated` went to the current
+    /// `DAT_008339e4`: the "force" key (`0x20`) is held and its `activated` went to the current
     /// power's Cog, so the Cog has had the press and awaits the release.
     pub power_active: bool,
+    /// The current item (`playerInfo + 0x1348`), which `sithInventory_SelectItem` (`0x4d1440`)
+    /// sets. -1 until one is selected.
+    /// shortcut: not saved, where the engine's player state is.
+    pub cur_item: i32,
+    /// `DAT_008339e8`: the "item" key (`0x1b`) is held and its `activated` went to the current
+    /// item's Cog, so the Cog has had the press and awaits the release.
+    pub item_active: bool,
     /// Hits that wait for the Cog host: a cog-linked thing's `damaged` handlers run inside the hit
     /// and the player's item Cogs broadcast from inside theirs ([`Self::flush_damage`]); what is
     /// left when the update ends lands without a host.
@@ -4319,6 +4326,8 @@ impl Runtime {
             bin_fire: BTreeMap::new(),
             cur_power: 0,
             power_active: false,
+            cur_item: -1,
+            item_active: false,
             pending_damage: Vec::new(),
             in_thing_update: false,
             flush_at_hand: false,
@@ -14384,13 +14393,95 @@ impl Runtime {
     /// bin, 3, player, 0)`. A release that finds it set clears it at once, then sends the same
     /// with `deactivated` (0x15) and a `0` in the slot the press has `1` in.
     /// Answers `false` for a forced player, whose frame reads no walk key either (`004d300c`).
+    /// `sithInventory_SelectItem` (`0x4d1440`): a registered (`items.dat` flag `1`) and available
+    /// bin becomes the current item. The old one's Cog hears `deselected`; while the "force" key
+    /// is held (`DAT_008339e4`) it also hears `deactivated` and the key's word clears. The new
+    /// one's Cog hears `selected`. Each message is `SendMessage(cog, msg, 1, bin, 3, player, 0)`.
+    pub(crate) fn sith_inventory_select_item(&mut self, player: usize, bin: i32) {
+        if bin < 0 || !self.item_flags.get(&bin).is_some_and(|flags| flags & 1 != 0) || !self.inventory_available(bin)
+        {
+            return;
+        }
+        let current = self.cur_item;
+        if let Some(cog) = self.bin_cog(current) {
+            self.sith_weapon_send(cog, "deselected", current, player);
+        }
+        if self.power_active && let Some(cog) = self.bin_cog(current) {
+            self.sith_weapon_send(cog, "deactivated", current, player);
+            self.power_active = false;
+        }
+        if let Some(cog) = self.bin_cog(bin) {
+            self.sith_weapon_send(cog, "selected", bin, player);
+        }
+        self.cur_item = bin;
+    }
+
+    /// `sithInventory_FindNextTypeID` (`0x4d1180`): the first bin after `current`, wrapping to the
+    /// bins before it, whose `items.dat` flags carry `mask` and `1` and that is available. -1 when
+    /// there is none.
+    pub(crate) fn sith_inventory_find_next_type_id(&self, current: i32, mask: u32) -> i32 {
+        let fits = |bin: i32| {
+            self.item_flags.get(&bin).is_some_and(|flags| flags & mask != 0 && flags & 1 != 0)
+                && self.inventory_available(bin)
+        };
+        ((current + 1)..200)
+            .find(|bin| fits(*bin))
+            .or_else(|| (0..current.max(0)).find(|bin| fits(*bin)))
+            .unwrap_or(-1)
+    }
+
+    /// The item walk on control `0x1a` (`004d2ecd`-`004d2f40`): the previous bin with flag `2`
+    /// that is available, searching the bins below the current item and then from 199 down to the
+    /// one above it. With none, `sithInventory_SelectItem(player, -1)` leaves the item as it is.
+    pub(crate) fn sith_inventory_select_item_prior(&mut self, player: usize) {
+        let current = self.cur_item;
+        let fits = |bin: i32| self.item_flags.get(&bin).is_some_and(|flags| flags & 2 != 0) && self.inventory_available(bin);
+        let found = (0..current.max(0))
+            .rev()
+            .find(|bin| fits(*bin))
+            .or_else(|| ((current + 1)..=199).rev().find(|bin| fits(*bin)))
+            .unwrap_or(-1);
+        self.sith_inventory_select_item(player, found);
+    }
+
+    /// The "item" key (`0x1b`), `004d2aa7`-`004d2b8f`: the force key's shape on the current item.
+    /// A press sends its Cog `activated` with a `1` in the slot unless the bin is waiting to fire;
+    /// the release sends `deactivated` with a `0`. A held key does not press twice.
+    pub(crate) fn item_key(&mut self, player: usize, held: bool) {
+        if !held {
+            self.release_item(player);
+            return;
+        }
+        let bin = self.cur_item;
+        if !self.item_active {
+            self.item_active = true;
+            let waiting = self.bin_fire.get(&bin).is_some_and(|fire| self.time < fire.next_fire);
+            if bin >= 0 && !waiting && self.inventory_available(bin) && let Some(cog) = self.bin_cog(bin) {
+                self.send_slot(cog, "activated", bin, player, 1);
+            }
+        }
+    }
+
+    /// The item key's release (`004d2a37`-`004d2aa6`).
+    fn release_item(&mut self, player: usize) {
+        let bin = self.cur_item;
+        if self.item_active {
+            self.item_active = false;
+            if bin >= 0 && self.inventory_available(bin) && let Some(cog) = self.bin_cog(bin) {
+                self.send_slot(cog, "deactivated", bin, player, 0);
+            }
+        }
+    }
+
     pub(crate) fn power_key(&mut self, player: usize, held: bool) -> bool {
         // `004d294d`: a player with typeflag `0x200000` has the key read nothing. A held power is
-        // released (`004d29d9`-`004d2a37`) with the same test the release below makes.
-        // shortcut: the loop before it (`004d2964`-`004d29d7`) also releases the bins a key holds
-        // active; the port has no item key, so there are none to release.
+        // released (`004d29d9`-`004d2a37`) with the same test the release below makes, and the row
+        // loop before it (`004d2964`-`004d29d7`) releases the item key's row the same way.
         let forced = self.things.get(player).is_some_and(|thing| thing.type_flags & 0x20_0000 != 0);
         let bin = self.cur_power;
+        if forced {
+            self.release_item(player);
+        }
         if forced || !held {
             if self.power_active {
                 self.power_active = false;
@@ -23376,6 +23467,67 @@ mod tests {
             }
         }
     }
+    /// `sithInventory_SelectItem` (`0x4d1440`), `FindNextTypeID` (`0x4d1180`) and the "item" key.
+    #[test]
+    fn items_are_selected_and_the_item_key_reaches_the_current_one() {
+        let (mut rt, player) = selection_runtime();
+        // Items (`items.dat` flag 2) 40 and 41, a registered bin that is not an item, and an item
+        // the player does not have.
+        for bin in [40, 41, 42, 43] {
+            rt.item_flags.insert(bin, 3);
+            rt.inv.insert(bin, 1.0);
+            rt.bin_cog_index.insert(bin, bin + 9);
+        }
+        rt.item_flags.insert(42, 1);
+        for (bin, available) in [(40, true), (41, true), (42, true), (43, false)] {
+            rt.inv_available.insert(bin, available);
+        }
+        let sent = |rt: &mut Runtime| {
+            rt.pending_messages
+                .drain(..)
+                .map(|(_, label, _, _, id)| (label, id.map(|id| (id.source, id.source_type))))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!((rt.cur_item, rt.sith_inventory_find_next_type_id(-1, 2)), (-1, 40));
+        rt.sith_inventory_select_item(player, 40);
+        assert_eq!((rt.cur_item, sent(&mut rt)), (40, vec![("selected", Some((40, 1)))]));
+        // The next item after 41 wraps to 40; the other two bins are skipped.
+        assert_eq!(rt.sith_inventory_find_next_type_id(40, 2), 41);
+        assert_eq!(rt.sith_inventory_find_next_type_id(41, 2), 40);
+        rt.sith_inventory_select_item(player, 41);
+        assert_eq!(sent(&mut rt), [("deselected", Some((40, 1))), ("selected", Some((41, 1)))]);
+        rt.item_key(player, true);
+        assert_eq!(sent(&mut rt), [("activated", Some((41, 1)))]);
+        rt.item_key(player, true);
+        assert!(sent(&mut rt).is_empty(), "a held key does not activate twice");
+        rt.item_key(player, false);
+        assert_eq!(sent(&mut rt), [("deactivated", Some((41, 0)))]);
+        // The previous item of 41 is 40, and of 40 it wraps to 41.
+        rt.sith_inventory_select_item_prior(player);
+        assert_eq!(rt.cur_item, 40);
+        rt.sith_inventory_select_item_prior(player);
+        assert_eq!(rt.cur_item, 41);
+        assert!(sent(&mut rt).len() == 4);
+        // An item the player does not have is not selected. A selection while the "force" key is
+        // held also releases that key.
+        rt.sith_inventory_select_item(player, 43);
+        assert_eq!((rt.cur_item, sent(&mut rt)), (41, vec![]));
+        rt.power_active = true;
+        rt.sith_inventory_select_item(player, 40);
+        assert_eq!(
+            sent(&mut rt),
+            [("deselected", Some((41, 1))), ("deactivated", Some((41, 1))), ("selected", Some((40, 1)))]
+        );
+        assert!(!rt.power_active);
+        // A forced player's frame releases a held item key too (`004d2964`-`004d29d7`).
+        rt.item_key(player, true);
+        assert_eq!(sent(&mut rt), [("activated", Some((40, 1)))]);
+        rt.things[player].type_flags |= 0x20_0000;
+        assert!(!rt.power_key(player, false));
+        assert_eq!(sent(&mut rt), [("deactivated", Some((40, 0)))]);
+        assert!(!rt.item_active);
+    }
+
     /// `sithInventory_SelectPower` (`0x4d3330`), `SelectPowerPrior` (`0x4d1a30`),
     /// `SelectPowerFollowing` (`0x4d1b90`) and the "force" key: each message as `SendMessage(cog,
     /// msg, 1, bin, 3, player, 0)`, and the key's release with a `0` in that slot.
