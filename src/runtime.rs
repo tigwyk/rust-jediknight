@@ -3334,6 +3334,9 @@ pub struct Runtime {
     pub template_jumpspeed: BTreeMap<String, f32>,
     /// Redbook music: `(start track, end track, loop-back track)` as `PlaySong` set it.
     pub music: Option<(i32, i32, i32)>,
+    /// A restore stopped a song that was playing: the app's music system resumes it 5 s back
+    /// (`sithSoundMixer_ResumeMusic(1)`, `0x4db0f0`), then clears this.
+    pub music_resume: bool,
     /// `jkEndLevel(flag)`: the level is finished; the campaign advances when the app notices.
     /// The engine registers the verb as `jkendlevel` (`jkCog.c`), and a level's final script
     /// is what calls it.
@@ -4431,6 +4434,7 @@ impl Runtime {
             end_level_called: false,
             autosave: false,
             music: None,
+            music_resume: false,
             music_volume: 1.0,
             template_maxthrust: level
                 .templates
