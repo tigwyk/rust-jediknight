@@ -147,7 +147,6 @@ rows that still name a remainder. Small ones first:
 
 | Item | Engine | Size |
 |---|---|---|
-| Music does not resume after a restore | `sithSoundMixer_ResumeMusic` `0x4db0f0` | S |
 | `SlideWall` ends after one lap when every corner lies on the first | `sithSurface_SlideWall` `0x4efb20` | S |
 | A puppet row without `0x20` loops and holds; the port ends at key + 0.25 s | `sithPuppet_UpdatePuppet` `0x4e3de0` | S |
 | An AI created without a class keeps the port's `None`; the engine clears control type `+0x14` | `sithAI_Create` `0x4e9cb0` | S |

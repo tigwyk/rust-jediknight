@@ -14215,10 +14215,18 @@ fn restore_game(
     let file_name = |s: &str| s.rsplit(['/', '\\']).next().unwrap_or(s).to_ascii_lowercase();
     if file_name(&level) == file_name(here) || level.is_empty() {
         let Some(world) = world else { return false };
+        // The song is the mixer's, not the save's: `sithGamesave_Restore` stops it and
+        // `sithSoundMixer_ResumeMusic(1)` (`0x4db0f0`) starts the same one again 5 s back
+        // (`DAT_00522f64`). The snapshot carries the song as it was when the save was taken, so the
+        // one playing now is kept over it.
+        let song = sim.world.borrow().music;
         if let Err(error) = restore_sim(sim, world, &snapshot) {
             println!("restore: could not restore `{}`: {error}", path.display());
             return false;
         }
+        let mut rt = sim.world.borrow_mut();
+        rt.music_resume = rt.music.is_some() && song.is_some();
+        rt.music = song;
         println!("restore: loaded `{}` in place ({} things)", path.display(), snapshot.things.len());
     } else {
         pending.0 = Some(snapshot);
@@ -28000,6 +28008,18 @@ fn music_follows_scripts(
     mut sinks: Query<&mut AudioSink>,
 ) {
     let (Some(sim), Some(dir)) = (sim, dir) else { return };
+    // `sithSoundMixer_ResumeMusic(1)` (`0x4db0f0`), after a restore: the song the restore stopped
+    // plays again from 5 s before (`_DAT_00835fd8 = DAT_00836c18 - _DAT_00522f64`, 5.0).
+    if std::mem::take(&mut sim.world.borrow_mut().music_resume)
+        && let Some((_, entity, _)) = state.playing
+        && let Ok(sink) = sinks.get_mut(entity)
+    {
+        let back = sink.position().saturating_sub(std::time::Duration::from_secs(5));
+        match sink.try_seek(back) {
+            Ok(()) => println!("music: resumed at {:.1} s", back.as_secs_f32()),
+            Err(error) => println!("music: could not resume at {:.1} s: {error}", back.as_secs_f32()),
+        }
+    }
     // A finished track advances to the next in the range, wrapping at `to` to `from`, which is what
     // `stdMci_Play(from, to)` does. The mixer owns the wrap, so the sink is only asked when empty.
     if let Some((_, entity, _)) = state.playing
