@@ -2440,6 +2440,16 @@ impl Default for PlayerInput {
     }
 }
 
+/// `sithPhysics_UpdateUnderwaterThingPhysics` (`0x4f6d80`) for a step: the drag is `airdrag * 4`
+/// (`_DAT_005231b4`) and the thrust is the thing's own (`+0x144 + 0x148`, the land walk's, which
+/// `sithControl_PlayerMovement` `0x4d8a00` scales by nothing under water). `walk_step` adds
+/// `target * drag`, so the target that keeps the land thrust is `target * thrust_drag / drag`.
+/// Answers `(target, drag)` for the step.
+fn underwater_step(target: [f32; 2], thrust_drag: f32, air_drag: f32) -> ([f32; 2], f32) {
+    let drag = air_drag * 4.0;
+    (target.map(|t| t * thrust_drag / drag), drag)
+}
+
 /// Map input in the body's frame to a world-space horizontal target.
 ///
 /// The engine's basis has `forward = (-sin yaw, cos yaw)` and `right = (cos yaw, sin yaw)`;
@@ -11149,7 +11159,6 @@ impl Runtime {
             input.strafe,
             input.multiplier,
             input.crouch,
-            body.water,
         );
         // A force-speed term adds to `maxThrust` in the engine, so it scales both axes.
         let force = if input.extra_speed > 0.0 {
@@ -11159,6 +11168,17 @@ impl Runtime {
         };
         let target = walk_target(along * force, across * force, input.yaw);
         let drag = if body.grounded { rules.drag } else { rules.air_drag };
+        // `sithPhysics_UpdateUnderwaterThingPhysics` (`0x4f6d80:103-105`): an unattached body in
+        // water takes `airdrag * 4` (`_DAT_005231b4`) as its drag, and `sithControl_PlayerMovement`
+        // (`0x4d8a00`) gives its thrust no water factor. So the thrust a step adds stays the land
+        // one (`target * drag`) and only the drag quadruples: `walk_step` adds `target * drag`, so
+        // the target that keeps the thrust is scaled by the drag's ratio. The steady speed is a
+        // quarter of the air's, reached four times as fast.
+        let (target, drag) = if body.water && body.attach.is_none() {
+            underwater_step(target, rules.drag, rules.air_drag)
+        } else {
+            (target, drag)
+        };
         let height = {
             let rt = world.borrow();
             rt.thing_height(rt.local_player(), radius)
@@ -11241,7 +11261,7 @@ impl Runtime {
             // physflag `0x100000` and no upward thrust of the body's own (the walker has no swim keys),
             // a rise slower than `dt * 0.2` (`0x5231bc`) is dropped and the body is lifted toward
             // 0.01 (`0x5231b8`) under the surface by at most `dt * 0.2`.
-            // shortcut: the horizontal half (drag, `thrust * 0.6`) stays the walker's halved speed.
+            // The horizontal half is the step's own (`target` and `drag` above).
             // `sithPhysics_UpdateThing`'s routing (`0x4f5900:22-29`) tests the attach first: an
             // attached body keeps the floor hold even under water (it wades), and only an
             // unattached one takes the underwater model.
@@ -29127,8 +29147,11 @@ mod tests {
         );
     }
 
+    /// `sithPhysics_UpdateThing`'s routing (`0x4f5900:22-29`) tests the attach first, so a body
+    /// walking on a water surface is attached and wades at its land speed; `sithControl_PlayerMovement`
+    /// gives no water factor. Only an unattached body in water takes the underwater model.
     #[test]
-    fn step_player_halves_the_walk_in_water() {
+    fn step_player_wades_at_land_speed_on_a_water_floor() {
         let solids = floor_room();
         let rules = crate::Rules::from_level(&Level::default());
         let input = PlayerInput {
@@ -29161,9 +29184,30 @@ mod tests {
         let wet_speed = speed(wet_rt, &mut wet);
         assert!(wet.water, "the body on a water surface is not wet");
         assert!(
-            (wet_speed - dry_speed * 0.5).abs() < dry_speed * 0.1,
-            "water walked at {wet_speed:.3} against {dry_speed:.3} dry"
+            (wet_speed - dry_speed).abs() < dry_speed * 0.02,
+            "wading walked at {wet_speed:.3} against {dry_speed:.3} dry"
         );
+    }
+
+    /// `sithPhysics_UpdateUnderwaterThingPhysics` (`0x4f6d80`): the drag is `airdrag * 4` and the
+    /// thrust the land one, so a swimming body settles at a quarter of its land thrust's speed over
+    /// the drag and gets there four times as fast.
+    #[test]
+    fn an_unattached_body_in_water_takes_four_times_the_drag_and_the_land_thrust() {
+        let (target, drag) = underwater_step([1.2, 0.0], 3.4, 1.0);
+        assert_eq!(drag, 4.0, "airdrag * 4");
+        assert!((target[0] * drag - 1.2 * 3.4).abs() < 1e-5, "the step's thrust {} is not the land 4.08", target[0] * drag);
+        assert!((target[0] - 1.02).abs() < 1e-5, "the steady speed {}", target[0]);
+        // Three sub-steps of `(v + 4.08 * 0.02) * (1 - 4 * 0.02)`: 0.0751, 0.1441, 0.2075.
+        let mut vel = [0.0; 2];
+        let mut rollover = 0.0;
+        integrate_walk(&mut vel, target, drag, 0.072, &mut rollover, None);
+        assert!((vel[0] - 0.2075).abs() < 1e-3, "after three steps: {:.4}", vel[0]);
+        for _ in 0..40 {
+            integrate_walk(&mut vel, target, drag, 0.1, &mut rollover, None);
+        }
+        // The step's rest point is `thrust * (1 - drag * dt) / drag` = 4.08 * 0.92 / 4.
+        assert!((vel[0] - 4.08 * 0.92 / 4.0).abs() < 1e-3, "settled at {:.3}", vel[0]);
     }
 
     #[test]
