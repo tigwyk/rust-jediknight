@@ -79,6 +79,9 @@ pub struct ThingSolid {
     pub owner: Option<usize>,
     /// The owner's signature (`+0x84`) as the thing recorded it at creation.
     pub owner_signature: Option<u32>,
+    /// The thing's own signature (`+0x74`), which the owner-chain test sets the mover's recorded
+    /// owner signature against when the counterpart is the owner itself (`0x4e8430:89`).
+    pub signature: u32,
     /// Type 5 (`item`): the (5,10) pair handler `0x4fbe10` always returns 0 — a walker meets an
     /// item's volume, records the contact and passes through; items never stop a move.
     pub item: bool,
@@ -1001,6 +1004,10 @@ pub struct MoveState {
     pub type_flags: u32,
     /// The owner's signature (`+0x84`) as the mover recorded it at creation.
     pub owner_signature: Option<u32>,
+    /// The mover's own signature (`thing + 0x74`), which a weapon's chain sets its recorded owner
+    /// signature against when the mover is the owner itself (`0x4e8430:89`). `None` where the
+    /// builder has no runtime serial to give: that clause then matches the slot alone.
+    pub signature: Option<u32>,
     /// The water-surface distance `sithPhysics_FindFloor`'s water branch records (`thing+0x48`):
     /// how far up the nearest dry-side crossing sits. `None` is the engine's "no crossing found",
     /// which clears the in-water hold.
@@ -1054,18 +1061,22 @@ fn pair_handler_present(mover: u32, hit: u32) -> bool {
 ///   counterpart's owner is the same owner, or is the counterpart itself. "The same owner" is
 ///   the same slot **and** the same recorded serial (`+0x84`), which tells a reused owner slot
 ///   from the owner. A weapon without `0x1` (debris) carries no exclusion and meets its owner.
-///   `mover_index` is the mover's own thing. shortcut: the engine also matches the recorded
-///   serial against the counterpart's own (`+0x74`) in the "is the counterpart" clause; the
-///   port compares the slot there, which is wrong only for a reused slot.
+///   `mover_index` is the mover's own thing. The engine matches the recorded serial against the
+///   counterpart's own (`+0x74`) in both clauses (`puVar7[0x21] != puVar2[0x21]`,
+///   `puVar7[0x21] != puVar2[0x1d]`), so a reused slot is a stranger; `other_signature` is
+///   `None` where the builder has no serial, and that clause then matches the slot alone.
 fn owner_chain_skips(
     owner: Option<usize>,
     owner_signature: Option<u32>,
     other_owner: Option<usize>,
     other_owner_signature: Option<u32>,
     other_index: Option<usize>,
+    other_signature: Option<u32>,
 ) -> bool {
     let Some(owner) = owner else { return false };
-    (other_owner == Some(owner) && owner_signature == other_owner_signature) || other_index == Some(owner)
+    (other_owner == Some(owner) && owner_signature == other_owner_signature)
+        || (other_index == Some(owner)
+            && other_signature.map_or(true, |serial| owner_signature == Some(serial)))
 }
 
 fn mover_thing_admitted(mover: &MoveState, hit: &ThingSolid, flags: u32, mover_index: Option<usize>) -> bool {
@@ -1076,13 +1087,13 @@ fn mover_thing_admitted(mover: &MoveState, hit: &ThingSolid, flags: u32, mover_i
         return false;
     }
     if mover.kind == 3 && mover.type_flags & 1 != 0
-        && owner_chain_skips(mover.owner, mover.owner_signature, hit.owner, hit.owner_signature, Some(hit.index))
+        && owner_chain_skips(mover.owner, mover.owner_signature, hit.owner, hit.owner_signature, Some(hit.index), Some(hit.signature))
     {
         return false;
     }
     // `ThingSolid::owner` is set only when the hit's typeflags carry `0x1`.
     if hit.kind == 3
-        && owner_chain_skips(hit.owner, hit.owner_signature, mover.owner, mover.owner_signature, mover_index)
+        && owner_chain_skips(hit.owner, hit.owner_signature, mover.owner, mover.owner_signature, mover_index, mover.signature)
     {
         return false;
     }
@@ -1825,7 +1836,7 @@ impl LevelGeometry {
     pub fn move_thing(
         &self, sector: usize, pos: [f32; 3], delta: [f32; 3], radius: f32, gates: Gates<'_>, vel: &mut [f32; 3],
     ) -> ([f32; 3], usize, f32) {
-        let mut state = MoveState {
+        let mut state = MoveState { signature: None,
             pos, sector, vel: *vel, remainder: delta, phys_flags: 0x4a4f,
             kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0,
                 owner_signature: None,
@@ -2312,7 +2323,7 @@ impl LevelGeometry {
         // probes and the walker tests), so the values are theirs; FindFloor's attached reach
         // doubles under physflags 0xc0 (`0x4f5550:59-64`), and 0x4a4f takes the doubling. A
         // non-player caller must thread its own flags through here instead.
-        let mut state = MoveState {
+        let mut state = MoveState { signature: None,
             pos: *pos, sector: *sector, vel: *vel, remainder: [0.0; 3], phys_flags: 0x4a4f,
             kind: 10, move_type: 1, collide: 1, flags: 0, attach: *attach, attach_flags: 0,
             water_surface: None, owner: None, type_flags: 0, owner_signature: None,
@@ -3420,7 +3431,7 @@ mod tests {
         let solids = boxed();
         let run = |z: f32, dx: f32| {
             let pos = [0.5, 0.0, z];
-            solids.set_things(vec![ThingSolid {
+            solids.set_things(vec![ThingSolid { signature: 0,
                 centre: pos, origin: pos, radius: 0.125, z_min: z - 0.01, z_max: z + 0.01,
                 item: true, ..gate_thing(5, 0)
             }]);
@@ -3462,7 +3473,7 @@ mod tests {
 
     /// A walker-shaped mover for the admission tests: type 10, no owner, not attached.
     fn walker() -> MoveState {
-        MoveState {
+        MoveState { signature: None,
             pos: [0.0, 0.0, 0.0], sector: 0, vel: [0.0; 3], remainder: [1.0, 0.0, 0.0],
             phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0,
             attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0, owner_signature: None,
@@ -3515,7 +3526,7 @@ mod tests {
 
     /// One sphere thing mid-room, with the admission words the case under test needs.
     fn gate_thing(kind: u32, thing_flags: u32) -> ThingSolid {
-        ThingSolid {
+        ThingSolid { signature: 0,
             index: 4,
             centre: [1.0, 0.0, 0.0],
             origin: [1.0, 0.0, 0.0],
@@ -3612,8 +3623,17 @@ mod tests {
         // The owner itself.
         let mut owner = gate_thing(10, 0);
         owner.index = 9;
+        owner.signature = 3;
         mover.type_flags = 1;
         assert_eq!(contacts(&mut mover, &mut owner), 0, "the weapon met its own owner");
+        // The owner's slot, reused by a later thing (`+0x74` differs): a stranger (`0x4e8430:89`).
+        owner.signature = 5;
+        assert_eq!(contacts(&mut mover, &mut owner), 1, "the reused owner slot met the bolt");
+        // A weapon that recorded no serial meets the slot's thing too: the words differ.
+        owner.signature = 5;
+        mover.owner_signature = None;
+        assert_eq!(contacts(&mut mover, &mut owner), 1, "a weapon with no recorded serial meets the slot");
+        mover.owner_signature = Some(3);
         mover.owner = Some(8);
         assert_eq!(contacts(&mut mover, &mut owner), 1, "a stranger's body still meets the bolt");
     }
@@ -3698,7 +3718,7 @@ mod tests {
             "the open room is clear"
         );
         // A cog thing between the endpoints blocks (flags 0x2122 admit type 7).
-        solids.set_things(vec![ThingSolid {
+        solids.set_things(vec![ThingSolid { signature: 0,
             index: 7,
             centre: [0.0, 0.0, 0.0],
             origin: [0.0, 0.0, 0.0],
@@ -3722,7 +3742,7 @@ mod tests {
             "a cog thing between item and player blocks the touch"
         );
         // The same volume as an item does not block: only type 7 enters the 0x2000-filtered search.
-        solids.set_things(vec![ThingSolid {
+        solids.set_things(vec![ThingSolid { signature: 0,
             index: 5,
             centre: [0.0, 0.0, 0.0],
             origin: [0.0, 0.0, 0.0],
@@ -3829,7 +3849,7 @@ mod tests {
     #[test]
     fn a_solid_model_blocks_a_body_at_any_height() {
         let mut room = seam_floor();
-        room.set_things(vec![ThingSolid {
+        room.set_things(vec![ThingSolid { signature: 0,
             index: 0,
             centre: [0.0, 0.3, 0.0],
             origin: [0.0, 0.3, 0.0],
@@ -4700,7 +4720,7 @@ mod tests {
             vec![Plane { normal: [0.0, 0.0, -1.0], point: [0.0, 0.0, 0.0], surface: usize::MAX }],
         ];
         room.spheres = vec![([0.0, 0.0, 0.0], 8.0), ([0.0, 0.5, 0.0], 8.0), ([0.0, 1.0, 0.0], 8.0)];
-        room.set_things(vec![ThingSolid {
+        room.set_things(vec![ThingSolid { signature: 0,
             index: 0,
             centre: [0.0, 0.3, -0.5],
             origin: [0.0, 0.3, -0.5],
@@ -4740,7 +4760,7 @@ mod tests {
     fn a_thin_model_leaf_collides_as_its_mesh() {
         // A `collide=3` leaf is its model's faces (`0x5080d0`): two 0.2 x 1.0 quads 0.025 apart,
         // the engine's own door-leaf proportions. The `size=` sphere is only the gate.
-        let leaf = |cx: f32, faces: Vec<Face>| ThingSolid {
+        let leaf = |cx: f32, faces: Vec<Face>| ThingSolid { signature: 0,
             index: 0,
             centre: [cx, 0.0, -0.5],
             origin: [cx, 0.0, -0.5],
@@ -4876,7 +4896,7 @@ mod tests {
 
         // `set_things` is the one mutable slice; a clone of the record sees it without a deep clone.
         let shared = geometry.clone();
-        shared.set_things(vec![ThingSolid {
+        shared.set_things(vec![ThingSolid { signature: 0,
             index: 0,
             centre: [1.0, 2.0, 3.0],
             origin: [1.0, 2.0, 3.0],
@@ -4951,7 +4971,7 @@ mod tests {
     #[test]
     fn a_mesh_outside_its_size_sphere_cannot_deflect_the_body() {
         let solids = Solids::default();
-        solids.set_things(vec![ThingSolid {
+        solids.set_things(vec![ThingSolid { signature: 0,
             index: 0,
             centre: [0.0; 3],
             origin: [0.0; 3],
@@ -5029,7 +5049,7 @@ mod tests {
     }
 
     fn contact_model(meshes: Vec<Vec<Face>>) -> ThingSolid {
-        ThingSolid {
+        ThingSolid { signature: 0,
             index: 77, centre: [0.0; 3], origin: [0.0; 3], radius: 4.0,
             z_min: -4.0, z_max: 4.0, sector: 0, half: None, yaw: 0.0,
             angles: [0.0; 3],
@@ -5235,7 +5255,7 @@ mod tests {
     /// A test body for the floor finder: the player's own shape (kind 10, physflags 0x4a4f)
     /// unless a case says otherwise.
     fn floor_state(pos: [f32; 3], attach: Option<Attach>, kind: u32) -> MoveState {
-        MoveState {
+        MoveState { signature: None,
             pos, sector: 0, vel: [0.0; 3], remainder: [0.0; 3], phys_flags: 0x4a4f,
             kind, move_type: 1, collide: 1, flags: 0, attach, attach_flags: 0,
             water_surface: None, owner: None, type_flags: 0, owner_signature: None,
@@ -5285,7 +5305,7 @@ mod tests {
         let solids = Solids::default();
         // A floor top whose polygon starts 0.03 east of the body: the radius-0 ray lands outside
         // it, the 0.065 sphere reaches its edge.
-        solids.set_things(vec![ThingSolid {
+        solids.set_things(vec![ThingSolid { signature: 0,
             index: 77, centre: [0.0; 3], origin: [0.0; 3], radius: 4.0,
             z_min: -4.0, z_max: 4.0, sector: 0, half: None, yaw: 0.0,
             angles: [0.0; 3],
@@ -5372,7 +5392,7 @@ mod tests {
     #[test]
     fn the_fourth_accepted_crossing_resets_velocity_even_with_no_remainder() {
         let solids = corridor();
-        let mut state = MoveState {
+        let mut state = MoveState { signature: None,
             pos: [0.0, -1.0, 0.5], sector: 0, vel: [0.0, 1.0, 0.0], remainder: [0.0; 3],
             phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0,
                 owner_signature: None,
@@ -5407,7 +5427,7 @@ mod tests {
     #[test]
     fn records_are_consumed_nearest_first_with_the_advance_from_the_sub_step_start() {
         let solids = room();
-        let mut state = MoveState {
+        let mut state = MoveState { signature: None,
             pos: [0.0, -1.0, 0.5], sector: 0, vel: [0.0, 1.0, 0.0], remainder: [0.0; 3],
             phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0,
                 owner_signature: None,
@@ -5446,7 +5466,7 @@ mod tests {
     #[test]
     fn containment_failure_restores_the_last_sub_step_start() {
         let solids = corridor();
-        let mut state = MoveState {
+        let mut state = MoveState { signature: None,
             pos: [0.0, -1.0, 0.5], sector: 0, vel: [0.0, 1.0, 0.0], remainder: [0.0; 3],
             phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0,
                 owner_signature: None,
@@ -5475,7 +5495,7 @@ mod tests {
     fn the_find_floor_tail_gates_on_travel_attachment_and_landing_speed() {
         let solids = room();
         let run = |attach: Option<Attach>, attach_flags: u32, phys_flags: u32, vel: [f32; 3], flags: u32| {
-            let mut state = MoveState {
+            let mut state = MoveState { signature: None,
                 pos: [0.0, 0.0, 0.0], sector: 0, vel, remainder: [0.0; 3],
                 phys_flags, kind: 10, move_type: 1, collide: 1, flags: 0,
                 attach, attach_flags, water_surface: None, owner: None, type_flags: 0, owner_signature: None,
@@ -5548,7 +5568,7 @@ mod tests {
     #[test]
     fn the_floor_tail_run_respects_the_attach_state() {
         let solids = room();
-        let mut state = MoveState {
+        let mut state = MoveState { signature: None,
             pos: [0.0, 0.0, -0.94], sector: 0, vel: [0.0; 3], remainder: [0.0; 3],
             phys_flags: 0, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0,
                 owner_signature: None,
@@ -5566,7 +5586,7 @@ mod tests {
 
     #[test]
     fn a_small_nonzero_folded_crease_still_projects_velocity_and_remainder() {
-        let mut state = MoveState {
+        let mut state = MoveState { signature: None,
             pos: [0.0; 3], sector: 0, vel: [-1.0, 0.0, 0.0], remainder: [-1.0, 0.0, 0.0],
             phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0,
                 owner_signature: None,
@@ -5582,7 +5602,7 @@ mod tests {
     /// of outward push (`0x4e9090:38-41` reads 1.0001 unless physflag `0x20` is set).
     #[test]
     fn a_single_face_slide_preserves_the_tangential_component() {
-        let mut state = MoveState {
+        let mut state = MoveState { signature: None,
             pos: [0.0; 3], sector: 0, vel: [-1.0, 0.5, 0.0], remainder: [-1.0, 0.5, 0.0],
             phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0,
                 owner_signature: None,
@@ -5603,7 +5623,7 @@ mod tests {
     /// component at restitution 1.9 instead of cancelling it.
     #[test]
     fn physflag_0x20_bounces_at_restitution_1_9() {
-        let mut state = MoveState {
+        let mut state = MoveState { signature: None,
             pos: [0.0; 3], sector: 0, vel: [-1.0, 0.5, 0.0], remainder: [-1.0, 0.0, 0.0],
             phys_flags: 0x20, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0,
                 owner_signature: None,
@@ -5621,7 +5641,7 @@ mod tests {
     /// the second face, riding the crease.
     #[test]
     fn a_second_face_at_zero_distance_folds_the_crease() {
-        let mut state = MoveState {
+        let mut state = MoveState { signature: None,
             pos: [0.0; 3], sector: 0, vel: [0.0; 3], remainder: [-1.0, -1.0, 0.0],
             phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0,
                 owner_signature: None,
@@ -5653,7 +5673,7 @@ mod tests {
     /// starts a fresh slide instead — the stored crease is replaced and restitution applies.
     #[test]
     fn a_second_face_at_nonzero_distance_starts_a_fresh_crease() {
-        let mut state = MoveState {
+        let mut state = MoveState { signature: None,
             pos: [0.0; 3], sector: 0, vel: [0.0; 3], remainder: [-1.0, -1.0, 0.0],
             phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0,
                 owner_signature: None,
@@ -5674,7 +5694,7 @@ mod tests {
     /// non-physics mover are refused the same way (`0x4e9090:21-23`).
     #[test]
     fn an_approach_under_the_engine_epsilon_or_away_is_refused() {
-        let mut state = MoveState {
+        let mut state = MoveState { signature: None,
             pos: [0.0; 3], sector: 0, vel: [-1.0, 0.0, 0.0], remainder: [-5e-6, 1.0, 0.0],
             phys_flags: 0x4a4f, kind: 10, move_type: 1, collide: 1, flags: 0, attach: None, attach_flags: 0, water_surface: None, owner: None, type_flags: 0,
                 owner_signature: None,
