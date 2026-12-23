@@ -13647,3 +13647,7 @@ system (identical):
   end-of-route settle, by at most 0.005.
 662 tests pass. The nine headless checks pass. The audio gate reads 1 drift and 0 failures for the
 first time since #208; the route gate 0 failures; the encounter gate 0 drifts, 0 failures.
+- The order above re-landed on `main` through #236 with **no oracle moved**: under it the route and
+  audio replays equal the committed fixtures, so the fixture refresh the first landing (#233,
+  reverted by #236) carried is not part of it. #233 was merged by a driver that did not stop on
+  the route gate's 9 mismatches; with its refresh left out the gate passes.
