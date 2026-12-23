@@ -105,7 +105,14 @@ pub const ACTS: &[(u32, i32, Step)] = &[
     // `jkGuiSingleplayer_Show` (0x41a4a0) case 100: New Game. The episode picker next to it
     // (`GUI_CHOOSEEPISODE` on 0x536168) is opened by no row in the recovered graph, so New Game
     // starts the campaign at the first level of the first single-player episode.
-    (0x535e58, 100, Step::NewGame),
+    //
+    // New Game opens the New Player screen (`0x527108`), whose three check boxes are the difficulty
+    // (`jkGuiPlayer_ShowNewPlayer` `0x410870`: the words it reads are the Easy and Medium rows'
+    // own state fields, `DAT_0052730c` and `DAT_00527370`), and whose Ok is the new game.
+    // shortcut: the engine's New Game goes through Choose Player first (`jkGuiPlayer_ShowChoosePlayer`,
+    // not in `decomp/`); the port keeps no player files, so it opens New Player directly.
+    (0x535e58, 100, Step::Open(0x527108)),
+    (0x527108, 1, Step::NewGame),
     // `jkGuiEsc_Show` (0x411c30) case 14 and case 17: reload the level, and abort it. Abort is a
     // return to the main menu, not the `Close` every other `GUI_ABORT` is — the pause menu has a
     // separate "Return To Game" row (id 1) for that.
@@ -198,8 +205,11 @@ mod tests {
         // A tab, then the tab screen's Ok row goes back.
         assert_eq!(step(0x52b588, 103, "GUI_SOUND"), Step::Open(0x527820));
         assert_eq!(step(0x527820, 1, "GUI_OK"), Step::Close);
-        // The boot chain: main -> single player -> New Game, and the pause menu's own actions.
-        assert_eq!(step(0x535e58, 100, "GUI_NEWGAME"), Step::NewGame);
+        // The boot chain: main -> single player -> New Game -> New Player, whose Ok is the new game and whose
+        // Cancel (id -1) goes back.
+        assert_eq!(step(0x535e58, 100, "GUI_NEWGAME"), Step::Open(0x527108));
+        assert_eq!(step(0x527108, 1, "GUI_OK"), Step::NewGame);
+        assert_eq!(step(0x527108, -1, "GUI_CANCEL"), Step::Close);
         assert_eq!(step(0x535e58, 101, "GUI_LOAD"), Step::Nothing);
         // The dev row opens the episode chooser, then the level chooser is its Ok.
         assert_eq!(step(0x535e58, 102, "GUI_DEBUG_PLAY"), Step::Open(0x536168));

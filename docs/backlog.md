@@ -105,6 +105,12 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
     `st2020.ai0` and `st2020.ai2`, before the plain name), the
     the dying player's wider auto-aim cone (`DAT_008bd058`; the port reads its kill flag, not the death camera),
     the new-player menu's choice (`jkGuiPlayer_ShowNewPlayer` `0x410870`) and the player's `jk.cfg`.
+    Easy/Hard aim assist (`sithWeapon_GetAimOrient` `0x4d5c60`, `WeaponFireProjectile` `0x4d45a0`)
+    and the player's `jk.cfg`. The new-player menu's choice is ported (`jkGuiPlayer_ShowNewPlayer`
+    `0x410870`): New Game opens the New Player screen (`0x527108`), Medium checked as the engine
+    opens it, a click checks that row alone, and Ok sets the difficulty from the Easy and Medium
+    rows before the campaign starts. shortcut: no Choose Player screen and no player name, since the
+    port keeps no player files. Not seen in a window.
 13. **Player look** (the head-pitch split ported; **not played**). The control callback `0x4d8520`, the first
     registered (`jkControl_Startup` `0x402860`), calls `sithControl_PlayerLook` (`0x4d8f40`) on
     every live thing. Mouse X is axis 1, which turns the body (`sithControl_PlayerMovement`

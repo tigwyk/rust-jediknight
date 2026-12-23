@@ -13446,3 +13446,30 @@ head takes axis 8's row `0xd` raw, scale 0.4 (`sithControl_DefaultInit`): 0.4 de
 The port's `LOOK_SENSITIVITY` is 0.126 degrees a count for both. What rescales the engine's rows is
 not in `decomp/` (the `jkGuiMouse` functions), the shipped install carries no `jk.cfg`, and
 DirectInput's counts are not winit's deltas, so the port's feel was not changed on those numbers.
+## The New Player screen sets the difficulty (backlog: tier 1, item 12)
+
+`jkGuiPlayer_ShowNewPlayer` (`0x410870`) has two menus. The first (`0x526d98`, Choose Player) is on
+the main menu's Players row. Its case 2 draws a second (`0x527108`, New Player): a name field, the
+label `GUI_DIFFICULTY`, three check boxes `GUI_EASY`, `GUI_MED`, `GUI_HARD`, Cancel and Ok. On Ok
+(`00410870:121-128`) the difficulty word is `2 - (DAT_00527370 != 0)`, or 0 when `DAT_0052730c` is
+set, and `jkPlayer_CreateConf` writes it into the player's file. The two words are the Easy and
+Medium rows' own `+0x10` state fields (`0x5272fc + 0x10`, `0x527360 + 0x10`): Easy checked is 0,
+otherwise Medium checked is 1 and Hard is 2. The screen opens with Medium checked
+(`00410870:85-88`).
+
+The port's New Game row started the campaign directly. It now opens New Player. The screen opens
+with Medium checked; a click on a row checks it and clears the other two (`pick_difficulty`); Ok
+stores the difficulty (`new_player_difficulty`, the engine's two tests) and is the new game, as
+before. Cancel goes back to Single Player.
+
+shortcut: the engine's New Game goes through Choose Player and its name field first
+(`jkGuiPlayer_ShowChoosePlayer`, not in `decomp/`); the port keeps no player files, so New Game
+opens New Player directly and the name field is not read.
+
+Tests: `the_new_player_ok_reads_the_difficulty_rows`, and the nav tests for New Game, Ok and
+Cancel. The boot gate holds the screen's three rows and their order against the executable.
+
+Readings: 663 tests pass. `--ui-audit` and `--boot` pass headless. The `--cog-check`, `--save`,
+`--pickup`, `--weapons`, `--force jump` and `--ai` checks pass headless at the default and with
+`--difficulty 2`. The route gate passes its oracle. The audio gate reads as it does on `main`
+(#209). No windowed check was run, so the screen was not seen drawn or clicked.
