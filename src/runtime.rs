@@ -390,6 +390,25 @@ pub struct ParticleCloud {
     pub radius: f32,
 }
 
+/// The engine's sound-mode table (`0x54b408`): 96 names, the number `PlaySoundClass(thing, mode)`
+/// and `sithSoundClass_PlayModeRandom` (`0x4e6b70`)'s callers index it by. Read from the shipped
+/// image; the port's other callers name their row directly.
+const SOUND_MODES: [&str; 96] = [
+    "--reserved--", "create", "activate", "startmove", "stopmove", "moving", "lwalkhard", "rwalkhard",
+    "lrunhard", "rrunhard", "lwalkmetal", "rwalkmetal", "lrunmetal", "rrunmetal", "lwalkwater",
+    "rwalkwater", "lrunwater", "rrunwater", "lwalkpuddle", "rwalkpuddle", "lrunpuddle", "rrunpuddle",
+    "lwalkearth", "rwalkearth", "lrunearth", "rrunearth", "enterwater", "enterwaterslow", "exitwater",
+    "exitwaterslow", "lswimsurface", "rswimsurface", "treadsurface", "lswimunder", "rswimunder",
+    "treadunder", "jump", "jumpmetal", "jumpwater", "jumpearth", "landhard", "landmetal", "landwater",
+    "landpuddle", "landearth", "landhurt", "hithard", "hitmetal", "hitearth", "deflected", "scrapehard",
+    "scrapemetal", "scrapeearth", "hitdamaged", "falling", "corpsehit", "hurtimpact", "hurtenergy",
+    "hurtfire", "hurtmagic", "hurtspecial", "drowning", "choking", "death1", "death2", "deathunder",
+    "drowned", "splattered", "pant", "breath", "gasp", "fire1", "fire2", "fire3", "fire4", "curious",
+    "alert", "idle", "gloat", "fear", "boast", "happy", "victory", "help", "flee", "search", "calm",
+    "surprise", "reserved1", "reserved2", "reserved3", "reserved4", "reserved5", "reserved6",
+    "reserved7", "reserved8",
+];
+
 /// `rand() * _DAT_00523130` (1/32767 as a float), the uniform draw the particle code multiplies
 /// in, kept unrounded as the x87 does.
 fn engine_frand() -> f64 {
@@ -1218,6 +1237,8 @@ pub struct Snapshot {
     pub(crate) cog_states: Option<Vec<crate::cog::VmState>>,
     pub(crate) ai_state: Option<Vec<u8>>,
     pub(crate) puppet_state: Option<Vec<u8>>,
+    /// The player's carries bits ([`Runtime::inv_carries`]), in a `BKC3` block when any is set.
+    pub carries: BTreeSet<i32>,
 }
 
 /// The snapshot's on-disk bytes. Little-endian, length-prefixed strings, one record per thing:
@@ -1473,6 +1494,13 @@ impl Snapshot {
                     }
                     None => out.push(0),
                 }
+            }
+        }
+        if !self.carries.is_empty() {
+            out.extend_from_slice(b"BKC3");
+            out.extend_from_slice(&(self.carries.len() as u32).to_le_bytes());
+            for bin in &self.carries {
+                out.extend_from_slice(&bin.to_le_bytes());
             }
         }
         out
@@ -1808,6 +1836,12 @@ impl Snapshot {
                         thing.max_health = match at.u8()? { 0 => None, 1 => Some(at.f32()?), _ => return None };
                     }
                 }
+                if data[at.at..].starts_with(b"BKC3") {
+                    at.take(4)?;
+                    for _ in 0..at.u32()? {
+                        if !save.carries.insert(at.i32()?) { return None; }
+                    }
+                }
                 if at.at != data.len() { return None; }
             }
         }
@@ -1900,6 +1934,8 @@ pub const SHIELDS_BIN: i32 = 60;
 #[derive(Clone, Debug, Default)]
 pub struct CarryOver {
     pub inv: BTreeMap<i32, f32>,
+    /// The carries bits the unlocked powers carry ([`Runtime::inv_carries`]).
+    pub carries: BTreeSet<i32>,
     pub weapon: Option<String>,
     pub cur_bin: i32,
     /// The current force power, which lives in the same `playerInfo`, and the "force" key's word,
@@ -3132,6 +3168,9 @@ pub struct Runtime {
     pub key_tracks: BTreeMap<usize, BTreeMap<u8, KeyTrack>>,
     /// `GetThingClassCog`: the cog a thing's class names.
     pub thing_class_cog: BTreeMap<usize, i32>,
+    /// `SetThingCaptureCog`'s (`0x504b90`) word (`thing + 0x2a0`): the Cog a capture would run,
+    /// which `GetThingCaptureCog` (`0x504b50`) answers. Nothing in the engine reads it otherwise.
+    pub capture_cog: BTreeMap<usize, i32>,
     /// Lowercase template name to its shared class COG instance.
     pub template_class_cog: std::collections::HashMap<String, usize>,
     pub(crate) static_cog_start: Option<usize>,
@@ -3254,6 +3293,13 @@ pub struct Runtime {
     pub surface_vertices: Vec<Vec<[f32; 3]>>,
     /// Each surface's shipped normal (`Surface::normal`): what `GetSurfaceNormal` (`0x500aa0`) pushes.
     pub surface_normals: Vec<[f32; 3]>,
+    /// Each sector's `CENTER` row, and its `(first, count)` span of the surface list: `GetSectorCenter`
+    /// (`0x4feef0`), `GetNumSectorSurfaces` (`0x4fef60`) and `GetSectorSurfaceref` (`0x4feff0`).
+    pub sector_centers: Vec<[f32; 3]>,
+    pub sector_surfaces: Vec<(usize, usize)>,
+    /// `SetThingFireOffset`'s (`0x505100`) per-thing word (`thing + 0x17c`), over the template's
+    /// `fireoffset=` the thing is created with.
+    pub fire_offsets: BTreeMap<usize, [f32; 3]>,
     /// Sounds a script asked for, in order: the wav, its volume, and where it came from.
     ///
     /// `PlaySoundThing` names a thing and `PlaySoundPos` a position; a request with no place
@@ -3274,6 +3320,11 @@ pub struct Runtime {
     pub inv: BTreeMap<i32, f32>,
     /// `SetInvAvailable(bin, 0|1)`: whether the HUD shows that bin.
     pub inv_available: BTreeMap<i32, bool>,
+    /// The player's *carries* bit per bin (`sithInventory_SetCarries`, flag `0x8` of the bin record;
+    /// the available bit is `0x4`): the campaign's unlock. `jkMain_EndLevel` sets it for the finished
+    /// row's powers and [`Runtime::jk_player_init_force_bins`] turns it into the available bit at a
+    /// level load.
+    pub inv_carries: BTreeSet<i32>,
     /// `SetInvActivated`: a force power is switched on, and when it was switched on (the
     /// hold time between `ActivateBin` and `DeactivateBin` decides a force jump's height).
     pub inv_activated: BTreeMap<i32, bool>,
@@ -3720,6 +3771,8 @@ impl Runtime {
             })
             .collect();
         let surface_normals: Vec<[f32; 3]> = level.surfaces.iter().map(|s| s.normal).collect();
+        let sector_centers: Vec<[f32; 3]> = level.sectors.iter().map(|room| room.center).collect();
+        let sector_surfaces: Vec<(usize, usize)> = level.sectors.iter().map(|room| room.surfaces).collect();
         // A surface's sector: the level groups surfaces per room (`SECTOR` rows carry
         // `(first, count)` over the surface list). The app hands the one geometry record over;
         // the fallback keeps a bare `Runtime::new` usable for tests and probes.
@@ -4439,6 +4492,8 @@ impl Runtime {
             sector_vertices,
             surface_vertices,
             surface_normals,
+            sector_centers,
+            sector_surfaces,
             surface_sector,
             surface_geomode: level
                 .surfaces
@@ -4502,6 +4557,7 @@ impl Runtime {
             timers: 0.0,
             inv: BTreeMap::new(),
             inv_available: BTreeMap::new(),
+            inv_carries: BTreeSet::new(),
             inv_activated: BTreeMap::new(),
             bin_fire: BTreeMap::new(),
             cur_power: 0,
@@ -4599,6 +4655,8 @@ impl Runtime {
             ai_home_look: BTreeMap::new(),
             ai_flee_until: BTreeMap::new(),
             ai_withdraw: BTreeMap::new(),
+            fire_offsets: BTreeMap::new(),
+            capture_cog: BTreeMap::new(),
             ai_view: BTreeMap::new(),
             ai_fire_view: BTreeMap::new(),
             ai_aim_point: BTreeMap::new(),
@@ -5614,8 +5672,8 @@ impl Runtime {
                     pos: t.pos, sector, vel: t.vel, remainder: [0.0; 3],
                     phys_flags: t.phys_flags, kind: self.types.get(i).copied().unwrap_or(0) as u32,
                     move_type: 1, collide: 1, flags: t.flags, attach: t.floor_attach,
-                    attach_flags: t.attach_flags, water_surface: None, owner: None, type_flags: t.type_flags,
-                        owner_signature: None,
+                    attach_flags: t.attach_flags, water_surface: None, owner: t.owner, type_flags: t.type_flags,
+                        owner_signature: t.owner_signature,
                 };
                 let previous = state.attach;
                 solids.find_floor_for(&mut state, radius, height, self.gates(), true, Some(i), self.thing_up(i));
@@ -5985,7 +6043,7 @@ impl Runtime {
         let Ok(sector) = usize::try_from(t.sector) else { return };
         if sector >= solids.sectors.len() { return; }
         let height = self.thing_height(Some(i), radius);
-        let mut state = crate::collide::MoveState { signature: None,
+        let mut state = crate::collide::MoveState { signature: self.signature.get(i).copied(),
             pos: t.pos, sector, vel: t.vel, remainder: [0.0; 3],
             phys_flags: t.phys_flags, kind: 9, move_type: 1, collide: 1, flags: t.flags,
             attach: t.floor_attach, attach_flags: t.attach_flags, water_surface: None, owner: None, type_flags: t.type_flags,
@@ -6258,14 +6316,14 @@ impl Runtime {
                     let is_player = rt.local_player() == Some(index);
                     let eye = if is_player { rt.player_eye } else { 0.0 };
                     let radius = if is_player { rt.player_radius } else { rt.move_size(index) };
-                    Some((crate::collide::MoveState { signature: None,
+                    Some((crate::collide::MoveState { signature: rt.signature.get(index).copied(),
                         pos: [t.pos[0], t.pos[1], t.pos[2] - eye], sector, vel: t.vel,
                         remainder: [0.0; 3], phys_flags: t.phys_flags,
                         kind: rt.types.get(index).copied().unwrap_or(0) as u32,
                         move_type: rt.floor_parent_move(index), collide: rt.collide_type(index, rt.template_collide.get(name).copied().unwrap_or(0)),
                         flags: t.flags, attach: t.floor_attach, attach_flags: t.attach_flags,
                         owner: t.owner,
-                        type_flags: t.type_flags, owner_signature: None, water_surface: None,
+                        type_flags: t.type_flags, owner_signature: t.owner_signature, water_surface: None,
                     }, radius, rt.thing_height(Some(index), radius), eye, is_player))
                 });
                 if let (Some(solids), Some((mut state, radius, height, eye, is_player))) = (solids, prepared) {
@@ -6323,13 +6381,13 @@ impl Runtime {
             if sector >= solids?.sectors.len() { return None; }
             let name = rt.templates.get(index).map(String::as_str).unwrap_or("");
             let eye = if rt.local_player() == Some(index) { rt.player_eye } else { 0.0 };
-            Some(crate::collide::MoveState { signature: None,
+            Some(crate::collide::MoveState { signature: rt.signature.get(index).copied(),
                 pos: [thing.pos[0], thing.pos[1], thing.pos[2] - eye], sector, vel: thing.vel, remainder: [0.0; 3],
                 phys_flags: thing.phys_flags, kind: rt.types.get(index).copied().unwrap_or(0) as u32,
                 move_type: 2, collide: rt.collide_type(index, rt.template_collide.get(name).copied().unwrap_or(0)),
                 flags: thing.flags, attach: thing.floor_attach, attach_flags: thing.attach_flags,
                 owner: thing.owner,
-                type_flags: thing.type_flags, owner_signature: None, water_surface: None,
+                type_flags: thing.type_flags, owner_signature: thing.owner_signature, water_surface: None,
             })
         });
         if let (Some(solids), Some(state)) = (solids, &mut state) {
@@ -6467,13 +6525,13 @@ impl Runtime {
             if thing.phys_flags & 0x400000 == 0 && let Some(drive) = thrust.get(sector) {
                 for (value, drive) in vel.iter_mut().zip(drive) { *value += drive * dt; }
             }
-            Some((crate::collide::MoveState { signature: None,
+            Some((crate::collide::MoveState { signature: rt.signature.get(index).copied(),
                 pos: thing.pos, sector, vel, remainder: [0.0; 3], phys_flags: thing.phys_flags,
                 kind: rt.types.get(index).copied().unwrap_or(0) as u32,
                 move_type: rt.floor_parent_move(index), collide: rt.collide_type(index, rt.template_collide.get(name).copied().unwrap_or(0)),
                 flags: thing.flags, attach: thing.floor_attach, attach_flags: thing.attach_flags,
                 owner: thing.owner,
-                type_flags: thing.type_flags, owner_signature: None, water_surface: None,
+                type_flags: thing.type_flags, owner_signature: thing.owner_signature, water_surface: None,
             }, rt.thing_height(Some(index), radius)))
         })?;
         let start = state.pos;
@@ -7389,7 +7447,7 @@ impl Runtime {
         let mut base = world.pos;
         let sector = solids.find_sector_in_radius(sector, body.pos, &mut base, 0.0, self.gates());
         let name = self.templates.get(thing).map(|name| name.to_ascii_lowercase());
-        let mover = crate::collide::MoveState { signature: None,
+        let mover = crate::collide::MoveState { signature: self.signature.get(thing).copied(),
             pos: body.pos,
             sector,
             vel: body.vel,
@@ -7402,7 +7460,7 @@ impl Runtime {
             attach_flags: body.attach_flags,
             attach: body.floor_attach,
             owner: body.owner,
-            type_flags: body.type_flags, owner_signature: None,
+            type_flags: body.type_flags, owner_signature: body.owner_signature,
             water_surface: None,
         };
         let mut search = crate::collide::CollisionSearch::new();
@@ -7658,6 +7716,62 @@ impl Runtime {
                 | "getsurfacenormal"
                 | "getautoreload"
                 | "setautoreload"
+                | "getthinguvec"
+                | "getthingrvec"
+                | "getthingrotvel"
+                | "getthingcollidesize"
+                | "getthingmovesize"
+                | "setthingmovesize"
+                | "getthingfireoffset"
+                | "setthingfireoffset"
+                | "sethealth"
+                | "addthingvel"
+                | "iscrouching"
+                | "isthingcrouching"
+                | "getsectorcenter"
+                | "getsectorcount"
+                | "getnumsectorsurfaces"
+                | "getsectorsurfaceref"
+                | "getsectorthrust"
+                | "getsectortint"
+                | "getsectorthingcount"
+                | "sectorthingcount"
+                | "getsectorplayercount"
+                | "sectorplayercount"
+                | "getsurfaceflags"
+                | "clearsurfaceflags"
+                | "getfacetype"
+                | "clearfacetype"
+                | "getsurfacemat"
+                | "getsurfacecel"
+                | "setsurfacecel"
+                | "getsurfaceadjoin"
+                | "getadjoinflags"
+                | "getsurfacecount"
+                | "getthingcount"
+                | "getgravity"
+                | "setgravity"
+                | "getcollidetype"
+                | "getcolormap"
+                | "getsectorcolormap"
+                | "getsurfacelight"
+                | "setsurfacelight"
+                | "surfacelight"
+                | "getthingtemplatecount"
+                | "getinvmin"
+                | "getinvcog"
+                | "setinvflags"
+                | "setthingtype"
+                | "setthingclasscog"
+                | "getthingcapturecog"
+                | "setthingcapturecog"
+                | "getthingrespawn"
+                | "getparticlegrowthspeed"
+                | "attachthingtosurf"
+                | "playsoundclass"
+                | "getmaterialcel"
+                | "setmaterialcel"
+                | "getfacelightmode"
                 | "clearadjoinflags"
                 | "setsectorflags"
                 | "clearsectorflags"
@@ -8749,7 +8863,7 @@ impl Runtime {
         let height = self.thing_height(Some(index), move_size);
         let maxstep = self.ai.get(&index).map_or(0.5, |class| class.maxstep);
         let name = self.templates.get(index);
-        let mover = crate::collide::MoveState { signature: None,
+        let mover = crate::collide::MoveState { signature: self.signature.get(index).copied(),
             pos: t.pos, sector, vel: t.vel, remainder: [0.0; 3], phys_flags: t.phys_flags,
             kind: 2, move_type: 1, collide: self.collide_type(index, name.and_then(|n| self.template_collide.get(n)).copied().unwrap_or(1)),
             flags: t.flags, attach: t.floor_attach, attach_flags: t.attach_flags, owner: t.owner, type_flags: t.type_flags,
@@ -10237,7 +10351,7 @@ impl Runtime {
             projectile,
             self.templates.get(projectile).and_then(|name| self.template_collide.get(name)).copied().unwrap_or(1),
         );
-        let mover = crate::collide::MoveState { signature: None,
+        let mover = crate::collide::MoveState { signature: self.signature.get(projectile).copied(),
             pos: thing.pos,
             sector,
             vel: thing.vel,
@@ -10250,7 +10364,7 @@ impl Runtime {
             attach_flags: thing.attach_flags,
             attach: thing.floor_attach,
             owner: thing.owner,
-            type_flags: thing.type_flags, owner_signature: None,
+            type_flags: thing.type_flags, owner_signature: thing.owner_signature,
             water_surface: None,
         };
         let mut search = crate::collide::CollisionSearch::new();
@@ -10571,7 +10685,7 @@ impl Runtime {
         let mut at = eye;
         let sector = solids.find_sector_in_radius(sector, looker.pos, &mut at, 0.0, self.gates());
         let name = self.templates.get(observer).map(|name| name.to_ascii_lowercase());
-        let mover = crate::collide::MoveState { signature: None,
+        let mover = crate::collide::MoveState { signature: self.signature.get(observer).copied(),
             pos: looker.pos,
             sector,
             vel: looker.vel,
@@ -10584,7 +10698,7 @@ impl Runtime {
             attach_flags: looker.attach_flags,
             attach: looker.floor_attach,
             owner: looker.owner,
-            type_flags: looker.type_flags, owner_signature: None,
+            type_flags: looker.type_flags, owner_signature: looker.owner_signature,
             water_surface: None,
         };
         let dir = if len == 0.0 { [0.0; 3] } else { [d[0] / len, d[1] / len, d[2] / len] };
@@ -12141,7 +12255,7 @@ impl Runtime {
                 let is_player = rt.local_player() == Some(index);
                 let eye = if is_player { rt.player_eye } else { 0.0 };
                 let name = rt.templates.get(index).map(String::as_str).unwrap_or("");
-                let move_state = crate::collide::MoveState { signature: None,
+                let move_state = crate::collide::MoveState { signature: rt.signature.get(index).copied(),
                     pos: [next[0], next[1], next[2] - eye],
                     sector: usize::try_from(thing.sector).unwrap_or(state.sector), vel: thing.vel,
                     remainder: [0.0; 3], phys_flags: thing.phys_flags,
@@ -12149,7 +12263,7 @@ impl Runtime {
                     move_type: rt.floor_parent_move(index), collide: rt.collide_type(index, rt.template_collide.get(name).copied().unwrap_or(0)),
                     flags: thing.flags, attach: thing.floor_attach, attach_flags: thing.attach_flags,
                     owner: thing.owner,
-                    type_flags: thing.type_flags, owner_signature: None, water_surface: None,
+                    type_flags: thing.type_flags, owner_signature: thing.owner_signature, water_surface: None,
                 };
                 Some((next, eye, is_player, move_state))
             });
@@ -12630,6 +12744,9 @@ impl Runtime {
             rt.queue_mode_sound(weapon, "deflected", at);
             rt.sith_puppet_play_mode(target, mode);
             rt.things[weapon].owner = Some(target);
+            // `004ed3f0:108`: the new owner's own serial (`+0x74`) is recorded with it, so the
+            // owner chain knows the bolt for the blocker's from here on.
+            rt.things[weapon].owner_signature = rt.signature.get(target).copied();
             rt.sith_cog_thing_send_message(target, None, "blocked");
         });
         state.vel = velocity;
@@ -13629,10 +13746,15 @@ impl Runtime {
     pub(crate) fn sith_ai_fire_point(&self, index: usize) -> [f32; 3] {
         let Some(t) = self.things.get(index) else { return [0.0; 3] };
         let offset = self
-            .templates
-            .get(index)
-            .and_then(|name| self.template_fire_offset.get(&name.to_ascii_lowercase()))
+            .fire_offsets
+            .get(&index)
             .copied()
+            .or_else(|| {
+                self.templates
+                    .get(index)
+                    .and_then(|name| self.template_fire_offset.get(&name.to_ascii_lowercase()))
+                    .copied()
+            })
             .unwrap_or([0.0; 3]);
         let (s, c) = t.yaw.to_radians().sin_cos();
         let (sp, cp) = t.pitch.to_radians().sin_cos();
@@ -14096,14 +14218,20 @@ impl Runtime {
             // The offset belongs to the **shooter's** template (`reeyeesgun`, `greedo`):
             // `fireoffset=` is where that gun leaves that body, not where the bolt is born. The
             // bolt templates carry none, so reading theirs silently used the fallback.
-            let shooter_template = usize::try_from(shooter)
-                .ok()
+            let shooter_index = usize::try_from(shooter).ok();
+            let shooter_template = shooter_index
                 .and_then(|i| self.templates.get(i))
                 .map(|t| t.to_ascii_lowercase());
-            let offset = shooter_template
-                .as_ref()
-                .and_then(|t| self.template_fire_offset.get(t))
-                .copied();
+            // `SetThingFireOffset`'s word (`thing + 0x17c`) over the template's `fireoffset=`.
+            let offset = shooter_index
+                .and_then(|i| self.fire_offsets.get(&i))
+                .copied()
+                .or_else(|| {
+                    shooter_template
+                        .as_ref()
+                        .and_then(|t| self.template_fire_offset.get(t))
+                        .copied()
+                });
             match scripted {
                 // The verb's fourth argument. The zero vector leaves the shot where
                 // `sithWeapon_WeaponFireProjectile` created it, at the shooter's position
@@ -16047,7 +16175,7 @@ impl Runtime {
             && let Ok(here) = usize::try_from(sector)
             && here < solids.sectors.len()
         {
-            let mover = crate::collide::MoveState { signature: None,
+            let mover = crate::collide::MoveState { signature: self.signature.get(i).copied(),
                 pos, sector: here, vel: thing.vel, remainder: [0.0; 3], phys_flags: thing.phys_flags,
                 kind: 3, move_type: 1, collide: self.collide_type(i, self.template_collide.get(&template).copied().unwrap_or(0)),
                 flags: thing.flags, attach: None, attach_flags: 0, owner: thing.owner, type_flags: thing.type_flags, owner_signature: thing.owner_signature,
@@ -16871,15 +16999,19 @@ impl Runtime {
 
     /// `jkPlayer_CalcAlignment` (`0x405cf0`), read from JK.EXE rather than guessed: the multipliers
     /// are the floats at `0x52206c` (6.25) and `0x522070` (−6.25), the clamp is ±100 (`0x522064`,
-    /// `0x522068`), the secrets term is `−20` (`0x522074`) and the ratio scale is 100 (`0x522064`).
+    /// `0x522068`), the base is `+20` (`0x522074` holds `-20.0`) and the ratio scale is 100
+    /// (`0x522064`).
     ///
     /// Dark-side powers (bins 30–33) count against the alignment and light-side ones (25–28) for it.
-    /// A player who found no secrets is spared the ratio term (`0x522054` is 0.0).
+    /// The ratio term is the share of the dead the player killed (72 of 73, which the actor scripts'
+    /// `killed:` handlers credit, droids at half), and with nobody dead (`0x522054` is 0.0) it is
+    /// spared.
     ///
     /// The **choice comes first**, as it does in the binary: `jkGetChoice` is bin 18, and
     /// `jkPlayer_CalcAlignment` returns `+100` for 1 (the light ending) and `-100` for 2 (the dark
-    /// one) before any power or secret arithmetic. The tally screen is the only single-player caller
-    /// that passes 0 (include the secrets term); the force screen passes a global instead.
+    /// one) before any power or kill arithmetic. The tally screen and the decision screen are the
+    /// single-player callers, and both pass 0, which includes the ratio term; the force screen passes
+    /// a global instead.
     pub fn alignment(&self) -> f32 {
         match self.inv.get(&18).copied().unwrap_or(0.0) as i32 {
             1 => return 100.0,
@@ -16887,19 +17019,25 @@ impl Runtime {
             _ => {}
         }
         let mut value = 0.0f32;
-        for bin in 30..34 {
-            value -= self.inv.get(&bin).copied().unwrap_or(0.0) * 6.25;
+        let (found, total) = (self.inv.get(&72).copied().unwrap_or(0.0), self.inv.get(&73).copied().unwrap_or(0.0));
+        if 0.0 < total {
+            value -= found / total * 100.0;
         }
+        value -= -20.0;
+        // The light ranks come first, as `0x405cf0` reads them.
         for bin in 25..29 {
             value -= self.inv.get(&bin).copied().unwrap_or(0.0) * -6.25;
         }
-        let (found, total) = (self.inv.get(&72).copied().unwrap_or(0.0), self.inv.get(&73).copied().unwrap_or(0.0));
-        if total <= 0.0 {
-            value += 20.0;
-        } else {
-            value = value - (found / total) * 100.0 + 20.0;
+        for bin in 30..34 {
+            value -= self.inv.get(&bin).copied().unwrap_or(0.0) * 6.25;
         }
-        value.clamp(-100.0, 100.0)
+        if 100.0 < value {
+            value = 100.0;
+        }
+        if value < -100.0 {
+            value = -100.0;
+        }
+        value
     }
 
     /// `jkPlayer_CalcAlignment` as the tally calls it: compute the number and **store** it in bin
@@ -16909,7 +17047,7 @@ impl Runtime {
     /// save carries the result. The port's level end does the same, so the carry matches.
     pub fn calc_alignment(&mut self) -> f32 {
         let value = self.alignment();
-        self.set_bin(75, value);
+        self.set_bin(crate::force::ALIGNMENT, value);
         value
     }
 
@@ -16986,6 +17124,7 @@ impl Runtime {
         let now_ms = self.game_clock.as_millis() as u32;
         Snapshot {
             time: self.time,
+            carries: self.inv_carries.clone(),
             things: self
                 .things
                 .iter()
@@ -17046,6 +17185,7 @@ impl Runtime {
     /// length.
     pub fn restore(&mut self, save: &Snapshot) {
         self.time = save.time;
+        self.inv_carries = save.carries.clone();
         self.ai_view.clear();
         self.game_clock = std::time::Duration::try_from_secs_f32(save.time).unwrap_or_default();
         let now_ms = self.game_clock.as_millis() as u32;
@@ -17179,7 +17319,7 @@ impl Runtime {
                         || floor.thing.is_some_and(|hit| hit.thing >= self.things.len()) { continue; }
                     let thing = &self.things[saved.child];
                     let name = self.templates.get(saved.child).map(String::as_str).unwrap_or("");
-                    let mut state = crate::collide::MoveState { signature: None,
+                    let mut state = crate::collide::MoveState { signature: self.signature.get(saved.child).copied(),
                         pos: thing.pos, sector: usize::try_from(thing.sector).unwrap_or(0), vel: thing.vel,
                         remainder: [0.0; 3], phys_flags: thing.phys_flags,
                         kind: self.types.get(saved.child).copied().unwrap_or(0) as u32,
@@ -17187,7 +17327,7 @@ impl Runtime {
                         collide: self.collide_type(saved.child, self.template_collide.get(name).copied().unwrap_or(0)),
                         flags: thing.flags, attach: Some(floor), attach_flags: saved.flags,
                         owner: thing.owner,
-                        type_flags: thing.type_flags, owner_signature: None, water_surface: None,
+                        type_flags: thing.type_flags, owner_signature: thing.owner_signature, water_surface: None,
                     };
                     self.floor_transition(&mut state, None, Some(saved.child), true);
                     let thing = &mut self.things[saved.child];
@@ -17283,33 +17423,54 @@ impl Runtime {
         self.inv.insert(bin, amount);
     }
 
-    /// `jkMain_EndLevel`'s own grant: give the player the power their level's episode row names.
-    ///
-    /// The row carries a light bin and a dark bin, and the engine sets the `available` bit on each
-    /// one the player's declared side may use (`sithInventory_SetCarries`) as the level is finished.
-    /// The port's equivalent of that bit is holding the bin: `set_bin` starts the bin's own `cog=`,
-    /// which is what makes the power usable, so a granted power is raised to star one and an
-    /// already-held one is left where it is.
-    pub fn grant_episode_powers(&mut self, lightpow: i32, darkpow: i32) -> Vec<i32> {
-        let choice = self.inv.get(&crate::force::SIDE).copied().unwrap_or(0.0) as i32;
-        let bins = crate::force::episode_grants(lightpow, darkpow, choice);
-        for bin in &bins {
-            let level = self.inv.get(bin).copied().unwrap_or(0.0).max(1.0);
-            self.set_bin(*bin, level);
+    /// `sithInventory_SetCarries` (`0x4d21e0`): the player's carries bit for `bin`. A bin the table
+    /// does not register (`items.dat` flag `1`) is left alone.
+    pub fn sith_inventory_set_carries(&mut self, bin: i32, on: bool) {
+        if !self.bin_flag(bin, 1) {
+            return;
         }
-        bins
+        if on {
+            self.inv_carries.insert(bin);
+        } else {
+            self.inv_carries.remove(&bin);
+        }
     }
 
-    /// Spend one force point on `bin`, as the force screen's button does. `max` is the row's own
-    /// limit from `items.dat`. Returns whether the point went in.
+    /// `jkMain_EndLevel` (`0x402eb0`): the finished level's episode row names a light power and a
+    /// dark one, and each sets its carries bit — no amount is written. The row makes the power
+    /// *usable*; a rank in it is still bought with a star, and the next level's load
+    /// ([`Self::jk_player_init_force_bins`]) turns rank and carries into the available bit. Which
+    /// bins a row names for a player is [`crate::episode::Episode::end_level_carries`].
+    pub fn jk_main_end_level(&mut self, bins: impl IntoIterator<Item = i32>) {
+        for bin in bins {
+            self.sith_inventory_set_carries(bin, true);
+        }
+    }
+
+    /// `jkPlayer_InitForceBins` (`0x4064e0`), which the level load (`0x403ab0`) runs every time,
+    /// before the level's Cogs start: for bins 20 to 34 the available bit is set exactly when the
+    /// amount is above zero (`_DAT_00522054`) and the carries bit is set, and cleared otherwise.
+    pub fn jk_player_init_force_bins(&mut self) {
+        for bin in 20..35 {
+            let usable = self.inv_carries.contains(&bin) && 0.0 < self.inv.get(&bin).copied().unwrap_or(0.0);
+            self.inv_available.insert(bin, usable);
+        }
+    }
+
+    /// The force screen's power row, clicked (`0x416250`, the row element's handler): one point of
+    /// the pool (`0x11`) buys one rank while the rank is under 4 and a point is left. `max` is the
+    /// row's `items.dat` limit, 4 for every power. Protection and deadly sight are no row and are
+    /// never bought. The rank ladder, the mastery and the side lockout belong to the screen's second
+    /// mode (`param_2 != 0`), whose one caller is multiplayer's character screen (`0x419230`).
+    /// Returns whether the point went in.
     pub fn spend_force_point(&mut self, bin: i32, max: i32) -> bool {
-        if !crate::force::can_spend(&self.inv, bin, max) {
+        let amount = |bin: i32| self.inv.get(&bin).copied().unwrap_or(0.0) as i32;
+        let (pool, rank) = (amount(crate::force::POINTS), amount(bin));
+        if !(0x15..=0x21).contains(&bin) || bin == 0x1d || rank >= max || pool < 1 {
             return false;
         }
-        let pool = (self.inv.get(&crate::force::POINTS).copied().unwrap_or(0.0) - 1.0).max(0.0);
-        self.set_bin(crate::force::POINTS, pool);
-        let level = self.inv.get(&bin).copied().unwrap_or(0.0) + 1.0;
-        self.set_bin(bin, level);
+        self.set_bin(crate::force::POINTS, (pool - 1) as f32);
+        self.set_bin(bin, (rank + 1) as f32);
         true
     }
 
@@ -17329,10 +17490,10 @@ impl Runtime {
     /// level-2 save (written after level 1 was finished and its tally shown) carry **no rank bin** (20)
     /// and **no star bins** (16/17) at all, and the decomp reaches `jkPlayer_SetRank`/`jkPlayer_FixStars`
     /// only from multiplayer's new-character screen — nothing writes the point bins. Single-player force
-    /// powers come from the episode table instead (`grant_episode_powers`, e.g. level 3 grants force
-    /// speed), which is why the port's earlier one-rank-three-stars award per level was a stand-in and
-    /// not a rule. The tally still *reads* the rank and the stars earned (bin `0x10`); in a single-player
-    /// run they are zero unless a script writes them, exactly as retail shows.
+    /// powers come from the shipped `NN_endlevel.cog` scripts, which award the stars and set the rank,
+    /// and from the episode table, whose finished rows unlock powers
+    /// ([`Self::jk_main_end_level`]: carries bits, never amounts). The tally still *reads* the rank
+    /// and the stars earned (bin `0x10`).
     pub fn finish_level(&mut self) -> (f32, f32) {
         (
             self.inv.get(&crate::force::RANK).copied().unwrap_or(0.0),
@@ -17347,10 +17508,10 @@ impl Runtime {
     /// afterwards is `jkPlayer_FixStars`, whose budget (three a rank) the award keeps in step, so it
     /// has nothing to do unless a script or a save left the pool out of step.
     pub fn fold_stars(&mut self) -> f32 {
-        let fresh = self.inv.get(&0x10).copied().unwrap_or(0.0);
+        let fresh = self.inv.get(&crate::force::POINTS_NEW).copied().unwrap_or(0.0);
         if fresh > 0.0 {
             let pool = self.inv.get(&crate::force::POINTS).copied().unwrap_or(0.0) + fresh.round();
-            self.set_bin(0x10, 0.0);
+            self.set_bin(crate::force::POINTS_NEW, 0.0);
             self.set_bin(crate::force::POINTS, pool);
             crate::force::fix_stars(&mut self.inv);
         }
@@ -17362,12 +17523,76 @@ impl Runtime {
     /// selected weapon, the saber, the `jkFlags` the force scripts set, and the health and shield
     /// bars. This build rebuilds the whole runtime from the incoming `.jkl`, so those pieces have
     /// to be handed over explicitly instead of coming out of the thing list.
-    /// `jkPlayer_GetChoice` (`0x405ce0`): the amount of inventory bin `0x12`, which *is* the
-    /// light/dark choice — `1` light, `2` dark (`jkMain_EndLevel` compares the value against both).
-    /// Retail's endgame screen grants it; `carry` takes it to the next level, and the `DECIDE` fork
-    /// reads it through `jkMain_EndLevel`'s carries rule and its arm.
+    /// `jkPlayer_GetChoice` (`0x405ce0`): the amount of inventory bin `0x12`, `1` light, `2` dark,
+    /// which `jkMain_EndLevel` reads for its carries rule and `jkPlayer_CalcAlignment` first of all.
+    /// `jkPlayer_CreateConf` (`0x404910:35`) zeroes it, a multiplayer player file's bins override
+    /// that, and the decision screen writes the side it took (`0x405cc0`), so a single-player game
+    /// carries 0 until the `DECIDE` row ([`Self::jk_gui_force_decision`]).
     pub fn choice(&self) -> i32 {
         self.inv.get(&0x12).copied().unwrap_or(0.0).floor() as i32
+    }
+
+    /// `jkPlayer_GetAlignment` (`0x406570`): 2 for a player with a dark power (bins 30 to 33) and no
+    /// light one (25 to 28) whose alignment, ratio term included, is negative; 1 for light powers
+    /// alone and a positive alignment; 0 for a mixed path or none.
+    pub fn jk_player_get_alignment(&mut self) -> i32 {
+        let has_ranks = |bins: std::ops::Range<i32>| {
+            bins.filter(|bin| 0.0 < self.inv.get(bin).copied().unwrap_or(0.0)).count() > 0
+        };
+        let has_dark = has_ranks(0x1e..0x22);
+        let has_light = has_ranks(0x19..0x1d);
+        if has_dark {
+            if has_light {
+                return 0;
+            }
+            if self.calc_alignment() < 0.0 {
+                return 2;
+            }
+        }
+        if !has_light {
+            return 0;
+        }
+        if !has_dark && 0.0 < self.calc_alignment() {
+            return 1;
+        }
+        0
+    }
+
+    /// `jkGuiForce_Show`'s decision mode (`0x416480`, its third word nonzero), which the GUI's
+    /// state `0xb` enters on a `DECIDE` row (`jkMain_cd_swap_reverify` `0x403120:99`, the state's
+    /// entry `0x4044f0`): the arm `jkMain_StartNextLevelInEpisode(0, arm)` takes is 1, `gotoA`
+    /// (`+0x38`), when `jkPlayer_CalcAlignment` is 0 or more, else 0, `gotoB`
+    /// (`+0x3c`). No button chooses it. The screen names the path, and a player `jkPlayer_GetAlignment`
+    /// calls purely light or purely dark is given that side's top power at rank 3, available:
+    /// protection (29) or deadly sight (34).
+    ///
+    /// Its return element (`0x415f70`) then gives the other side up: from a second after the screen
+    /// opened (`_DAT_0052211c` is -1000.0) the other side's four powers are made unavailable and,
+    /// one rank a tick (`0x415e90`, `ForceBlind01.wav` or `ForcePersuas01.wav`), their ranks go back
+    /// to the pool; when none is left the choice is written (`0x405cc0`): bin `0x12` is the side
+    /// taken. The port has no decision screen to pace it against, so the steps run at once here.
+    /// Answers whether the arm is the dark one.
+    pub fn jk_gui_force_decision(&mut self) -> bool {
+        let dark = self.calc_alignment() < 0.0;
+        let (bin, side) = if dark { (0x22, 2) } else { (0x1d, 1) };
+        if self.jk_player_get_alignment() == side {
+            self.inv_available.insert(bin, true);
+            self.inv.insert(bin, 3.0);
+        }
+        let (other, choice) = if dark { (0x19..0x1d, 2.0) } else { (0x1e..0x22, 1.0) };
+        let pool = self.inv.get(&crate::force::POINTS).copied().unwrap_or(0.0) as i32;
+        let mut refunded = 0;
+        for bin in other {
+            self.inv_available.insert(bin, false);
+            let rank = self.inv.get(&bin).copied().unwrap_or(0.0) as i32;
+            if 0 < rank {
+                self.set_bin(bin, 0.0);
+                refunded += rank;
+            }
+        }
+        self.set_bin(crate::force::POINTS, (pool + refunded) as f32);
+        self.set_bin(0x12, choice);
+        dark
     }
 
     /// The shield bar: inventory bin 60 (`SITHBIN_SHIELDS`, `items.dat` `shields 60 0 200`).
@@ -17386,6 +17611,7 @@ impl Runtime {
         let player = self.player_thing();
         CarryOver {
             inv: self.inv.clone(),
+            carries: self.inv_carries.clone(),
             weapon: self.weapon.clone(),
             cur_bin: self.cur_bin,
             cur_power: self.cur_power,
@@ -17398,6 +17624,7 @@ impl Runtime {
     /// Put [`Self::carry`]'s state onto this (freshly built) level's player.
     pub fn adopt(&mut self, carry: &CarryOver) {
         self.inv = carry.inv.clone();
+        self.inv_carries = carry.carries.clone();
         // The goal counters are per level. `sithInventory_ResetInventory` (`0x4d2560`) zeroes the
         // bins whose table flag carries `0x40` at level load, before the level's scripts run;
         // `SetGoalFlags`/`ClearGoalFlags` (`0x4e0c40`/`0x4e0cc0`) then write the new level's own
@@ -19567,6 +19794,90 @@ impl Runtime {
                 }
                 None => Value::Vec([0.0; 3]),
             },
+            // `GetThingRVec` (`0x503410`) and `GetThingUVec` (`0x5033d0`): the orientation's other two
+            // rows, `thing + 0x88` and `+ 0xa0`, the zero vector without a thing.
+            "getthingrvec" => match self.thing(idx(0)) {
+                Some(t) => {
+                    let v = rotate_by_angles([1.0, 0.0, 0.0], t.pitch, t.yaw, t.roll);
+                    Value::Vec([v[0] as f64, v[1] as f64, v[2] as f64])
+                }
+                None => Value::Vec([0.0; 3]),
+            },
+            "getthinguvec" => match self.thing(idx(0)) {
+                Some(t) => {
+                    let v = rotate_by_angles([0.0, 0.0, 1.0], t.pitch, t.yaw, t.roll);
+                    Value::Vec([v[0] as f64, v[1] as f64, v[2] as f64])
+                }
+                None => Value::Vec([0.0; 3]),
+            },
+            // `GetThingRotVel` (`0x5049d0`): `thing + 0x1e0` of a physics thing, the zero vector
+            // otherwise. `GetThingCollideSize` (`0x5051c0`), `GetThingMoveSize` (`0x505230`) and
+            // `SetThingMoveSize` (`0x505270`): the size words at `thing + 0x30` and `+ 0x2c`, `-1.0`
+            // without a thing for the getters. `SetHealth` (`0x5025c0`): `thing + 0x134` of an actor
+            // or player. `AddThingVel` (`0x503300`): the velocity of a physics thing.
+            "getthingrotvel" => match self.thing(idx(0)) {
+                Some(t) if t.phys_flags != u32::MAX => Value::Vec([t.rot_vel[0] as f64, t.rot_vel[1] as f64, t.rot_vel[2] as f64]),
+                _ => Value::Vec([0.0; 3]),
+            },
+            "getthingcollidesize" => self
+                .things
+                .get(ti(0))
+                .map_or(Value::Num(-1.0), |_| Value::Num(self.thing_radius(ti(0)) as f64)),
+            "getthingmovesize" => self
+                .things
+                .get(ti(0))
+                .map_or(Value::Num(-1.0), |_| Value::Num(self.move_size(ti(0)) as f64)),
+            "setthingmovesize" => {
+                if let Some(thing) = self.thing_mut(idx(0)) {
+                    thing.move_size = Some(num(1) as f32);
+                }
+                Value::Nil
+            }
+            "sethealth" => {
+                if matches!(self.types.get(ti(0)), Some(2 | 10))
+                    && let Some(thing) = self.thing_mut(idx(0))
+                {
+                    thing.health = num(1) as f32;
+                }
+                Value::Nil
+            }
+            "addthingvel" => {
+                let v = args.get(1).map(vec3).unwrap_or([0.0; 3]);
+                if let Some(thing) = self.thing_mut(idx(0))
+                    && thing.phys_flags != u32::MAX
+                {
+                    thing.vel = [thing.vel[0] + v[0], thing.vel[1] + v[1], thing.vel[2] + v[2]];
+                }
+                Value::Nil
+            }
+            // `IsCrouching`/`IsThingCrouching` (`0x504a90`): `-1` without a thing, else physflag
+            // `0x10000`. The engine pushes `-1` for a thing physics does not move and then the
+            // flag anyway, so the flag is the answer; the port's `u32::MAX` marks such a thing.
+            "iscrouching" | "isthingcrouching" => match self.thing(idx(0)) {
+                None => Value::Num(-1.0),
+                Some(t) => Value::Num(u8::from(t.phys_flags != u32::MAX && t.phys_flags & 0x10000 != 0) as f64),
+            },
+            // `GetThingFireOffset` (`0x5050c0`) and `SetThingFireOffset` (`0x505100`): `thing + 0x17c`,
+            // the template's `fireoffset=` until a script writes it.
+            "getthingfireoffset" => self
+                .thing(idx(0))
+                .map(|_| {
+                    self.fire_offsets
+                        .get(&ti(0))
+                        .copied()
+                        .or_else(|| {
+                            self.templates.get(ti(0)).and_then(|name| self.template_fire_offset.get(&name.to_ascii_lowercase())).copied()
+                        })
+                        .unwrap_or([0.0; 3])
+                })
+                .map_or(Value::Vec([0.0; 3]), |v| Value::Vec([v[0] as f64, v[1] as f64, v[2] as f64])),
+            "setthingfireoffset" => {
+                let thing = ti(0);
+                if self.things.get(thing).is_some() {
+                    self.fire_offsets.insert(thing, args.get(1).map(vec3).unwrap_or([0.0; 3]));
+                }
+                Value::Nil
+            }
             "setthingpos" => {
                 let p = args.get(1).map(vec3).unwrap_or([0.0; 3]);
                 if let Some(t) = self.thing_mut(idx(0)) {
@@ -19818,6 +20129,330 @@ impl Runtime {
                 .surface_normals
                 .get(idx(0) as usize)
                 .map_or(Value::Vec([0.0; 3]), |n| Value::Vec([n[0] as f64, n[1] as f64, n[2] as f64])),
+            // The sector, surface and world getters and setters no shipped script calls, each the
+            // field its engine body pushes: `-1` without a sector, surface or material, the zero
+            // vector without one where the verb pushes a vector. `GetSectorThingCount` and
+            // `GetSectorPlayerCount` (`0x4fee50`, `0x4fee90`) walk the sector's thing list through
+            // `sithSector_GetSectorThingCount` (`0x4f8e40`) and `..._PlayerCount` (`0x4f8e60`): every
+            // thing in it, then the type-10 ones.
+            "getsectortint" => self
+                .sectors
+                .get(idx(0) as usize)
+                .map_or(Value::Vec([0.0; 3]), |s| Value::Vec([s.tint[0] as f64, s.tint[1] as f64, s.tint[2] as f64])),
+            "getsectorthrust" => self
+                .sectors
+                .get(idx(0) as usize)
+                .map_or(Value::Vec([0.0; 3]), |s| Value::Vec([s.thrust[0] as f64, s.thrust[1] as f64, s.thrust[2] as f64])),
+            "getsectorcenter" => self
+                .sector_centers
+                .get(idx(0) as usize)
+                .map_or(Value::Vec([0.0; 3]), |c| Value::Vec([c[0] as f64, c[1] as f64, c[2] as f64])),
+            "getsectorcount" => Value::Num(self.sectors.len() as f64),
+            "getnumsectorsurfaces" => Value::Num(
+                self.sector_surfaces.get(idx(0) as usize).map_or(-1.0, |(_, count)| *count as f64),
+            ),
+            "getsectorsurfaceref" => self
+                .sector_surfaces
+                .get(idx(0) as usize)
+                .and_then(|(first, count)| usize::try_from(idx(1)).ok().filter(|&i| i < *count).map(|i| first + i))
+                .map_or(Value::Num(-1.0), |s| Value::Num(s as f64)),
+            "getsectorthingcount" | "sectorthingcount" | "getsectorplayercount" | "sectorplayercount" => {
+                let sector = idx(0);
+                let players_only = verb.to_ascii_lowercase().ends_with("playercount");
+                match self.sectors.get(sector as usize) {
+                    Some(_) => Value::Num(
+                        self.things
+                            .iter()
+                            .zip(self.types.iter())
+                            .filter(|(t, kind)| {
+                                !t.destroyed && i64::from(t.sector) == sector && (!players_only || **kind == 10)
+                            })
+                            .count() as f64,
+                    ),
+                    None => Value::Num(-1.0),
+                }
+            }
+            "getsurfaceflags" => Value::Num(
+                self.surface_flags.get(idx(0) as usize).map_or(-1.0, |f| *f as f64),
+            ),
+            // `ClearSurfaceFlags(surface, bits)` (`0x500510`) and `ClearFaceType(surface, bits)`
+            // (`0x500700`): `flags &= ~bits`, the first only for a nonzero `bits`.
+            "clearsurfaceflags" => {
+                if let Some(flags) = self.surface_flags.get_mut(idx(0) as usize)
+                    && idx(1) != 0
+                {
+                    *flags &= !(idx(1) as u32);
+                }
+                Value::Nil
+            }
+            "getfacetype" => Value::Num(
+                self.surface_faceflags.get(idx(0) as usize).map_or(-1.0, |f| *f as f64),
+            ),
+            "clearfacetype" => {
+                if let Some(flags) = self.surface_faceflags.get_mut(idx(0) as usize) {
+                    *flags &= !(idx(1) as u32);
+                }
+                Value::Nil
+            }
+            // `GetSurfaceMat` (`0x5003c0`): the material's index in the world's table, `-1` without a
+            // surface. The engine subtracts the table's base from a null material as well, which is
+            // no index at all; the port answers `-1` for a surface with no material.
+            "getsurfacemat" => Value::Num(
+                self.surface_material.get(idx(0) as usize).copied().unwrap_or(-1) as f64,
+            ),
+            // `GetSurfaceCel` (`0x500300`) answers the cel only of a surface with a material.
+            // `SetSurfaceCel(surface, cel)` (`0x500340`) takes `-1` up to the material's cel count
+            // (`material + 100`) and answers the cel it replaces.
+            "getsurfacecel" => match self.surface_material.get(idx(0) as usize) {
+                Some(material) if *material >= 0 => self.surface(idx(0)).map_or(Value::Num(-1.0), |s| Value::Num(s.cel as f64)),
+                _ => Value::Num(-1.0),
+            },
+            "setsurfacecel" => {
+                let cels = self
+                    .surface_material
+                    .get(idx(0) as usize)
+                    .filter(|material| **material >= 0)
+                    .and_then(|material| self.material_cels.get(material))
+                    .copied();
+                match (cels, self.surface_mut(idx(0))) {
+                    (Some(cels), Some(s)) if idx(1) >= -1 && idx(1) < i64::from(cels) => {
+                        let old = s.cel;
+                        s.cel = idx(1) as f32;
+                        self.surface_epoch += 1;
+                        Value::Num(old as f64)
+                    }
+                    _ => Value::Num(-1.0),
+                }
+            }
+            // `GetSurfaceAdjoin(surface)` (`0x4ffe80`): the sector the adjoin leads into, through the
+            // mirror surface's own sector; `-1` without an adjoin. `GetAdjoinFlags(surface)`
+            // (`0x500660`): the adjoin record's flag word, and nothing at all without an adjoin.
+            "getsurfaceadjoin" => self
+                .surface_adjoin
+                .get(idx(0) as usize)
+                .copied()
+                .filter(|mirror| *mirror >= 0)
+                .and_then(|mirror| usize::try_from(mirror).ok())
+                .and_then(|mirror| self.surface_sector.get(mirror).copied())
+                .map_or(Value::Num(-1.0), |sector| Value::Num(sector as f64)),
+            "getadjoinflags" => self
+                .surface_adjoin
+                .get(idx(0) as usize)
+                .copied()
+                .filter(|mirror| *mirror >= 0)
+                .and_then(|mirror| usize::try_from(mirror).ok())
+                .and_then(|mirror| self.adjoin_flags.get(mirror))
+                .map_or(Value::Nil, |flags| Value::Num(*flags as f64)),
+            // The world's counts are its slot capacities (`world + 0xa8` and `+ 0xbc`); its gravity
+            // (`world + 0xd4`) is what `SetGravity` (`0x506c60`) writes.
+            "getsurfacecount" => Value::Num(self.surfaces.len() as f64),
+            "getthingcount" => Value::Num(self.things.len() as f64),
+            "getgravity" => Value::Num(self.gravity as f64),
+            "setgravity" => {
+                self.gravity = num(0) as f32;
+                Value::Nil
+            }
+            // `GetCollideType(thing)` (`0x503c80`): the collide word (`thing + 0x28`) `SetCollideType`
+            // writes, else the template's; `-1` without a thing. `GetColormap(sector)` and its
+            // `GetSectorColormap` spelling (`0x4feb50`): the sector's colormap (`sector + 0xc`) as its
+            // index in the world's table, `-1` without one.
+            "getcollidetype" => self.things.get(ti(0)).map_or(Value::Num(-1.0), |_| {
+                let from = self
+                    .templates
+                    .get(ti(0))
+                    .and_then(|name| self.template_collide.get(&name.to_ascii_lowercase()))
+                    .copied()
+                    .unwrap_or(0);
+                Value::Num(self.collide_type(ti(0), from) as f64)
+            }),
+            "getcolormap" | "getsectorcolormap" => {
+                Value::Num(self.sectors.get(idx(0) as usize).map_or(-1.0, |s| f64::from(s.colormap)))
+            }
+            // `GetSurfaceLight(surface)` (`0x5009f0`): `surface + 0x44`, and no value at all without a
+            // surface. `SetSurfaceLight(surface, value, time)` and its `SurfaceLight` spelling
+            // (`0x500950`): a value of 0 or more lands at once on a time of 0, and any other time
+            // ramps there through `sithSurface_SurfaceLightAnim` (`0x4f03f0`); a negative value is nothing.
+            "getsurfacelight" => self.surface(idx(0)).map_or(Value::Nil, |s| Value::Num(f64::from(s.light))),
+            "setsurfacelight" | "surfacelight" => {
+                let (value, time) = (num(1) as f32, num(2) as f32);
+                if let Some(surface) = usize::try_from(idx(0)).ok().filter(|&s| self.surfaces.get(s).is_some())
+                    && value >= 0.0
+                {
+                    if time == 0.0 {
+                        self.surfaces[surface].light = value;
+                    } else {
+                        self.sith_surface_surface_light_anim(surface, value, time);
+                    }
+                    self.surface_epoch += 1;
+                }
+                Value::Nil
+            }
+            // `GetThingTemplateCount(template)` (`0x506be0`): the world's things of that template,
+            // a free or a corpse slot left out; a template the world does not know answers nothing.
+            // The port's templates are names (`LoadTemplate` answers one).
+            "getthingtemplatecount" => match args.first() {
+                Some(Value::Str(name)) => Value::Num(
+                    self.things
+                        .iter()
+                        .zip(self.types.iter())
+                        .zip(self.templates.iter())
+                        .filter(|((thing, kind), template)| {
+                            !thing.destroyed && **kind != 0 && **kind != 9 && template.eq_ignore_ascii_case(name)
+                        })
+                        .count() as f64,
+                ),
+                _ => Value::Nil,
+            },
+            // `GetInvMin(player, bin)` (`0x503de0`): the items.dat minimum of a player's bin, `-1.0`
+            // for anything but a player. `GetInvCog(player, bin)` (`0x5030f0`): the Cog a registered
+            // bin (`items.dat` flag 1, `sithInventory_GetInventoryType` `0x4d30f0`) names, `-1`
+            // otherwise. `SetInvFlags(player, bin, flags)` (`0x506ea0`): `sithInventory_SetInventoryFlags`
+            // (`0x4d2340`) ORs the flags into the bin's word, registered or not.
+            "getinvmin" => match self.types.get(ti(0)) {
+                Some(10) => Value::Num(self.item_min.get(&(idx(1) as i32)).copied().unwrap_or(0.0) as f64),
+                _ => Value::Num(-1.0),
+            },
+            "getinvcog" => {
+                let bin = usize::try_from(idx(1)).ok().filter(|&bin| bin < 200);
+                match (self.types.get(ti(0)), bin) {
+                    (Some(10), Some(bin))
+                        if self.item_flags.get(&(bin as i32)).is_some_and(|flags| flags & 1 != 0) =>
+                    {
+                        Value::Num(self.bin_cog_index.get(&(bin as i32)).copied().unwrap_or(-1) as f64)
+                    }
+                    _ => Value::Num(-1.0),
+                }
+            }
+            "setinvflags" => {
+                if self.types.get(ti(0)) == Some(&10)
+                    && let Some(bin) = usize::try_from(idx(1)).ok().filter(|&bin| bin < 200)
+                {
+                    *self.item_flags.entry(bin as i32).or_insert(0) |= idx(2) as u32;
+                }
+                Value::Nil
+            }
+            // `SetThingType(thing, type)` (`0x503c50`): `thing + 0xc`, 0 to 11 only.
+            "setthingtype" => {
+                if let Some(kind) = self.types.get_mut(ti(0))
+                    && (0..12).contains(&idx(1))
+                {
+                    *kind = idx(1) as i32;
+                }
+                Value::Nil
+            }
+            // `SetThingClassCog(thing, cog)` (`0x504b20`, `thing + 0x29c`) and `SetThingCaptureCog`
+            // (`0x504b90`, `+ 0x2a0`): the Cog index, on a thing that is there. `GetThingCaptureCog`
+            // (`0x504b50`) answers it, `-1` without.
+            "setthingclasscog" | "setthingcapturecog" => {
+                if self.things.get(ti(0)).is_some()
+                    && let Ok(cog) = i32::try_from(idx(1))
+                    && cog >= 0
+                {
+                    let word = if verb.eq_ignore_ascii_case("setthingclasscog") { &mut self.thing_class_cog } else { &mut self.capture_cog };
+                    word.insert(ti(0), cog);
+                }
+                Value::Nil
+            }
+            "getthingcapturecog" => Value::Num(
+                self.things.get(ti(0)).and_then(|_| self.capture_cog.get(&ti(0))).copied().map_or(-1.0, f64::from),
+            ),
+            // `GetThingRespawn(thing)` (`0x504bc0`): the `respawn=` an item (type 5) was created with
+            // (`thing + 0x144`); no value for any other thing.
+            "getthingrespawn" => match self.types.get(ti(0)) {
+                Some(5) => Value::Num(
+                    self.templates
+                        .get(ti(0))
+                        .and_then(|name| self.template_respawn.get(&name.to_ascii_lowercase()))
+                        .copied()
+                        .unwrap_or(0.0) as f64,
+                ),
+                _ => Value::Nil,
+            },
+            // `GetParticleGrowthSpeed(thing)` (`0x504d60`): `thing + 0x140` of a particle, the word
+            // `SetParticleGrowthSpeed` writes; `-1.0` for any other thing.
+            "getparticlegrowthspeed" => Value::Num(
+                self.types
+                    .get(ti(0))
+                    .filter(|kind| **kind == 11)
+                    .and_then(|_| self.particles.get(&ti(0)))
+                    .map_or(-1.0, |cloud| f64::from(cloud.maxthrust)),
+            ),
+            // `AttachThingToSurf(thing, surface)` (`0x503520`, the engine's registered spelling):
+            // `sithThing_AttachThingToSurface` (`0x4cde80`) with its third word set, so the attach
+            // record, the exit and entry messages and the scroll-velocity take run and the landing
+            // effects do not.
+            "attachthingtosurf" => {
+                let thing = ti(0);
+                let surface = usize::try_from(idx(1)).ok().filter(|&s| self.surface_normals.get(s).is_some());
+                if let (Some(t), Some(surface)) = (self.things.get(thing), surface) {
+                    let point = self
+                        .surface_geo
+                        .faces
+                        .get(surface)
+                        .and_then(|&(_, start, _)| self.surface_geo.pool.get(start as usize))
+                        .map_or(t.pos, |v| [v[0], v[1], v[2]]);
+                    let mut state = crate::collide::MoveState {
+                        signature: self.signature.get(thing).copied(),
+                        pos: t.pos, sector: usize::try_from(t.sector).unwrap_or(0), vel: t.vel, remainder: [0.0; 3],
+                        phys_flags: t.phys_flags, kind: self.types.get(thing).copied().unwrap_or(0) as u32,
+                        move_type: match self.templates.get(thing).and_then(|name| self.template_move.get(name)).map(String::as_str) {
+                            Some("physics") => 1, Some("path") => 2, _ => 0,
+                        },
+                        collide: 1, flags: t.flags,
+                        attach: Some(crate::collide::Attach { normal: self.surface_normals[surface], point, surface: Some(surface), thing: None, friction: 1.0 }),
+                        attach_flags: 1, owner: t.owner, type_flags: t.type_flags, owner_signature: t.owner_signature,
+                        water_surface: None,
+                    };
+                    state.phys_flags &= !0x100;
+                    let previous = t.floor_attach;
+                    self.floor_transition(&mut state, previous, Some(thing), true);
+                    let thing = &mut self.things[thing];
+                    thing.floor_attach = state.attach;
+                    thing.attach_flags = state.attach_flags;
+                    thing.phys_flags = state.phys_flags;
+                    thing.vel = state.vel;
+                }
+                Value::Nil
+            }
+            // `PlaySoundClass(thing, mode)` (`0x4ff8c0`): `sithSoundClass_PlayModeRandom` (`0x4e6b70`)
+            // on the thing's own class, the mode read from the engine's table ([`SOUND_MODES`]); the
+            // channel it opens, or -1 without a class, a row or a play. The multiplayer sync tail is left out.
+            "playsoundclass" => {
+                let thing = ti(0);
+                let row = u32::try_from(idx(1))
+                    .ok()
+                    .and_then(|mode| SOUND_MODES.get(mode as usize))
+                    .copied()
+                    .and_then(|mode| self.chatter_wav(thing, mode));
+                match row {
+                    Some(row) => {
+                        let before = self.sound_volume.len();
+                        let at = self.things[thing].pos;
+                        self.queue_sound_class_entry(thing, row, at, 1.0, "cog PlaySoundClass -> sithSoundClass_PlayModeRandom (0x4e6b70)");
+                        Value::Num(if self.sound_volume.len() == before { -1.0 } else { before as f64 })
+                    }
+                    None => Value::Num(-1.0),
+                }
+            }
+            // `GetMaterialCel(material)` (`0x506e20`): the cel the material draws (`material + 0x68`),
+            // which a surface without a cel of its own uses. `SetMaterialCel(material, cel)` (`0x506de0`)
+            // takes 0 up to the material's cel count (`+ 100`) and always answers -1.
+            "getmaterialcel" => Value::Num(
+                self.material_cels
+                    .contains_key(&(idx(0) as i32))
+                    .then(|| self.material_cel.get(&(idx(0) as i32)).copied().unwrap_or(0.0))
+                    .map_or(-1.0, f64::from),
+            ),
+            "setmaterialcel" => {
+                let material = idx(0) as i32;
+                if let Some(&cels) = self.material_cels.get(&material)
+                    && idx(1) >= 0
+                    && idx(1) < i64::from(cels)
+                {
+                    self.material_cel.insert(material, idx(1) as f32);
+                }
+                Value::Num(-1.0)
+            }
             // `GetSurfaceSector(surface)` (`0x4ffec0`): `surface->parentSurface->sector`, pushed as
             // an int; `-1` when the surface or its sector is null. `09_fuelexplode` spawns each
             // explosion in it.
@@ -23506,6 +24141,425 @@ mod tests {
         rt.call("ActivateBin", &[Value::Num(player as f64), Value::Num(0.25), Value::Num(22.0)]);
         rt.sith_inventory_send_fire();
         assert!(fired(&mut rt).is_empty());
+    }
+
+    /// The verbs that only move one thing field, each the field its engine body names:
+    /// `GetThingRVec`/`GetThingUVec` (`0x503410`, `0x5033d0`), `GetThingRotVel` (`0x5049d0`),
+    /// `SetThingMoveSize` (`0x505270`), `SetHealth` (`0x5025c0`), `AddThingVel` (`0x503300`),
+    /// `IsCrouching` (`0x504a90`) and `SetThingFireOffset` (`0x505100`).
+    #[test]
+    fn the_thing_field_verbs_read_and_write_the_fields_the_engine_names() {
+        let mut rt = door_runtime();
+        let player = rt.local_player().expect("door_runtime has a player");
+        rt.things[player].pitch = 30.0;
+        let close = |got: Value, want: [f64; 3]| {
+            let Value::Vec(v) = got else { panic!("not a vector: {got:?}") };
+            for (got, want) in v.iter().zip(want) {
+                assert!((got - want).abs() < 1e-4, "{v:?} is not {want:?}");
+            }
+        };
+        let thing = [Value::Num(player as f64)];
+        // `rdMatrix_Build34` at pitch 30, yaw 0: the right row is unchanged, the look row rises
+        // by sin 30, the up row is pulled back by cos 30.
+        close(rt.call("GetThingRVec", &thing), [1.0, 0.0, 0.0]);
+        close(rt.call("GetThingLVec", &thing), [0.0, 30f64.to_radians().cos(), 0.5]);
+        close(rt.call("GetThingUVec", &thing), [0.0, -0.5, 30f64.to_radians().cos()]);
+        close(rt.call("GetThingUVec", &[Value::Num(-1.0)]), [0.0; 3]);
+        rt.call("SetThingRotVel", &[thing[0].clone(), Value::Vec([0.1, 0.2, 0.3])]);
+        close(rt.call("GetThingRotVel", &thing), [0.1, 0.2, 0.3]);
+        rt.call("SetThingMoveSize", &[thing[0].clone(), Value::Num(0.25)]);
+        assert_eq!(rt.call("GetThingMoveSize", &thing), Value::Num(0.25));
+        assert_eq!(rt.call("GetThingMoveSize", &[Value::Num(-1.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("GetThingCollideSize", &[Value::Num(-1.0)]), Value::Num(-1.0));
+        // A type-5 thing is neither actor nor player, so `SetHealth` leaves it alone.
+        let item = rt.things.len();
+        rt.things.push(rt.things[0].clone());
+        rt.types.push(5);
+        rt.templates.push("+shieldrecharge".into());
+        rt.call("SetHealth", &[thing[0].clone(), Value::Num(75.0)]);
+        rt.call("SetHealth", &[Value::Num(item as f64), Value::Num(75.0)]);
+        assert_eq!((rt.things[player].health, rt.things[item].health), (75.0, 100.0));
+        rt.things[player].vel = [1.0, 2.0, 3.0];
+        rt.call("AddThingVel", &[thing[0].clone(), Value::Vec([0.5, 0.0, -1.0])]);
+        assert_eq!(rt.things[player].vel, [1.5, 2.0, 2.0]);
+        rt.things[player].phys_flags = 0x10000;
+        assert_eq!(rt.call("IsCrouching", &thing), Value::Num(1.0));
+        rt.things[player].phys_flags = 0;
+        assert_eq!(rt.call("IsCrouching", &thing), Value::Num(0.0));
+        assert_eq!(rt.call("IsCrouching", &[Value::Num(-1.0)]), Value::Num(-1.0));
+        close(rt.call("GetThingFireOffset", &thing), [0.0; 3]);
+        rt.call("SetThingFireOffset", &[thing[0].clone(), Value::Vec([0.1, 0.2, 0.3])]);
+        close(rt.call("GetThingFireOffset", &thing), [0.1, 0.2, 0.3]);
+        close(rt.call("GetThingFireOffset", &[Value::Num(-1.0)]), [0.0; 3]);
+    }
+
+    /// The sector, surface and world verbs no shipped script calls, each the field its engine
+    /// body pushes: `GetSectorCount` (`0x4feed0`), `GetNumSectorSurfaces` (`0x4fef60`),
+    /// `GetSectorSurfaceref` (`0x4feff0`), `GetSectorCenter` (`0x4feef0`), `GetSectorThrust`
+    /// (`0x4fec30`), `GetSectorTint` (`0x4fe8a0`), `GetSectorThingCount`/`GetSectorPlayerCount`
+    /// (`0x4fee50`, `0x4fee90`), `GetSurfaceFlags`/`ClearSurfaceFlags` (`0x500570`, `0x500510`),
+    /// `GetFaceType`/`ClearFaceType` (`0x500760`, `0x500700`), `GetSurfaceMat` (`0x5003c0`),
+    /// `GetSurfaceCel`/`SetSurfaceCel` (`0x500300`, `0x500340`), `GetSurfaceAdjoin` (`0x4ffe80`),
+    /// `GetAdjoinFlags` (`0x500660`), `GetSurfaceCount`/`GetThingCount` (`0x500a70`,
+    /// `0x506bc0`) and `GetGravity`/`SetGravity` (`0x506c40`, `0x506c60`).
+    #[test]
+    fn the_sector_surface_and_world_verbs_read_the_fields_the_engine_names() {
+        let mut rt = door_runtime();
+        let player = rt.local_player().expect("door_runtime has a player");
+        // Two sectors, five surfaces: surface 0 in sector 0 is the door, adjoined to surface 3
+        // in sector 1. The player stands in sector 1, an item in sector 0.
+        rt.sectors.push(SectorState { thrust: [0.0; 3], light: 0.0, tint: [0.0; 3], colormap: 0 });
+        rt.sector_centers = vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]];
+        rt.sector_surfaces = vec![(0, 3), (3, 2)];
+        rt.things[player].sector = 1;
+        let item = rt.things.len();
+        rt.things.push(rt.things[0].clone());
+        rt.types.push(5);
+        rt.templates.push("+shieldrecharge".into());
+        rt.things[item].sector = 0;
+        rt.surfaces = (0..5)
+            .map(|_| SurfaceState { center: [0.0; 3], cel: 0.0, offset: [0.0; 2], light: 0.0 })
+            .collect();
+        rt.surface_sector = vec![0, 0, 0, 1, 1];
+        rt.surface_adjoin = vec![3, -1, -1, 0, -1];
+        rt.surface_flags = vec![1, 0, 0, 0, 0];
+        rt.surface_faceflags = vec![4, 0, 0, 0, 0];
+        rt.surface_material = vec![0, -1, 0, 0, 0];
+        rt.material_cels.insert(0, 4);
+        let close = |got: Value, want: [f64; 3]| {
+            let Value::Vec(v) = got else { panic!("not a vector: {got:?}") };
+            for (got, want) in v.iter().zip(want) {
+                assert!((got - want).abs() < 1e-4, "{v:?} is not {want:?}");
+            }
+        };
+        assert_eq!(rt.call("GetSectorCount", &[]), Value::Num(2.0));
+        assert_eq!(rt.call("GetNumSectorSurfaces", &[Value::Num(1.0)]), Value::Num(2.0));
+        assert_eq!(rt.call("GetNumSectorSurfaces", &[Value::Num(2.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("GetSectorSurfaceref", &[Value::Num(1.0), Value::Num(1.0)]), Value::Num(4.0));
+        assert_eq!(rt.call("GetSectorSurfaceref", &[Value::Num(1.0), Value::Num(2.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("GetSectorSurfaceref", &[Value::Num(7.0), Value::Num(0.0)]), Value::Num(-1.0));
+        close(rt.call("GetSectorCenter", &[Value::Num(1.0)]), [4.0, 5.0, 6.0]);
+        close(rt.call("GetSectorCenter", &[Value::Num(9.0)]), [0.0; 3]);
+        rt.call("SetSectorThrust", &[Value::Num(0.0), Value::Vec([0.0, 0.0, 0.5]), Value::Num(1.0)]);
+        close(rt.call("GetSectorThrust", &[Value::Num(0.0)]), [0.0, 0.0, 0.5]);
+        rt.call("SetSectorTint", &[Value::Num(0.0), Value::Vec([0.25, 0.5, 1.0])]);
+        close(rt.call("GetSectorTint", &[Value::Num(0.0)]), [0.25, 0.5, 1.0]);
+        assert_eq!(rt.call("GetSectorThingCount", &[Value::Num(0.0)]), Value::Num(1.0));
+        assert_eq!(rt.call("GetSectorThingCount", &[Value::Num(1.0)]), Value::Num(1.0));
+        assert_eq!(rt.call("GetSectorThingCount", &[Value::Num(9.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("GetSectorPlayerCount", &[Value::Num(0.0)]), Value::Num(0.0));
+        assert_eq!(rt.call("GetSectorPlayerCount", &[Value::Num(1.0)]), Value::Num(1.0));
+        assert_eq!(rt.call("GetSurfaceCount", &[]), Value::Num(5.0));
+        assert_eq!(rt.call("GetThingCount", &[]), Value::Num(2.0));
+        assert_eq!(rt.call("GetSurfaceFlags", &[Value::Num(0.0)]), Value::Num(1.0));
+        assert_eq!(rt.call("GetSurfaceFlags", &[Value::Num(9.0)]), Value::Num(-1.0));
+        rt.call("ClearSurfaceFlags", &[Value::Num(0.0), Value::Num(1.0)]);
+        assert_eq!(rt.call("GetSurfaceFlags", &[Value::Num(0.0)]), Value::Num(0.0));
+        assert_eq!(rt.call("GetFaceType", &[Value::Num(0.0)]), Value::Num(4.0));
+        rt.call("ClearFaceType", &[Value::Num(0.0), Value::Num(4.0)]);
+        assert_eq!(rt.call("GetFaceType", &[Value::Num(0.0)]), Value::Num(0.0));
+        assert_eq!(rt.call("GetSurfaceMat", &[Value::Num(0.0)]), Value::Num(0.0));
+        assert_eq!(rt.call("GetSurfaceMat", &[Value::Num(1.0)]), Value::Num(-1.0));
+        // The material has four cels: 3 is the last one `SetSurfaceCel` takes and it answers the
+        // cel it replaced; a surface without a material has no cel to read or write.
+        assert_eq!(rt.call("SetSurfaceCel", &[Value::Num(0.0), Value::Num(3.0)]), Value::Num(0.0));
+        assert_eq!(rt.call("GetSurfaceCel", &[Value::Num(0.0)]), Value::Num(3.0));
+        assert_eq!(rt.call("SetSurfaceCel", &[Value::Num(0.0), Value::Num(4.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("GetSurfaceCel", &[Value::Num(0.0)]), Value::Num(3.0));
+        assert_eq!(rt.call("GetSurfaceCel", &[Value::Num(1.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("SetSurfaceCel", &[Value::Num(1.0), Value::Num(0.0)]), Value::Num(-1.0));
+        // Surface 0's adjoin is surface 3, which belongs to sector 1; the adjoin record's flags
+        // live on that mirror surface. Surface 1 has no adjoin: `-1` and no value at all.
+        assert_eq!(rt.call("GetSurfaceAdjoin", &[Value::Num(0.0)]), Value::Num(1.0));
+        assert_eq!(rt.call("GetSurfaceAdjoin", &[Value::Num(1.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("GetSurfaceAdjoin", &[Value::Num(9.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("GetAdjoinFlags", &[Value::Num(3.0)]), Value::Num(7.0));
+        assert_eq!(rt.call("GetAdjoinFlags", &[Value::Num(1.0)]), Value::Nil);
+        assert_eq!(rt.call("GetGravity", &[]), Value::Num(4.0));
+        rt.call("SetGravity", &[Value::Num(8.0)]);
+        assert_eq!(rt.call("GetGravity", &[]), Value::Num(8.0));
+    }
+
+    /// The inventory and thing words: `GetInvMin` (`0x503de0`), `GetInvCog` (`0x5030f0`),
+    /// `SetInvFlags` (`0x506ea0`), `SetThingType` (`0x503c50`), `SetThingClassCog` (`0x504b20`),
+    /// `Get/SetThingCaptureCog` (`0x504b50`, `0x504b90`), `GetThingRespawn` (`0x504bc0`),
+    /// `GetParticleGrowthSpeed` (`0x504d60`), `GetCollideType` (`0x503c80`) and
+    /// `GetThingTemplateCount` (`0x506be0`).
+    #[test]
+    fn the_inventory_and_thing_word_verbs_move_the_engine_fields() {
+        let mut rt = door_runtime();
+        let player = rt.local_player().expect("door_runtime has a player");
+        let player_arg = [Value::Num(player as f64)];
+        let item = rt.things.len();
+        rt.things.push(rt.things[0].clone());
+        rt.types.push(5);
+        rt.templates.push("+shieldrecharge".into());
+        // A registered bin names its Cog; the flags OR in, registered or not.
+        rt.item_flags.insert(22, 1);
+        rt.bin_cog_index.insert(22, 7);
+        rt.item_min.insert(22, 2.5);
+        assert_eq!(rt.call("GetInvCog", &[Value::Num(player as f64), Value::Num(22.0)]), Value::Num(7.0));
+        assert_eq!(rt.call("GetInvMin", &[Value::Num(player as f64), Value::Num(22.0)]), Value::Num(2.5));
+        assert_eq!(rt.call("GetInvMin", &[Value::Num(player as f64), Value::Num(23.0)]), Value::Num(0.0));
+        assert_eq!(rt.call("GetInvMin", &[Value::Num(item as f64), Value::Num(22.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("GetInvCog", &[Value::Num(player as f64), Value::Num(200.0)]), Value::Num(-1.0));
+        rt.call("SetInvFlags", &[Value::Num(player as f64), Value::Num(22.0), Value::Num(8.0)]);
+        rt.call("SetInvFlags", &[Value::Num(player as f64), Value::Num(23.0), Value::Num(4.0)]);
+        rt.call("SetInvFlags", &[Value::Num(item as f64), Value::Num(24.0), Value::Num(4.0)]);
+        assert_eq!((rt.item_flags[&22], rt.item_flags[&23], rt.item_flags.get(&24)), (9, 4, None));
+        rt.item_flags.insert(22, 8);
+        assert_eq!(rt.call("GetInvCog", &[Value::Num(player as f64), Value::Num(22.0)]), Value::Num(-1.0), "an unregistered bin");
+        // The type word, 0 to 11; the class and capture Cogs by index.
+        rt.call("SetThingType", &[Value::Num(item as f64), Value::Num(7.0)]);
+        assert_eq!(rt.types[item], 7);
+        rt.call("SetThingType", &[Value::Num(item as f64), Value::Num(12.0)]);
+        assert_eq!(rt.types[item], 7);
+        rt.call("SetThingClassCog", &[Value::Num(item as f64), Value::Num(5.0)]);
+        rt.call("SetThingCaptureCog", &[Value::Num(item as f64), Value::Num(6.0)]);
+        assert_eq!(rt.thing_class_cog[&item], 5);
+        assert_eq!(rt.call("GetThingCaptureCog", &[Value::Num(item as f64)]), Value::Num(6.0));
+        assert_eq!(rt.call("GetThingCaptureCog", &player_arg), Value::Num(-1.0));
+        assert_eq!(rt.call("GetThingCaptureCog", &[Value::Num(-1.0)]), Value::Num(-1.0));
+        // `respawn=` is an item's word alone.
+        rt.template_respawn.insert("+shieldrecharge".into(), 30.0);
+        rt.types[item] = 5;
+        assert_eq!(rt.call("GetThingRespawn", &[Value::Num(item as f64)]), Value::Num(30.0));
+        assert_eq!(rt.call("GetThingRespawn", &player_arg), Value::Nil);
+        // The collide word: the template's, then what `SetCollideType` wrote.
+        assert_eq!(rt.call("GetCollideType", &player_arg), Value::Num(0.0));
+        rt.call("SetCollideType", &[Value::Num(player as f64), Value::Num(2.0)]);
+        assert_eq!(rt.call("GetCollideType", &player_arg), Value::Num(2.0));
+        assert_eq!(rt.call("GetCollideType", &[Value::Num(-1.0)]), Value::Num(-1.0));
+        // A particle's growth speed; any other thing answers -1.
+        let cloud = rt.things.len();
+        rt.things.push(rt.things[0].clone());
+        rt.types.push(11);
+        rt.templates.push("+spark".into());
+        rt.particles.insert(
+            cloud,
+            ParticleCloud { elements: Vec::new(), cels: 1, maxthrust: 2.5, size: 1.0, age: 0.0, radius: 1.0 },
+        );
+        assert_eq!(rt.call("GetParticleGrowthSpeed", &[Value::Num(cloud as f64)]), Value::Num(2.5));
+        assert_eq!(rt.call("GetParticleGrowthSpeed", &player_arg), Value::Num(-1.0));
+        // The template's things: a live one each, a corpse left out, an unknown name none.
+        let trooper = rt.things.len();
+        rt.things.push(rt.things[0].clone());
+        rt.types.push(2);
+        rt.templates.push("troop".into());
+        rt.things.push(rt.things[0].clone());
+        rt.types.push(9);
+        rt.templates.push("troop".into());
+        let count = |rt: &mut Runtime, name: &str| rt.call("GetThingTemplateCount", &[Value::Str(name.into())]);
+        assert_eq!(count(&mut rt, "troop"), Value::Num(1.0));
+        assert_eq!(count(&mut rt, "WalkPlayer"), Value::Num(1.0));
+        assert_eq!(count(&mut rt, "nobody"), Value::Num(0.0));
+        assert_eq!(rt.call("GetThingTemplateCount", &[Value::Num(3.0)]), Value::Nil);
+        rt.things[trooper].destroyed = true;
+        assert_eq!(count(&mut rt, "troop"), Value::Num(0.0));
+    }
+
+    /// The surface, material, attach and sound verbs: `GetColormap` (`0x4feb50`),
+    /// `Get/SetSurfaceLight` (`0x5009f0`, `0x500950`), `Get/SetMaterialCel` (`0x506e20`,
+    /// `0x506de0`), `AttachThingToSurf` (`0x503520`, the engine's registered spelling) and
+    /// `PlaySoundClass` (`0x4ff8c0`).
+    #[test]
+    fn the_surface_material_attach_and_sound_verbs_run_the_engine_paths() {
+        let mut rt = door_runtime();
+        let player = rt.local_player().expect("door_runtime has a player");
+        rt.call("SetColormap", &[Value::Num(0.0), Value::Num(3.0)]);
+        assert_eq!(rt.call("GetColormap", &[Value::Num(0.0)]), Value::Num(3.0));
+        assert_eq!(rt.call("GetSectorColormap", &[Value::Num(9.0)]), Value::Num(-1.0));
+        // A zero time lands the light at once; any other ramps there over its seconds
+        // (`(0.2 - 1.0) / 0.25` = -3.2 a second); a negative value is nothing.
+        rt.surfaces.push(SurfaceState { center: [0.0; 3], cel: 0.0, offset: [0.0; 2], light: 0.0 });
+        assert_eq!(rt.call("GetSurfaceLight", &[Value::Num(9.0)]), Value::Nil);
+        rt.call("SetSurfaceLight", &[Value::Num(0.0), Value::Num(1.0), Value::Num(0.0)]);
+        assert_eq!(rt.call("GetSurfaceLight", &[Value::Num(0.0)]), Value::Num(1.0));
+        rt.call("SetSurfaceLight", &[Value::Num(0.0), Value::Num(-1.0), Value::Num(0.0)]);
+        assert_eq!(rt.surfaces[0].light, 1.0);
+        rt.call("SurfaceLight", &[Value::Num(0.0), Value::Num(0.2), Value::Num(0.25)]);
+        assert_eq!(rt.surfaces[0].light, 1.0, "a ramp should not snap to its target");
+        rt.step(None, 0.1);
+        assert!((rt.surfaces[0].light - 0.68).abs() < 1e-4);
+        rt.step(None, 0.15);
+        assert!((rt.surfaces[0].light - 0.2).abs() < 1e-5);
+        // The material's cel, 0 up to its own count, and -1 for every answer of the setter.
+        rt.material_cels.insert(0, 4);
+        assert_eq!(rt.call("GetMaterialCel", &[Value::Num(9.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("GetMaterialCel", &[Value::Num(0.0)]), Value::Num(0.0));
+        assert_eq!(rt.call("SetMaterialCel", &[Value::Num(0.0), Value::Num(2.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("GetMaterialCel", &[Value::Num(0.0)]), Value::Num(2.0));
+        rt.call("SetMaterialCel", &[Value::Num(0.0), Value::Num(4.0)]);
+        assert_eq!(rt.call("GetMaterialCel", &[Value::Num(0.0)]), Value::Num(2.0), "the count itself is out");
+        // The attach: the record lands on the surface with its flag word 1 and the landing effects
+        // skipped (no fall hurt from the walker's own velocity).
+        rt.surface_normals = vec![[0.0, 0.0, 1.0]];
+        rt.things[player].vel = [0.0, 0.0, -50.0];
+        rt.call("AttachThingToSurf", &[Value::Num(player as f64), Value::Num(0.0)]);
+        let attach = rt.things[player].floor_attach.expect("attached to the surface");
+        assert_eq!((attach.surface, attach.normal), (Some(0), [0.0, 0.0, 1.0]));
+        assert_eq!((rt.things[player].attach_flags, rt.things[player].phys_flags & 0x100), (1, 0));
+        assert_eq!(rt.things[player].health, 100.0, "the verb ran the landing effects");
+        // The sound class: mode 79 (`0x4f`) is the table's `fear`, played on the thing's own class;
+        // the channel it opened, and -1 for a mode past the table, a row the class lacks (`surprise`,
+        // 87) or no thing.
+        rt.template_soundclass.insert("walkplayer".into(), "ky.snd".into());
+        rt.sound_classes.insert(
+            "ky.snd".into(),
+            std::collections::BTreeMap::from([(
+                "fear".to_string(),
+                vec![std::sync::Arc::new(SoundClassRow {
+                    wav: "fear.wav".into(),
+                    class: "ky.snd".into(),
+                    event: "fear".into(),
+                    min: 0.0,
+                    max: 0.0,
+                    volume: 1.0,
+                    flags: 0,
+                })],
+            )]),
+        );
+        let played = rt.call("PlaySoundClass", &[Value::Num(player as f64), Value::Num(79.0)]);
+        assert_eq!(played, Value::Num(0.0), "the first channel");
+        assert_eq!(rt.sounds.last().map(|sound| sound.name.as_str()), Some("fear.wav"));
+        assert_eq!(rt.call("PlaySoundClass", &[Value::Num(player as f64), Value::Num(96.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("PlaySoundClass", &[Value::Num(player as f64), Value::Num(87.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("PlaySoundClass", &[Value::Num(-1.0), Value::Num(79.0)]), Value::Num(-1.0));
+    }
+
+    /// `jkPlayer_CalcAlignment` (`0x405cf0`), `jkPlayer_GetAlignment` (`0x406570`) and the decision
+    /// screen's arm (`jkGuiForce_Show` `0x416480`, its third mode): each power rank weighs 6.25 and
+    /// the share of the dead the player killed counts against a base of +20; the fork is dark under
+    /// 0, and a purely light or purely dark player is given the side's top power at rank 3.
+    #[test]
+    fn the_episode_fork_follows_the_force_alignment() {
+        let mut rt = door_runtime();
+        // No powers and nobody dead: the base alone, light, and stored in bin 75.
+        assert_eq!(rt.calc_alignment(), 20.0);
+        assert_eq!(rt.inv[&75], 20.0, "the alignment is stored in bin 75");
+        // Two light ranks: 2 x 6.25 on the base.
+        rt.inv.insert(25, 1.0);
+        rt.inv.insert(28, 1.0);
+        assert_eq!(rt.alignment(), 32.5);
+        // Ten of twenty dead by the player's hand: 12.5 - 50 + 20, the dark side of the line.
+        rt.inv.insert(72, 10.0);
+        rt.inv.insert(73, 20.0);
+        assert_eq!(rt.alignment(), -17.5);
+        // Four dark ranks alone: -25 + 20.
+        let mut rt = door_runtime();
+        for bin in 30..34 {
+            rt.inv.insert(bin, 1.0);
+        }
+        assert_eq!(rt.alignment(), -5.0);
+        assert_eq!(rt.jk_player_get_alignment(), 2);
+        assert!(rt.jk_gui_force_decision(), "the dark arm");
+        assert_eq!((rt.inv[&34], rt.inv_available[&34]), (3.0, true), "deadly sight at rank 3");
+        assert!(rt.inv.get(&29).is_none(), "the dark side is not given protection");
+        // Three dark ranks alone stay above the line: the light arm, and pure dark is not
+        // light-aligned, so nothing is given.
+        let mut rt = door_runtime();
+        for bin in 30..33 {
+            rt.inv.insert(bin, 1.0);
+        }
+        assert_eq!(rt.alignment(), 1.25);
+        assert_eq!(rt.jk_player_get_alignment(), 0);
+        assert!(!rt.jk_gui_force_decision(), "1.25 is the light arm");
+        assert!(rt.inv.get(&29).is_none(), "protection is for the light-aligned alone");
+        // A light player is given protection.
+        let mut rt = door_runtime();
+        rt.inv.insert(26, 2.0);
+        assert_eq!(rt.jk_player_get_alignment(), 1);
+        assert!(!rt.jk_gui_force_decision());
+        assert_eq!((rt.inv[&29], rt.inv_available[&29]), (3.0, true));
+        // A mixed path is aligned to neither side.
+        let mut rt = door_runtime();
+        rt.inv.insert(26, 2.0);
+        rt.inv.insert(31, 2.0);
+        assert_eq!(rt.jk_player_get_alignment(), 0);
+        assert!(!rt.jk_gui_force_decision());
+        assert!(rt.inv.get(&29).is_none() && rt.inv.get(&34).is_none(), "a mixed path is given nothing");
+        // A declared choice outranks the powers.
+        let mut rt = door_runtime();
+        rt.inv.insert(18, 2.0);
+        assert_eq!(rt.alignment(), -100.0);
+        for bin in 25..29 {
+            rt.inv.insert(bin, 4.0);
+        }
+        assert!(rt.jk_gui_force_decision(), "a dark choice is the dark arm");
+    }
+
+    /// `jkMain_EndLevel` (`0x402eb0`), `sithInventory_SetCarries` (`0x4d21e0`) and
+    /// `jkPlayer_InitForceBins` (`0x4064e0`): a finished level sets its row's carries bits and writes
+    /// no amount; a load makes a carried bin with a rank available, and nothing else.
+    #[test]
+    fn a_finished_level_unlocks_its_powers_and_a_load_makes_the_ranked_ones_available() {
+        let mut rt = door_runtime();
+        rt.item_flags.insert(22, registered_item_flags(0x108));
+        rt.item_flags.insert(25, registered_item_flags(0x108));
+        rt.jk_main_end_level([22]);
+        assert!(!rt.inv.contains_key(&22), "no amount is written");
+        assert!(rt.inv_carries.contains(&22) && !rt.inv_carries.contains(&25));
+        rt.jk_player_init_force_bins();
+        assert!(!rt.inventory_available(22), "carried without a rank: not available");
+        rt.set_bin(22, 1.0);
+        rt.set_bin(25, 1.0);
+        rt.jk_player_init_force_bins();
+        assert!(rt.inventory_available(22), "carried and ranked");
+        assert!(!rt.inventory_available(25), "ranked but not carried");
+        // The bit rides the port's own savegame (`BKC3`).
+        let restored = Snapshot::from_bytes(&rt.snapshot().to_bytes()).expect("the port's own layout");
+        assert_eq!(restored.carries, BTreeSet::from([22]));
+        // A bin the table does not register takes no carries bit, and a cleared one stays cleared.
+        rt.sith_inventory_set_carries(99, true);
+        assert!(!rt.inv_carries.contains(&99));
+        rt.sith_inventory_set_carries(22, false);
+        rt.jk_player_init_force_bins();
+        assert!(!rt.inventory_available(22));
+    }
+
+    /// The force screen's click (`0x416250`): a point in the pool and room under four are the rule,
+    /// for any of the twelve powers.
+    #[test]
+    fn a_click_buys_a_rank_for_a_point_under_four() {
+        let mut rt = door_runtime();
+        rt.set_bin(crate::force::POINTS, 2.0);
+        assert!(rt.spend_force_point(25, 4), "carried or not, a row takes the point");
+        assert_eq!((rt.inv[&25], rt.inv[&crate::force::POINTS]), (1.0, 1.0));
+        assert!(!rt.spend_force_point(29, 4), "protection is no row");
+        rt.set_bin(30, 4.0);
+        assert!(!rt.spend_force_point(30, 4), "a full row");
+        assert!(rt.spend_force_point(22, 4));
+        assert!(!rt.spend_force_point(22, 4), "the pool is empty");
+    }
+
+    /// The decision screen's return element (`0x415f70`, its step `0x415e90` and `0x405cc0`): the
+    /// other side's powers are made unavailable and their ranks go back to the pool, and the choice
+    /// is written, which makes the alignment the side's own from then on.
+    #[test]
+    fn the_decision_screen_gives_the_other_side_up_and_writes_the_choice() {
+        let mut rt = door_runtime();
+        // Light powers and one dark, three points pooled, and one civilian killed of one dead: the
+        // ratio decides the dark arm whatever the powers say.
+        for (bin, rank) in [(26, 2.0), (28, 1.0), (31, 1.0)] {
+            rt.set_bin(bin, rank);
+        }
+        rt.set_bin(crate::force::POINTS, 3.0);
+        rt.set_bin(72, 1.0);
+        rt.set_bin(73, 1.0);
+        assert!(rt.jk_gui_force_decision(), "the killed civilian decides the dark arm");
+        assert_eq!((rt.inv[&26], rt.inv[&28], rt.inv[&31]), (0.0, 0.0, 1.0), "the light ranks go");
+        assert_eq!(rt.inv[&crate::force::POINTS], 6.0, "and come back to the pool");
+        assert!(!rt.inventory_available(26) && !rt.inventory_available(27) && !rt.inventory_available(28));
+        assert_eq!(rt.choice(), 2);
+        assert_eq!(rt.alignment(), -100.0, "a declared side is the alignment");
+        // A light player: the dark powers go, the light ones stay.
+        let mut rt = door_runtime();
+        rt.set_bin(32, 2.0);
+        rt.set_bin(25, 1.0);
+        assert!(!rt.jk_gui_force_decision());
+        assert_eq!((rt.inv[&32], rt.inv[&25], rt.inv[&crate::force::POINTS]), (0.0, 1.0, 2.0));
+        assert!(!rt.inventory_available(32));
+        assert_eq!(rt.choice(), 1);
     }
 
     /// `sithItem_SetItemTaken` (`0x4fbea0`) and `sithItem_DestroyItem` (`0x4fbf30`): an item with

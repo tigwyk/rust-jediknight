@@ -11,9 +11,9 @@ The table comes from three static sources; the gate run and the unit test named 
 | Measure | Value | What it covers |
 |---|---|---|
 | Engine COG verbs registered (`sithCogFunction*_Startup`, `jkCog_RegisterVerbs`) | 450 | every verb a script can call |
-| Of those, routed by the port (`Runtime::handles`, the interpreter's early routes or its builtins) | 318 | routed means answered, not correct |
-| Absent from the port | 132 | each answers `0.0` and does nothing |
-| Absent and called by a shipped script | 12 | the multiplayer scripts: `ctf_main` and the CTF levels' |
+| Of those, routed by the port (`Runtime::handles`, the interpreter's early routes or its builtins) | 374 | routed means answered, not correct |
+| Absent from the port | 76 | each answers `0.0` and does nothing |
+| Absent and called by a shipped script | 10 | the multiplayer scripts: `ctf_main` and the CTF levels' |
 | Absent and called by a script a level loads | 10 | placed in a `.jkl` cog list, or attached by `items.dat`'s `cog=` column |
 | Absent and called by a story script a level loads | 0 | the campaign: every one is ported |
 
@@ -145,6 +145,40 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
     deltas, not DirectInput's, so it keeps `LOOK_SENSITIVITY` until the user says whether the
     defaults should set its feel.
 
+14. **The campaign's decision fork** (ported). The `DECIDE` row after the Maw has no button: the
+    GUI's state `0xb` enters on that row (`jkMain_cd_swap_reverify`, `0x403120:99`) and its entry
+    callback (`0x4044f0`, in the state table at `0x525478`) runs `jkGuiForce_Show`'s third mode
+    (`0x416480`): `jkPlayer_CalcAlignment(0)` (`0x405cf0`) at 0 or more is the light arm (1,
+    `gotoA`, `+0x38`), under 0 the dark one (0, `gotoB`, `+0x3c`), handed to
+    `jkMain_StartNextLevelInEpisode`. The alignment is -6.25 a dark rank (bins 30 to 33) and 6.25 a
+    light one (25 to 28), less 100 times the share of pedestrians killed (72 of 73) on a base of
+    +20, clamped to ±100 and stored in bin 75; `jkPlayer_GetAlignment` (`0x406570`) 1 gives
+    protection (29) and 2 deadly sight (34), available at rank 3. Nothing in single-player play
+    writes bin `0x12` (`jkPlayer_CreateConf` zeroes it; a player file's bins are the only other
+    writer), so `jkGetChoice()` stays 0. `Runtime::jk_player_calc_alignment`,
+    `jk_player_get_alignment` and `jk_gui_force_decision` are the port, run on a `DECIDE` row alone
+    before the carry (`the_episode_fork_follows_the_force_alignment`). The decision screen itself
+    (its title names the path) is not drawn.
+15. **The force economy** (ported; **not played**). A finished level sets the *carries* bit of its
+    row's powers (`jkMain_EndLevel` `0x402eb0` through `sithInventory_SetCarries` `0x4d21e0`: flag
+    `0x8` of the bin record, a different bit from the available `0x4`) and writes no amount; the
+    level load's `jkPlayer_InitForceBins` (`0x4064e0`) makes a power available exactly when it has a
+    rank and that bit. The stars and the rank are the shipped `NN_endlevel.cog` scripts' writes.
+    The tally's state (`0x4041a0`) opens the force screen after the tally while the player has a
+    star (`0x10` or `0x11` above 0.0), with `jkGuiForce_Show(1, 0, ...)`; the menu's own entry
+    (`0x411c30`) passes a 0, and the power row's handler (`0x416250`) returns at once on a 0. A
+    click asks only for a pool point and room under four, for any of the twelve powers: the carries
+    copies the screen makes are read by no code, and the rank ladder (`jkPlayer_SetAccessiblePowers`
+    `0x406860`), the mastery (`0x407040`) and the side lockout (`0x407210`) run only in the second
+    mode, whose one caller is multiplayer's character screen (`0x419230`). The decision screen's
+    return element (`0x415f70`) then makes the other side's four powers unavailable and gives their
+    ranks back to the pool one a second (`0x415e90`), and writes the side into bin `0x12`
+    (`0x405cc0`). The savegame's bin record carries the flag word in its second word (`+0x08`).
+    Port: `Runtime::inv_carries`, `sith_inventory_set_carries`, `jk_main_end_level`,
+    `jk_player_init_force_bins`, the row's `spend_force_point`, `FlowPhase::Force` after the
+    tally, the strip in `jk_gui_force_decision`, and the flag word in `inventory_sections`. The
+    decision screen's pacing (a rank a second, with its sound) is not drawn.
+
 ## Tier 2: the tracker's own items
 
 The 17 `shortcut:` comments in `src/collide.rs`, `src/runtime.rs` and `src/main.rs` and the six roadmap
@@ -196,25 +230,34 @@ port has no netcode, so these are gaps only if multiplayer is wanted.
 
 ## Read, not ported
 
-The 120 absent verbs no shipped script calls were decompiled whole in Ghidra. Each is a field getter
+The 66 absent verbs no shipped script calls were decompiled whole in Ghidra. Each is a field getter
 or setter, and what a port needs sorts them:
 
-- No new state: `GetThingUVec`, `GetThingRVec`, `GetThingRotVel`, `GetThingCollideSize`,
-  `GetThingMoveSize`, `SetThingMoveSize`, `GetThingFireOffset`, `SetThingFireOffset`, `SetHealth`,
-  `AddThingVel`, `IsCrouching`/`IsThingCrouching`, `GetSectorCenter`, `GetSectorCount`,
-  `GetNumSectorSurfaces`, `GetSectorThrust`, `GetSectorTint`, `GetSectorThingCount`/
-  `SectorThingCount`, `GetSectorPlayerCount`/`SectorPlayerCount`, `GetSurfaceFlags`,
-  `GetAdjoinFlags`, `GetFaceType`, `ClearFaceType`, `GetSurfaceMat`, `GetSurfaceCel`/
-  `SetSurfaceCel`, `GetSurfaceAdjoin`, `ClearSurfaceFlags`, `GetGravity`/`SetGravity`,
-  `GetThingCount`, `GetSurfaceCount`, `GetNumSurfaceVertices` (ported), `GetSectorSurfaceref`.
-- Fields the port has no render state for: a thing's and a face's geo, light and texture modes
-  (`GetThingGeoMode` to `SetThingTexMode`, `GetFaceLightMode`, `SetFaceTexMode`),
-  `SetHeadLightIntensity`, `GetMaterialCel`/`SetMaterialCel`, `SetInvFlags`, `GetInvCog`,
-  `PlaySoundClass` (a sound mode by number), `SetThingType`, `SetThingThrust`, `SetThingClassCog`/
-  `GetThingCaptureCog`/`SetThingCaptureCog`, `SetThingRespawn`, `GetThingRespawn`, `GetTemplateCount`,
-  `GetParticleSystemSize`/`Rate`.
+- No new state: ported. `GetNumSurfaceVertices` first; then the thing, sector, surface and world
+  fields (`the_thing_field_verbs_read_and_write_the_fields_the_engine_names`,
+  `the_sector_surface_and_world_verbs_read_the_fields_the_engine_names`); then the inventory and
+  thing words, the surface light, the material cel, the attach and the sound class (`GetInvMin`,
+  `GetInvCog`, `SetInvFlags`, `GetThingTemplateCount`, `SetThingType`, `SetThingClassCog`,
+  `Get/SetThingCaptureCog`, `GetThingRespawn`, `GetParticleGrowthSpeed`, `GetCollideType`,
+  `GetColormap`, `Get/SetSurfaceLight`, `Get/SetMaterialCel`, `AttachThingToSurf`,
+  `PlaySoundClass`: `the_inventory_and_thing_word_verbs_move_the_engine_fields`,
+  `the_surface_material_attach_and_sound_verbs_run_the_engine_paths`).
+- Fields the port has no render state for: a thing's and a face's light and texture modes
+  (`SetThingLightMode` to `SetThingCurTexMode`, `GetFaceTexMode`/`SetFaceTexMode`), and
+  `Get/SetHeadLightIntensity`: the headlight (`thing + 0x194`) that the software renderer adds to
+  each span's light (`rdActive_BuildSpans`, `0x44be00`); the port's lighting has none.
+- `SetThingGeoMode` (`0x5041a0`) writes the desired mode (`thing + 0xcc`) that `jkSetInvis`
+  (`0x40a730`) copies to the drawn one (`+ 0xf8`); the port's `SetThingCurGeoMode` writes the drawn
+  mode itself.
+- `SetThingThrust` (`0x504540`): the physics thrust (`thing + 0x1ec`) the engine's movers write and
+  `sithPhysics_UpdateThingPhysics` (`0x4f6270`) reads; the port's physics has no per-thing thrust.
+- `Get/SetParticleSystemSize`: `rdParticle_New` reads the size once, at creation
+  (`sithParticle_Initalize`, `0x4f1da0`), so a later setter changes nothing drawn.
+  `Get/SetParticleTimeoutRate`: a word only `sithParticle_ParseArg` (`0x4f1a60`) writes.
+- `GetThingModel` (`0x5039b0`): the model's joint array pointer (`rdModel3 + 0x20`) pushed as an int,
+  which no script can read back.
 - Multiplayer: the player, score, team, backpack and sync verbs (`0x4e0d40` to `0x4e1490`,
-  `SyncThingState`, `SyncSector`, `ReleaseThing`) and the twelve a CTF script calls.
+  `SyncThingState`, `SyncSector`, `ReleaseThing`) and the ten a CTF script calls.
 - Debug and tooling: `heapNew`/`heapSet`/`heapGet`/`heapFree`, the sub-mode and debug-mode flag
   words, `GetSithMode`, `GetGameTime`, `Reset`, `ParseArg`, `LoadKeyframe`, `LoadModel`, `Rotate`,
   `AIGetMovePos`, `IsAITargetInSight`, `jkSetForceSpeed`, `jkSetInvis`, `jkSetInvulnerable`,

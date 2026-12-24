@@ -1005,8 +1005,8 @@ pub struct MoveState {
     /// The owner's signature (`+0x84`) as the mover recorded it at creation.
     pub owner_signature: Option<u32>,
     /// The mover's own signature (`thing + 0x74`), which a weapon's chain sets its recorded owner
-    /// signature against when the mover is the owner itself (`0x4e8430:89`). `None` where the
-    /// builder has no runtime serial to give: that clause then matches the slot alone.
+    /// signature against when the mover is the owner itself (`0x4e8430:89`). Every runtime mover
+    /// carries its thing's serial; `None` is the collider's own probes, which exclude no thing.
     pub signature: Option<u32>,
     /// The water-surface distance `sithPhysics_FindFloor`'s water branch records (`thing+0x48`):
     /// how far up the nearest dry-side crossing sits. `None` is the engine's "no crossing found",
@@ -1063,8 +1063,9 @@ fn pair_handler_present(mover: u32, hit: u32) -> bool {
 ///   from the owner. A weapon without `0x1` (debris) carries no exclusion and meets its owner.
 ///   `mover_index` is the mover's own thing. The engine matches the recorded serial against the
 ///   counterpart's own (`+0x74`) in both clauses (`puVar7[0x21] != puVar2[0x21]`,
-///   `puVar7[0x21] != puVar2[0x1d]`), so a reused slot is a stranger; `other_signature` is
-///   `None` where the builder has no serial, and that clause then matches the slot alone.
+///   `puVar7[0x21] != puVar2[0x1d]`), so a reused slot is a stranger; every runtime mover
+///   carries its thing's serial, and `other_signature` is `None` for the collider's own probes
+///   alone, which exclude no thing.
 fn owner_chain_skips(
     owner: Option<usize>,
     owner_signature: Option<u32>,
@@ -3646,28 +3647,37 @@ mod tests {
         let solids = boxed();
         let mut hit = gate_thing(3, 0);
         hit.owner = Some(9);
+        hit.owner_signature = Some(3);
         solids.set_things(vec![hit]);
         // Whether one walker-shaped mover records the weapon: `own` is its thing, excluded as the
-        // live search excludes the player's, and `owner` a thing that made it.
-        let contacts = |own: Option<usize>, owner: Option<usize>| {
+        // live search excludes the player's, `owner` and `owner_serial` the owner it recorded
+        // (`+0x80`, `+0x84`) and `serial` its own signature (`+0x74`).
+        let contacts = |own: Option<usize>, owner: Option<usize>, owner_serial: Option<u32>, serial: Option<u32>| {
             let mut search = CollisionSearch::new();
             if let Some(own) = own {
                 search.exclude_thing(own);
             }
             let mut mover = walker();
             mover.owner = owner;
+            mover.owner_signature = owner_serial;
+            mover.signature = serial;
             solids.search_for_collisions(
                 0, Some(&mover), [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1.0, 0.065,
                 Gates::default(), 0, &mut search,
             );
             search.pop().is_some()
         };
-        assert!(!contacts(Some(9), None), "the walker's own weapon was recorded");
-        assert!(contacts(Some(8), None), "a stranger's body meets the weapon");
-        assert!(contacts(None, None), "an anonymous body meets the weapon");
-        assert!(!contacts(Some(8), Some(9)), "a mover the same owner made meets its own side's weapon");
+        assert!(!contacts(Some(9), None, None, None), "the walker's own weapon was recorded");
+        assert!(contacts(Some(8), None, None, None), "a stranger's body meets the weapon");
+        assert!(contacts(None, None, None, None), "an anonymous body meets the weapon");
+        assert!(!contacts(Some(8), Some(9), Some(3), None), "a mover the same owner made meets its own side's weapon");
+        assert!(contacts(Some(8), Some(9), Some(4), None), "the same owner's slot with another serial is a stranger");
+        // The counterpart is the owner's slot itself (`0x4e8430:89`): the weapon's recorded serial
+        // (`+0x84`) against the counterpart's own (`+0x74`), so a reused slot is a stranger.
+        assert!(!contacts(Some(9), None, None, Some(3)), "the owner's own serial: the weapon was recorded");
+        assert!(contacts(Some(9), None, None, Some(5)), "a reused owner slot meets the weapon");
         solids.set_things(vec![gate_thing(3, 0)]);
-        assert!(contacts(Some(9), None), "a weapon without the flag stops its owner too");
+        assert!(contacts(Some(9), None, None, None), "a weapon without the flag stops its owner too");
     }
 
     /// `0x4e8430:89-94` — a mover attached to the very thing is skipped while its attach flags

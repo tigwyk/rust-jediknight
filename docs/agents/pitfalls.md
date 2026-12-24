@@ -153,3 +153,11 @@ the systems around it: the level-1 route replay settled 0.002 units off the orac
 system in the HUD chain, after `health_follows_damage` and ordered with
 `.before(refresh_overlay)`, reads 0 failures. Register a HUD feeder there, and run the route gate
 after any change to the system list, not only after a change to the simulation.
+
+Those 12 mismatches have one known cause. The end-of-route settle is Kyle freezing when the cull's
+`sighted` reaches `01_endlevel.cog`, so they say that `cull_sectors` moved against the Cog delivery.
+That pair is pinned with its engine reason. To find the next pair, pin one candidate at a time and
+replay, in a plain build. Do not print `Update`'s order from `schedule.initialize` before
+`app.run()`: the render plugin adds systems in `finish()`, and that print is not the order the app
+runs (it pointed at `use_key`, which does not move the route). Print it after one `app.update()`,
+with `bevy/debug` for the names.

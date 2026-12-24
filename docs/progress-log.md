@@ -13964,3 +13964,234 @@ The stride keys' markers now reach `sithPuppet`'s callback (`LAB_004e4b10`): wal
   `FUN_`/`LAB_` entries before this round, 194 are COG verb bodies, 403 the renderer's and the CRT's,
   160 the platform layer's and 12 the engine's own, each of the twelve named in the backlog. The
   "unnamed functions outside the renderer" remainder is that list and nothing wider.
+
+## The field verbs no shipped script calls are ported
+
+The backlog's "no new state" group, each verb its engine body over state the runtime already kept,
+held by one test per group. No campaign script calls any of them.
+`tools/parity/verb-coverage.py`: 353 of 450 verbs routed, 97 absent, 11 of those called by a
+multiplayer script alone.
+
+- Things (`the_thing_field_verbs_read_and_write_the_fields_the_engine_names`):
+  - `GetThingUVec` (`0x5033d0`) and `GetThingRVec` (`0x503410`): the orientation's rows at
+    `thing + 0xa0` and `+ 0x88`, the zero vector without a thing; the port's `rotate_by_angles` of
+    the up and right axes.
+  - `GetThingRotVel` (`0x5049d0`): `+ 0x1e0` of a `moveType 1` thing. `SetThingMoveSize`
+    (`0x505270`) writes `+ 0x2c`, which `GetThingMoveSize` (`0x505230`) and `GetThingCollideSize`
+    (`0x5051c0`) answer through the runtime's `move_size` and `thing_radius`.
+  - `SetHealth` (`0x5025c0`): `+ 0x134` of a type 2 or 10 thing. `AddThingVel` (`0x503300`): the
+    velocity of a physics thing; the engine's multiplayer sync tail is left out.
+  - `IsCrouching`/`IsThingCrouching` (`0x504a90`): `-1` without a thing, else physflag `0x10000`.
+    The engine pushes `-1` for a thing physics does not move and then the flag anyway, so the flag
+    is the answer.
+  - `SetThingFireOffset` (`0x505100`) and `GetThingFireOffset` (`0x5050c0`): `thing + 0x17c` in
+    `Runtime::fire_offsets`, over the template's `fireoffset=`; `sith_ai_fire_point` and
+    `fire_toward` read the word first.
+- Sectors, surfaces and the world
+  (`the_sector_surface_and_world_verbs_read_the_fields_the_engine_names`):
+  - `GetSectorCount` (`0x4feed0`), `GetNumSectorSurfaces` (`0x4fef60`), `GetSectorSurfaceref`
+    (`0x4feff0`) and `GetSectorCenter` (`0x4feef0`) over the new `sector_centers` and
+    `sector_surfaces` tables, which the level's `SECTOR` rows carry.
+  - `GetSectorThrust` (`0x4fec30`), `GetSectorTint` (`0x4fe8a0`), `GetSectorThingCount`/
+    `GetSectorPlayerCount` (`0x4fee50`, `0x4fee90`): the sector's thing list through
+    `sithSector_GetSectorThingCount` (`0x4f8e40`), its type-10 things through
+    `sithSector_GetSectorPlayerCount` (`0x4f8e60`).
+  - `GetSurfaceFlags`/`ClearSurfaceFlags` (`0x500570`, `0x500510`), `GetFaceType`/`ClearFaceType`
+    (`0x500760`, `0x500700`), `GetSurfaceMat` (`0x5003c0`; `-1` where the engine subtracts the
+    table's base from a null material, which is no index), `GetSurfaceCel`/`SetSurfaceCel`
+    (`0x500300`, `0x500340`; `-1` up to the material's cel count, answering the cel it replaces),
+    `GetSurfaceAdjoin` (`0x4ffe80`; the mirror surface's own sector) and `GetAdjoinFlags`
+    (`0x500660`; the adjoin record's word, and no value at all without an adjoin).
+  - `GetSurfaceCount` (`0x500a70`), `GetThingCount` (`0x506bc0`), `GetGravity`/`SetGravity`
+    (`0x506c40`, `0x506c60`).
+
+Tests 683 pass; headless `--weapons`, `--items`, `--save`, `--use-item`, `--pickup` and
+`--force jump` pass; route gate: the replay matches the committed oracle on 1204 fields, the two
+retail drifts reported and unchanged; audio gate 1 drift, 0 failures. `docs/backlog.md` drops the
+ported group.
+
+## The owner chain compares serials on every mover
+
+`sithCollision_SearchForThingCollisions`'s owner chains (`0x4e8430:79-88`): "the same owner" and
+"the counterpart is the owner itself" both compare the weapon's recorded owner serial (`+0x84`)
+against a serial of the counterpart's, its recorded one or its own (`+0x74`), so a reused slot is a
+stranger (row 208's named remainder).
+
+- Every runtime mover now carries its thing's serial: `corpse_find_floor`, `rotate_riders`,
+  `sweep_path`, `move_fallback_parent`, `jk_saber_search`, `sith_ai_can_walk`,
+  `sith_weapon_presweep_actor`, `check_sight_thing`, `place_rigid_riders`,
+  `sith_weapon_instant_hit` and `restore` built theirs without one, and the counterpart clause
+  matched the slot alone. The movers with an owner carry the recorded owner serial too, the
+  thing update's `find_floor_for` mover among them; `None` is left to the collider's own probes,
+  which exclude no thing.
+- `sithActor_thing_anim_blocked` (`004ed3f0:107-108`) writes the blocker's own serial (`+0x74`)
+  to the weapon's `+0x84` with the owner. The port's block rewrote the owner slot and kept the
+  shooter's serial, so the chain took the blocker and the blocker's side for strangers.
+- `the_hits_chain_skips_the_mover_that_owns_the_weapon` holds the counterpart clause on both
+  serials and the same-owner clause on the mover's recorded one.
+
+Tests 683 pass; headless `--weapons`, `--items`, `--save`, `--use-item`, `--pickup`, `--force jump`,
+`--ai`, `--boot` and `--walk all` pass; route gate 0 failures, the oracle unchanged on 1204 fields;
+audio gate 1 drift, 0 failures.
+
+## The inventory, surface, material, attach and sound-class verbs
+
+The second group of verbs with state the runtime already kept, each its engine body:
+
+- The inventory words (`the_inventory_and_thing_word_verbs_move_the_engine_fields`): `GetInvMin`
+  (`0x503de0`) is the items.dat minimum of a player's bin, `-1.0` for any other thing. `GetInvCog`
+  (`0x5030f0`) answers the Cog a registered bin names (`items.dat` flag 1, the engine's
+  `sithInventory_GetInventoryType` `0x4d30f0`), `-1` without. `SetInvFlags` (`0x506ea0`) is
+  `sithInventory_SetInventoryFlags` (`0x4d2340`): the flags OR into the bin's word, registered or not.
+- The thing words: `SetThingType` (`0x503c50`, 0 to 11), `SetThingClassCog` (`0x504b20`) and
+  `SetThingCaptureCog` (`0x504b90`, the new `Runtime::capture_cog`), `GetThingCaptureCog`
+  (`0x504b50`), `GetThingRespawn` (`0x504bc0`, an item's `respawn=` alone), `GetParticleGrowthSpeed`
+  (`0x504d60`), `GetCollideType` (`0x503c80`) and `GetThingTemplateCount` (`0x506be0`: the world's
+  things of a template, a free or a corpse slot left out; the port's templates are names).
+- `GetColormap`/`GetSectorColormap` (`0x4feb50`), `GetSurfaceLight` (`0x5009f0`) and
+  `SetSurfaceLight` (`0x500950`: a value of 0 or more lands at once on a time of 0, any other time
+  ramps through `sithSurface_SurfaceLightAnim` `0x4f03f0`, `_DAT_00523234` read from the image as
+  0.0), `GetMaterialCel`/`SetMaterialCel` (`0x506e20`, `0x506de0`: the material's drawn cel, 0 up
+  to its own count, the setter always answering -1)
+  (`the_surface_material_attach_and_sound_verbs_run_the_engine_paths`).
+- `AttachThingToSurf` (`0x503520`, the engine's registered spelling): `sithThing_AttachThingToSurface`
+  (`0x4cde80`) with its third word set, run through `floor_transition`: the attach record with its
+  flag word 1, the exit and entry messages and the scroll-velocity take, the landing effects skipped.
+- `PlaySoundClass` (`0x4ff8c0`): `sithSoundClass_PlayModeRandom` (`0x4e6b70`) on the thing's own
+  class by mode number. The number indexes the engine's sound-mode table at `0x54b408`, 96 names
+  read from the shipped image into `SOUND_MODES` (`0x4f` is `fear`, `0x57` `surprise`, as the port's
+  other callers cite them); the verb answers the channel it opened, or -1 without a class, a row or
+  a play.
+- `GetFaceLightMode` was answered but not routed; `Runtime::handles` names it now.
+- Read and left alone, each for the reason the backlog records: the thing and face light and
+  texture modes and the headlight (render state the port has not), `SetThingGeoMode` (the desired
+  mode `jkSetInvis` copies to the drawn one), `SetThingThrust` (the physics thrust the port's movers
+  do not carry), the particle size and timeout rate (read at creation or never) and `GetThingModel`
+  (a pointer pushed as an int).
+
+`tools/parity/verb-coverage.py`: 374 of 450 verbs routed, 76 absent, 10 of those called by a
+multiplayer script alone (`c3_fanspuzzle`'s `GetColormap` among the ported). Tests 685 pass; headless
+`--weapons`, `--items`, `--save`, `--use-item`, `--pickup`, `--force jump`, `--ai`, `--boot` and
+`--walk all` pass; route gate 0 failures, the oracle unchanged on 1204 fields; audio gate 1 drift,
+0 failures.
+
+## The episode's decision is the alignment's
+
+The roadmap's Phase 3 remainder asked for "the engine code that would turn the screen's clicks into
+bin 18". There is none. Ghidra on `JK.EXE` (read only; the GUI state table's callbacks were defined
+as functions for the read and the database closed unsaved) shows what the `DECIDE` row does:
+
+- The GUI keeps three callbacks a state (enter, update, leave) in the table at `0x525478`, stride
+  `0xc`. State `0xb`'s enter callback is `0x4044f0`: `jkGuiForce_Show(0, 0, 1, 0, &arm, 1)`, then
+  `jkMain_StartNextLevelInEpisode(0, arm)`. `jkMain_cd_swap_reverify` (`0x403120:99`) enters that
+  state on an episode row of type 2, `DECIDE`.
+- `jkGuiForce_Show` (`0x416480`) in its third mode: `jkPlayer_CalcAlignment(0)` at 0 or more is the
+  light arm, 1, and under 0 the dark one, 0; the title names the path (`GUI_PATH_LIGHT`,
+  `GUI_PATH_DARK`), and the return key ends the screen. `jkEpisode_GetNextEntryInDecisionPath`
+  (`0x40dc60`) reads `+0x38` (`gotoA`) for 1 and `+0x3c` (`gotoB`) for 0.
+- `jkPlayer_CalcAlignment` (`0x405cf0`): a choice of 1 or 2 in bin `0x12` is ±100 outright; otherwise
+  each dark power rank (bins 30 to 33) takes 6.25 and each light one (25 to 28) gives 6.25, and when
+  the caller's argument is zero, as the decision screen's is, 100 times the share of pedestrians
+  killed (72 of 73) comes off a base of +20. Clamped to ±100 and stored in bin 75. The constants are
+  read from the image: `_DAT_0052206c` 6.25, `_DAT_00522070` -6.25, `_DAT_00522074` -20.0,
+  `_DAT_00522120` 0.0, `_DAT_00522064` 100.0, `_DAT_00522068` -100.0.
+- `jkPlayer_GetAlignment` (`0x406570`): 2 for a player with dark powers and no light one whose
+  alignment is negative, 1 for light powers alone over a positive one, 0 for a mixed path or none.
+  The screen gives that side's top power, available at rank 3: protection (29) or deadly sight (34).
+- Bin `0x12` has no single-player writer. `jkPlayer_CreateConf` (`0x404910:35`) zeroes it and
+  `jkPlayer_MPCParse` sets bins from a player file; no shipped script writes it, and the
+  `light_or_dark` record at `0x535c28` is the decision screen's first element. So `jkGetChoice()`
+  stays 0 in play and `jkMain_EndLevel`'s carries rule grants both rows.
+
+The port: `Runtime::jk_player_calc_alignment`, `jk_player_get_alignment` and
+`jk_gui_force_decision`; the level transition takes the arm when its walk crosses a `DECIDE` row
+(`FlowAfter::decide`) and nowhere else, before the carry is taken, so the side's power is the
+player's from then on. `choice()` stays what `jkMain_EndLevel` reads. Held by
+`the_episode_fork_follows_the_force_alignment`. The decision screen itself is not drawn.
+
+Tests 686 pass; headless `--tour`, `--save`, `--boot`, `--weapons`, `--items`, `--use-item`,
+`--pickup`, `--force jump`, `--ai` and `--walk all` pass; route gate 0 failures, the oracle unchanged
+on 1204 fields; audio gate 1 drift, 0 failures.
+
+## The force economy is the engine's: carries, the tally's force screen, the decision's price
+
+Read from `JK.EXE` in Ghidra (the force screen's element callbacks defined as functions for the
+read; the database closed unsaved):
+
+- `jkMain_EndLevel` (`0x402eb0`) sets a *carries* bit, not an amount: `sithInventory_SetCarries`
+  (`0x4d21e0`) ORs `0x8` into the bin record's flag word (the available bit is `0x4`,
+  `sithInventory_SetInventoryAvailable` `0x4d2150`). The port wrote rank 1 into the row's bins,
+  twice: at the level's start (`grant_level_powers`, a level early) and again at its end.
+- `jkPlayer_InitForceBins` (`0x4064e0`), run by the level load (`0x403ab0`) every time before the
+  Cogs start: for bins 20 to 34 the available bit is set exactly when the amount is above zero and
+  the carries bit is set.
+- The stars and the rank are the shipped `NN_endlevel.cog` scripts' own writes
+  (`ChangeInv(player, 16, 1|2)`, `SetInv(player, 20, n)`), which the port already runs.
+- The tally's state (`0x4041a0`): after `jkGuiSingleTally_Show`, while a star is new (`0x10`) or
+  pooled (`0x11`) above `_DAT_00522050` (0.0), `jkGuiForce_Show(1, 0, DAT_00552b98, 0, 0, 1)` opens
+  the force screen, and `jkMain_StartNextLevelInEpisode(0, 1)` follows. The menu's own entry
+  (`0x411c30`, case `0xc`) passes `(0, 0, 0, 0, 0, 0)`.
+- The screen's power row (`0x416250`, an element handler reached through the table at `0x52f600`)
+  returns at once when the screen's first argument is 0, so the menu's copy spends nothing;
+  otherwise a pool point buys a rank while the rank is under 4 and a point is left. There is no
+  carries test and no ladder: the carries copies the screen makes (`0x52f2b8` on, one `0x64`-byte
+  record a bin) are written by `0x416480`, `0x416250`, `0x4163b0`, `0x415f70` and `0x415e90` and
+  read by none — every reference into `0x52f290..0x52f810` is one of those six. The rank ladder
+  (`jkPlayer_SetAccessiblePowers` `0x406860`), the mastery (`0x407040`) and the side lockout
+  (`0x407210`) run only in the screen's second mode (`param_2 != 0`), whose one caller is
+  multiplayer's character screen (`0x419230`, `(1, 1, 0, ...)`); the tally and the decision pass 0.
+  The port's `force::can_spend` had inferred that ladder for the single-player click.
+- The decision screen's price, which the port did not have: its return element (`0x415f70`, the
+  table's `0x52fb58`) runs a step a second from a second in (`_DAT_0052211c` is -1000.0): the
+  other side's four powers are made unavailable (`0x4c94c0`, bin, 0) and the first with a rank
+  loses one to the pool (`0x415e90`: `0x11` up by one, the rank down by one, `ForceBlind01.wav` for
+  a light bin and `ForcePersuas01.wav` for a dark one); when none is left `0x405cc0` writes the
+  side into bin `0x12`. So the choice *is* written in single player, by the decision itself, and
+  the alignment is the side's own (+-100) from then on.
+- The savegame's bin record (`sithDSS_Inventory` `0x4f9900`): the second word (`+0x08`) is the flag
+  word; retail's level-2 autosave carries `5` on the held weapons and `0` on every force bin. The
+  port wrote zero there and read nothing.
+
+The port: `Runtime::inv_carries` (carried across levels in `CarryOver`, saved in the snapshot's
+`BKC3` block, read from a retail record's `0x8` by `--carry-in`); `sith_inventory_set_carries`,
+`jk_main_end_level` and `jk_player_init_force_bins` replace `grant_episode_powers` and the
+`grant_level_powers` system; `Episode::end_level_carries` is one rule with `force::episode_grants`;
+`spend_force_point` is the row handler's rule and `force::can_spend` is gone; the tally hands a
+player with a star to the force screen (`FlowPhase::Force`, the only phase in which a click spends,
+marked by the `ForceScreenOpen` resource); `jk_gui_force_decision` gives the other side up and
+writes the choice; `inventory_sections` writes the flag word. `Runtime::alignment` is the one
+`jkPlayer_CalcAlignment`: the duplicate the previous section added is gone, and the light ranks are
+read before the dark ones, as `0x405cf0` does.
+
+**The route oracle depends on the system order.** Removing a system that never ran
+(`grant_level_powers`) moved 12 fields of the committed oracle: the end-of-route settle at ticks
+1296 to 1512. Pinning one pair at a time and replaying found the pair: `cull_sectors` had moved from
+behind the frame's Cog delivery to ahead of it. The cull is the port's render pass, and
+`sithRender_RenderThing` (`0x4c8070`) sends `sighted` there; seeing 8t88 runs `01_goal0.cog`'s
+`sighted`, whose `SendMessage(GetMasterCOG(), user0)` freezes Kyle (`01_endlevel.cog`:
+`SetActorFlags(player, 0xa00000)`, `StopThing(player)`). The engine's `sithCog_SendMessage`
+(`0x4debe0`) runs the label at once (`sithCogExec_ExecuteMessage`), so the freeze is the sighting
+frame's own. The moved order is therefore the engine's, and the oracle had recorded the frame-late
+freeze. `cull_sectors.before(deliver_cog_messages).before(deliver_thing_messages)` is now pinned
+with that reason, and `tools/parity/routetrace/level1-route-port.tsv` is refreshed under it: `y` and
+`vel_y` at ticks 1296 and 1332 (16.0032 becomes 16.0007 and 0.6378 becomes 0.6338; then 16.1769
+becomes 16.1774 from tick 1332 on), and the footsteps those velocities drive at ticks 1296 to 1368.
+The retail prefix does not reach those ticks (2 mismatches of 342, as before).
+
+Two notes on method, because the first reading was wrong. `Update`'s order printed from
+`schedule.initialize` before `app.run()` is not the order the app runs: the render plugin adds
+systems in `finish()`, and the sort places the rest differently. The print has to follow one
+`app.update()`. `use_key.before(sith_update)` and `animate_actors.after(sith_update)` were pinned on
+that wrong reading. Both keep an engine reason (the use key is a control read,
+`stdControl_ReadControls` `0x42e560`, taken before `sithUpdate`; `sithPuppet_UpdatePuppet`
+`0x4e3de0` is `sithThing_Update`'s own last call, `004cc1e0:92`), but neither moves the route: with
+both pinned and the cull free, the 12 fields still failed. `BK_AMBIGUITY=1` on the schedule builder
+reports 983 unordered pairs with conflicting access; the rest are unpinned and the oracle will move
+again if a system is removed.
+
+Held by `a_finished_level_unlocks_its_powers_and_a_load_makes_the_ranked_ones_available`,
+`a_click_buys_a_rank_for_a_point_under_four`,
+`the_decision_screen_gives_the_other_side_up_and_writes_the_choice`,
+`the_level_end_unlocks_the_episode_arms_powers`, the flag word against retail's own record in
+`the_retail_level2_autosave_pins_the_carry_bin_values`, and `--force-grant --start 03katarn` on the
+live runtime. Tests 688 pass.
