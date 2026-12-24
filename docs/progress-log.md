@@ -13964,3 +13964,48 @@ The stride keys' markers now reach `sithPuppet`'s callback (`LAB_004e4b10`): wal
   `FUN_`/`LAB_` entries before this round, 194 are COG verb bodies, 403 the renderer's and the CRT's,
   160 the platform layer's and 12 the engine's own, each of the twelve named in the backlog. The
   "unnamed functions outside the renderer" remainder is that list and nothing wider.
+
+## The field verbs no shipped script calls are ported
+
+The backlog's "no new state" group, each verb its engine body over state the runtime already kept,
+held by one test per group. No campaign script calls any of them.
+`tools/parity/verb-coverage.py`: 353 of 450 verbs routed, 97 absent, 11 of those called by a
+multiplayer script alone.
+
+- Things (`the_thing_field_verbs_read_and_write_the_fields_the_engine_names`):
+  - `GetThingUVec` (`0x5033d0`) and `GetThingRVec` (`0x503410`): the orientation's rows at
+    `thing + 0xa0` and `+ 0x88`, the zero vector without a thing; the port's `rotate_by_angles` of
+    the up and right axes.
+  - `GetThingRotVel` (`0x5049d0`): `+ 0x1e0` of a `moveType 1` thing. `SetThingMoveSize`
+    (`0x505270`) writes `+ 0x2c`, which `GetThingMoveSize` (`0x505230`) and `GetThingCollideSize`
+    (`0x5051c0`) answer through the runtime's `move_size` and `thing_radius`.
+  - `SetHealth` (`0x5025c0`): `+ 0x134` of a type 2 or 10 thing. `AddThingVel` (`0x503300`): the
+    velocity of a physics thing; the engine's multiplayer sync tail is left out.
+  - `IsCrouching`/`IsThingCrouching` (`0x504a90`): `-1` without a thing, else physflag `0x10000`.
+    The engine pushes `-1` for a thing physics does not move and then the flag anyway, so the flag
+    is the answer.
+  - `SetThingFireOffset` (`0x505100`) and `GetThingFireOffset` (`0x5050c0`): `thing + 0x17c` in
+    `Runtime::fire_offsets`, over the template's `fireoffset=`; `sith_ai_fire_point` and
+    `fire_toward` read the word first.
+- Sectors, surfaces and the world
+  (`the_sector_surface_and_world_verbs_read_the_fields_the_engine_names`):
+  - `GetSectorCount` (`0x4feed0`), `GetNumSectorSurfaces` (`0x4fef60`), `GetSectorSurfaceref`
+    (`0x4feff0`) and `GetSectorCenter` (`0x4feef0`) over the new `sector_centers` and
+    `sector_surfaces` tables, which the level's `SECTOR` rows carry.
+  - `GetSectorThrust` (`0x4fec30`), `GetSectorTint` (`0x4fe8a0`), `GetSectorThingCount`/
+    `GetSectorPlayerCount` (`0x4fee50`, `0x4fee90`): the sector's thing list through
+    `sithSector_GetSectorThingCount` (`0x4f8e40`), its type-10 things through
+    `sithSector_GetSectorPlayerCount` (`0x4f8e60`).
+  - `GetSurfaceFlags`/`ClearSurfaceFlags` (`0x500570`, `0x500510`), `GetFaceType`/`ClearFaceType`
+    (`0x500760`, `0x500700`), `GetSurfaceMat` (`0x5003c0`; `-1` where the engine subtracts the
+    table's base from a null material, which is no index), `GetSurfaceCel`/`SetSurfaceCel`
+    (`0x500300`, `0x500340`; `-1` up to the material's cel count, answering the cel it replaces),
+    `GetSurfaceAdjoin` (`0x4ffe80`; the mirror surface's own sector) and `GetAdjoinFlags`
+    (`0x500660`; the adjoin record's word, and no value at all without an adjoin).
+  - `GetSurfaceCount` (`0x500a70`), `GetThingCount` (`0x506bc0`), `GetGravity`/`SetGravity`
+    (`0x506c40`, `0x506c60`).
+
+Tests 683 pass; headless `--weapons`, `--items`, `--save`, `--use-item`, `--pickup` and
+`--force jump` pass; route gate: the replay matches the committed oracle on 1204 fields, the two
+retail drifts reported and unchanged; audio gate 1 drift, 0 failures. `docs/backlog.md` drops the
+ported group.

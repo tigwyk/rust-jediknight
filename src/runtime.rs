@@ -3254,6 +3254,13 @@ pub struct Runtime {
     pub surface_vertices: Vec<Vec<[f32; 3]>>,
     /// Each surface's shipped normal (`Surface::normal`): what `GetSurfaceNormal` (`0x500aa0`) pushes.
     pub surface_normals: Vec<[f32; 3]>,
+    /// Each sector's `CENTER` row, and its `(first, count)` span of the surface list: `GetSectorCenter`
+    /// (`0x4feef0`), `GetNumSectorSurfaces` (`0x4fef60`) and `GetSectorSurfaceref` (`0x4feff0`).
+    pub sector_centers: Vec<[f32; 3]>,
+    pub sector_surfaces: Vec<(usize, usize)>,
+    /// `SetThingFireOffset`'s (`0x505100`) per-thing word (`thing + 0x17c`), over the template's
+    /// `fireoffset=` the thing is created with.
+    pub fire_offsets: BTreeMap<usize, [f32; 3]>,
     /// Sounds a script asked for, in order: the wav, its volume, and where it came from.
     ///
     /// `PlaySoundThing` names a thing and `PlaySoundPos` a position; a request with no place
@@ -3720,6 +3727,8 @@ impl Runtime {
             })
             .collect();
         let surface_normals: Vec<[f32; 3]> = level.surfaces.iter().map(|s| s.normal).collect();
+        let sector_centers: Vec<[f32; 3]> = level.sectors.iter().map(|room| room.center).collect();
+        let sector_surfaces: Vec<(usize, usize)> = level.sectors.iter().map(|room| room.surfaces).collect();
         // A surface's sector: the level groups surfaces per room (`SECTOR` rows carry
         // `(first, count)` over the surface list). The app hands the one geometry record over;
         // the fallback keeps a bare `Runtime::new` usable for tests and probes.
@@ -4439,6 +4448,8 @@ impl Runtime {
             sector_vertices,
             surface_vertices,
             surface_normals,
+            sector_centers,
+            sector_surfaces,
             surface_sector,
             surface_geomode: level
                 .surfaces
@@ -4599,6 +4610,7 @@ impl Runtime {
             ai_home_look: BTreeMap::new(),
             ai_flee_until: BTreeMap::new(),
             ai_withdraw: BTreeMap::new(),
+            fire_offsets: BTreeMap::new(),
             ai_view: BTreeMap::new(),
             ai_fire_view: BTreeMap::new(),
             ai_aim_point: BTreeMap::new(),
@@ -7658,6 +7670,41 @@ impl Runtime {
                 | "getsurfacenormal"
                 | "getautoreload"
                 | "setautoreload"
+                | "getthinguvec"
+                | "getthingrvec"
+                | "getthingrotvel"
+                | "getthingcollidesize"
+                | "getthingmovesize"
+                | "setthingmovesize"
+                | "getthingfireoffset"
+                | "setthingfireoffset"
+                | "sethealth"
+                | "addthingvel"
+                | "iscrouching"
+                | "isthingcrouching"
+                | "getsectorcenter"
+                | "getsectorcount"
+                | "getnumsectorsurfaces"
+                | "getsectorsurfaceref"
+                | "getsectorthrust"
+                | "getsectortint"
+                | "getsectorthingcount"
+                | "sectorthingcount"
+                | "getsectorplayercount"
+                | "sectorplayercount"
+                | "getsurfaceflags"
+                | "clearsurfaceflags"
+                | "getfacetype"
+                | "clearfacetype"
+                | "getsurfacemat"
+                | "getsurfacecel"
+                | "setsurfacecel"
+                | "getsurfaceadjoin"
+                | "getadjoinflags"
+                | "getsurfacecount"
+                | "getthingcount"
+                | "getgravity"
+                | "setgravity"
                 | "clearadjoinflags"
                 | "setsectorflags"
                 | "clearsectorflags"
@@ -13629,10 +13676,15 @@ impl Runtime {
     pub(crate) fn sith_ai_fire_point(&self, index: usize) -> [f32; 3] {
         let Some(t) = self.things.get(index) else { return [0.0; 3] };
         let offset = self
-            .templates
-            .get(index)
-            .and_then(|name| self.template_fire_offset.get(&name.to_ascii_lowercase()))
+            .fire_offsets
+            .get(&index)
             .copied()
+            .or_else(|| {
+                self.templates
+                    .get(index)
+                    .and_then(|name| self.template_fire_offset.get(&name.to_ascii_lowercase()))
+                    .copied()
+            })
             .unwrap_or([0.0; 3]);
         let (s, c) = t.yaw.to_radians().sin_cos();
         let (sp, cp) = t.pitch.to_radians().sin_cos();
@@ -14096,14 +14148,20 @@ impl Runtime {
             // The offset belongs to the **shooter's** template (`reeyeesgun`, `greedo`):
             // `fireoffset=` is where that gun leaves that body, not where the bolt is born. The
             // bolt templates carry none, so reading theirs silently used the fallback.
-            let shooter_template = usize::try_from(shooter)
-                .ok()
+            let shooter_index = usize::try_from(shooter).ok();
+            let shooter_template = shooter_index
                 .and_then(|i| self.templates.get(i))
                 .map(|t| t.to_ascii_lowercase());
-            let offset = shooter_template
-                .as_ref()
-                .and_then(|t| self.template_fire_offset.get(t))
-                .copied();
+            // `SetThingFireOffset`'s word (`thing + 0x17c`) over the template's `fireoffset=`.
+            let offset = shooter_index
+                .and_then(|i| self.fire_offsets.get(&i))
+                .copied()
+                .or_else(|| {
+                    shooter_template
+                        .as_ref()
+                        .and_then(|t| self.template_fire_offset.get(t))
+                        .copied()
+                });
             match scripted {
                 // The verb's fourth argument. The zero vector leaves the shot where
                 // `sithWeapon_WeaponFireProjectile` created it, at the shooter's position
@@ -19567,6 +19625,90 @@ impl Runtime {
                 }
                 None => Value::Vec([0.0; 3]),
             },
+            // `GetThingRVec` (`0x503410`) and `GetThingUVec` (`0x5033d0`): the orientation's other two
+            // rows, `thing + 0x88` and `+ 0xa0`, the zero vector without a thing.
+            "getthingrvec" => match self.thing(idx(0)) {
+                Some(t) => {
+                    let v = rotate_by_angles([1.0, 0.0, 0.0], t.pitch, t.yaw, t.roll);
+                    Value::Vec([v[0] as f64, v[1] as f64, v[2] as f64])
+                }
+                None => Value::Vec([0.0; 3]),
+            },
+            "getthinguvec" => match self.thing(idx(0)) {
+                Some(t) => {
+                    let v = rotate_by_angles([0.0, 0.0, 1.0], t.pitch, t.yaw, t.roll);
+                    Value::Vec([v[0] as f64, v[1] as f64, v[2] as f64])
+                }
+                None => Value::Vec([0.0; 3]),
+            },
+            // `GetThingRotVel` (`0x5049d0`): `thing + 0x1e0` of a physics thing, the zero vector
+            // otherwise. `GetThingCollideSize` (`0x5051c0`), `GetThingMoveSize` (`0x505230`) and
+            // `SetThingMoveSize` (`0x505270`): the size words at `thing + 0x30` and `+ 0x2c`, `-1.0`
+            // without a thing for the getters. `SetHealth` (`0x5025c0`): `thing + 0x134` of an actor
+            // or player. `AddThingVel` (`0x503300`): the velocity of a physics thing.
+            "getthingrotvel" => match self.thing(idx(0)) {
+                Some(t) if t.phys_flags != u32::MAX => Value::Vec([t.rot_vel[0] as f64, t.rot_vel[1] as f64, t.rot_vel[2] as f64]),
+                _ => Value::Vec([0.0; 3]),
+            },
+            "getthingcollidesize" => self
+                .things
+                .get(ti(0))
+                .map_or(Value::Num(-1.0), |_| Value::Num(self.thing_radius(ti(0)) as f64)),
+            "getthingmovesize" => self
+                .things
+                .get(ti(0))
+                .map_or(Value::Num(-1.0), |_| Value::Num(self.move_size(ti(0)) as f64)),
+            "setthingmovesize" => {
+                if let Some(thing) = self.thing_mut(idx(0)) {
+                    thing.move_size = Some(num(1) as f32);
+                }
+                Value::Nil
+            }
+            "sethealth" => {
+                if matches!(self.types.get(ti(0)), Some(2 | 10))
+                    && let Some(thing) = self.thing_mut(idx(0))
+                {
+                    thing.health = num(1) as f32;
+                }
+                Value::Nil
+            }
+            "addthingvel" => {
+                let v = args.get(1).map(vec3).unwrap_or([0.0; 3]);
+                if let Some(thing) = self.thing_mut(idx(0))
+                    && thing.phys_flags != u32::MAX
+                {
+                    thing.vel = [thing.vel[0] + v[0], thing.vel[1] + v[1], thing.vel[2] + v[2]];
+                }
+                Value::Nil
+            }
+            // `IsCrouching`/`IsThingCrouching` (`0x504a90`): `-1` without a thing, else physflag
+            // `0x10000`. The engine pushes `-1` for a thing physics does not move and then the
+            // flag anyway, so the flag is the answer; the port's `u32::MAX` marks such a thing.
+            "iscrouching" | "isthingcrouching" => match self.thing(idx(0)) {
+                None => Value::Num(-1.0),
+                Some(t) => Value::Num(u8::from(t.phys_flags != u32::MAX && t.phys_flags & 0x10000 != 0) as f64),
+            },
+            // `GetThingFireOffset` (`0x5050c0`) and `SetThingFireOffset` (`0x505100`): `thing + 0x17c`,
+            // the template's `fireoffset=` until a script writes it.
+            "getthingfireoffset" => self
+                .thing(idx(0))
+                .map(|_| {
+                    self.fire_offsets
+                        .get(&ti(0))
+                        .copied()
+                        .or_else(|| {
+                            self.templates.get(ti(0)).and_then(|name| self.template_fire_offset.get(&name.to_ascii_lowercase())).copied()
+                        })
+                        .unwrap_or([0.0; 3])
+                })
+                .map_or(Value::Vec([0.0; 3]), |v| Value::Vec([v[0] as f64, v[1] as f64, v[2] as f64])),
+            "setthingfireoffset" => {
+                let thing = ti(0);
+                if self.things.get(thing).is_some() {
+                    self.fire_offsets.insert(thing, args.get(1).map(vec3).unwrap_or([0.0; 3]));
+                }
+                Value::Nil
+            }
             "setthingpos" => {
                 let p = args.get(1).map(vec3).unwrap_or([0.0; 3]);
                 if let Some(t) = self.thing_mut(idx(0)) {
@@ -19818,6 +19960,129 @@ impl Runtime {
                 .surface_normals
                 .get(idx(0) as usize)
                 .map_or(Value::Vec([0.0; 3]), |n| Value::Vec([n[0] as f64, n[1] as f64, n[2] as f64])),
+            // The sector, surface and world getters and setters no shipped script calls, each the
+            // field its engine body pushes: `-1` without a sector, surface or material, the zero
+            // vector without one where the verb pushes a vector. `GetSectorThingCount` and
+            // `GetSectorPlayerCount` (`0x4fee50`, `0x4fee90`) walk the sector's thing list through
+            // `sithSector_GetSectorThingCount` (`0x4f8e40`) and `..._PlayerCount` (`0x4f8e60`): every
+            // thing in it, then the type-10 ones.
+            "getsectortint" => self
+                .sectors
+                .get(idx(0) as usize)
+                .map_or(Value::Vec([0.0; 3]), |s| Value::Vec([s.tint[0] as f64, s.tint[1] as f64, s.tint[2] as f64])),
+            "getsectorthrust" => self
+                .sectors
+                .get(idx(0) as usize)
+                .map_or(Value::Vec([0.0; 3]), |s| Value::Vec([s.thrust[0] as f64, s.thrust[1] as f64, s.thrust[2] as f64])),
+            "getsectorcenter" => self
+                .sector_centers
+                .get(idx(0) as usize)
+                .map_or(Value::Vec([0.0; 3]), |c| Value::Vec([c[0] as f64, c[1] as f64, c[2] as f64])),
+            "getsectorcount" => Value::Num(self.sectors.len() as f64),
+            "getnumsectorsurfaces" => Value::Num(
+                self.sector_surfaces.get(idx(0) as usize).map_or(-1.0, |(_, count)| *count as f64),
+            ),
+            "getsectorsurfaceref" => self
+                .sector_surfaces
+                .get(idx(0) as usize)
+                .and_then(|(first, count)| usize::try_from(idx(1)).ok().filter(|&i| i < *count).map(|i| first + i))
+                .map_or(Value::Num(-1.0), |s| Value::Num(s as f64)),
+            "getsectorthingcount" | "sectorthingcount" | "getsectorplayercount" | "sectorplayercount" => {
+                let sector = idx(0);
+                let players_only = verb.to_ascii_lowercase().ends_with("playercount");
+                match self.sectors.get(sector as usize) {
+                    Some(_) => Value::Num(
+                        self.things
+                            .iter()
+                            .zip(self.types.iter())
+                            .filter(|(t, kind)| {
+                                !t.destroyed && i64::from(t.sector) == sector && (!players_only || **kind == 10)
+                            })
+                            .count() as f64,
+                    ),
+                    None => Value::Num(-1.0),
+                }
+            }
+            "getsurfaceflags" => Value::Num(
+                self.surface_flags.get(idx(0) as usize).map_or(-1.0, |f| *f as f64),
+            ),
+            // `ClearSurfaceFlags(surface, bits)` (`0x500510`) and `ClearFaceType(surface, bits)`
+            // (`0x500700`): `flags &= ~bits`, the first only for a nonzero `bits`.
+            "clearsurfaceflags" => {
+                if let Some(flags) = self.surface_flags.get_mut(idx(0) as usize)
+                    && idx(1) != 0
+                {
+                    *flags &= !(idx(1) as u32);
+                }
+                Value::Nil
+            }
+            "getfacetype" => Value::Num(
+                self.surface_faceflags.get(idx(0) as usize).map_or(-1.0, |f| *f as f64),
+            ),
+            "clearfacetype" => {
+                if let Some(flags) = self.surface_faceflags.get_mut(idx(0) as usize) {
+                    *flags &= !(idx(1) as u32);
+                }
+                Value::Nil
+            }
+            // `GetSurfaceMat` (`0x5003c0`): the material's index in the world's table, `-1` without a
+            // surface. The engine subtracts the table's base from a null material as well, which is
+            // no index at all; the port answers `-1` for a surface with no material.
+            "getsurfacemat" => Value::Num(
+                self.surface_material.get(idx(0) as usize).copied().unwrap_or(-1) as f64,
+            ),
+            // `GetSurfaceCel` (`0x500300`) answers the cel only of a surface with a material.
+            // `SetSurfaceCel(surface, cel)` (`0x500340`) takes `-1` up to the material's cel count
+            // (`material + 100`) and answers the cel it replaces.
+            "getsurfacecel" => match self.surface_material.get(idx(0) as usize) {
+                Some(material) if *material >= 0 => self.surface(idx(0)).map_or(Value::Num(-1.0), |s| Value::Num(s.cel as f64)),
+                _ => Value::Num(-1.0),
+            },
+            "setsurfacecel" => {
+                let cels = self
+                    .surface_material
+                    .get(idx(0) as usize)
+                    .filter(|material| **material >= 0)
+                    .and_then(|material| self.material_cels.get(material))
+                    .copied();
+                match (cels, self.surface_mut(idx(0))) {
+                    (Some(cels), Some(s)) if idx(1) >= -1 && idx(1) < i64::from(cels) => {
+                        let old = s.cel;
+                        s.cel = idx(1) as f32;
+                        self.surface_epoch += 1;
+                        Value::Num(old as f64)
+                    }
+                    _ => Value::Num(-1.0),
+                }
+            }
+            // `GetSurfaceAdjoin(surface)` (`0x4ffe80`): the sector the adjoin leads into, through the
+            // mirror surface's own sector; `-1` without an adjoin. `GetAdjoinFlags(surface)`
+            // (`0x500660`): the adjoin record's flag word, and nothing at all without an adjoin.
+            "getsurfaceadjoin" => self
+                .surface_adjoin
+                .get(idx(0) as usize)
+                .copied()
+                .filter(|mirror| *mirror >= 0)
+                .and_then(|mirror| usize::try_from(mirror).ok())
+                .and_then(|mirror| self.surface_sector.get(mirror).copied())
+                .map_or(Value::Num(-1.0), |sector| Value::Num(sector as f64)),
+            "getadjoinflags" => self
+                .surface_adjoin
+                .get(idx(0) as usize)
+                .copied()
+                .filter(|mirror| *mirror >= 0)
+                .and_then(|mirror| usize::try_from(mirror).ok())
+                .and_then(|mirror| self.adjoin_flags.get(mirror))
+                .map_or(Value::Nil, |flags| Value::Num(*flags as f64)),
+            // The world's counts are its slot capacities (`world + 0xa8` and `+ 0xbc`); its gravity
+            // (`world + 0xd4`) is what `SetGravity` (`0x506c60`) writes.
+            "getsurfacecount" => Value::Num(self.surfaces.len() as f64),
+            "getthingcount" => Value::Num(self.things.len() as f64),
+            "getgravity" => Value::Num(self.gravity as f64),
+            "setgravity" => {
+                self.gravity = num(0) as f32;
+                Value::Nil
+            }
             // `GetSurfaceSector(surface)` (`0x4ffec0`): `surface->parentSurface->sector`, pushed as
             // an int; `-1` when the surface or its sector is null. `09_fuelexplode` spawns each
             // explosion in it.
@@ -23506,6 +23771,143 @@ mod tests {
         rt.call("ActivateBin", &[Value::Num(player as f64), Value::Num(0.25), Value::Num(22.0)]);
         rt.sith_inventory_send_fire();
         assert!(fired(&mut rt).is_empty());
+    }
+
+    /// The verbs that only move one thing field, each the field its engine body names:
+    /// `GetThingRVec`/`GetThingUVec` (`0x503410`, `0x5033d0`), `GetThingRotVel` (`0x5049d0`),
+    /// `SetThingMoveSize` (`0x505270`), `SetHealth` (`0x5025c0`), `AddThingVel` (`0x503300`),
+    /// `IsCrouching` (`0x504a90`) and `SetThingFireOffset` (`0x505100`).
+    #[test]
+    fn the_thing_field_verbs_read_and_write_the_fields_the_engine_names() {
+        let mut rt = door_runtime();
+        let player = rt.local_player().expect("door_runtime has a player");
+        rt.things[player].pitch = 30.0;
+        let close = |got: Value, want: [f64; 3]| {
+            let Value::Vec(v) = got else { panic!("not a vector: {got:?}") };
+            for (got, want) in v.iter().zip(want) {
+                assert!((got - want).abs() < 1e-4, "{v:?} is not {want:?}");
+            }
+        };
+        let thing = [Value::Num(player as f64)];
+        // `rdMatrix_Build34` at pitch 30, yaw 0: the right row is unchanged, the look row rises
+        // by sin 30, the up row is pulled back by cos 30.
+        close(rt.call("GetThingRVec", &thing), [1.0, 0.0, 0.0]);
+        close(rt.call("GetThingLVec", &thing), [0.0, 30f64.to_radians().cos(), 0.5]);
+        close(rt.call("GetThingUVec", &thing), [0.0, -0.5, 30f64.to_radians().cos()]);
+        close(rt.call("GetThingUVec", &[Value::Num(-1.0)]), [0.0; 3]);
+        rt.call("SetThingRotVel", &[thing[0].clone(), Value::Vec([0.1, 0.2, 0.3])]);
+        close(rt.call("GetThingRotVel", &thing), [0.1, 0.2, 0.3]);
+        rt.call("SetThingMoveSize", &[thing[0].clone(), Value::Num(0.25)]);
+        assert_eq!(rt.call("GetThingMoveSize", &thing), Value::Num(0.25));
+        assert_eq!(rt.call("GetThingMoveSize", &[Value::Num(-1.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("GetThingCollideSize", &[Value::Num(-1.0)]), Value::Num(-1.0));
+        // A type-5 thing is neither actor nor player, so `SetHealth` leaves it alone.
+        let item = rt.things.len();
+        rt.things.push(rt.things[0].clone());
+        rt.types.push(5);
+        rt.templates.push("+shieldrecharge".into());
+        rt.call("SetHealth", &[thing[0].clone(), Value::Num(75.0)]);
+        rt.call("SetHealth", &[Value::Num(item as f64), Value::Num(75.0)]);
+        assert_eq!((rt.things[player].health, rt.things[item].health), (75.0, 100.0));
+        rt.things[player].vel = [1.0, 2.0, 3.0];
+        rt.call("AddThingVel", &[thing[0].clone(), Value::Vec([0.5, 0.0, -1.0])]);
+        assert_eq!(rt.things[player].vel, [1.5, 2.0, 2.0]);
+        rt.things[player].phys_flags = 0x10000;
+        assert_eq!(rt.call("IsCrouching", &thing), Value::Num(1.0));
+        rt.things[player].phys_flags = 0;
+        assert_eq!(rt.call("IsCrouching", &thing), Value::Num(0.0));
+        assert_eq!(rt.call("IsCrouching", &[Value::Num(-1.0)]), Value::Num(-1.0));
+        close(rt.call("GetThingFireOffset", &thing), [0.0; 3]);
+        rt.call("SetThingFireOffset", &[thing[0].clone(), Value::Vec([0.1, 0.2, 0.3])]);
+        close(rt.call("GetThingFireOffset", &thing), [0.1, 0.2, 0.3]);
+        close(rt.call("GetThingFireOffset", &[Value::Num(-1.0)]), [0.0; 3]);
+    }
+
+    /// The sector, surface and world verbs no shipped script calls, each the field its engine
+    /// body pushes: `GetSectorCount` (`0x4feed0`), `GetNumSectorSurfaces` (`0x4fef60`),
+    /// `GetSectorSurfaceref` (`0x4feff0`), `GetSectorCenter` (`0x4feef0`), `GetSectorThrust`
+    /// (`0x4fec30`), `GetSectorTint` (`0x4fe8a0`), `GetSectorThingCount`/`GetSectorPlayerCount`
+    /// (`0x4fee50`, `0x4fee90`), `GetSurfaceFlags`/`ClearSurfaceFlags` (`0x500570`, `0x500510`),
+    /// `GetFaceType`/`ClearFaceType` (`0x500760`, `0x500700`), `GetSurfaceMat` (`0x5003c0`),
+    /// `GetSurfaceCel`/`SetSurfaceCel` (`0x500300`, `0x500340`), `GetSurfaceAdjoin` (`0x4ffe80`),
+    /// `GetAdjoinFlags` (`0x500660`), `GetSurfaceCount`/`GetThingCount` (`0x500a70`,
+    /// `0x506bc0`) and `GetGravity`/`SetGravity` (`0x506c40`, `0x506c60`).
+    #[test]
+    fn the_sector_surface_and_world_verbs_read_the_fields_the_engine_names() {
+        let mut rt = door_runtime();
+        let player = rt.local_player().expect("door_runtime has a player");
+        // Two sectors, five surfaces: surface 0 in sector 0 is the door, adjoined to surface 3
+        // in sector 1. The player stands in sector 1, an item in sector 0.
+        rt.sectors.push(SectorState { thrust: [0.0; 3], light: 0.0, tint: [0.0; 3], colormap: 0 });
+        rt.sector_centers = vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]];
+        rt.sector_surfaces = vec![(0, 3), (3, 2)];
+        rt.things[player].sector = 1;
+        let item = rt.things.len();
+        rt.things.push(rt.things[0].clone());
+        rt.types.push(5);
+        rt.templates.push("+shieldrecharge".into());
+        rt.things[item].sector = 0;
+        rt.surfaces = (0..5)
+            .map(|_| SurfaceState { center: [0.0; 3], cel: 0.0, offset: [0.0; 2], light: 0.0 })
+            .collect();
+        rt.surface_sector = vec![0, 0, 0, 1, 1];
+        rt.surface_adjoin = vec![3, -1, -1, 0, -1];
+        rt.surface_flags = vec![1, 0, 0, 0, 0];
+        rt.surface_faceflags = vec![4, 0, 0, 0, 0];
+        rt.surface_material = vec![0, -1, 0, 0, 0];
+        rt.material_cels.insert(0, 4);
+        let close = |got: Value, want: [f64; 3]| {
+            let Value::Vec(v) = got else { panic!("not a vector: {got:?}") };
+            for (got, want) in v.iter().zip(want) {
+                assert!((got - want).abs() < 1e-4, "{v:?} is not {want:?}");
+            }
+        };
+        assert_eq!(rt.call("GetSectorCount", &[]), Value::Num(2.0));
+        assert_eq!(rt.call("GetNumSectorSurfaces", &[Value::Num(1.0)]), Value::Num(2.0));
+        assert_eq!(rt.call("GetNumSectorSurfaces", &[Value::Num(2.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("GetSectorSurfaceref", &[Value::Num(1.0), Value::Num(1.0)]), Value::Num(4.0));
+        assert_eq!(rt.call("GetSectorSurfaceref", &[Value::Num(1.0), Value::Num(2.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("GetSectorSurfaceref", &[Value::Num(7.0), Value::Num(0.0)]), Value::Num(-1.0));
+        close(rt.call("GetSectorCenter", &[Value::Num(1.0)]), [4.0, 5.0, 6.0]);
+        close(rt.call("GetSectorCenter", &[Value::Num(9.0)]), [0.0; 3]);
+        rt.call("SetSectorThrust", &[Value::Num(0.0), Value::Vec([0.0, 0.0, 0.5]), Value::Num(1.0)]);
+        close(rt.call("GetSectorThrust", &[Value::Num(0.0)]), [0.0, 0.0, 0.5]);
+        rt.call("SetSectorTint", &[Value::Num(0.0), Value::Vec([0.25, 0.5, 1.0])]);
+        close(rt.call("GetSectorTint", &[Value::Num(0.0)]), [0.25, 0.5, 1.0]);
+        assert_eq!(rt.call("GetSectorThingCount", &[Value::Num(0.0)]), Value::Num(1.0));
+        assert_eq!(rt.call("GetSectorThingCount", &[Value::Num(1.0)]), Value::Num(1.0));
+        assert_eq!(rt.call("GetSectorThingCount", &[Value::Num(9.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("GetSectorPlayerCount", &[Value::Num(0.0)]), Value::Num(0.0));
+        assert_eq!(rt.call("GetSectorPlayerCount", &[Value::Num(1.0)]), Value::Num(1.0));
+        assert_eq!(rt.call("GetSurfaceCount", &[]), Value::Num(5.0));
+        assert_eq!(rt.call("GetThingCount", &[]), Value::Num(2.0));
+        assert_eq!(rt.call("GetSurfaceFlags", &[Value::Num(0.0)]), Value::Num(1.0));
+        assert_eq!(rt.call("GetSurfaceFlags", &[Value::Num(9.0)]), Value::Num(-1.0));
+        rt.call("ClearSurfaceFlags", &[Value::Num(0.0), Value::Num(1.0)]);
+        assert_eq!(rt.call("GetSurfaceFlags", &[Value::Num(0.0)]), Value::Num(0.0));
+        assert_eq!(rt.call("GetFaceType", &[Value::Num(0.0)]), Value::Num(4.0));
+        rt.call("ClearFaceType", &[Value::Num(0.0), Value::Num(4.0)]);
+        assert_eq!(rt.call("GetFaceType", &[Value::Num(0.0)]), Value::Num(0.0));
+        assert_eq!(rt.call("GetSurfaceMat", &[Value::Num(0.0)]), Value::Num(0.0));
+        assert_eq!(rt.call("GetSurfaceMat", &[Value::Num(1.0)]), Value::Num(-1.0));
+        // The material has four cels: 3 is the last one `SetSurfaceCel` takes and it answers the
+        // cel it replaced; a surface without a material has no cel to read or write.
+        assert_eq!(rt.call("SetSurfaceCel", &[Value::Num(0.0), Value::Num(3.0)]), Value::Num(0.0));
+        assert_eq!(rt.call("GetSurfaceCel", &[Value::Num(0.0)]), Value::Num(3.0));
+        assert_eq!(rt.call("SetSurfaceCel", &[Value::Num(0.0), Value::Num(4.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("GetSurfaceCel", &[Value::Num(0.0)]), Value::Num(3.0));
+        assert_eq!(rt.call("GetSurfaceCel", &[Value::Num(1.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("SetSurfaceCel", &[Value::Num(1.0), Value::Num(0.0)]), Value::Num(-1.0));
+        // Surface 0's adjoin is surface 3, which belongs to sector 1; the adjoin record's flags
+        // live on that mirror surface. Surface 1 has no adjoin: `-1` and no value at all.
+        assert_eq!(rt.call("GetSurfaceAdjoin", &[Value::Num(0.0)]), Value::Num(1.0));
+        assert_eq!(rt.call("GetSurfaceAdjoin", &[Value::Num(1.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("GetSurfaceAdjoin", &[Value::Num(9.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("GetAdjoinFlags", &[Value::Num(3.0)]), Value::Num(7.0));
+        assert_eq!(rt.call("GetAdjoinFlags", &[Value::Num(1.0)]), Value::Nil);
+        assert_eq!(rt.call("GetGravity", &[]), Value::Num(4.0));
+        rt.call("SetGravity", &[Value::Num(8.0)]);
+        assert_eq!(rt.call("GetGravity", &[]), Value::Num(8.0));
     }
 
     /// `sithItem_SetItemTaken` (`0x4fbea0`) and `sithItem_DestroyItem` (`0x4fbf30`): an item with

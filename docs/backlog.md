@@ -11,9 +11,9 @@ The table comes from three static sources; the gate run and the unit test named 
 | Measure | Value | What it covers |
 |---|---|---|
 | Engine COG verbs registered (`sithCogFunction*_Startup`, `jkCog_RegisterVerbs`) | 450 | every verb a script can call |
-| Of those, routed by the port (`Runtime::handles`, the interpreter's early routes or its builtins) | 318 | routed means answered, not correct |
-| Absent from the port | 132 | each answers `0.0` and does nothing |
-| Absent and called by a shipped script | 12 | the multiplayer scripts: `ctf_main` and the CTF levels' |
+| Of those, routed by the port (`Runtime::handles`, the interpreter's early routes or its builtins) | 353 | routed means answered, not correct |
+| Absent from the port | 97 | each answers `0.0` and does nothing |
+| Absent and called by a shipped script | 11 | the multiplayer scripts: `ctf_main` and the CTF levels' |
 | Absent and called by a script a level loads | 10 | placed in a `.jkl` cog list, or attached by `items.dat`'s `cog=` column |
 | Absent and called by a story script a level loads | 0 | the campaign: every one is ported |
 
@@ -196,17 +196,12 @@ port has no netcode, so these are gaps only if multiplayer is wanted.
 
 ## Read, not ported
 
-The 120 absent verbs no shipped script calls were decompiled whole in Ghidra. Each is a field getter
+The 86 absent verbs no shipped script calls were decompiled whole in Ghidra. Each is a field getter
 or setter, and what a port needs sorts them:
 
-- No new state: `GetThingUVec`, `GetThingRVec`, `GetThingRotVel`, `GetThingCollideSize`,
-  `GetThingMoveSize`, `SetThingMoveSize`, `GetThingFireOffset`, `SetThingFireOffset`, `SetHealth`,
-  `AddThingVel`, `IsCrouching`/`IsThingCrouching`, `GetSectorCenter`, `GetSectorCount`,
-  `GetNumSectorSurfaces`, `GetSectorThrust`, `GetSectorTint`, `GetSectorThingCount`/
-  `SectorThingCount`, `GetSectorPlayerCount`/`SectorPlayerCount`, `GetSurfaceFlags`,
-  `GetAdjoinFlags`, `GetFaceType`, `ClearFaceType`, `GetSurfaceMat`, `GetSurfaceCel`/
-  `SetSurfaceCel`, `GetSurfaceAdjoin`, `ClearSurfaceFlags`, `GetGravity`/`SetGravity`,
-  `GetThingCount`, `GetSurfaceCount`, `GetNumSurfaceVertices` (ported), `GetSectorSurfaceref`.
+- No new state: ported (`GetNumSurfaceVertices` first, then the rest in one group held by
+  `the_thing_field_verbs_read_and_write_the_fields_the_engine_names` and
+  `the_sector_surface_and_world_verbs_read_the_fields_the_engine_names`).
 - Fields the port has no render state for: a thing's and a face's geo, light and texture modes
   (`GetThingGeoMode` to `SetThingTexMode`, `GetFaceLightMode`, `SetFaceTexMode`),
   `SetHeadLightIntensity`, `GetMaterialCel`/`SetMaterialCel`, `SetInvFlags`, `GetInvCog`,
