@@ -14112,3 +14112,86 @@ player's from then on. `choice()` stays what `jkMain_EndLevel` reads. Held by
 Tests 686 pass; headless `--tour`, `--save`, `--boot`, `--weapons`, `--items`, `--use-item`,
 `--pickup`, `--force jump`, `--ai` and `--walk all` pass; route gate 0 failures, the oracle unchanged
 on 1204 fields; audio gate 1 drift, 0 failures.
+
+## The force economy is the engine's: carries, the tally's force screen, the decision's price
+
+Read from `JK.EXE` in Ghidra (the force screen's element callbacks defined as functions for the
+read; the database closed unsaved):
+
+- `jkMain_EndLevel` (`0x402eb0`) sets a *carries* bit, not an amount: `sithInventory_SetCarries`
+  (`0x4d21e0`) ORs `0x8` into the bin record's flag word (the available bit is `0x4`,
+  `sithInventory_SetInventoryAvailable` `0x4d2150`). The port wrote rank 1 into the row's bins,
+  twice: at the level's start (`grant_level_powers`, a level early) and again at its end.
+- `jkPlayer_InitForceBins` (`0x4064e0`), run by the level load (`0x403ab0`) every time before the
+  Cogs start: for bins 20 to 34 the available bit is set exactly when the amount is above zero and
+  the carries bit is set.
+- The stars and the rank are the shipped `NN_endlevel.cog` scripts' own writes
+  (`ChangeInv(player, 16, 1|2)`, `SetInv(player, 20, n)`), which the port already runs.
+- The tally's state (`0x4041a0`): after `jkGuiSingleTally_Show`, while a star is new (`0x10`) or
+  pooled (`0x11`) above `_DAT_00522050` (0.0), `jkGuiForce_Show(1, 0, DAT_00552b98, 0, 0, 1)` opens
+  the force screen, and `jkMain_StartNextLevelInEpisode(0, 1)` follows. The menu's own entry
+  (`0x411c30`, case `0xc`) passes `(0, 0, 0, 0, 0, 0)`.
+- The screen's power row (`0x416250`, an element handler reached through the table at `0x52f600`)
+  returns at once when the screen's first argument is 0, so the menu's copy spends nothing;
+  otherwise a pool point buys a rank while the rank is under 4 and a point is left. There is no
+  carries test and no ladder: the carries copies the screen makes (`0x52f2b8` on, one `0x64`-byte
+  record a bin) are written by `0x416480`, `0x416250`, `0x4163b0`, `0x415f70` and `0x415e90` and
+  read by none — every reference into `0x52f290..0x52f810` is one of those six. The rank ladder
+  (`jkPlayer_SetAccessiblePowers` `0x406860`), the mastery (`0x407040`) and the side lockout
+  (`0x407210`) run only in the screen's second mode (`param_2 != 0`), whose one caller is
+  multiplayer's character screen (`0x419230`, `(1, 1, 0, ...)`); the tally and the decision pass 0.
+  The port's `force::can_spend` had inferred that ladder for the single-player click.
+- The decision screen's price, which the port did not have: its return element (`0x415f70`, the
+  table's `0x52fb58`) runs a step a second from a second in (`_DAT_0052211c` is -1000.0): the
+  other side's four powers are made unavailable (`0x4c94c0`, bin, 0) and the first with a rank
+  loses one to the pool (`0x415e90`: `0x11` up by one, the rank down by one, `ForceBlind01.wav` for
+  a light bin and `ForcePersuas01.wav` for a dark one); when none is left `0x405cc0` writes the
+  side into bin `0x12`. So the choice *is* written in single player, by the decision itself, and
+  the alignment is the side's own (+-100) from then on.
+- The savegame's bin record (`sithDSS_Inventory` `0x4f9900`): the second word (`+0x08`) is the flag
+  word; retail's level-2 autosave carries `5` on the held weapons and `0` on every force bin. The
+  port wrote zero there and read nothing.
+
+The port: `Runtime::inv_carries` (carried across levels in `CarryOver`, saved in the snapshot's
+`BKC3` block, read from a retail record's `0x8` by `--carry-in`); `sith_inventory_set_carries`,
+`jk_main_end_level` and `jk_player_init_force_bins` replace `grant_episode_powers` and the
+`grant_level_powers` system; `Episode::end_level_carries` is one rule with `force::episode_grants`;
+`spend_force_point` is the row handler's rule and `force::can_spend` is gone; the tally hands a
+player with a star to the force screen (`FlowPhase::Force`, the only phase in which a click spends,
+marked by the `ForceScreenOpen` resource); `jk_gui_force_decision` gives the other side up and
+writes the choice; `inventory_sections` writes the flag word. `Runtime::alignment` is the one
+`jkPlayer_CalcAlignment`: the duplicate the previous section added is gone, and the light ranks are
+read before the dark ones, as `0x405cf0` does.
+
+**The route oracle depends on the system order.** Removing a system that never ran
+(`grant_level_powers`) moved 12 fields of the committed oracle: the end-of-route settle at ticks
+1296 to 1512. Pinning one pair at a time and replaying found the pair: `cull_sectors` had moved from
+behind the frame's Cog delivery to ahead of it. The cull is the port's render pass, and
+`sithRender_RenderThing` (`0x4c8070`) sends `sighted` there; seeing 8t88 runs `01_goal0.cog`'s
+`sighted`, whose `SendMessage(GetMasterCOG(), user0)` freezes Kyle (`01_endlevel.cog`:
+`SetActorFlags(player, 0xa00000)`, `StopThing(player)`). The engine's `sithCog_SendMessage`
+(`0x4debe0`) runs the label at once (`sithCogExec_ExecuteMessage`), so the freeze is the sighting
+frame's own. The moved order is therefore the engine's, and the oracle had recorded the frame-late
+freeze. `cull_sectors.before(deliver_cog_messages).before(deliver_thing_messages)` is now pinned
+with that reason, and `tools/parity/routetrace/level1-route-port.tsv` is refreshed under it: `y` and
+`vel_y` at ticks 1296 and 1332 (16.0032 becomes 16.0007 and 0.6378 becomes 0.6338; then 16.1769
+becomes 16.1774 from tick 1332 on), and the footsteps those velocities drive at ticks 1296 to 1368.
+The retail prefix does not reach those ticks (2 mismatches of 342, as before).
+
+Two notes on method, because the first reading was wrong. `Update`'s order printed from
+`schedule.initialize` before `app.run()` is not the order the app runs: the render plugin adds
+systems in `finish()`, and the sort places the rest differently. The print has to follow one
+`app.update()`. `use_key.before(sith_update)` and `animate_actors.after(sith_update)` were pinned on
+that wrong reading. Both keep an engine reason (the use key is a control read,
+`stdControl_ReadControls` `0x42e560`, taken before `sithUpdate`; `sithPuppet_UpdatePuppet`
+`0x4e3de0` is `sithThing_Update`'s own last call, `004cc1e0:92`), but neither moves the route: with
+both pinned and the cull free, the 12 fields still failed. `BK_AMBIGUITY=1` on the schedule builder
+reports 983 unordered pairs with conflicting access; the rest are unpinned and the oracle will move
+again if a system is removed.
+
+Held by `a_finished_level_unlocks_its_powers_and_a_load_makes_the_ranked_ones_available`,
+`a_click_buys_a_rank_for_a_point_under_four`,
+`the_decision_screen_gives_the_other_side_up_and_writes_the_choice`,
+`the_level_end_unlocks_the_episode_arms_powers`, the flag word against retail's own record in
+`the_retail_level2_autosave_pins_the_carry_bin_values`, and `--force-grant --start 03katarn` on the
+live runtime. Tests 688 pass.

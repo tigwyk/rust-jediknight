@@ -87,7 +87,7 @@ impl Section {
 /// +0x00  u16  thing + 0x04      template index (the player's)
 /// +0x02  u16  the bin index
 /// +0x04  u32  bin record +0x00  the bin's value
-/// +0x08  u32  bin record +0x08
+/// +0x08  u32  bin record +0x08  the flag word: `0x4` available, `0x8` carried (`SetCarries`)
 /// +0x0C  u32  bin record +0x04
 /// +0x10  u32  bin record +0x0C
 /// +0x14  u32  bin record +0x10
@@ -125,6 +125,12 @@ impl InventoryBin {
     pub fn value(&self) -> f32 {
         f32::from_bits(self.words[0])
     }
+
+    /// The bin record's flag word: bit `0x4` is `sithInventory_IsInventoryAvailable`'s and `0x8`
+    /// `sithInventory_GetCarries`' (retail's level-2 autosave carries `5` on the held weapons).
+    pub fn flags(&self) -> u32 {
+        self.words[1]
+    }
 }
 
 /// The engine's whole bin table, in the order `sithGamesave_SaveCurrentWorld` (`0x4da770`) walks
@@ -141,10 +147,14 @@ pub const ENGINE_BINS: [u16; 82] = [
 /// One `sithDSS_Inventory` record per engine bin, with the player's amount in the value word.
 ///
 /// The payload is fixed at 28 bytes (see [`INVENTORY_PAYLOAD`]). The engine's other five words are
-/// its bin-record fields (carries/minimums/flags and a `-1.0` unset sentinel); this writer writes the
-/// value and the sentinel, and leaves the four middle words zero, because the fields are not
-/// recovered. The **values** are what the level-2 carry is compared on.
-pub fn inventory_sections(inv: &std::collections::BTreeMap<i32, f32>, player: u16) -> Vec<Section> {
+/// its bin-record fields; this writer sends the flag word `flags(bin)` (available `0x4`, carried
+/// `0x8`) and the `-1.0` sentinel, and leaves the three words between them zero, because those
+/// fields are not recovered. The **values** are what the level-2 carry is compared on.
+pub fn inventory_sections(
+    inv: &std::collections::BTreeMap<i32, f32>,
+    flags: impl Fn(i32) -> u32,
+    player: u16,
+) -> Vec<Section> {
     ENGINE_BINS
         .iter()
         .map(|&bin| {
@@ -153,6 +163,7 @@ pub fn inventory_sections(inv: &std::collections::BTreeMap<i32, f32>, player: u1
             data[2..4].copy_from_slice(&bin.to_le_bytes());
             let value = inv.get(&(bin as i32)).copied().unwrap_or(0.0);
             data[4..8].copy_from_slice(&value.to_bits().to_le_bytes());
+            data[8..12].copy_from_slice(&flags(bin as i32).to_le_bytes());
             // Payload +0x18 is the sixth word, `bin record +0x14`: `-1.0` in every shipped record
             // (`0xbf800000` in both autosaves), not its negative-infinity neighbour.
             data[0x18..0x1C].copy_from_slice(&(-1.0f32).to_bits().to_le_bytes());
@@ -760,9 +771,14 @@ mod tests {
         let inv: std::collections::BTreeMap<i32, f32> =
             [(1, 1.0), (2, 1.0), (73, 10.5), (75, 20.0)].into_iter().collect();
         let mut save = Save::new("02narshadda.jkl");
-        save.sections.extend(inventory_sections(&inv, 0));
+        save.sections.extend(inventory_sections(&inv, |bin| if bin == 22 { 0x8 } else { 0 }, 0));
         let bins = save.bins();
         assert_eq!(bins.len(), ENGINE_BINS.len(), "the carry is not the engine's bin table");
+        assert_eq!(
+            bins.iter().find(|b| b.bin == 22).map(|b| b.flags()),
+            Some(0x8),
+            "the flag word is the record's second word"
+        );
         assert_eq!(bins.iter().map(|b| b.bin).collect::<Vec<_>>(), ENGINE_BINS);
         assert_eq!(
             bins[0].words[5],
@@ -776,7 +792,7 @@ mod tests {
         assert_eq!(bin_value_drift(&save, &back), Vec::<String>::new());
         // Drift of any kind is named by its bin: a changed value, a missing bin, an extra one.
         let mut other = back.clone();
-        other.sections.extend(inventory_sections(&[(73, 9.0)].into_iter().collect(), 0));
+        other.sections.extend(inventory_sections(&[(73, 9.0)].into_iter().collect(), |_| 0, 0));
         assert!(bin_value_drift(&save, &other).iter().any(|line| line.starts_with("bin 73:")));
         assert!(bin_value_drift(&save, &save).is_empty());
     }
@@ -798,8 +814,14 @@ mod tests {
         let inv: std::collections::BTreeMap<i32, f32> =
             bins.iter().map(|b| (b.bin as i32, b.value())).collect();
         let mut carry = Save::new("02narshadda.jkl");
-        carry.sections.extend(inventory_sections(&inv, 0));
+        let flag = |bin: u16| bins.iter().find(|b| b.bin == bin).map(|b| b.flags()).unwrap_or(0);
+        carry.sections.extend(inventory_sections(&inv, |bin| flag(bin as u16), 0));
         assert_eq!(bin_value_drift(&retail, &carry), Vec::<String>::new());
+        // The flag word is the record's second word: retail's own (`5` on the held weapons) come
+        // back in the place the reader took them from.
+        for (mine, theirs) in carry.bins().iter().zip(bins.iter()) {
+            assert_eq!(mine.flags(), theirs.flags(), "bin {}", theirs.bin);
+        }
     }
 
     /// What the engine carries from level 1 to level 2, measured on its own two autosaves. The

@@ -238,7 +238,7 @@ const GATES: &[&str] = &[
     "--ai-live --start 01narshadda",
     // Force jump as a player action: the cog loads from the archives and the body leaves the floor.
     "--force-live --start 01narshadda",
-    // The episode row's own grant: level 3 names force speed, and its script starts.
+    // The force economy on the level whose row unlocks force speed: carries, load, click.
     "--force-grant --start 03katarn",
     "--muzzle",
     "--use-item",
@@ -12977,8 +12977,16 @@ fn main() {
                 .unwrap_or_else(|| game.join("saves")),
         ))
         .insert_resource(Overlay::new(boot_menu).with_pending(pending_id))
+        // `BK_AMBIGUITY=1` has the schedule builder warn about every pair of systems with
+        // conflicting access and no order between them (983 in `Update`); the pairs the walk depends
+        // on are pinned with their engine reason where they are registered.
         .edit_schedule(Update, |schedule| {
             schedule.set_build_settings(bevy::ecs::schedule::ScheduleBuildSettings {
+                ambiguity_detection: if std::env::var_os("BK_AMBIGUITY").is_some() {
+                    bevy::ecs::schedule::LogLevel::Warn
+                } else {
+                    bevy::ecs::schedule::LogLevel::Ignore
+                },
                 ..Default::default()
             });
         })
@@ -13082,14 +13090,26 @@ fn main() {
                     resume_sleeping_labels.after(sith_update),
                     deliver_thing_messages.after(sith_update),
                     deliver_cog_messages.after(sith_update),
-                    use_key,
+                    // Pinned, not left to the scheduler: the use key is a control read
+                    // (`stdControl_ReadControls`, `0x42e560`), which the engine's frame takes before
+                    // `sithUpdate`. Without the edge the two had no order, and the order is the
+                    // scheduler's to move whenever a system is added or removed.
+                    use_key.before(sith_update),
                     (live_play_drive.before(read_controls), read_controls.before(sith_update), place_camera.after(sith_update)),
                     // `sithControl_Update`'s weapon callback runs before `sithUpdate` (`0x4d5830`).
                     fire_player.after(demo_aim).after(read_controls).before(sith_update),
                     // The player's inventory controls (`0x4d2920`-`0x4d3013`, unnamed in `decomp/`):
                     // the force-power keys, before `sithUpdate` with the weapon keys.
                     power_keys.after(read_controls).before(sith_update),
-                    cull_sectors,
+                    // Pinned, not left to the scheduler. `sithRender_RenderThing` (`0x4c8070`) sends
+                    // `sighted` in the render pass, and the engine's `sithCog_SendMessage` (`0x4debe0`)
+                    // runs the label at once (`sithCogExec_ExecuteMessage`): the handler is that
+                    // frame's own. So the cull stays ahead of the frame's Cog delivery. Left
+                    // unordered, the scheduler once put it behind, and the `sighted` that freezes
+                    // Kyle (`01_endlevel.cog`, `user0`: `SetActorFlags(player, 0xa00000)`,
+                    // `StopThing(player)`) landed a frame late: the end-of-route settle of the
+                    // level-1 replay moved by 0.0025.
+                    cull_sectors.before(deliver_cog_messages).before(deliver_thing_messages),
                     rebuild_surfaces,
                     sky_follows_camera,
                     ambient_follows_view,
@@ -13127,7 +13147,10 @@ fn main() {
                         .before(deliver_cog_messages),
                     music_follows_scripts,
                     show_taken.after(sith_update),
-                    animate_actors,
+                    // Pinned, not left to the scheduler: `sithPuppet_UpdatePuppet` (`0x4e3de0`) is
+                    // `sithThing_Update`'s own last call for a thing with a puppet
+                    // (`004cc1e0:92`), so a stride is picked from the frame's moved velocity.
+                    animate_actors.after(sith_update),
                     actors_follow_runtime,
                     things_follow_geomode,
                     autosave,
@@ -13181,7 +13204,6 @@ fn main() {
         .add_systems(Update, force_probe.run_if(no_screen_open))
         .add_systems(Update, force_all_probe.run_if(no_screen_open))
         .add_systems(Update, force_economy_probe)
-        .add_systems(Update, grant_level_powers)
         .add_systems(Update, force_grant_probe)
         .add_systems(Update, spend_force_point)
         .add_systems(Update, pick_difficulty)
@@ -13301,6 +13323,8 @@ enum FlowPhase {
     Complete,
     /// The tally screen is up; the films wait for the player to close it.
     Tally,
+    /// The force screen that follows the tally while the player has a star to spend.
+    Force,
     /// The completion films are playing out.
     Films,
     /// Films are done and the successor can be requested.
@@ -13505,26 +13529,21 @@ fn film_step(cuts: &[String], playing: Option<bool>) -> FilmStep {
     }
 }
 
-/// `jkMain_EndLevel` (`0x402eb0`): the finished level's own grants, before the tally draws them.
+/// `jkMain_EndLevel` (`0x402eb0`): the finished level's own unlocks, before the tally draws them.
 ///
-/// The episode row for the level being finished carries two arm bins (`+0x30` light, `+0x34` dark).
-/// Each is granted when `0x13 < bin < 0x23` and the player's declared side allows it — `lightpow` is
-/// skipped for `jkPlayer_GetChoice() == 2` (dark) and `darkpow` for `1` (light) — through
-/// `sithInventory_SetCarries(..., 1)`, which is the same available bit `SetAccessiblePowers` sets.
-/// Nothing else is written: retail's saves carry no rank or star bins from a level's end (the ledger's
-/// *rank and force-point crediting* row).
+/// The episode row for the level being finished carries two arm bins (`+0x30` light, `+0x34` dark),
+/// and each sets its carries bit when `0x13 < bin < 0x23` and the player's declared side allows it
+/// (`Runtime::jk_main_end_level`). No amount is written: the rank and the stars the tally reads are
+/// the `NN_endlevel.cog` scripts' own writes.
 fn jk_main_end_level(sim: &Sim, plan: &FlowPlan) {
-    let choice = sim.world.borrow().inv.get(&18).copied().unwrap_or(0.0) as i32;
-    let items = plan
-        .episode
-        .as_ref()
-        .map(|episode| episode.end_level_items(&plan.level, choice))
-        .unwrap_or_default();
-    for (bin, amount) in &items {
-        sim.world.borrow_mut().inv.insert(*bin, *amount);
-    }
-    if !items.is_empty() {
-        println!("endlevel: choice {choice} grants bin(s) {items:?}");
+    let bins = {
+        let rt = sim.world.borrow();
+        let choice = rt.choice();
+        plan.episode.as_ref().map(|episode| episode.end_level_carries(&plan.level, choice)).unwrap_or_default()
+    };
+    sim.world.borrow_mut().jk_main_end_level(bins.iter().copied());
+    if !bins.is_empty() {
+        println!("endlevel: choice {} unlocks bin(s) {bins:?}", sim.world.borrow().choice());
     }
 }
 
@@ -13561,6 +13580,7 @@ fn watch_level_complete(
         if plan.phase != FlowPhase::Intro {
             plan.phase = FlowPhase::Playing;
         }
+        commands.remove_resource::<ForceScreenOpen>();
         return;
     }
     if plan.phase == FlowPhase::Playing {
@@ -13581,10 +13601,11 @@ fn watch_level_complete(
     // the draw path already — the screen was simply never shown.
     if plan.phase == FlowPhase::Complete {
         jk_main_end_level(&sim, &plan);
-        // The level's own state lands here, before the tally draws it: `jkMain_EndLevel` raises the
-        // rank and credits the stars the tally then repeats, and `jkGuiSingleTally_Show` computes
-        // the alignment and stores it (bin 75) as it draws — which is why retail's level-2 autosave
-        // carries `75 = 20`. Doing both here puts the same numbers in the save the next level loads.
+        // The level's own state lands here, before the tally draws it: the `NN_endlevel.cog`
+        // scripts raise the rank and credit the stars the tally repeats, and `jkGuiSingleTally_Show`
+        // computes the alignment and stores it (bin 75) as it draws — which is why retail's level-2
+        // autosave carries `75 = 20`. Doing both here puts the same numbers in the save the next
+        // level loads.
         let (rank, earned) = sim.world.borrow_mut().finish_level();
         let alignment = sim.world.borrow_mut().calc_alignment();
         println!(
@@ -13622,11 +13643,33 @@ fn watch_level_complete(
             FlowPhase::Films
         };
     }
-    // The player closes the tally (Ok or Escape) before the film takes the screen.
+    // The player closes the tally (Ok or Escape) before the force screen or the film takes over.
     if plan.phase == FlowPhase::Tally {
         if overlay.as_ref().is_some_and(|overlay| overlay.menu.is_some()) {
             return;
         }
+        // `0x4041a0`: with a star to spend (new `0x10` or pooled `0x11` above `_DAT_00522050`, 0.0)
+        // the force screen follows the tally, and it is the one place points are spent
+        // (`jkGuiForce_Show(1, 0, ...)`); the menu's own copy of the screen is a view.
+        let (fresh, pooled) = {
+            let rt = sim.world.borrow();
+            (rt.inv.get(&0x10).copied().unwrap_or(0.0), rt.inv.get(&0x11).copied().unwrap_or(0.0))
+        };
+        plan.phase = if 0.0 < fresh || 0.0 < pooled {
+            if let Some(overlay) = overlay.as_mut() {
+                overlay.show(Some("0x52f168".to_string()), 0);
+            }
+            commands.insert_resource(ForceScreenOpen);
+            FlowPhase::Force
+        } else {
+            FlowPhase::Films
+        };
+    }
+    if plan.phase == FlowPhase::Force {
+        if overlay.as_ref().is_some_and(|overlay| overlay.menu.is_some()) {
+            return;
+        }
+        commands.remove_resource::<ForceScreenOpen>();
         plan.phase = FlowPhase::Films;
     }
     if plan.phase != FlowPhase::Films {
@@ -14079,6 +14122,8 @@ fn carry_from_save(path: &std::path::Path) -> Result<runtime::CarryOver, String>
     }
     Ok(runtime::CarryOver {
         inv: bins.iter().map(|bin| (bin.bin as i32, bin.value())).collect(),
+        // The record's flag word: the carries bit is `0x8`, as `sithInventory_SetCarries` writes it.
+        carries: bins.iter().filter(|bin| bin.flags() & 8 != 0).map(|bin| bin.bin as i32).collect(),
         weapon: None,
         cur_bin: 0,
         cur_power: 0,
@@ -14413,21 +14458,35 @@ fn refresh_force_screen(
 #[derive(Resource)]
 struct SpendPower(i32);
 
+/// The force screen the tally opened is up: the one whose clicks spend. It exists as a resource,
+/// not as a read of [`FlowPlan`] in [`spend_force_point`], because a read there adds a scheduling
+/// conflict with every system that writes the plan, and the walk's replay is sensitive to the
+/// system order (one such read moved the body 0.0025 at tick 1296 of the route).
+#[derive(Resource)]
+struct ForceScreenOpen;
+
 /// Spend one point on the clicked power, with that row's own `items.dat` maximum as the ceiling.
 ///
 /// The screen's rows carry the inventory bin in their `id`, taken from `items.dat` (`SPEED` is bin
 /// `22`, the row `f_speed` runs `force_speed.cog`, `max 4`). The button ids the engine's own element
 /// table uses are element ids, not bins — `JUMP` carries `29` there while `items.dat` puts jump on
 /// `21` — so the port builds the table from the item file instead.
+///
+/// Only the screen the tally opens spends: `jkGuiForce_Show`'s first argument is 1 there and 0 from
+/// the menu (`0x411c30`), and the row's handler (`0x416250`) returns at once on a 0.
 fn spend_force_point(
     mut commands: Commands,
     spend: Option<Res<SpendPower>>,
+    open: Option<Res<ForceScreenOpen>>,
     sim: Option<Res<Sim>>,
     world: Option<Res<World>>,
     mut overlay: Option<ResMut<Overlay>>,
 ) {
     let (Some(spend), Some(sim), Some(world)) = (spend, sim, world) else { return };
     commands.remove_resource::<SpendPower>();
+    if open.is_none() {
+        return;
+    }
     let bin = spend.0;
     let max = world
         .item_defs
@@ -14454,46 +14513,6 @@ fn spend_force_point(
     if let Some(overlay) = overlay.as_mut() {
         overlay.dirty = spent;
     }
-}
-
-/// Give the level its own force-power grant, once per level.
-///
-/// `jkMain_EndLevel` reads the episode row of the level being finished and grants the light and dark
-/// bins it names, through `sithInventory_SetCarries`' available bit. This build rebuilds the runtime
-/// per level, so the grant is applied when a level starts instead — which is the same thing a player
-/// sees, since the power is held for the whole of the level that follows. Level 3's row names bin 22,
-/// so a light-side player has force speed from there on.
-///
-/// The row is found by asking every loaded episode which one owns the level; `episode.jk` is not a
-/// fixed name across the shipped archives.
-fn grant_level_powers(
-    sim: Option<Res<Sim>>,
-    plan: Option<Res<FlowPlan>>,
-    gobs: Option<Res<Archives>>,
-    mut done: Local<String>,
-) {
-    let (Some(sim), Some(plan), Some(gobs)) = (sim, plan, gobs) else { return };
-    if !plan.swap || *done == plan.level {
-        return;
-    }
-    let Some((_, episode)) = episodes_of(&gobs.0)
-        .into_iter()
-        .find(|(_, episode)| episode.row_for(&plan.level).is_some())
-    else {
-        *done = plan.level.clone();
-        return;
-    };
-    *done = plan.level.clone();
-    let Some(row) = episode.row_for(&plan.level) else { return };
-    let (lightpow, darkpow) = (row.lightpow, row.darkpow);
-    if lightpow == 0 && darkpow == 0 {
-        return;
-    }
-    let granted = sim.world.borrow_mut().grant_episode_powers(lightpow, darkpow);
-    println!(
-        "level: `{}` grants force power(s) {granted:?} (light {lightpow}, dark {darkpow})",
-        plan.level
-    );
 }
 
 /// Put a loaded savegame onto the level that just finished loading.
@@ -15617,8 +15636,8 @@ fn activate(
         return;
     }
     // The force screen's power rows are not navigation: clicking one spends a point on that power
-    // (`jkGuiForce_ButtonClick`, the one function the dump cannot supply — see `force::can_spend`).
-    // The name is resolved to its bin against `items.dat` by a system that holds the runtime.
+    // (`0x416250`, the row element's handler). The name is resolved to its bin against `items.dat` by
+    // a system that holds the runtime.
     if screen.base == 0x52f168 && item.kind == 1 {
         commands.insert_resource(SpendPower(item.id));
         return;
@@ -25145,12 +25164,13 @@ fn force_all_probe(
     exit.write(AppExit::Success);
 }
 
-/// `--force-grant`: the level's own episode row hands the player a power, and its script starts.
+/// `--force-grant`: the force economy as the engine runs it, on the level whose row unlocks a power.
 ///
-/// `jkMain_EndLevel` grants `lightpow`/`darkpow` from the episode row through the available bit;
-/// this build applies it as the level starts, which means the bin is held and the bin's own `cog=`
-/// is running. Level 3's row names bin 22 (`f_speed`), so on `03katarn` the player should hold it and
-/// `force_speed.cog` should be one of the loaded instances.
+/// Level 3's row names bin 22 (`f_speed`). The player arrives holding none of it: `jkMain_EndLevel`
+/// sets the row's carries bit when the level is *finished* and writes no amount; the next load's
+/// `jkPlayer_InitForceBins` makes a carried power available once it has a rank; and the force
+/// screen's click (`0x416250`) asks only for a point in the pool and room under four, for any of the
+/// twelve powers. This walks those three steps on the live runtime and checks each.
 #[derive(Resource, Default)]
 struct ForceGrantProbe {
     enabled: bool,
@@ -25159,13 +25179,14 @@ struct ForceGrantProbe {
 fn force_grant_probe(
     probe: Res<ForceGrantProbe>,
     sim: Option<Res<Sim>>,
+    plan: Option<Res<FlowPlan>>,
     mut state: Local<u32>,
     mut exit: MessageWriter<AppExit>,
 ) {
     if !probe.enabled {
         return;
     }
-    let Some(sim) = sim.as_deref() else { return };
+    let (Some(sim), Some(plan)) = (sim.as_deref(), plan.as_deref()) else { return };
     *state += 1;
     if *state < 90 {
         return;
@@ -25180,27 +25201,49 @@ fn force_grant_probe(
             .any(|(name, _)| name.eq_ignore_ascii_case("force_speed.cog"));
         (level, instance)
     };
-    println!("force-grant: episode row gave bin 22 = {level}, `force_speed.cog` running: {instance}");
-    // The spend path, through the runtime the screen's clicks use: two points on the granted power,
-    // then one on a power the rank-0 ladder does not offer.
-    let (first, second, locked, after, pool) = {
+    println!("force-grant: at the level's start bin 22 = {level}, `force_speed.cog` running: {instance}");
+    let Some(episode) = plan.episode.as_ref() else { return };
+    let bins = episode.end_level_carries(&plan.level, sim.world.borrow().choice());
+    println!("force-grant: the finished row's carries bits go to {bins:?}");
+    let (carried, held, unranked, first, second, other, usable, uncarried, rank, pool) = {
         let mut rt = sim.world.borrow_mut();
-        rt.set_bin(crate::force::POINTS, 2.0);
+        rt.jk_main_end_level(bins.iter().copied());
+        let carried = rt.inv_carries.contains(&22);
+        let held = rt.inv.get(&22).copied().unwrap_or(0.0);
+        rt.jk_player_init_force_bins();
+        let unranked = !rt.inventory_available(22);
+        rt.set_bin(crate::force::POINTS, 3.0);
         let first = rt.spend_force_point(22, 4);
         let second = rt.spend_force_point(22, 4);
-        let locked = rt.spend_force_point(25, 4);
-        let after = rt.inv.get(&22).copied().unwrap_or(0.0);
-        let pool = rt.inv.get(&crate::force::POINTS).copied().unwrap_or(-1.0);
-        (first, second, locked, after, pool)
+        let other = rt.spend_force_point(25, 4);
+        rt.jk_player_init_force_bins();
+        let usable = rt.inventory_available(22);
+        let uncarried = rt.inventory_available(25);
+        (carried, held, unranked, first, second, other, usable, uncarried, rt.inv[&22], rt.inv[&crate::force::POINTS])
     };
     println!(
-        "force-grant: spending two points on `f_speed` -> {first}/{second}, bin 22 = {after}, \
-         {pool} left; a locked power -> {locked}"
+        "force-grant: carried {carried}, held {held}, available without a rank {unranked}; three \
+         points -> {first}/{second} on the carried power, {other} on an uncarried one; available \
+         {usable}, the uncarried one {uncarried}; rank {rank}, {pool} left"
     );
-    if level >= 1.0 && instance && first && second && !locked && after == 3.0 && pool == 0.0 {
+    let no_fourth = !sim.world.borrow_mut().spend_force_point(29, 4) && bins == [22];
+    if level == 0.0
+        && instance
+        && no_fourth
+        && carried
+        && held == 0.0
+        && unranked
+        && first
+        && second
+        && other
+        && usable
+        && !uncarried
+        && rank == 2.0
+        && pool == 0.0
+    {
         println!("--- force-grant check passed ---");
     } else {
-        println!("force-grant: FAIL the level's power was not granted, its script did not start, or the spend rule refused a legal point");
+        println!("force-grant: FAIL the level's row did not unlock its power the way the engine does, its script did not start, or a click was refused or taken wrongly");
     }
     exit.write(AppExit::Success);
 }
@@ -25208,10 +25251,11 @@ fn force_grant_probe(
 /// `--force-economy`: the engine's force-power arithmetic, without a screen to drive it.
 ///
 /// The powers are ordinary inventory bins, so the whole economy is `src/force.rs`: the rank ladder
-/// `jkPlayer_SetAccessiblePowers` walks, `jkPlayer_CalcAlignment`'s weighted sum, the rank-8 mastery
-/// choice and the side the player is locked out of past rank 6. The Force Powers screen that *spends*
-/// the points is next; this prints the model it will run on, and fails if any of the four disagree
-/// with the constants read out of `JK.EXE` (`0x52206c` = `6.25`, `0x522074` = `-20`, `0x522078` = `4`).
+/// `jkPlayer_SetAccessiblePowers` walks and the rank-8 mastery (both the multiplayer character
+/// screen's, `jkGuiForce_Show`'s second mode), `jkPlayer_CalcAlignment`'s weighted sum, the side a
+/// Jedi is locked out of past rank 6, the point budget and the rows' unlocks. This prints the model
+/// and fails if any of them disagrees with the constants read out of `JK.EXE` (`0x52206c` = `6.25`,
+/// `0x522074` = `-20`, `0x522078` = `4`); the spending itself is `--force-grant`'s.
 #[derive(Resource, Default)]
 struct ForceEconomyProbe {
     enabled: bool,
@@ -25288,7 +25332,7 @@ fn force_economy_probe(probe: Res<ForceEconomyProbe>, mut exit: MessageWriter<Ap
     let granted = force::episode_grants(22, 0, 0);
     let denied = force::episode_grants(22, 0, 2);
     println!(
-        "force-economy: level 3's row grants {granted:?} to a light-side Jedi and {denied:?} to a \
+        "force-economy: level 3's row unlocks {granted:?} for a light-side Jedi and {denied:?} for a \
          dark one"
     );
     ok &= granted == vec![22] && denied.is_empty();
@@ -26649,7 +26693,11 @@ fn write_snapshot(
     // The engine's own carry: one fixed record per bin in the player's table, so the file a level
     // writes and the next level's reader see the same bins retail's autosave carries.
     save.sections
-        .extend(jks::inventory_sections(&rt.inv, rt.player_thing() as u16));
+        .extend(jks::inventory_sections(
+            &rt.inv,
+            |bin| u32::from(rt.inventory_available(bin)) * 4 | u32::from(rt.inv_carries.contains(&bin)) * 8,
+            rt.player_thing() as u16,
+        ));
     let mut snapshot = rt.snapshot();
     snapshot.cog_states = instances.map(|instances| instances.iter().map(|(_, vm)| vm.snapshot()).collect());
     save.sections.push(jks::Section::new(runtime::SAVE_SECTION, snapshot.to_bytes()));
@@ -29073,6 +29121,10 @@ fn setup(
         .iter()
         .filter_map(|def| u32::from_str_radix(def.flags.trim_start_matches("0x"), 16).ok().map(|flags| (def.id, runtime::registered_item_flags(flags))))
         .collect();
+    // The level load's own pass over the force bins (`jkPlayer_InitForceBins`, `0x4064e0`, run by
+    // `0x403ab0` once the carry is on and before the Cogs start): a power is available exactly when
+    // it has a rank and its carries bit, the one the finished rows set.
+    sim.world.borrow_mut().jk_player_init_force_bins();
     // `talk` picks a mood sound from the actor's own `.snd` class. The runtime has no file access, so
     // the loader's parsed classes come over the same way the inventory tables do.
     sim.world.borrow_mut().sound_classes = world.sound_classes.clone();

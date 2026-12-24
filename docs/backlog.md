@@ -159,6 +159,25 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
     `jk_player_get_alignment` and `jk_gui_force_decision` are the port, run on a `DECIDE` row alone
     before the carry (`the_episode_fork_follows_the_force_alignment`). The decision screen itself
     (its title names the path) is not drawn.
+15. **The force economy** (ported; **not played**). A finished level sets the *carries* bit of its
+    row's powers (`jkMain_EndLevel` `0x402eb0` through `sithInventory_SetCarries` `0x4d21e0`: flag
+    `0x8` of the bin record, a different bit from the available `0x4`) and writes no amount; the
+    level load's `jkPlayer_InitForceBins` (`0x4064e0`) makes a power available exactly when it has a
+    rank and that bit. The stars and the rank are the shipped `NN_endlevel.cog` scripts' writes.
+    The tally's state (`0x4041a0`) opens the force screen after the tally while the player has a
+    star (`0x10` or `0x11` above 0.0), with `jkGuiForce_Show(1, 0, ...)`; the menu's own entry
+    (`0x411c30`) passes a 0, and the power row's handler (`0x416250`) returns at once on a 0. A
+    click asks only for a pool point and room under four, for any of the twelve powers: the carries
+    copies the screen makes are read by no code, and the rank ladder (`jkPlayer_SetAccessiblePowers`
+    `0x406860`), the mastery (`0x407040`) and the side lockout (`0x407210`) run only in the second
+    mode, whose one caller is multiplayer's character screen (`0x419230`). The decision screen's
+    return element (`0x415f70`) then makes the other side's four powers unavailable and gives their
+    ranks back to the pool one a second (`0x415e90`), and writes the side into bin `0x12`
+    (`0x405cc0`). The savegame's bin record carries the flag word in its second word (`+0x08`).
+    Port: `Runtime::inv_carries`, `sith_inventory_set_carries`, `jk_main_end_level`,
+    `jk_player_init_force_bins`, the row's `spend_force_point`, `FlowPhase::Force` after the
+    tally, the strip in `jk_gui_force_decision`, and the flag word in `inventory_sections`. The
+    decision screen's pacing (a rank a second, with its sound) is not drawn.
 
 ## Tier 2: the tracker's own items
 

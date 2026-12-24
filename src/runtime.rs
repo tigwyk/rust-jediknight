@@ -1237,6 +1237,8 @@ pub struct Snapshot {
     pub(crate) cog_states: Option<Vec<crate::cog::VmState>>,
     pub(crate) ai_state: Option<Vec<u8>>,
     pub(crate) puppet_state: Option<Vec<u8>>,
+    /// The player's carries bits ([`Runtime::inv_carries`]), in a `BKC3` block when any is set.
+    pub carries: BTreeSet<i32>,
 }
 
 /// The snapshot's on-disk bytes. Little-endian, length-prefixed strings, one record per thing:
@@ -1492,6 +1494,13 @@ impl Snapshot {
                     }
                     None => out.push(0),
                 }
+            }
+        }
+        if !self.carries.is_empty() {
+            out.extend_from_slice(b"BKC3");
+            out.extend_from_slice(&(self.carries.len() as u32).to_le_bytes());
+            for bin in &self.carries {
+                out.extend_from_slice(&bin.to_le_bytes());
             }
         }
         out
@@ -1827,6 +1836,12 @@ impl Snapshot {
                         thing.max_health = match at.u8()? { 0 => None, 1 => Some(at.f32()?), _ => return None };
                     }
                 }
+                if data[at.at..].starts_with(b"BKC3") {
+                    at.take(4)?;
+                    for _ in 0..at.u32()? {
+                        if !save.carries.insert(at.i32()?) { return None; }
+                    }
+                }
                 if at.at != data.len() { return None; }
             }
         }
@@ -1919,6 +1934,8 @@ pub const SHIELDS_BIN: i32 = 60;
 #[derive(Clone, Debug, Default)]
 pub struct CarryOver {
     pub inv: BTreeMap<i32, f32>,
+    /// The carries bits the unlocked powers carry ([`Runtime::inv_carries`]).
+    pub carries: BTreeSet<i32>,
     pub weapon: Option<String>,
     pub cur_bin: i32,
     /// The current force power, which lives in the same `playerInfo`, and the "force" key's word,
@@ -3303,6 +3320,11 @@ pub struct Runtime {
     pub inv: BTreeMap<i32, f32>,
     /// `SetInvAvailable(bin, 0|1)`: whether the HUD shows that bin.
     pub inv_available: BTreeMap<i32, bool>,
+    /// The player's *carries* bit per bin (`sithInventory_SetCarries`, flag `0x8` of the bin record;
+    /// the available bit is `0x4`): the campaign's unlock. `jkMain_EndLevel` sets it for the finished
+    /// row's powers and [`Runtime::jk_player_init_force_bins`] turns it into the available bit at a
+    /// level load.
+    pub inv_carries: BTreeSet<i32>,
     /// `SetInvActivated`: a force power is switched on, and when it was switched on (the
     /// hold time between `ActivateBin` and `DeactivateBin` decides a force jump's height).
     pub inv_activated: BTreeMap<i32, bool>,
@@ -4535,6 +4557,7 @@ impl Runtime {
             timers: 0.0,
             inv: BTreeMap::new(),
             inv_available: BTreeMap::new(),
+            inv_carries: BTreeSet::new(),
             inv_activated: BTreeMap::new(),
             bin_fire: BTreeMap::new(),
             cur_power: 0,
@@ -16976,15 +16999,19 @@ impl Runtime {
 
     /// `jkPlayer_CalcAlignment` (`0x405cf0`), read from JK.EXE rather than guessed: the multipliers
     /// are the floats at `0x52206c` (6.25) and `0x522070` (−6.25), the clamp is ±100 (`0x522064`,
-    /// `0x522068`), the secrets term is `−20` (`0x522074`) and the ratio scale is 100 (`0x522064`).
+    /// `0x522068`), the base is `+20` (`0x522074` holds `-20.0`) and the ratio scale is 100
+    /// (`0x522064`).
     ///
     /// Dark-side powers (bins 30–33) count against the alignment and light-side ones (25–28) for it.
-    /// A player who found no secrets is spared the ratio term (`0x522054` is 0.0).
+    /// The ratio term is the share of the dead the player killed (72 of 73, which the actor scripts'
+    /// `killed:` handlers credit, droids at half), and with nobody dead (`0x522054` is 0.0) it is
+    /// spared.
     ///
     /// The **choice comes first**, as it does in the binary: `jkGetChoice` is bin 18, and
     /// `jkPlayer_CalcAlignment` returns `+100` for 1 (the light ending) and `-100` for 2 (the dark
-    /// one) before any power or secret arithmetic. The tally screen is the only single-player caller
-    /// that passes 0 (include the secrets term); the force screen passes a global instead.
+    /// one) before any power or kill arithmetic. The tally screen and the decision screen are the
+    /// single-player callers, and both pass 0, which includes the ratio term; the force screen passes
+    /// a global instead.
     pub fn alignment(&self) -> f32 {
         match self.inv.get(&18).copied().unwrap_or(0.0) as i32 {
             1 => return 100.0,
@@ -16992,19 +17019,25 @@ impl Runtime {
             _ => {}
         }
         let mut value = 0.0f32;
-        for bin in 30..34 {
-            value -= self.inv.get(&bin).copied().unwrap_or(0.0) * 6.25;
+        let (found, total) = (self.inv.get(&72).copied().unwrap_or(0.0), self.inv.get(&73).copied().unwrap_or(0.0));
+        if 0.0 < total {
+            value -= found / total * 100.0;
         }
+        value -= -20.0;
+        // The light ranks come first, as `0x405cf0` reads them.
         for bin in 25..29 {
             value -= self.inv.get(&bin).copied().unwrap_or(0.0) * -6.25;
         }
-        let (found, total) = (self.inv.get(&72).copied().unwrap_or(0.0), self.inv.get(&73).copied().unwrap_or(0.0));
-        if total <= 0.0 {
-            value += 20.0;
-        } else {
-            value = value - (found / total) * 100.0 + 20.0;
+        for bin in 30..34 {
+            value -= self.inv.get(&bin).copied().unwrap_or(0.0) * 6.25;
         }
-        value.clamp(-100.0, 100.0)
+        if 100.0 < value {
+            value = 100.0;
+        }
+        if value < -100.0 {
+            value = -100.0;
+        }
+        value
     }
 
     /// `jkPlayer_CalcAlignment` as the tally calls it: compute the number and **store** it in bin
@@ -17014,7 +17047,7 @@ impl Runtime {
     /// save carries the result. The port's level end does the same, so the carry matches.
     pub fn calc_alignment(&mut self) -> f32 {
         let value = self.alignment();
-        self.set_bin(75, value);
+        self.set_bin(crate::force::ALIGNMENT, value);
         value
     }
 
@@ -17091,6 +17124,7 @@ impl Runtime {
         let now_ms = self.game_clock.as_millis() as u32;
         Snapshot {
             time: self.time,
+            carries: self.inv_carries.clone(),
             things: self
                 .things
                 .iter()
@@ -17151,6 +17185,7 @@ impl Runtime {
     /// length.
     pub fn restore(&mut self, save: &Snapshot) {
         self.time = save.time;
+        self.inv_carries = save.carries.clone();
         self.ai_view.clear();
         self.game_clock = std::time::Duration::try_from_secs_f32(save.time).unwrap_or_default();
         let now_ms = self.game_clock.as_millis() as u32;
@@ -17388,33 +17423,54 @@ impl Runtime {
         self.inv.insert(bin, amount);
     }
 
-    /// `jkMain_EndLevel`'s own grant: give the player the power their level's episode row names.
-    ///
-    /// The row carries a light bin and a dark bin, and the engine sets the `available` bit on each
-    /// one the player's declared side may use (`sithInventory_SetCarries`) as the level is finished.
-    /// The port's equivalent of that bit is holding the bin: `set_bin` starts the bin's own `cog=`,
-    /// which is what makes the power usable, so a granted power is raised to star one and an
-    /// already-held one is left where it is.
-    pub fn grant_episode_powers(&mut self, lightpow: i32, darkpow: i32) -> Vec<i32> {
-        let choice = self.inv.get(&crate::force::SIDE).copied().unwrap_or(0.0) as i32;
-        let bins = crate::force::episode_grants(lightpow, darkpow, choice);
-        for bin in &bins {
-            let level = self.inv.get(bin).copied().unwrap_or(0.0).max(1.0);
-            self.set_bin(*bin, level);
+    /// `sithInventory_SetCarries` (`0x4d21e0`): the player's carries bit for `bin`. A bin the table
+    /// does not register (`items.dat` flag `1`) is left alone.
+    pub fn sith_inventory_set_carries(&mut self, bin: i32, on: bool) {
+        if !self.bin_flag(bin, 1) {
+            return;
         }
-        bins
+        if on {
+            self.inv_carries.insert(bin);
+        } else {
+            self.inv_carries.remove(&bin);
+        }
     }
 
-    /// Spend one force point on `bin`, as the force screen's button does. `max` is the row's own
-    /// limit from `items.dat`. Returns whether the point went in.
+    /// `jkMain_EndLevel` (`0x402eb0`): the finished level's episode row names a light power and a
+    /// dark one, and each sets its carries bit — no amount is written. The row makes the power
+    /// *usable*; a rank in it is still bought with a star, and the next level's load
+    /// ([`Self::jk_player_init_force_bins`]) turns rank and carries into the available bit. Which
+    /// bins a row names for a player is [`crate::episode::Episode::end_level_carries`].
+    pub fn jk_main_end_level(&mut self, bins: impl IntoIterator<Item = i32>) {
+        for bin in bins {
+            self.sith_inventory_set_carries(bin, true);
+        }
+    }
+
+    /// `jkPlayer_InitForceBins` (`0x4064e0`), which the level load (`0x403ab0`) runs every time,
+    /// before the level's Cogs start: for bins 20 to 34 the available bit is set exactly when the
+    /// amount is above zero (`_DAT_00522054`) and the carries bit is set, and cleared otherwise.
+    pub fn jk_player_init_force_bins(&mut self) {
+        for bin in 20..35 {
+            let usable = self.inv_carries.contains(&bin) && 0.0 < self.inv.get(&bin).copied().unwrap_or(0.0);
+            self.inv_available.insert(bin, usable);
+        }
+    }
+
+    /// The force screen's power row, clicked (`0x416250`, the row element's handler): one point of
+    /// the pool (`0x11`) buys one rank while the rank is under 4 and a point is left. `max` is the
+    /// row's `items.dat` limit, 4 for every power. Protection and deadly sight are no row and are
+    /// never bought. The rank ladder, the mastery and the side lockout belong to the screen's second
+    /// mode (`param_2 != 0`), whose one caller is multiplayer's character screen (`0x419230`).
+    /// Returns whether the point went in.
     pub fn spend_force_point(&mut self, bin: i32, max: i32) -> bool {
-        if !crate::force::can_spend(&self.inv, bin, max) {
+        let amount = |bin: i32| self.inv.get(&bin).copied().unwrap_or(0.0) as i32;
+        let (pool, rank) = (amount(crate::force::POINTS), amount(bin));
+        if !(0x15..=0x21).contains(&bin) || bin == 0x1d || rank >= max || pool < 1 {
             return false;
         }
-        let pool = (self.inv.get(&crate::force::POINTS).copied().unwrap_or(0.0) - 1.0).max(0.0);
-        self.set_bin(crate::force::POINTS, pool);
-        let level = self.inv.get(&bin).copied().unwrap_or(0.0) + 1.0;
-        self.set_bin(bin, level);
+        self.set_bin(crate::force::POINTS, (pool - 1) as f32);
+        self.set_bin(bin, (rank + 1) as f32);
         true
     }
 
@@ -17434,10 +17490,10 @@ impl Runtime {
     /// level-2 save (written after level 1 was finished and its tally shown) carry **no rank bin** (20)
     /// and **no star bins** (16/17) at all, and the decomp reaches `jkPlayer_SetRank`/`jkPlayer_FixStars`
     /// only from multiplayer's new-character screen — nothing writes the point bins. Single-player force
-    /// powers come from the episode table instead (`grant_episode_powers`, e.g. level 3 grants force
-    /// speed), which is why the port's earlier one-rank-three-stars award per level was a stand-in and
-    /// not a rule. The tally still *reads* the rank and the stars earned (bin `0x10`); in a single-player
-    /// run they are zero unless a script writes them, exactly as retail shows.
+    /// powers come from the shipped `NN_endlevel.cog` scripts, which award the stars and set the rank,
+    /// and from the episode table, whose finished rows unlock powers
+    /// ([`Self::jk_main_end_level`]: carries bits, never amounts). The tally still *reads* the rank
+    /// and the stars earned (bin `0x10`).
     pub fn finish_level(&mut self) -> (f32, f32) {
         (
             self.inv.get(&crate::force::RANK).copied().unwrap_or(0.0),
@@ -17452,10 +17508,10 @@ impl Runtime {
     /// afterwards is `jkPlayer_FixStars`, whose budget (three a rank) the award keeps in step, so it
     /// has nothing to do unless a script or a save left the pool out of step.
     pub fn fold_stars(&mut self) -> f32 {
-        let fresh = self.inv.get(&0x10).copied().unwrap_or(0.0);
+        let fresh = self.inv.get(&crate::force::POINTS_NEW).copied().unwrap_or(0.0);
         if fresh > 0.0 {
             let pool = self.inv.get(&crate::force::POINTS).copied().unwrap_or(0.0) + fresh.round();
-            self.set_bin(0x10, 0.0);
+            self.set_bin(crate::force::POINTS_NEW, 0.0);
             self.set_bin(crate::force::POINTS, pool);
             crate::force::fix_stars(&mut self.inv);
         }
@@ -17469,72 +17525,34 @@ impl Runtime {
     /// to be handed over explicitly instead of coming out of the thing list.
     /// `jkPlayer_GetChoice` (`0x405ce0`): the amount of inventory bin `0x12`, `1` light, `2` dark,
     /// which `jkMain_EndLevel` reads for its carries rule and `jkPlayer_CalcAlignment` first of all.
-    /// No single-player code writes it: `jkPlayer_CreateConf` (`0x404910:35`) zeroes it and only a
-    /// player file's bins override that, so it stays 0; the `DECIDE` fork's arm is the alignment's
-    /// ([`Self::jk_gui_force_decision`]).
+    /// `jkPlayer_CreateConf` (`0x404910:35`) zeroes it, a multiplayer player file's bins override
+    /// that, and the decision screen writes the side it took (`0x405cc0`), so a single-player game
+    /// carries 0 until the `DECIDE` row ([`Self::jk_gui_force_decision`]).
     pub fn choice(&self) -> i32 {
         self.inv.get(&0x12).copied().unwrap_or(0.0).floor() as i32
     }
 
-    /// `jkPlayer_CalcAlignment` (`0x405cf0`): the player's alignment, 100 light to -100 dark, stored
-    /// in bin `0x4b`. A choice of 1 or 2 (bin `0x12`) is ±100 outright; otherwise every dark power
-    /// rank (bins 30 to 33) weighs 6.25 toward the dark and every light one (25 to 28) 6.25 toward
-    /// the light, and with `kills_term` — the caller's argument being zero, as the decision screen's
-    /// is — the share of pedestrians killed (72 of 73) costs up to 100 on a base of +20
-    /// (`_DAT_0052206c` 6.25, `_DAT_00522070` -6.25, `_DAT_00522074` -20.0, `_DAT_00522064` 100.0,
-    /// `_DAT_00522068` -100.0). The result is clamped to ±100.
-    pub fn jk_player_calc_alignment(&mut self, kills_term: bool) -> f32 {
-        let amount = |inv: &BTreeMap<i32, f32>, bin: i32| inv.get(&bin).copied().unwrap_or(0.0);
-        match amount(&self.inv, 0x12) as i32 {
-            1 => return 100.0,
-            2 => return -100.0,
-            _ => {}
-        }
-        let mut value = 0.0_f32;
-        for bin in 0x1e..0x22 {
-            value -= amount(&self.inv, bin) * 6.25;
-        }
-        for bin in 0x19..0x1d {
-            value -= amount(&self.inv, bin) * -6.25;
-        }
-        if kills_term {
-            let total = amount(&self.inv, 0x49);
-            if 0.0 < total {
-                value -= amount(&self.inv, 0x48) / total * 100.0;
-            }
-            value -= -20.0;
-        }
-        if 100.0 < value {
-            value = 100.0;
-        }
-        if value < -100.0 {
-            value = -100.0;
-        }
-        self.inv.insert(0x4b, value);
-        value
-    }
-
     /// `jkPlayer_GetAlignment` (`0x406570`): 2 for a player with a dark power (bins 30 to 33) and no
-    /// light one (25 to 28) whose alignment, kills term included, is negative; 1 for light powers
+    /// light one (25 to 28) whose alignment, ratio term included, is negative; 1 for light powers
     /// alone and a positive alignment; 0 for a mixed path or none.
     pub fn jk_player_get_alignment(&mut self) -> i32 {
-        let ranks = |inv: &BTreeMap<i32, f32>, bins: std::ops::Range<i32>| {
-            bins.filter(|bin| 0.0 < inv.get(bin).copied().unwrap_or(0.0)).count() > 0
+        let has_ranks = |bins: std::ops::Range<i32>| {
+            bins.filter(|bin| 0.0 < self.inv.get(bin).copied().unwrap_or(0.0)).count() > 0
         };
-        let has_dark = ranks(&self.inv, 0x1e..0x22);
-        let has_light = ranks(&self.inv, 0x19..0x1d);
+        let has_dark = has_ranks(0x1e..0x22);
+        let has_light = has_ranks(0x19..0x1d);
         if has_dark {
             if has_light {
                 return 0;
             }
-            if self.jk_player_calc_alignment(true) < 0.0 {
+            if self.calc_alignment() < 0.0 {
                 return 2;
             }
         }
         if !has_light {
             return 0;
         }
-        if !has_dark && 0.0 < self.jk_player_calc_alignment(true) {
+        if !has_dark && 0.0 < self.calc_alignment() {
             return 1;
         }
         0
@@ -17543,19 +17561,37 @@ impl Runtime {
     /// `jkGuiForce_Show`'s decision mode (`0x416480`, its third word nonzero), which the GUI's
     /// state `0xb` enters on a `DECIDE` row (`jkMain_cd_swap_reverify` `0x403120:99`, the state's
     /// entry `0x4044f0`): the arm `jkMain_StartNextLevelInEpisode(0, arm)` takes is 1, `gotoA`
-    /// (`+0x38`), when `jkPlayer_CalcAlignment` with the kills term is 0 or more, else 0, `gotoB`
-    /// (`+0x3c`). No button chooses it, and nothing writes bin `0x12` in a single-player game
-    /// (`jkPlayer_CreateConf` `0x404910:35` zeroes it; only a player file's bins override that). The
-    /// screen names the path, and a player `jkPlayer_GetAlignment` calls purely light or purely dark
-    /// is given that side's top power at rank 3, available: protection (29) or deadly sight (34).
+    /// (`+0x38`), when `jkPlayer_CalcAlignment` is 0 or more, else 0, `gotoB`
+    /// (`+0x3c`). No button chooses it. The screen names the path, and a player `jkPlayer_GetAlignment`
+    /// calls purely light or purely dark is given that side's top power at rank 3, available:
+    /// protection (29) or deadly sight (34).
+    ///
+    /// Its return element (`0x415f70`) then gives the other side up: from a second after the screen
+    /// opened (`_DAT_0052211c` is -1000.0) the other side's four powers are made unavailable and,
+    /// one rank a tick (`0x415e90`, `ForceBlind01.wav` or `ForcePersuas01.wav`), their ranks go back
+    /// to the pool; when none is left the choice is written (`0x405cc0`): bin `0x12` is the side
+    /// taken. The port has no decision screen to pace it against, so the steps run at once here.
     /// Answers whether the arm is the dark one.
     pub fn jk_gui_force_decision(&mut self) -> bool {
-        let dark = self.jk_player_calc_alignment(true) < 0.0;
+        let dark = self.calc_alignment() < 0.0;
         let (bin, side) = if dark { (0x22, 2) } else { (0x1d, 1) };
         if self.jk_player_get_alignment() == side {
             self.inv_available.insert(bin, true);
             self.inv.insert(bin, 3.0);
         }
+        let (other, choice) = if dark { (0x19..0x1d, 2.0) } else { (0x1e..0x22, 1.0) };
+        let pool = self.inv.get(&crate::force::POINTS).copied().unwrap_or(0.0) as i32;
+        let mut refunded = 0;
+        for bin in other {
+            self.inv_available.insert(bin, false);
+            let rank = self.inv.get(&bin).copied().unwrap_or(0.0) as i32;
+            if 0 < rank {
+                self.set_bin(bin, 0.0);
+                refunded += rank;
+            }
+        }
+        self.set_bin(crate::force::POINTS, (pool + refunded) as f32);
+        self.set_bin(0x12, choice);
         dark
     }
 
@@ -17575,6 +17611,7 @@ impl Runtime {
         let player = self.player_thing();
         CarryOver {
             inv: self.inv.clone(),
+            carries: self.inv_carries.clone(),
             weapon: self.weapon.clone(),
             cur_bin: self.cur_bin,
             cur_power: self.cur_power,
@@ -17587,6 +17624,7 @@ impl Runtime {
     /// Put [`Self::carry`]'s state onto this (freshly built) level's player.
     pub fn adopt(&mut self, carry: &CarryOver) {
         self.inv = carry.inv.clone();
+        self.inv_carries = carry.carries.clone();
         // The goal counters are per level. `sithInventory_ResetInventory` (`0x4d2560`) zeroes the
         // bins whose table flag carries `0x40` at level load, before the level's scripts run;
         // `SetGoalFlags`/`ClearGoalFlags` (`0x4e0c40`/`0x4e0cc0`) then write the new level's own
@@ -24390,30 +24428,29 @@ mod tests {
     }
 
     /// `jkPlayer_CalcAlignment` (`0x405cf0`), `jkPlayer_GetAlignment` (`0x406570`) and the decision
-    /// screen's arm (`jkGuiForce_Show` `0x416480`, its third mode): each power rank weighs 6.25 and,
-    /// with the kills term, the share of pedestrians killed counts against a base of +20; the fork
-    /// is dark under 0, and a purely light or purely dark player is given the side's top power at 3.
+    /// screen's arm (`jkGuiForce_Show` `0x416480`, its third mode): each power rank weighs 6.25 and
+    /// the share of the dead the player killed counts against a base of +20; the fork is dark under
+    /// 0, and a purely light or purely dark player is given the side's top power at rank 3.
     #[test]
     fn the_episode_fork_follows_the_force_alignment() {
         let mut rt = door_runtime();
-        // No powers and nobody killed: the base alone, light.
-        assert_eq!(rt.jk_player_calc_alignment(true), 20.0);
+        // No powers and nobody dead: the base alone, light, and stored in bin 75.
+        assert_eq!(rt.calc_alignment(), 20.0);
         assert_eq!(rt.inv[&75], 20.0, "the alignment is stored in bin 75");
-        // Two light ranks: 2 x 6.25 with no kills term, the base added with it.
+        // Two light ranks: 2 x 6.25 on the base.
         rt.inv.insert(25, 1.0);
         rt.inv.insert(28, 1.0);
-        assert_eq!(rt.jk_player_calc_alignment(false), 12.5);
-        assert_eq!(rt.jk_player_calc_alignment(true), 32.5);
-        // Ten of twenty pedestrians killed: 12.5 - 50 + 20, the dark side of the line.
+        assert_eq!(rt.alignment(), 32.5);
+        // Ten of twenty dead by the player's hand: 12.5 - 50 + 20, the dark side of the line.
         rt.inv.insert(72, 10.0);
         rt.inv.insert(73, 20.0);
-        assert_eq!(rt.jk_player_calc_alignment(true), -17.5);
+        assert_eq!(rt.alignment(), -17.5);
         // Four dark ranks alone: -25 + 20.
         let mut rt = door_runtime();
         for bin in 30..34 {
             rt.inv.insert(bin, 1.0);
         }
-        assert_eq!(rt.jk_player_calc_alignment(true), -5.0);
+        assert_eq!(rt.alignment(), -5.0);
         assert_eq!(rt.jk_player_get_alignment(), 2);
         assert!(rt.jk_gui_force_decision(), "the dark arm");
         assert_eq!((rt.inv[&34], rt.inv_available[&34]), (3.0, true), "deadly sight at rank 3");
@@ -24424,7 +24461,7 @@ mod tests {
         for bin in 30..33 {
             rt.inv.insert(bin, 1.0);
         }
-        assert_eq!(rt.jk_player_calc_alignment(true), 1.25);
+        assert_eq!(rt.alignment(), 1.25);
         assert_eq!(rt.jk_player_get_alignment(), 0);
         assert!(!rt.jk_gui_force_decision(), "1.25 is the light arm");
         assert!(rt.inv.get(&29).is_none(), "protection is for the light-aligned alone");
@@ -24444,11 +24481,85 @@ mod tests {
         // A declared choice outranks the powers.
         let mut rt = door_runtime();
         rt.inv.insert(18, 2.0);
-        assert_eq!(rt.jk_player_calc_alignment(true), -100.0);
+        assert_eq!(rt.alignment(), -100.0);
         for bin in 25..29 {
             rt.inv.insert(bin, 4.0);
         }
         assert!(rt.jk_gui_force_decision(), "a dark choice is the dark arm");
+    }
+
+    /// `jkMain_EndLevel` (`0x402eb0`), `sithInventory_SetCarries` (`0x4d21e0`) and
+    /// `jkPlayer_InitForceBins` (`0x4064e0`): a finished level sets its row's carries bits and writes
+    /// no amount; a load makes a carried bin with a rank available, and nothing else.
+    #[test]
+    fn a_finished_level_unlocks_its_powers_and_a_load_makes_the_ranked_ones_available() {
+        let mut rt = door_runtime();
+        rt.item_flags.insert(22, registered_item_flags(0x108));
+        rt.item_flags.insert(25, registered_item_flags(0x108));
+        rt.jk_main_end_level([22]);
+        assert!(!rt.inv.contains_key(&22), "no amount is written");
+        assert!(rt.inv_carries.contains(&22) && !rt.inv_carries.contains(&25));
+        rt.jk_player_init_force_bins();
+        assert!(!rt.inventory_available(22), "carried without a rank: not available");
+        rt.set_bin(22, 1.0);
+        rt.set_bin(25, 1.0);
+        rt.jk_player_init_force_bins();
+        assert!(rt.inventory_available(22), "carried and ranked");
+        assert!(!rt.inventory_available(25), "ranked but not carried");
+        // The bit rides the port's own savegame (`BKC3`).
+        let restored = Snapshot::from_bytes(&rt.snapshot().to_bytes()).expect("the port's own layout");
+        assert_eq!(restored.carries, BTreeSet::from([22]));
+        // A bin the table does not register takes no carries bit, and a cleared one stays cleared.
+        rt.sith_inventory_set_carries(99, true);
+        assert!(!rt.inv_carries.contains(&99));
+        rt.sith_inventory_set_carries(22, false);
+        rt.jk_player_init_force_bins();
+        assert!(!rt.inventory_available(22));
+    }
+
+    /// The force screen's click (`0x416250`): a point in the pool and room under four are the rule,
+    /// for any of the twelve powers.
+    #[test]
+    fn a_click_buys_a_rank_for_a_point_under_four() {
+        let mut rt = door_runtime();
+        rt.set_bin(crate::force::POINTS, 2.0);
+        assert!(rt.spend_force_point(25, 4), "carried or not, a row takes the point");
+        assert_eq!((rt.inv[&25], rt.inv[&crate::force::POINTS]), (1.0, 1.0));
+        assert!(!rt.spend_force_point(29, 4), "protection is no row");
+        rt.set_bin(30, 4.0);
+        assert!(!rt.spend_force_point(30, 4), "a full row");
+        assert!(rt.spend_force_point(22, 4));
+        assert!(!rt.spend_force_point(22, 4), "the pool is empty");
+    }
+
+    /// The decision screen's return element (`0x415f70`, its step `0x415e90` and `0x405cc0`): the
+    /// other side's powers are made unavailable and their ranks go back to the pool, and the choice
+    /// is written, which makes the alignment the side's own from then on.
+    #[test]
+    fn the_decision_screen_gives_the_other_side_up_and_writes_the_choice() {
+        let mut rt = door_runtime();
+        // Light powers and one dark, three points pooled, and one civilian killed of one dead: the
+        // ratio decides the dark arm whatever the powers say.
+        for (bin, rank) in [(26, 2.0), (28, 1.0), (31, 1.0)] {
+            rt.set_bin(bin, rank);
+        }
+        rt.set_bin(crate::force::POINTS, 3.0);
+        rt.set_bin(72, 1.0);
+        rt.set_bin(73, 1.0);
+        assert!(rt.jk_gui_force_decision(), "the killed civilian decides the dark arm");
+        assert_eq!((rt.inv[&26], rt.inv[&28], rt.inv[&31]), (0.0, 0.0, 1.0), "the light ranks go");
+        assert_eq!(rt.inv[&crate::force::POINTS], 6.0, "and come back to the pool");
+        assert!(!rt.inventory_available(26) && !rt.inventory_available(27) && !rt.inventory_available(28));
+        assert_eq!(rt.choice(), 2);
+        assert_eq!(rt.alignment(), -100.0, "a declared side is the alignment");
+        // A light player: the dark powers go, the light ones stay.
+        let mut rt = door_runtime();
+        rt.set_bin(32, 2.0);
+        rt.set_bin(25, 1.0);
+        assert!(!rt.jk_gui_force_decision());
+        assert_eq!((rt.inv[&32], rt.inv[&25], rt.inv[&crate::force::POINTS]), (0.0, 1.0, 2.0));
+        assert!(!rt.inventory_available(32));
+        assert_eq!(rt.choice(), 1);
     }
 
     /// `sithItem_SetItemTaken` (`0x4fbea0`) and `sithItem_DestroyItem` (`0x4fbf30`): an item with

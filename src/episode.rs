@@ -129,28 +129,12 @@ impl Episode {
         self.flow_after_with(level_file, false)
     }
 
-    /// What the engine grants when this level ends: `jkMain_EndLevel` (`0x402eb0`).
-    ///
-    /// Its episode entry carries two bins -- `lightpow` and `darkpow`, at `+0x30` and `+0x34` -- and for
-    /// each the engine checks `0x13 < bin < 0x23` and `jkPlayer_GetChoice()`, which is inventory bin 18:
-    /// the light bin is granted unless the choice is 2 (dark), the dark one unless it is 1 (light). The
-    /// grant is `sithInventory_SetCarries(player, bin, 1)`, so a repechage level sets the amount to 1
-    /// rather than adding. A choice of 0 (never chosen) grants both, which is what the binary does.
-    ///
-    /// The port parsed both columns from the start and never spent them, so a level's own arm item was
-    /// silently dropped.
-    pub fn end_level_items(&self, level_file: &str, choice: i32) -> Vec<(i32, f32)> {
+    /// The powers this level's end unlocks: `jkMain_EndLevel` (`0x402eb0`), which
+    /// [`crate::runtime::Runtime::jk_main_end_level`] applies. The finished row's two bins go
+    /// through [`crate::force::episode_grants`].
+    pub fn end_level_carries(&self, level_file: &str, choice: i32) -> Vec<i32> {
         let Some(row) = self.row_for(level_file) else { return Vec::new() };
-        let mut out = Vec::new();
-        for (bin, allowed) in [
-            (row.lightpow, choice != 2),
-            (row.darkpow, choice != 1),
-        ] {
-            if allowed && bin > 0x13 && bin < 0x23 {
-                out.push((bin, 1.0));
-            }
-        }
-        out
+        crate::force::episode_grants(row.lightpow, row.darkpow, choice)
     }
 
     /// [`flow_after`](Self::flow_after) with the endgame fork's arm: `dark` picks the `gotoB` side of
@@ -353,19 +337,19 @@ mod tests {
     /// `Runtime::jk_gui_force_decision` decides and this graph only walks — and both films are kept
     /// so the app plays the whole transition. This is the shipped manifest's own shape (row 143).
     #[test]
-    fn the_level_end_grants_the_episode_arms_item() {
-        // `jkMain_EndLevel`: bins 20..34 only, light unless choice 2, dark unless choice 1, amount 1.
+    fn the_level_end_unlocks_the_episode_arms_powers() {
+        // `jkMain_EndLevel`: the light bin unless the choice is 2, the dark one unless it is 1.
         let e = parse(
             "\"Ep\"\nTYPE  1\n\
              11: 1 1 LEVEL 01narshadda.jkl 25 30 12 -1\n\
              12: 1 1 LEVEL 02narshadda.jkl 0  0 13 -1\n",
         );
-        assert_eq!(e.end_level_items("01narshadda.jkl", 0), vec![(25, 1.0), (30, 1.0)]);
-        assert_eq!(e.end_level_items("01narshadda.jkl", 1), vec![(25, 1.0)]);
-        assert_eq!(e.end_level_items("01narshadda.jkl", 2), vec![(30, 1.0)]);
-        // A bin outside 20..34 is not an arm item, and an unknown level grants nothing.
-        assert!(e.end_level_items("02narshadda.jkl", 0).is_empty());
-        assert!(e.end_level_items("nope.jkl", 0).is_empty());
+        assert_eq!(e.end_level_carries("01narshadda.jkl", 0), vec![25, 30]);
+        assert_eq!(e.end_level_carries("01narshadda.jkl", 1), vec![25]);
+        assert_eq!(e.end_level_carries("01narshadda.jkl", 2), vec![30]);
+        // A row without powers unlocks none, and an unknown level neither.
+        assert!(e.end_level_carries("02narshadda.jkl", 0).is_empty());
+        assert!(e.end_level_carries("nope.jkl", 0).is_empty());
     }
 
     #[test]
@@ -395,6 +379,7 @@ mod tests {
             Some("16aEscapeShip.jkl"),
             "the neutral arm is the light one"
         );
+        assert!(flow.decide, "the walk to the decision row crosses it");
         // The decision's own dark arm: `gotoB`, its own film, and the dark branch's level 16.
         let dark_arm = e.flow_after_with("15maw.jkl", true);
         assert_eq!(
@@ -410,6 +395,7 @@ mod tests {
         // The dark arm is still walkable once its own level is the one being finished.
         let dark = e.flow_after("16bEscapeShip.jkl");
         assert_eq!(dark.next.map(|s| s.file.as_str()), Some("17bsarris.jkl"));
+        assert!(!dark.decide, "a level-to-level step shows no decision screen, so grants nothing");
     }
 
     #[test]
