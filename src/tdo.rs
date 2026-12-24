@@ -77,6 +77,9 @@ pub struct Node {
     /// A viewmodel's key is a skeleton track, not a mesh-name track; without this the pose
     /// falls back to row order and scatters the model.
     pub name: String,
+    /// The row's `type:` word (`hNode + 0x48`): with a key's `TYPE` it picks the priority a track
+    /// poses this node at (`rdPuppet_BuildJointMatrices` `0x43eeb0:154-157`).
+    pub kind: u32,
 }
 
 #[derive(Default)]
@@ -294,7 +297,7 @@ fn pose_nodes_with(
     // the names are the mapping. Index order only agrees by luck (`3do/at.3do` happens
     // to match `atstand.key` row for row).
     let by_index = key.map(|k| k.nodes.len() == model.nodes.len()).unwrap_or(false);
-    let tracks = key.map(|key| [Track { key, frame, level: 1.0 }]);
+    let tracks = key.map(|key| [Track { key, frame, level: 1.0, priority: [0, 0] }]);
     let locals: Vec<([f32; 3], [f32; 3])> = (0..model.nodes.len())
         .map(|i| {
             let tracks: &[Track] = tracks.as_ref().map(|tracks| &tracks[..]).unwrap_or(&[]);
@@ -342,6 +345,38 @@ pub struct Track<'a> {
     pub key: &'a crate::key::Key,
     pub frame: f32,
     pub level: f32,
+    /// The track's two hierarchy levels (`puppet + 8` and `+ 0xc`): the verb's third argument, and
+    /// two above it for the nodes whose type meets the key's. The builder takes the highest level
+    /// alone while its levels sum to 1, and blends the next one under it as that falls
+    /// (`0x43eeb0:154-157, 233-290`).
+    pub priority: [i32; 2],
+}
+
+/// One priority's share of a node's pose: its tracks' deltas, weighed by their levels, and the
+/// levels' sum (`local_24..local_40`, `local_70` and `local_6c` of `rdPuppet_BuildJointMatrices`).
+#[derive(Default)]
+struct PrioritySum {
+    priority: i32,
+    level: f32,
+    pos: [f32; 3],
+    rot: [f32; 3],
+}
+
+impl PrioritySum {
+    fn add(&mut self, other: &PrioritySum) {
+        self.level += other.level;
+        for axis in 0..3 {
+            self.pos[axis] += other.pos[axis];
+            self.rot[axis] += other.rot[axis];
+        }
+    }
+
+    fn scale(&mut self, by: f32) {
+        for axis in 0..3 {
+            self.pos[axis] *= by;
+            self.rot[axis] *= by;
+        }
+    }
 }
 
 /// `stdMath_NormalizeAngleAcute`: an angle in degrees wound into (-180, 180].
@@ -359,16 +394,18 @@ fn normalize_acute(degrees: f32) -> f32 {
 /// playing track poses it: the entry at or before the track's frame, its position moved by
 /// `delta * (frame - entry)` under flag `0x1` and its rotation by `rot_delta` under `0x2`
 /// (`:169-181`). The pose is taken relative to the node's rest, its angles wound acutely, and
-/// weighed by the track's level when that is under 1 (`:188-195`). The deltas are summed
-/// (`:233-278`) and the sum is divided by the levels' sum when that passes 1 (`:283-290`); the
-/// rest pose goes back on and the chain above the node is composed, as for one key.
+/// weighed by the track's level when that is under 1 (`:188-195`). The deltas are summed by
+/// priority, the highest and the next (`:233-278`); each sum is divided by its levels' sum when
+/// that passes 1, the higher is taken alone while its levels reach 1 and blended over the lower,
+/// `(1 - high) * low + high`, below that (`:283-290`). The rest pose goes back on and the chain
+/// above the node is composed, as for one key.
 pub fn build_joint_matrices(model: &Model, tracks: &[Track]) -> Vec<Xform> {
     let locals: Vec<([f32; 3], [f32; 3])> =
         (0..model.nodes.len()).map(|i| blended_local(model, i, tracks, None)).collect();
     compose_chain(model, &locals)
 }
 
-/// One node's local pose under the tracks: [`build_joint_matrices`]'s sum, with `row` as the
+/// One node's local pose under the tracks: [`build_joint_matrices`]'s sums, with `row` as the
 /// entry lookup's last resort (a key whose node list is the model's).
 fn blended_local(
     model: &Model,
@@ -377,8 +414,8 @@ fn blended_local(
     row: Option<usize>,
 ) -> ([f32; 3], [f32; 3]) {
     let node = &model.nodes[i];
-    let (mut dp, mut dr) = ([0.0f32; 3], [0.0f32; 3]);
-    let mut levels = 0.0f32;
+    let mut top = PrioritySum::default();
+    let mut next = PrioritySum::default();
     for track in tracks.iter().filter(|track| track.level > 0.0) {
         let Some(f) = key_entry(
             track.key,
@@ -391,26 +428,45 @@ fn blended_local(
         };
         let k = track.frame - f.frame as f32;
         let weight = if track.level < 1.0 { track.level } else { 1.0 };
+        let priority =
+            if node.kind & track.key.key_type == 0 { track.priority[0] } else { track.priority[1] };
+        let mut this = PrioritySum { priority, level: track.level, ..Default::default() };
         for axis in 0..3 {
             let pos = f.pos[axis] + if f.flags & 1 != 0 { f.delta[axis] * k } else { 0.0 };
             let rot = f.rot[axis] + if f.flags & 2 != 0 { f.rot_delta[axis] * k } else { 0.0 };
-            dp[axis] += weight * (pos - node.pos[axis]);
-            dr[axis] += weight * normalize_acute(rot - node.rot[axis]);
+            this.pos[axis] = weight * (pos - node.pos[axis]);
+            this.rot[axis] = weight * normalize_acute(rot - node.rot[axis]);
         }
-        levels += track.level;
+        // The engine's four branches, on a top group that starts empty at priority 0.
+        if priority == top.priority {
+            top.add(&this);
+        } else if top.priority < priority {
+            next = top;
+            top = this;
+        } else if next.priority < priority {
+            next = this;
+        } else {
+            next.add(&this);
+        }
     }
-    if levels > 1.0 {
-        let scale = 1.0 / levels;
+    if top.level > 1.0 {
+        top.scale(1.0 / top.level);
+    }
+    if top.level < 1.0 && next.level > 0.0 {
+        if next.level > 1.0 {
+            next.scale(1.0 / next.level);
+        }
+        // `(1 - high) * low + high`.
         for axis in 0..3 {
-            dp[axis] *= scale;
-            dr[axis] *= scale;
+            top.pos[axis] = (1.0 - top.level) * next.pos[axis] + top.pos[axis];
+            top.rot[axis] = (1.0 - top.level) * next.rot[axis] + top.rot[axis];
         }
     }
     let mut pos = node.pos;
     let mut rot = node.rot;
     for axis in 0..3 {
-        pos[axis] += dp[axis];
-        rot[axis] += dr[axis];
+        pos[axis] += top.pos[axis];
+        rot[axis] += top.rot[axis];
     }
     (pos, rot)
 }
@@ -578,6 +634,7 @@ pub fn parse(text: &str) -> Model {
                 }
                 let mesh: i32 = f[3].parse().unwrap_or(-1);
                 let parent: i32 = f[4].parse().unwrap_or(-1);
+                let kind = u32::from_str_radix(f[2].trim_start_matches("0x"), 16).unwrap_or(0);
                 let pos: Vec<f32> = (8..11).filter_map(|k| f.get(k)?.parse().ok()).collect();
                 let rot: Vec<f32> = (11..14).filter_map(|k| f.get(k)?.parse().ok()).collect();
                 let pivot: Vec<f32> = (14..17).filter_map(|k| f.get(k)?.parse().ok()).collect();
@@ -593,6 +650,7 @@ pub fn parse(text: &str) -> Model {
                             [0.0; 3]
                         },
                         name: f.get(17).copied().unwrap_or("").to_string(),
+                        kind,
                     });
                 }
             }
@@ -793,6 +851,7 @@ FACE NORMALS
             rot: [0.0; 3],
             pivot: [0.0; 3],
             name: "K_A".into(),
+            kind: 0,
         });
         model.nodes.push(Node {
             mesh: -1,
@@ -801,6 +860,7 @@ FACE NORMALS
             rot: [0.0; 3],
             pivot: [0.0; 3],
             name: "K_B".into(),
+            kind: 0,
         });
         let entry = |x: f32| crate::key::Frame {
             frame: 0,
@@ -815,6 +875,7 @@ FACE NORMALS
             fps: 15.0,
             joints: 2,
             declared_nodes: 2,
+            key_type: 0,
             markers: Vec::new(),
             nodes: vec![
                 crate::key::Node {
@@ -847,6 +908,7 @@ FACE NORMALS
             rot: [10.0, 0.0, 0.0],
             pivot: [0.0; 3],
             name: "K_A".into(),
+            kind: 0,
         });
         let entry = |frame: u32, flags: u32, x: f32, pitch: f32, delta: [f32; 3], rot_delta: [f32; 3]| {
             crate::key::Frame {
@@ -872,24 +934,68 @@ FACE NORMALS
         let hit = key(0, 0, -1.0, 190.0, [0.0; 3], [0.0; 3]);
         let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
         // One track at level 1: the entry as it stands, 1.5 off the rest.
-        let posed = build_joint_matrices(&model, &[Track { key: &walk, frame: 0.5, level: 1.0 }]);
+        let posed = build_joint_matrices(&model, &[Track { key: &walk, frame: 0.5, level: 1.0, priority: [0, 0] }]);
         assert!(near(posed[0].pos[0], 2.5), "a full track: {}", posed[0].pos[0]);
         // Fading in at 0.25, the quarter of that: 1 + 0.25 * 1.5.
-        let posed = build_joint_matrices(&model, &[Track { key: &walk, frame: 0.5, level: 0.25 }]);
+        let posed = build_joint_matrices(&model, &[Track { key: &walk, frame: 0.5, level: 0.25, priority: [0, 0] }]);
         assert!(near(posed[0].pos[0], 1.375), "a quarter blend: {}", posed[0].pos[0]);
         // The hit (x -1, 2 off the rest) at level 1 under the walk at 0.5: the deltas weigh
         // 0.75 and -2, their levels 1.5, so (0.75 - 2) / 1.5 off the rest.
         let posed = build_joint_matrices(
             &model,
             &[
-                Track { key: &walk, frame: 0.5, level: 0.5 },
-                Track { key: &hit, frame: 0.0, level: 1.0 },
+                Track { key: &walk, frame: 0.5, level: 0.5, priority: [0, 0] },
+                Track { key: &hit, frame: 0.0, level: 1.0, priority: [0, 0] },
             ],
         );
         assert!(near(posed[0].pos[0], 1.0 + (0.75 - 2.0) / 1.5), "two tracks: {}", posed[0].pos[0]);
+        // The hit at priority 1 over the walk at 0 (`0x43eeb0:233-278`): while its level is 1 it is
+        // the whole pose, x -1. Each level under 1 has already weighed its own delta, and the sum
+        // is `(1 - high level) * low + high` (`:283-290`): with both at 0.5 that is
+        // `0.5 * (0.5 * 1.5) + 0.5 * (-2)`, so x is 1 - 0.625.
+        let posed = build_joint_matrices(
+            &model,
+            &[
+                Track { key: &walk, frame: 0.5, level: 0.5, priority: [0, 0] },
+                Track { key: &hit, frame: 0.0, level: 1.0, priority: [1, 3] },
+            ],
+        );
+        assert!(near(posed[0].pos[0], -1.0), "a full track over a lower priority: {}", posed[0].pos[0]);
+        let posed = build_joint_matrices(
+            &model,
+            &[
+                Track { key: &walk, frame: 0.5, level: 0.5, priority: [0, 0] },
+                Track { key: &hit, frame: 0.0, level: 0.5, priority: [1, 3] },
+            ],
+        );
+        assert!(near(posed[0].pos[0], 0.375), "a half track over a lower priority: {}", posed[0].pos[0]);
         // A track at level 0 poses nothing.
-        let posed = build_joint_matrices(&model, &[Track { key: &walk, frame: 0.5, level: 0.0 }]);
+        let posed = build_joint_matrices(&model, &[Track { key: &walk, frame: 0.5, level: 0.0, priority: [0, 0] }]);
         assert!(near(posed[0].pos[0], 1.0), "a silent track: {}", posed[0].pos[0]);
+        // The key's `TYPE` picks which of a track's two levels a node takes (`0x43eeb0:154-157`):
+        // a node whose type meets it takes the high one, any other the low. The hit's type is
+        // `0xf`: a `0x10` node does not meet it, so the hit plays at level 0 beside the walk and
+        // the two average; a `0x1` node takes level 2 and the hit is the whole pose.
+        let mut typed = hit.clone();
+        typed.key_type = 0xf;
+        model.nodes[0].kind = 0x10;
+        let posed = build_joint_matrices(
+            &model,
+            &[
+                Track { key: &walk, frame: 0.5, level: 1.0, priority: [0, 0] },
+                Track { key: &typed, frame: 0.0, level: 1.0, priority: [0, 2] },
+            ],
+        );
+        assert!(near(posed[0].pos[0], 1.0 + (1.5 - 2.0) / 2.0), "an unmet type takes the low level: {}", posed[0].pos[0]);
+        model.nodes[0].kind = 0x1;
+        let posed = build_joint_matrices(
+            &model,
+            &[
+                Track { key: &walk, frame: 0.5, level: 1.0, priority: [0, 0] },
+                Track { key: &typed, frame: 0.0, level: 1.0, priority: [0, 2] },
+            ],
+        );
+        assert!(near(posed[0].pos[0], -1.0), "a met type takes the high level: {}", posed[0].pos[0]);
     }
 
     /// A two-node puppet whose parent is stored *after* its child, both with pivots —

@@ -14257,3 +14257,76 @@ committed oracle on 1204 fields; the retail prefix reads its 2 mismatches of 342
 drift (the tick-180 row), 0 failures. Encounter gate: 0 drifts, 0 failures. The three in a shell with
 no `BK_*` variable set. Nothing windowed was run: the reset is not seen on screen, and no headless
 check plays a dark Jedi with a lit blade.
+
+## The first-person weapon is drawn where `jkPlayer_DrawPov` puts it (backlog tier 1, item 1)
+
+**What changed.** The viewmodel drew `bryv.3do` in its rest pose, moved by an offset fitted to a
+retail frame (`VIEW_BASE`), and its `jkPlayPOVKey` clip was switched off because applying it put the
+weapon at the right edge. Both are gone. The model is now drawn `eyeoffset` below the eye and posed
+by its own puppet's slots, and that held pose is retail's.
+
+**Engine.** `thing + 0x168` is the eye offset. `sithActor_ParseArg` (`0x4ed7e0`), case `0x35`, reads
+`eyeoffset=(x/y/z)` into the template's `+0x168..+0x170`; `sithCamera_Update` (`004c56b0:102`) puts
+the eye there above the body, and `jkPlayer_DrawPov` (`004051e0:79-84`) pre-translates the POV
+matrix by its negation before the sway. The port's comment said nothing writes it; the walkplayer's
+is `(0/0/0.037)`. The matrix is the camera's own orientation, so the model's x is right, y forward
+and z up: `bryv.3do`'s rest pose runs from 1 cm in front of the eye to 6 cm behind it, and the rest
+pose is never what the engine shows.
+
+The first-person model has its own puppet. `jkPlayer_SetPovModel` (`0x405190`) frees the entry and
+makes a new one with `rdPuppet_New` when the model changes; `jkPlayPOVKey` (`0x40a620`) requires an
+actor or the player (`+0xc` 2 or 10) with that puppet (`thing + 0x2a4`, then `+ 0x60`) and plays
+through `sithPuppet_PlayKey` (`0x4e48b0`), answering the slot it took or -1; `jkStopPOVKey`
+(`0x40a6b0`) is `sithPuppet_StopKey` (`0x4e49c0`) on the named slot of the four, a fade when the
+time is above zero (`rdPuppet_FadeOutTrack` `0x43e9b0`), else `rdPuppet_RemoveTrack`;
+`jkPlayer_DrawPov` (`:35`) is what advances it, `rdPuppet_UpdateTracks` once a frame.
+
+The verb's third argument is a hierarchy level, not a start frame. `sithPuppet_PlayKey` hands
+`rdPuppet_AddTrack` (`0x43e780`) the argument and two above it (`puppet + 8` and `+ 0xc`), and
+`rdPuppet_BuildJointMatrices` (`0x43eeb0:154-157`) takes the second for a node whose type
+(`hNode + 0x48`) meets the key's `TYPE` (`key + 0x2c`), the first for any other. The sums are kept
+by level, the highest and the next (`:233-278`); the higher is the whole pose while its levels reach
+1 and is blended over the lower, `(1 - high) * low + high`, below that (`:283-290`). The shipped
+calls are mount `0x14` (at once, held), fire `0x38` (restart, fade at the end) and dismount `0x18`
+(restart, no end bit). `PlayKey` (`0x503740`) and the puppet rows (`sithPuppet_UpdatePuppet`
+`004e3de0:68,85`) pass the same pair.
+
+**The port.** `Runtime::pov_tracks` keeps the player's four slots as `key_tracks` keeps a body's;
+`jkPlayPOVKey`, `jkStopPOVKey` and `jkSetPOVModel` are the three functions above, and
+`sith_player_update` runs the slots through `advance_key_tracks`, the pass `sith_puppet_update_tracks`
+now shares. `KeyTrack::priority`, `tdo::Track::priority`, `tdo::Node::kind` and `key::Key::key_type`
+carry the words, `tdo::build_joint_matrices` blends by them, and a body's `PlayKey` passes its level
+too: a scripted key at level 1 now replaces the mode row's pose instead of averaging with it.
+`draw_viewmodel` poses the parts from the slots whenever one's clock or level moves, with the
+camera's own frame and the negated eye offset on the body's height (`Player.body.eye`), and clones
+the keys only for those frames, because the schedule runs its systems on several threads.
+`VIEW_BASE`, `VIEW_SCALE`, `BK_VIEW`, `BK_VIEW_SCALE`, `BK_POV_CLIP`, `BK_POV_ROT_ONLY`,
+`pov_clip_frame`, the near-plane part drop and the framing tests are gone. The roadmap's ledger row
+for the viewmodel framing and its "Weapon framing" note still describe the fit; this section
+supersedes both.
+
+The first cut of this ran the marker callback inside the advance, with the slots lifted out of the
+runtime, so every footstep read a blend level of 0 and the route and audio gates lost the player's
+steps. The callback now runs after the slots are back, and it reads the level from the body's own
+puppet whichever puppet passed the marker (`LAB_004e4b10`: `thing + 0xd8`, the slot's `+0x18`),
+which `a_tracks_markers_play_the_sound_rows_from_half_blend` holds for the pass's own marker.
+
+**Readings.** With the mount's last frame (`bryvmnt.key`, 11) and the eye offset, the pose puts the
+gun's front (`BRYVFTP`, `BRYVFSD`, `BRYVGNTP`) at screen x 346..419 and y 365..435 of the 520x390
+view at the engine's 90 degrees: the bottom of the view, just right of centre, the hand below it.
+Retail's level-2 spawn frame (`tools/parity/retail-level2-spawn.png`) shows the barrel's coil at
+x 350..395, y 385..435. Retail's level-1 spawn frame shows an arm across the lower left as well,
+which this model has no geometry for; it is not explained and is left as a question.
+
+**Held by** `pov_keys_play_on_the_first_person_models_puppet` (the mount holds its last frame, the
+fire clip outranks it and fades out to leave it, `jkStopPOVKey` drops the slot it names) and
+`tracks_blend_by_level_and_interpolate_their_entries` (the two levels, the blend, and the type word's
+choice between them).
+
+Tests: 685 pass. Headless (`BK_HEADLESS=1`): `--weapons` (its slots hold `bryvmnt.key` and
+`bryvpst1.key`), `--tour`, `--save`, `--boot`, `--items`, `--use-item`, `--pickup`, `--cog-check`,
+`--walk all`, `--ai`, `--force jump`, `--force speed`, `--force healing`, `--force-grant --start
+03katarn` and `--carry-check` pass. Route gate: the replay matches the committed oracle on 1204
+fields; the retail prefix reads its 2 mismatches of 342. Audio gate: 1 drift (the tick-180 row), 0
+failures. Encounter gate: 0 drifts, 0 failures. The three in a shell with no `BK_*` variable set.
+Nothing windowed was run: the viewmodel has not been seen on screen in this build.

@@ -63,6 +63,10 @@ pub struct Key {
     pub joints: usize,
     /// What the header says the node count is.
     pub declared_nodes: usize,
+    /// The header's `TYPE` (`key + 0x2c`): the hierarchy levels a track on this key poses at its
+    /// high priority are the nodes whose own type meets it (`rdPuppet_BuildJointMatrices`
+    /// `0x43eeb0:154-157`); the rest take the low one.
+    pub key_type: u32,
     pub nodes: Vec<Node>,
     /// `SECTION: MARKERS`: the frame each marker sits on and the message it carries, which
     /// `rdPuppet_AdvanceTrack` (`0x43eaa0`) hands the track's callback as the track passes it.
@@ -170,6 +174,13 @@ pub fn parse(text: &str) -> Key {
             }
             Some("JOINTS") => {
                 key.joints = tokens.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                continue;
+            }
+            Some("TYPE") => {
+                key.key_type = tokens
+                    .get(1)
+                    .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+                    .unwrap_or(0);
                 continue;
             }
             Some("NODES") => {
