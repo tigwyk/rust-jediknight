@@ -13930,3 +13930,33 @@ The stride keys' markers now reach `sithPuppet`'s callback (`LAB_004e4b10`): wal
   walks; every position, velocity, sector and state field is `main`'s. The first landing's refresh
   of the settle rows (`y`, `vel_y`, ticks 1296 to 1512) was written on an older `main` and is not
   carried: those fields are unchanged here.
+- Ghidra round (`dsm`'s PyGhidra handle on `target/parity/retailcopy/JK.EXE`, read only; the database was
+  closed unsaved). Every absent COG verb's body is decompiled: the 58 bodies `decomp/` lacked are written
+  beside the others in `tools/ghidra/ExportAt.java`'s form (local only, `decomp/` being ignored), and
+  `docs/backlog.md` sorts the 120 that no shipped script calls by what a port would need. Ported from
+  that read, with the campaign's scripts as the callers:
+  - `GetAutoReload` (`0x4e1420`) over `Runtime::auto_reload`, 0 by default (`sithWeapon_InitDefaults`
+    `0x4d3430`), so the twenty `pow_*.cog` pickups' "Check for Auto Reload" arm stays closed as it does
+    in retail until a player file opens it; `SetAutoReload` (`0x4e1460`) is transliterated with the
+    engine's own copy fault (`004e1477` stores into the autoPickup word). Held by
+    `auto_reload_starts_closed_and_its_setter_writes_the_pickup_word`.
+  - `GetNumSurfaceVertices` (`0x4fff00`), `GetSurfaceVertexPos` (`0x4fff30`) and `GetSurfaceNormal`
+    (`0x500aa0`) over the surface's vertex rows and shipped normal (`Runtime::surface_vertices`,
+    `surface_normals`): the zero vector, not nil, for no surface or an index outside `0..count`. Only
+    `c2` (JK1CTF) links `00_breakingglass.cog`, so no campaign level reaches them. Held by
+    `a_surfaces_vertices_and_normal_answer_the_breaking_glass_verbs`.
+  - `PrintFlex` (`0x505f70`) and `PrintVector` (`0x505ee0`): C's `"%f"` and `"<%f %f %f>"`, six
+    decimals. `VectorCross` (`0x506670`), `BitSet` (`0x506af0`) and `BitClear` (`0x506b50`): `a x b`
+    on 32-bit floats, `a | b`, `a & ~b`. Held by `the_flex_and_vector_prints_use_the_engines_formats`
+    and `the_cross_product_and_the_bit_verbs_answer_the_engines_arithmetic`.
+  - `sensedanger`'s event-2 arm plays its `fear` row: mode `0x4f` of the retail sound-mode table at
+    `0x54b408`, `sithSoundClass_PlayModeRandom` at `0050ba36`, which the port had left out as unnamed.
+  Read, and written onto the rows that named them open: `DAT_00832628` is `sithMulti`'s in-session word
+  (row 207's second gate); `sensedanger`'s gate reads the actor's own sector's awareness record and its
+  `ai_withdraw` insert stands for `ai->targetThing = source` (row 166); the eye offset is the template's
+  `eyeoffset=` through `sithActor_ParseArg` `0x4ed7e0` (row 163); `opendoors` runs the player's own
+  activate action (row 171); `jkPlayer_SetRank`/`jkPlayer_FixStars` have the multiplayer character
+  screen alone as callers (row 176); the item key's clock is `SetBinWait`'s (`0x4d32f0`); the option
+  word `DAT_008bd020` is the control profile's `flags=%x` line and the mouse scale a `bind` row's
+  fourth column (backlog 13). `tools/parity/verb-coverage.py`: 318 of 450 verbs routed, 132 absent,
+  none of those called by a campaign script.

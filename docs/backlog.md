@@ -11,11 +11,11 @@ The table comes from three static sources; the gate run and the unit test named 
 | Measure | Value | What it covers |
 |---|---|---|
 | Engine COG verbs registered (`sithCogFunction*_Startup`, `jkCog_RegisterVerbs`) | 450 | every verb a script can call |
-| Of those, routed by the port (`Runtime::handles`, the interpreter's early routes or its builtins) | 297 | routed means answered, not correct |
-| Absent from the port | 153 | each answers `0.0` and does nothing |
-| Absent and called by a shipped script | 29 | 540 COGs and 35 JKLs in `Res2`, `JK1`, `JK1CTF`, `JK1MP` GOBs |
-| Absent and called by a script a level loads | 23 | placed in a `.jkl` cog list, or attached by `items.dat`'s `cog=` column |
-| Absent and called by a story script a level loads | 13 | the campaign; 2 of those are a debug print and an option read |
+| Of those, routed by the port (`Runtime::handles`, the interpreter's early routes or its builtins) | 318 | routed means answered, not correct |
+| Absent from the port | 132 | each answers `0.0` and does nothing |
+| Absent and called by a shipped script | 12 | the multiplayer scripts: `ctf_main` and the CTF levels' |
+| Absent and called by a script a level loads | 10 | placed in a `.jkl` cog list, or attached by `items.dat`'s `cog=` column |
+| Absent and called by a story script a level loads | 0 | the campaign: every one is ported |
 
 Regenerate with `python tools/parity/verb-coverage.py` (`--all` lists the never-called verbs too).
 
@@ -84,8 +84,14 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
     `weap_thermdet`) that answer `AutoSelectWeapon(player, 1)` with a low priority when
     `!(GetAutoSwitch() & 2)` answer inside that query whatever the default. The earlier note here,
     that the default of 1 kept them out of the automatic switch, was wrong: the mask decides.
-    `sithWeapon_ReadConf` (`0x4d6430`, the player's `jk.cfg`) is not ported, so the default is the
-    only source.
+    `sithWeapon_ReadConf` (`0x4d6430`) is read in Ghidra, not ported: it takes a player file's
+    `autoPickup`, `autoSwitch`, `autoReload`, `multiAutoPickup`, `multiAutoSwitch`, `multiAutoReload`
+    and `autoAim` lines into `DAT_008bd080` to `DAT_008bd098` (`sithWeapon_InitDefaults`, `0x4d3430`,
+    sets 1, 3, 0 and 0xf, 3, 3, 1), so the defaults are the port's only source. `GetAutoReload`
+    (`0x4e1420`) is ported over `Runtime::auto_reload`: 0 by default, so the twenty `pow_*.cog`
+    pickups' "Check for Auto Reload" arm stays closed until a player file opens it. `SetAutoReload`
+    (`0x4e1460`) is the engine's own copy fault and is ported as it is: `004e1477` stores the argument
+    into the **autoPickup** word, so the getter never sees it.
 11. **Force-power selection** (ported; **not played**). `Runtime::cur_power` (`playerInfo + 0x1350`) is
     set by `sithInventory_SelectPower` `0x4d3330`, `SelectPowerPrior` `0x4d1a30` and
     `SelectPowerFollowing` `0x4d1b90`: the old power's Cog hears `deselected`, the new one
@@ -94,24 +100,21 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
     (`0x4d2920`-`0x4d3013`, unnamed in `decomp/`). The item keys are ported too: control `0x19` (R
     or `]`) is `sithInventory_FindNextTypeID` `0x4d1180` and `SelectItem` `0x4d1440`, `0x1a` (`[`)
     is the walk back, and the "item" key `0x1b` (Enter) sends the current item's Cog `activated` and
-    `deactivated`; `Runtime::cur_item` is the slot. **Open in that function:** the per-bin keys
-    (`0x2a + n`, one per bin with flag `0x100`, from `sithInventory_KeybindInit` `0x4d3120`), which
-    have no default DIK bind.
-12. **Difficulty** (ported in part). `--difficulty 0|1|2` sets `runtime::DIFFICULTY` (`DAT_008ee670`),
+    `deactivated`; `Runtime::cur_item` is the slot. The press arm gates on the bin's wait clock,
+    `playerInfo + bin * 0x18 + 0x9c`: `SetBinWait` (`0x4e1690` through `sithInventory_SetBinWait`
+    `0x4d32f0`) sets it to `secWait + gameTime` on a registered bin, and the port's `setbinwait`
+    is that write. **Open in that function:** the per-bin keys (`0x2a + n`, one per bin with flag
+    `0x100`, from `sithInventory_KeybindInit` `0x4d3120`), which have no default DIK bind.
+12. **Difficulty** (ported). `--difficulty 0|1|2` sets `runtime::DIFFICULTY` (`DAT_008ee670`),
     which the loader's `thingflags` gate, `sithActor_SetDifficulty` `0x4ecb70` (an actor's health
     takes 0.8 on Easy, 1.2 on Hard, at level open) and `GetDifficulty` read. The per-difficulty AI
     class files are ported (#213): `sithAIClass_LoadEntry` `0x4f15c0` opens `<name><difficulty>`, as in
-    `st2020.ai0` and `st2020.ai2`, before the plain name. **Open:**
-    the new-player menu's choice (`jkGuiPlayer_ShowNewPlayer` `0x410870`) and the player's `jk.cfg`.
-    takes 0.8 on Easy, 1.2 on Hard, at level open) and `GetDifficulty` read. **Open:** the per-difficulty
-    AI class files (`sithAIClass_LoadEntry` `0x4f15c0` opens `<name><difficulty>`, as in
-    `st2020.ai0` and `st2020.ai2`, before the plain name), the
-    Easy/Hard aim assist (`sithWeapon_GetAimOrient` `0x4d5c60`, `WeaponFireProjectile` `0x4d45a0`)
-    and the player's `jk.cfg`. The new-player menu's choice is ported (`jkGuiPlayer_ShowNewPlayer`
-    `0x410870`): New Game opens the New Player screen (`0x527108`), Medium checked as the engine
-    opens it, a click checks that row alone, and Ok sets the difficulty from the Easy and Medium
-    rows before the campaign starts. shortcut: no Choose Player screen and no player name, since the
-    port keeps no player files. Not seen in a window.
+    `st2020.ai0` and `st2020.ai2`, before the plain name. The Easy and Hard aim assist is ported
+    (#214, `sithWeapon_GetAimOrient` `0x4d5c60`). The new-player menu's choice is ported (#220,
+    `jkGuiPlayer_ShowNewPlayer` `0x410870`): New Game opens the New Player screen (`0x527108`),
+    Medium checked as the engine opens it, a click checks that row alone, and Ok sets the difficulty
+    from the Easy and Medium rows before the campaign starts. shortcut: no Choose Player screen and
+    no player name, since the port keeps no player files. Not seen in a window.
 13. **Player look** (the head-pitch split ported; **not played**). The control callback `0x4d8520`, the first
     registered (`jkControl_Startup` `0x402860`), calls `sithControl_PlayerLook` (`0x4d8f40`) on
     every live thing. Mouse X is axis 1, which turns the body (`sithControl_PlayerMovement`
@@ -121,28 +124,26 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
     (`sithWeapon_FireProjectile` `0x4d5f20`) read that head pitch. The port now does the same:
     the look lives in `ThingState::head_pitch`, the player's body is level (so `GetThingLVec` and
     `GetThingRot` are level, and the weapon Cogs' kick is horizontal), and the shot takes the head
-    pitch. The recentre is ported too (`Runtime::sith_control_player_look`: walking forward levels
-    the look once, at 180 degrees a second, as the option word's default `0x24` asks). **Open:**
-    the look keys' rate (`DAT_00522f04`), the mouse scale (`DAT_00833b54`, a `jk.cfg` binding; the
-    port uses `LOOK_SENSITIVITY`), the option word itself, which has no screen, and an actor's own
-    elevation, which the AI still keeps on the body.
-    pitch. **Open:** the recentre (typeflag `2`, set while the forward axis is nonzero when the
-    option word `DAT_008bd020` carries `0x10`), the look keys' rate (`DAT_00522f04`), the mouse
-    scale (`DAT_00833b54`, a `jk.cfg` binding; the port uses `LOOK_SENSITIVITY`). An actor's own
-    elevation is ported too (`sithAI_SetLookFrame` `0x4eab80`: the body stays level, the head
-    carries the aim, and only for a template whose typeflags carry `1`).
-    pitch. The look key is ported: `sithControl_PlayerLook` (`0x4d8f40`) adds
-    `keyAxis * DAT_00522f04 (90 degrees) * dt` to the head pitch, and the one default key row
-    (`0x4d7d40`: control `0xe`, the `2` key, scale 4.0) turns 360 degrees a second to the thing's
-    head limits. **Open:** the recentre (typeflag `2`, set while the forward axis is nonzero when
-    the option word `DAT_008bd020` carries `0x10`), the mouse scale, and an actor's own elevation,
-    which the AI still keeps on the body. The mouse scale is read, not ported: the engine's default
-    rows turn the body 1 degree a count (`sithControl_PlayerMovement` `0x4d8a00`:
-    `GetAxisNonTimeCorrected(1) * DAT_00836c10`, and `sithTime_Advance` `0x4dd640` sets that to
-    `1 / dt`) and the head 0.4 degrees a count (axis 8's row `0xd`, scale 0.4). What rescales them
-    is not in `decomp/` (the `jkGuiMouse` functions), the shipped install has no `jk.cfg`, and the
-    engine counts DirectInput's deltas, not winit's; the port keeps `LOOK_SENSITIVITY` until the
-    user says whether the defaults should set its feel.
+    pitch. The recentre is ported (#215: typeflag `2`, set while the forward axis is nonzero when
+    the option word `DAT_008bd020` carries `0x10`, one pass at 180 degrees a second), and so is
+    an actor's own elevation (`sithAI_SetLookFrame` `0x4eab80`: the body stays level, the head
+    carries the aim, and only for a template whose typeflags carry `1`). The look key is ported:
+    `sithControl_PlayerLook` (`0x4d8f40`) adds `keyAxis * DAT_00522f04 (90 degrees) * dt` to the
+    head pitch, and the one default key row (`0x4d7d40`: control `0xe`, the `2` key, scale 4.0)
+    turns 360 degrees a second to the thing's head limits.
+    **Read in Ghidra, not ported.** The option word `DAT_008bd020` is the control profile's
+    `flags=%x` line (`sithControl_WriteConf` `0x4d78e0`, `sithControl_ReadConf` `0x4d79a0`),
+    `0x24` from `sithControl_DefaultInit` (`0x4d70c0`). The mouse scale is the fourth column of a
+    `bind <key> <control> 0x<flags> <scale>` row: `DAT_00833b54` is the first bind of control 0,
+    and the shipped `Controls/*.CTL` give both mouse rows `1.000000` (`bind 0 1 0x5`, `bind 1 0
+    0x5`). `sithControl_DefaultInit` itself leaves those two scales at 0 (its bind helper
+    `0x4d6a30` writes none) and the options screen's sensitivity slider writes them, so a player
+    with no profile does not turn with the mouse. The engine's default rows turn the body 1 degree
+    a count (`sithControl_PlayerMovement` `0x4d8a00`: `GetAxisNonTimeCorrected(1) *
+    `DAT_00836c10`, and `sithTime_Advance` `0x4dd640` sets that to `1 / dt`) and the head 0.4
+    degrees a count (axis 8's row `0xd`, scale 0.4). The port reads no profile and counts winit's
+    deltas, not DirectInput's, so it keeps `LOOK_SENSITIVITY` until the user says whether the
+    defaults should set its feel.
 
 ## Tier 2: the tracker's own items
 
@@ -193,7 +194,31 @@ port has no netcode, so these are gaps only if multiplayer is wanted.
 - Software renderer (`rdClip`, `rdActive`, `std3D`), DirectPlay and DSS sync, Win32 and GOB plumbing:
   replaced by Bevy or not needed.
 
-## Unread
+## Read, not ported
 
-The 124 absent verbs no shipped script calls, the unnamed functions outside the renderer, `sithSound`,
-`sithCamera` and the HUD beyond the subsystem reads above. Item 13's read is the one to distrust most.
+The 120 absent verbs no shipped script calls were decompiled whole in Ghidra. Each is a field getter
+or setter, and what a port needs sorts them:
+
+- No new state: `GetThingUVec`, `GetThingRVec`, `GetThingRotVel`, `GetThingCollideSize`,
+  `GetThingMoveSize`, `SetThingMoveSize`, `GetThingFireOffset`, `SetThingFireOffset`, `SetHealth`,
+  `AddThingVel`, `IsCrouching`/`IsThingCrouching`, `GetSectorCenter`, `GetSectorCount`,
+  `GetNumSectorSurfaces`, `GetSectorThrust`, `GetSectorTint`, `GetSectorThingCount`/
+  `SectorThingCount`, `GetSectorPlayerCount`/`SectorPlayerCount`, `GetSurfaceFlags`,
+  `GetAdjoinFlags`, `GetFaceType`, `ClearFaceType`, `GetSurfaceMat`, `GetSurfaceCel`/
+  `SetSurfaceCel`, `GetSurfaceAdjoin`, `ClearSurfaceFlags`, `GetGravity`/`SetGravity`,
+  `GetThingCount`, `GetSurfaceCount`, `GetNumSurfaceVertices` (ported), `GetSectorSurfaceref`.
+- Fields the port has no render state for: a thing's and a face's geo, light and texture modes
+  (`GetThingGeoMode` to `SetThingTexMode`, `GetFaceLightMode`, `SetFaceTexMode`),
+  `SetHeadLightIntensity`, `GetMaterialCel`/`SetMaterialCel`, `SetInvFlags`, `GetInvCog`,
+  `PlaySoundClass` (a sound mode by number), `SetThingType`, `SetThingThrust`, `SetThingClassCog`/
+  `GetThingCaptureCog`/`SetThingCaptureCog`, `SetThingRespawn`, `GetThingRespawn`, `GetTemplateCount`,
+  `GetParticleSystemSize`/`Rate`.
+- Multiplayer: the player, score, team, backpack and sync verbs (`0x4e0d40` to `0x4e1490`,
+  `SyncThingState`, `SyncSector`, `ReleaseThing`) and the twelve a CTF script calls.
+- Debug and tooling: `heapNew`/`heapSet`/`heapGet`/`heapFree`, the sub-mode and debug-mode flag
+  words, `GetSithMode`, `GetGameTime`, `Reset`, `ParseArg`, `LoadKeyframe`, `LoadModel`, `Rotate`,
+  `AIGetMovePos`, `IsAITargetInSight`, `jkSetForceSpeed`, `jkSetInvis`, `jkSetInvulnerable`,
+  `jkStringConcatFormattedFlex`.
+
+Still unread: the unnamed functions outside the renderer, `sithSound`, `sithCamera` and the HUD
+beyond the subsystem reads above.
