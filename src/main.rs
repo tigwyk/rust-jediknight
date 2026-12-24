@@ -11276,9 +11276,11 @@ fn main() {
     if carry_check {
         // `--carry-check`: the level change's player-state hand-off. The engine keeps its `jkPlayer_*`
         // state across a level load, but this build rebuilds the runtime from the incoming `.jkl`, so
-        // `Runtime::carry`/`adopt` have to move inventory, armed bin, weapon, saber, `jkFlags`, health and
+        // `Runtime::carry`/`adopt` have to move inventory, weapon, saber, `jkFlags`, health and
         // shields. Set every field to a value a fresh spawn would not have, carry it, adopt it on level 2,
-        // and require each one to arrive (with the engine's own health/shield ceilings).
+        // and require each one to arrive (with the engine's own health/shield ceilings). The selection
+        // slots are the exception: `sithInventory_ResetInventory` (`0x4d2560:81-83`) clears the item,
+        // weapon and power slots at every level open, so the armed bin must arrive clear.
         let handle = runtime::Runtime::handle(&world.level);
         let carried = {
             let mut rt = handle.borrow_mut();
@@ -11314,7 +11316,7 @@ fn main() {
         );
         assert_eq!(rt.inv.get(&14).copied(), Some(37.0), "an inventory bin was lost");
         assert_eq!(rt.weapon.as_deref(), Some("saber"), "the armed weapon was lost");
-        assert_eq!(rt.cur_bin, 5, "the armed bin was lost");
+        assert_eq!(rt.cur_bin, 0, "the weapon slot crossed the level open");
         assert_eq!(rt.player_shields(), 120.0, "the shield bar was lost");
         assert_eq!(flags, 0x2000, "the player's jkFlags were lost");
         assert!(
@@ -14125,8 +14127,6 @@ fn carry_from_save(path: &std::path::Path) -> Result<runtime::CarryOver, String>
         // The record's flag word: the carries bit is `0x8`, as `sithInventory_SetCarries` writes it.
         carries: bins.iter().filter(|bin| bin.flags() & 8 != 0).map(|bin| bin.bin as i32).collect(),
         weapon: None,
-        cur_bin: 0,
-        cur_power: 0,
         saber: None,
         jk_flags: 0,
         // The bin table is the part the autosave format keeps; health matches retail's autosaves.
@@ -26336,9 +26336,11 @@ fn things_follow_geomode(
 ///   save is a `_JKAUTO_` one, else `PRESS_ACTIVATE_TO_RESTORE`. The activate (`0xc`) or fire
 ///   (`0xa`) key then restores through `sithPlayer_debug_loadauto` (`0x4c8e10`).
 ///
-/// Both paths restore the last save (`DAT_008bbc80`), else the level's `_JKAUTO_` save.
-///
-/// shortcut: `sithSoundMixer_ResumeMusic(1)` is not ported.
+/// Both paths restore the last save (`DAT_008bbc80`), else the level's `_JKAUTO_` save, and both
+/// then call `sithSoundMixer_ResumeMusic(1)` (`0x4db0f0`). The song playing before the restore
+/// stays, over the snapshot's, and `Runtime::music_resume` has `music_follows_scripts` seek it
+/// 5.0 s back once (`DAT_00836c18 - _DAT_00522f64`). A restore that changes level is not covered:
+/// the level's own scripts start its song.
 #[allow(clippy::too_many_arguments)]
 fn sith_player_restore(
     keys: Res<ButtonInput<KeyCode>>,

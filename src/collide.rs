@@ -1337,7 +1337,9 @@ impl LevelGeometry {
     /// down from `dest` for `reach` (search flags `0x2002`) and judge the first answering record.
     /// A surface answers 0 when its flags carry `8`, else 1 for a floor (`& 1`) and 2 for anything
     /// else; a thing answers 1 when `thing_flags` of it carries `0x40`, else 0; nothing answers 0.
-    /// shortcut: the attach out-parameter (`param_4`) is dropped; no port caller passes one.
+    /// The attach out-parameter (`param_4`) is left out. The retail image has two call sites:
+    /// `0x50ad1d` (`sithAI_CanWalk`) passes 0, and `0x50ae71` in the `jump` handler (`0x50abf0`)
+    /// passes a stack local that no instruction reads.
     #[allow(clippy::too_many_arguments)]
     pub fn ai_can_walk_in_sector(
         &self, sector: usize, mover: &MoveState, mover_index: usize, dest: [f32; 3], reach: f32,
@@ -2319,11 +2321,10 @@ impl LevelGeometry {
     ) -> (f32, bool, bool) {
         let start = *pos;
         let initial_sector = *sector;
-        // shortcut: the MoveState carries the player template's values (physflags 0x4a4f, kind
-        // 10, move 1, collide 1) — `step_body`'s only callers simulate the walkplayer (the fall
-        // probes and the walker tests), so the values are theirs; FindFloor's attached reach
-        // doubles under physflags 0xc0 (`0x4f5550:59-64`), and 0x4a4f takes the doubling. A
-        // non-player caller must thread its own flags through here instead.
+        // The MoveState carries the player template's values (physflags 0x4a4f, kind 10, move 1,
+        // collide 1): every `step_body` caller simulates the walkplayer (the walker's fall probes
+        // and the walker tests), so the values are theirs. FindFloor's attached reach doubles
+        // under physflags 0xc0 (`0x4f5550:59-64`), and 0x4a4f takes the doubling.
         let mut state = MoveState { signature: None,
             pos: *pos, sector: *sector, vel: *vel, remainder: [0.0; 3], phys_flags: 0x4a4f,
             kind: 10, move_type: 1, collide: 1, flags: 0, attach: *attach, attach_flags: 0,

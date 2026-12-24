@@ -181,19 +181,18 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
 
 ## Tier 2: the tracker's own items
 
-The 17 `shortcut:` comments in `src/collide.rs`, `src/runtime.rs` and `src/main.rs` and the six roadmap
-rows that still name a remainder. Small ones first:
+The three `shortcut:` comments left in `src/runtime.rs` and `src/main.rs`, and the roadmap rows that
+still name a remainder. The rest of the ledger was read and closed in the progress log (the link
+mask in #44, the song after a restore, the drag under water, the pit-fall arm, the unplaced shot,
+the owner chain, a dead player's controls, the thing life clock, the selection slots at a level open
+and in the save, the saber head's blade test):
 
 | Item | Engine | Size |
 |---|---|---|
-| `SlideWall` ends after one lap when every corner lies on the first | `sithSurface_SlideWall` `0x4efb20` | S |
-| A puppet row without `0x20` loops and holds; the port ends at key + 0.25 s | `sithPuppet_UpdatePuppet` `0x4e3de0` | S |
-| An AI created without a class keeps the port's `None`; the engine clears control type `+0x14` | `sithAI_Create` `0x4e9cb0` | S |
-| `ResetThingMovement` also zeroes the thrust and walk offsets | `sithPhysics_ResetThingMovement` `0x4f61a0` | S |
-| Per-message mask on COG links (roadmap "cog link filtering") | link dispatch | M |
-| The pit-fall arm runs in the body's move, not `sithPlayer_Update` | `sithPlayer_Update` `0x4c89d0` | M |
-| Underwater horizontal drag keeps the walker's halved speed | `sithPhysics_UpdateUnderwaterThingPhysics` `0x4f6d80` | M |
 | No weapon thing of the shooter's own: an unplaced shot now leaves the shooter's position as `sithWeapon_WeaponFireProjectile` leaves it (`004d45a0:26-29`), but the weapon thing's own position, mount and puppet (`sithWeapon_SyncPuppet`'s model) are not modelled | `sithWeapon_FireProjectile` `0x4d5f20` | L |
+| A vertical wall's polygon coverage is a 2D mask in the port's sweep, so the reach test's wall crossing is held only for the floor face | `sithAI_sub_4EB300` `0x4eb300`, its `0x2102` sweep | S |
+| `--walk all`'s nine off-path lines sit outside the worst-drop and stray bounds; each records its own outcome instead | none (the check, not the port) | S |
+| A face changed by `SetFaceType` or `SetSurfaceMat` draws from an entity built once: a cel animation, a scroll or a light change on it does not reach it, and it keeps a standard material under the level shader | the surface pass of `sithRender_Draw` `0x4c63b0` | M |
 
 The AI awareness remainder (row 210) is closed. `sithAIAwareness_ProcessEvent` (`0x4f2c30:37-52`)
 re-broadcasts an event through each surface of the sector's list (`sector + 0x2c`, `+0x10` next) to the
@@ -212,9 +211,31 @@ port has no netcode, so these are gaps only if multiplayer is wanted.
 
 ## Checked and not gaps
 
+- `sithSurface_SlideWall` (`0x4efb20`) on a surface whose corners all lie on the first: the engine's
+  `do` loop wraps its corner index to 0 and has no other exit, so it spins for ever. The port answers
+  no record after one lap.
+- A puppet row without `0x20` (`sithPuppet_UpdatePuppet` `0x4e3de0`): the track wraps by its laps and
+  holds the slot until the stride changes, in the port as in the engine. The shipped `fidget` rows
+  all carry the flag.
+- `sithAI_Create` (`0x4e9cb0`) with no class clears the thing's control type (`thing+0x14`). The type
+  is read only where an AI block is made or freed (`sithThing_Initialize`, `sithThing_RemoveThing`,
+  `sithThing_FreeThing` and the world's two sweeps), and in the port the block is the type.
+- `sithPhysics_ResetThingMovement` (`0x4f61a0`) also zeroes the thrust (`thing+0x1ec`) and the walk
+  offsets (`thing+0x1f8`). The port's physics has no per-thing thrust, and its `remainder` is a
+  `MoveState` field built fresh for each move, so at every caller (the two deaths, the new player, the
+  move to a position and the stuck move) the velocity is all there is to zero.
 - `sithAI_CanWalk_ExplicitSector` (`0x4eb640`) attach out-parameter: the retail image has two call sites,
   `0x50ad1d` (`sithAI_CanWalk`, third argument 0) and `0x50ae71` in the `jump` handler (`0x50abf0`), which passes a
   stack local that no instruction between that call and the next one reads. No reachable caller uses the value.
+- `collide::Solids::step_body`'s `MoveState` carries the walkplayer template's values: every caller simulates the
+  walkplayer (the walker's fall probes and the walker tests).
+- `PathState::skip`: `sithDSSThing_PathMove` (`0x4f4c60`) writes no flag word, so a thing saved mid-skip steps after
+  the restore in the engine as in the port.
+- Two engine hangs on degenerate data, which the port leaves instead: the weapon walk's `004d5997-004d59f3` (in
+  `0x4d5830`) has no exit while every stop answers -1.0, and a beam trail's zero `elementsize` never advances its loop.
+- The auto-aim cone (the port's `sith_weapon_get_aim_orient_at`, over `sithAI_FirstThingInView` `0x4eb790`) walks
+  every thing rather than the sectors in view; the line of sight test keeps the answer the same.
+- `sithSoundMixer_ResumeMusic(1)` (`0x4db0f0`) after a restore: ported as `Runtime::music_resume`.
 - `GetAutoReload` (58 calls, every `pow_*.cog`): `sithWeapon_InitDefaults` sets it to 0, so the port's `0.0`
   is the engine's default. Only the option toggle is missing.
 - `GetAutoPickup`: the port starts at 1, the engine's default.

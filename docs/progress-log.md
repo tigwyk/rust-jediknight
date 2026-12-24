@@ -14195,3 +14195,65 @@ Held by `a_finished_level_unlocks_its_powers_and_a_load_makes_the_ranked_ones_av
 `the_level_end_unlocks_the_episode_arms_powers`, the flag word against retail's own record in
 `the_retail_level2_autosave_pins_the_carry_bin_values`, and `--force-grant --start 03katarn` on the
 live runtime. Tests 688 pass.
+
+## The selection slots clear at a level open and travel in the save (backlog tier 2)
+
+**What changed.** The backlog's `shortcut:` ledger named three items, and each is now the engine's:
+
+- `Runtime::adopt`, which the level open runs before the new level's scripts, ends as
+  `sithInventory_ResetInventory` does: the item, weapon and power slots are 0 and the two key words
+  are clear. `CarryOver` no longer carries the weapon and power slots, a fresh runtime's `cur_item`
+  is 0 rather than -1, and `--carry-check` requires the armed bin to arrive clear.
+- The snapshot's `BKG1` trailer carries the current item and the "item" key's word, and `BKT3` each
+  thing's `SetCollideType` and `SetThingCollideSize` words. `restore` puts the four back.
+- `sithAICmd_SaberFighting`'s live head arms a body only while its blade is shorter than its full
+  length. The port had armed every pass.
+
+**Engine.** `sithOpenPostProcess` (`0x4c4880:16`) calls `sithInventory_ResetInventory` (`0x4d2560`)
+at every level open; a restore opens through `sithOpenNormal` (`0x4c49d0`, from
+`sithGamesave_RestoreFile` `0x4dab70:33`), which does not. Only the reset's first block, the one
+that empties every bin, waits on the new game's `DAT_00549fa0`. Its last eight stores (`:81-88`)
+run every time: `playerInfo + 0x1348` (the item), `+0x134c` (the weapon) and `+0x1350` (the power)
+to 0, then `DAT_008339e4` (the "force" key's word), `DAT_008339e8` (the "item" key's) and three
+words with no port counterpart to 0. `sithInventory_SelectItem` (`0x4d1440:9`) refuses a negative
+bin, so -1 is never stored.
+
+The save carries the same slots: `sithGamesave_SaveCurrentWorld` (`0x4da770:106`) ends with
+`sithDSS_SyncGameState` (`0x4fa420`), which stores `+0x1348`, `+0x134c` and `+0x1350` in a row
+(`:54-56`) and the key words after them. It is the record of kind `0x1f`, 189 bytes, in both retail
+autosaves under `tools/parity/`: item 0, weapon 2, power 0 and every key word 0. Level 2's is
+written at the end of `sithOpenPostProcess`, after the transition from level 1, so its weapon 2 is
+the master cog's `SelectWeapon(player, AutoSelectWeapon(player, 1))` and not a carry. The player's
+thing record (kind `0x0c`) carries `SetCollideType`'s word (`param_1[10]`, payload `0x59`: 1) and
+`SetThingCollideSize`'s (`param_1[0xc]`, payload `0x5b`: 0.0664) in the same file. The record's
+reader is not in `decomp/`; the port saves and restores the two words as the record writes them.
+
+The port had carried `cur_bin` and `cur_power` across a level change, kept `cur_item` at -1 until an
+item was selected, and restored neither the item slot nor the two words.
+
+The saber head (`0040fabc-0040faec`, read from the image in Ghidra, the session closed unsaved):
+`test [ecx+0x130], 0x400000` skips a `0x40000` body; then `fld [eax+0xbc]` (the blade),
+`fcomp [eax+0x94]` (the full length), `fnstsw ax`, `test ah, 1`, `je` past the arm. A blade shorter
+than its full length sets `ah`'s bit 0, falls through, and takes `sithPuppet_SetArmedMode(thing, 2)`
+and `or [thing+0x2a8], 4`; at the full length the head leaves the mode alone. The port's condition is
+`saber_length[thing] < saber[thing].length`, the two fields `jkSaber_UpdateLength` already kept.
+
+**Held by** `saberfighting_arms_a_live_body_with_its_saber_block` (a full blade takes neither the
+mode nor the bit), `the_player_keeps_its_inventory_and_saber_across_a_level_change` (the inventory,
+weapon, saber and health still cross; the three slots and both key words arrive clear),
+`force_powers_are_selected_and_the_force_key_reaches_the_current_one` (the item slot and the two
+words survive the bytes and the restore), and the two truncation tests, which list the new trailers
+among the starts where a cut leaves an older snapshot.
+
+The rest of the ledger was read and closed without code: the comments on `step_body`'s `MoveState`,
+`PathState::skip`, the auto-aim cone, the two engine hangs, the attach out-parameter and
+`sithSoundMixer_ResumeMusic(1)` now state the engine fact, and `docs/backlog.md` lists them under
+"Checked and not gaps". Three `shortcut:` comments remain, each a row of its table.
+
+**Readings.** Tests: 688 pass. Headless (`BK_HEADLESS=1`): `--carry-check`, `--tour`, `--save`,
+`--boot`, `--weapons`, `--items`, `--use-item`, `--pickup`, `--cog-check`, `--walk all`, `--ai`,
+`--force jump`, `--force speed` and `--force healing` pass. Route gate: the replay matches the
+committed oracle on 1204 fields; the retail prefix reads its 2 mismatches of 342. Audio gate: 1
+drift (the tick-180 row), 0 failures. Encounter gate: 0 drifts, 0 failures. The three in a shell with
+no `BK_*` variable set. Nothing windowed was run: the reset is not seen on screen, and no headless
+check plays a dark Jedi with a lit blade.
