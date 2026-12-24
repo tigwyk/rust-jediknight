@@ -580,9 +580,9 @@ pub struct PathState {
     next: i32,
     blocked: u32,
     moving: bool,
-    /// A `SkipToFrame` run: the engine's track flag `+0x1dc` bit 2 clear. The savegame does not
-    /// carry it. shortcut: a save taken mid-skip restores as a stepping move; upgrade when a
-    /// shipped script saves during one.
+    /// A `SkipToFrame` run: the engine's track flag `+0x1dc` bit 2 clear. `sithDSSThing_PathMove`
+    /// (`0x4f4c60`) writes no flag word, so a thing saved mid-skip steps after the restore, in the
+    /// engine as in the port.
     skip: bool,
     rotation: crate::path_rotation::PathRotation,
 }
@@ -1200,6 +1200,12 @@ pub struct ThingSave {
     /// Physics velocity and actor head pitch saved by `sithDSSThing_FullDescription` (0x4f4210).
     pub velocity: Option<[f32; 3]>,
     pub head_pitch: Option<f32>,
+    /// `SetCollideType`'s word (`thing + 0x28`, `0x503cb0`) and `SetThingCollideSize`'s
+    /// (`thing + 0x30`, `0x505200`), which the same record carries (`param_1[10]` at payload
+    /// `0x59`, `param_1[0xc]` at `0x5b`; retail's level-2 autosave reads 1 and 0.0664 for the
+    /// player). Absent when the thing has neither, and in older snapshots.
+    pub collide: Option<u32>,
+    pub size: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1224,10 +1230,13 @@ pub struct Snapshot {
     pub inv: BTreeMap<i32, f32>,
     pub weapon: Option<String>,
     pub cur_bin: i32,
-    /// The current force power and the "force" key's word (`DAT_008339e8`), saved as the engine's
-    /// `sithDSS_SyncGameState` saves them.
+    /// The current force power and the "force" key's word (`DAT_008339e4`), saved as the engine's
+    /// `sithDSS_SyncGameState` (`0x4fa420`) saves them.
     pub cur_power: i32,
     pub power_active: bool,
+    /// The current item (`playerInfo + 0x1348`) and the "item" key's word (`DAT_008339e8`), from
+    /// the same record. Absent in snapshots written before them.
+    pub cur_item: Option<(i32, bool)>,
     pub saber: Option<SaberInfo>,
     pub adjoin_flags: Vec<u16>,
     pub sector_light: Vec<f32>,
@@ -1503,6 +1512,25 @@ impl Snapshot {
                 out.extend_from_slice(&bin.to_le_bytes());
             }
         }
+        // The rest of `sithDSS_SyncGameState` (`0x4fa420`): the current item and the "item" key's
+        // word, which the block above had no place for.
+        out.extend_from_slice(b"BKG1");
+        let (item, active) = self.cur_item.unwrap_or((0, false));
+        out.extend_from_slice(&item.to_le_bytes());
+        out.push(u8::from(active));
+        // The two words the verbs write over a thing's template, per thing: bit 0 of the presence
+        // byte says the collide mode follows, bit 1 the size.
+        out.extend_from_slice(b"BKT3");
+        out.extend_from_slice(&(self.things.len() as u32).to_le_bytes());
+        for thing in &self.things {
+            out.push(u8::from(thing.collide.is_some()) | (u8::from(thing.size.is_some()) << 1));
+            if let Some(mode) = thing.collide {
+                out.extend_from_slice(&mode.to_le_bytes());
+            }
+            if let Some(size) = thing.size {
+                out.extend_from_slice(&size.to_le_bytes());
+            }
+        }
         out
     }
 
@@ -1529,6 +1557,8 @@ impl Snapshot {
                 frames: None,
                 velocity: None,
                 head_pitch: None,
+                collide: None,
+                size: None,
             });
         }
         for _ in 0..at.u32()? {
@@ -1842,6 +1872,20 @@ impl Snapshot {
                         if !save.carries.insert(at.i32()?) { return None; }
                     }
                 }
+                if data[at.at..].starts_with(b"BKG1") {
+                    at.take(4)?;
+                    let item = at.i32()?;
+                    save.cur_item = Some((item, at.u8()? != 0));
+                }
+                if data[at.at..].starts_with(b"BKT3") {
+                    at.take(4)?;
+                    if at.u32()? as usize != save.things.len() { return None; }
+                    for thing in &mut save.things {
+                        let present = at.u8()?;
+                        if present & 1 != 0 { thing.collide = Some(at.u32()?); }
+                        if present & 2 != 0 { thing.size = Some(at.f32()?); }
+                    }
+                }
                 if at.at != data.len() { return None; }
             }
         }
@@ -1930,17 +1974,14 @@ fn add_dynamic_tint(tint: &mut [f32; 3], add: [f32; 3]) {
 /// `SITHBIN_SHIELDS`: the inventory bin that holds the player's shield bar.
 pub const SHIELDS_BIN: i32 = 60;
 
-/// [`Runtime::carry`]: the player's own state, which survives a level change.
+/// [`Runtime::carry`]: the player's own state, which survives a level change. The three selection
+/// slots are not in it: [`Runtime::adopt`] clears them, as the engine does at a level open.
 #[derive(Clone, Debug, Default)]
 pub struct CarryOver {
     pub inv: BTreeMap<i32, f32>,
     /// The carries bits the unlocked powers carry ([`Runtime::inv_carries`]).
     pub carries: BTreeSet<i32>,
     pub weapon: Option<String>,
-    pub cur_bin: i32,
-    /// The current force power, which lives in the same `playerInfo`, and the "force" key's word,
-    /// which a new level's first frame finds clear.
-    pub cur_power: i32,
     pub saber: Option<SaberInfo>,
     pub jk_flags: u32,
     /// Health is `jkPlayer_*` state too, so a level change keeps it. The shield bar is inventory
@@ -2753,12 +2794,10 @@ pub struct Runtime {
     /// A template's `collide=` mode, read by `MoveThing` when it selects search flags.
     pub template_collide: BTreeMap<String, u32>,
     /// A thing's own `collide=` mode, which `SetCollideType` (`0x503cb0`) writes at `thing+0x28`
-    /// over the template's. The savegame does not carry it. shortcut: a save taken after the verb
-    /// restores the template's mode; upgrade when a shipped script saves in that window.
+    /// over the template's, and which the snapshot carries back with the thing.
     pub thing_collide: BTreeMap<usize, u32>,
     /// A thing's own size word (`thing+0x30`), which `SetThingCollideSize` (`0x505200`) writes over
-    /// the template's `size=`. The savegame does not carry it. shortcut: a save taken after the
-    /// verb restores the template's size; upgrade when a shipped script saves in that window.
+    /// the template's `size=`, and which the snapshot carries back with the thing.
     pub thing_size: BTreeMap<usize, f32>,
     /// A template's `physflags=`: a created thing starts with it (the engine copies the template word),
     /// and the generic mover reads bit `0x1` (gravity) and its thruster exemption `0x400000`.
@@ -3334,14 +3373,14 @@ pub struct Runtime {
     pub bin_fire: BTreeMap<i32, BinFire>,
     /// The current force power (`playerInfo + 0x1350`, `sithInventory_GetCurPower` `0x4d1770`),
     /// which `sithInventory_SelectPower` (`0x4d3330`) sets. `sithInventory_ResetInventory`
-    /// (`0x4d2560`) starts a new game at 0.
+    /// (`0x4d2560:83`) writes 0 at a new game and at every level open ([`Runtime::adopt`]).
     pub cur_power: i32,
     /// `DAT_008339e4`: the "force" key (`0x20`) is held and its `activated` went to the current
     /// power's Cog, so the Cog has had the press and awaits the release.
     pub power_active: bool,
     /// The current item (`playerInfo + 0x1348`), which `sithInventory_SelectItem` (`0x4d1440`)
-    /// sets. -1 until one is selected.
-    /// shortcut: not saved, where the engine's player state is.
+    /// sets; it refuses a negative bin, and `sithInventory_ResetInventory` (`0x4d2560:81`) writes
+    /// 0 at a new game and at every level open ([`Runtime::adopt`]).
     pub cur_item: i32,
     /// `DAT_008339e8`: the "item" key (`0x1b`) is held and its `activated` went to the current
     /// item's Cog, so the Cog has had the press and awaits the release.
@@ -4562,7 +4601,7 @@ impl Runtime {
             bin_fire: BTreeMap::new(),
             cur_power: 0,
             power_active: false,
-            cur_item: -1,
+            cur_item: 0,
             item_active: false,
             pending_damage: Vec::new(),
             in_thing_update: false,
@@ -4869,8 +4908,8 @@ impl Runtime {
         let corners = self.surface_geo.pool.get(start as usize..end as usize)?;
         let first = *corners.first()?;
         let distance = |other: &[f32; 5]| (0..3).map(|k| (first[k] - other[k]).powi(2)).sum::<f32>().sqrt();
-        // shortcut: the engine walks the corners round for ever when they all lie on the first;
-        // this answers `None` after one lap.
+        // The engine's `do` loop wraps its corner index to 0 and has no other exit, so with every
+        // corner on the first it spins for ever. The port answers `None` after one lap.
         let mut i = 1;
         if corners.get(i).is_none_or(|second| distance(second) < 1e-4) {
             i = (2..corners.len() + 2).map(|step| step % corners.len()).find(|&i| distance(&corners[i]) >= 1e-4)?;
@@ -5380,8 +5419,11 @@ impl Runtime {
     /// facing `ai+0x258` (`004e9cb0_sithAI_Create.c:35-41`), which `returnhome` and `roam` read, and
     /// the movespeed `ai+0x1bc` is 1.5 (`:46`). The move type (`thing+0x10`, `move=`) plays no part.
     /// Returns whether a block was made.
-    /// shortcut: with no class the engine clears the thing's control type (`thing+0x14`) to 0
-    /// (`004e9cb0:16,30`); the port keeps no control type and leaves the thing as it is.
+    /// With no class the engine clears the thing's control type (`thing+0x14`, `004e9cb0:16,30`),
+    /// and that type is read only where an AI block is made or freed (`sithThing_Initialize`
+    /// `0x4cd100:24`, `sithThing_RemoveThing` `0x4ccf20:27`, `sithThing_FreeThing` `0x4cd050:18`,
+    /// the world's own two sweeps). The block is the port's control type: no class, no block, and
+    /// the same sites have nothing to make or free.
     pub(crate) fn sith_ai_create(&mut self, index: usize, aiclass: Option<&str>) -> bool {
         let Some(raw) = aiclass.and_then(|name| self.ai_class_named(name)) else { return false };
         self.ai.insert(index, crate::ai::parse(raw));
@@ -7046,8 +7088,8 @@ impl Runtime {
     /// A row's track holds the slot for its key's length plus the fade its `0x20` flag gives it at
     /// the end (`rdPuppet_AdvanceTrack` `0x43eaa0:48-53`: rate 4.0 from a level of 1.0, so
     /// 0.25 s); the callback then empties the slot (`LAB_004e4b10`).
-    /// shortcut: a row without `0x20` loops and holds the slot until the stride changes; the
-    /// shipped `fidget` rows all carry it.
+    /// A row without `0x20` wraps by its laps like any other track, so it holds the slot until the
+    /// stride changes; the shipped `fidget` rows all carry the flag and end in 0.25 s.
     fn sith_puppet_idle_roll(&mut self, index: usize) {
         let physics = self
             .templates
@@ -11127,14 +11169,16 @@ impl Runtime {
             // the ledger).
             if let Some(saber) = ai.as_ref().and_then(|class| class.instinct("SaberFighting")).cloned() {
                 // The live head (`0040fabc-0040faec`), before the handler's clock: with a saber
-                // (`thing + 0x2a4`) and without typeflag `0x40000`, a body whose blade is shorter
-                // than its maximum takes `sithPuppet_SetArmedMode(thing, 2)` and the saber's extend
-                // bit (`+0x2a8`, `4`), which `jkSaber_UpdateLength` grows at 0.3 units a second.
+                // (`thing + 0x2a4`) and without typeflag `0x40000` (`thing + 0x130`), a body whose
+                // blade (`saber + 0xbc`) is shorter than its full length (`saber + 0x94`, the
+                // comparison `fcomp` then `test ah, 1`) takes `sithPuppet_SetArmedMode(thing, 2)`
+                // and the extend bit (`thing + 0x2a8`, `4`), which `jkSaber_UpdateLength` grows at
+                // 0.3 units a second. At the full length the head leaves the mode alone.
                 // The dead arm above it (`thingflags & 0x202`: the `victory` sound and row, mode
                 // word 4) is dead content: `sithAI_Process` (`0x4e9e20`) admits no `0x202` body.
-                // shortcut: the port keeps no blade length, so a live body arms every pass.
                 if self.saber.contains_key(&index)
                     && self.things[index].type_flags & 0x40000 == 0
+                    && self.saber_length.get(&index).copied().unwrap_or(0.0) < self.saber[&index].length
                 {
                     self.armed_mode.insert(index, 2);
                     self.things[index].jk_flags |= 4;
@@ -14027,9 +14071,9 @@ impl Runtime {
     /// `get_things_in_view` already holds from `sithAI_GetThingsInView`: in front, and inside each
     /// angle's half-sine on its own axis.
     ///
-    /// shortcut: the cone walks every thing, not `sithAI_FirstThingInView`'s sectors; the line of
-    /// sight test keeps the answer the same. The engine's doubling lasts from the camera switch to
-    /// the kill, the port's from its kill flag. `hfov` and `vfov` are the verb's `autoaimFov` and
+    /// The cone walks every thing, not `sithAI_FirstThingInView`'s sectors; the line of sight test
+    /// keeps the answer the same. The engine's doubling lasts from the camera switch to the kill,
+    /// the port's from its kill flag. `hfov` and `vfov` are the verb's `autoaimFov` and
     /// `autoaimMaxDist`.
     fn sith_weapon_get_aim_orient_at(
         &self,
@@ -15107,10 +15151,10 @@ impl Runtime {
                 // `004d5930-004d5a0e`: walk, select, and again while the selection succeeded.
                 loop {
                     let mut bin = self.weapon_walk_step(step, self.cur_bin);
-                    // shortcut: `004d5997-004d59f3` (in `0x4d5830`, disassembly only) has no
-                    // counter, sentinel or wrap test and spins forever while every stop answers
-                    // -1.0; the port leaves after one lap of the stops and selects nothing, as the
-                    // engine never reaches SelectWeapon.
+                    // `004d5997-004d59f3` (in `0x4d5830`, disassembly only) has no counter,
+                    // sentinel or wrap test and spins forever while every stop answers -1.0; the
+                    // port leaves after one lap of the stops and selects nothing, as the engine
+                    // never reaches SelectWeapon.
                     let (first, mut taken) = (bin, false);
                     loop {
                         let answer = match self.bin_cog(bin) {
@@ -16197,8 +16241,8 @@ impl Runtime {
         let mut lay_trail = |rt: &mut Self, until: f32, sector: i32| {
             let Some(trail) = trail.as_ref() else { return };
             if !beam {
-                // shortcut: a zero `elementsize` would never advance the engine's loop; the port
-                // lays no trail instead of hanging.
+                // A zero `elementsize` would never advance the engine's loop; the port lays no
+                // trail instead of hanging.
                 while params.step > 0.0 && along < until {
                     let at = [pos[0] + along * dir[0], pos[1] + along * dir[1], pos[2] + along * dir[2]];
                     rt.spawn_at(trail.clone(), at, sector, angles);
@@ -17147,15 +17191,19 @@ impl Runtime {
                     frames: Some(thing.frames.clone()),
                     velocity: (self.floor_parent_move(index) == 1).then_some(thing.vel),
                     head_pitch: matches!(self.types.get(index), Some(2 | 9 | 10)).then_some(thing.head_pitch),
+                    collide: self.thing_collide.get(&index).copied(),
+                    size: self.thing_size.get(&index).copied(),
                 })
                 .collect(),
             inv: self.inv.clone(),
             weapon: self.weapon.clone(),
             cur_bin: self.cur_bin,
             // `sithDSS_SyncGameState` (`0x4fa420`) stores `+0x1348`, `+0x134c` and `+0x1350` in a
-            // row, then `DAT_008339e8` among the key words.
+            // row, then the key words: `DAT_008339e4` the "force" key's, `DAT_008339e8` the "item"
+            // key's.
             cur_power: self.cur_power,
             power_active: self.power_active,
+            cur_item: Some((self.cur_item, self.item_active)),
             saber: self.saber.get(&self.player_thing()).cloned(),
             adjoin_flags: self.adjoin_flags.clone(),
             sector_light: self.sectors.iter().map(|s| s.light).collect(),
@@ -17248,6 +17296,18 @@ impl Runtime {
                 };
             }
             self.free_things.clone_from(free);
+        }
+        // The words `SetCollideType` and `SetThingCollideSize` wrote over the templates', which
+        // the engine's thing record carries back (`sithDSSThing_FullDescription` `0x4f4210`).
+        self.thing_collide.clear();
+        self.thing_size.clear();
+        for (index, saved) in save.things.iter().enumerate() {
+            if let Some(mode) = saved.collide {
+                self.thing_collide.insert(index, mode);
+            }
+            if let Some(size) = saved.size {
+                self.thing_size.insert(index, size);
+            }
         }
         for (index, saved) in save.things.iter().enumerate() {
             if free_mask.as_ref().is_some_and(|mask| mask.get(index).copied().unwrap_or(false)) { continue; }
@@ -17350,6 +17410,10 @@ impl Runtime {
         self.cur_bin = save.cur_bin;
         self.cur_power = save.cur_power;
         self.power_active = save.power_active;
+        if let Some((item, active)) = save.cur_item {
+            self.cur_item = item;
+            self.item_active = active;
+        }
         // A save is never written for a dead player (`sithGamesave_Save` refuses `0x200`).
         self.player_dead = false;
         self.restore_requested = false;
@@ -17613,8 +17677,6 @@ impl Runtime {
             inv: self.inv.clone(),
             carries: self.inv_carries.clone(),
             weapon: self.weapon.clone(),
-            cur_bin: self.cur_bin,
-            cur_power: self.cur_power,
             saber: self.saber.get(&player).cloned(),
             jk_flags: self.things.get(player).map(|t| t.jk_flags).unwrap_or(0),
             health: self.things.get(player).map(|t| t.health).unwrap_or(0.0),
@@ -17635,8 +17697,18 @@ impl Runtime {
             self.inv.insert(bin, 0.0);
         }
         self.weapon = carry.weapon.clone();
-        self.cur_bin = carry.cur_bin;
-        self.cur_power = carry.cur_power;
+        // `sithInventory_ResetInventory` (`0x4d2560:81-85`), which `sithOpenPostProcess`
+        // (`0x4c4880:16`) runs at every level open, ends with the three selection slots clear
+        // (`+0x1348` the item, `+0x134c` the weapon, `+0x1350` the power) and the two key words
+        // (`DAT_008339e4`, `DAT_008339e8`). Only its first block, the one that empties every bin,
+        // waits on the new game's `DAT_00549fa0`. Retail's own level-2 autosave, written at the
+        // end of that pass, reads item 0, weapon 2 and power 0: the master cog's `startup` has
+        // armed the bryar again (`SelectWeapon(player, AutoSelectWeapon(player, 1))`).
+        self.cur_bin = 0;
+        self.cur_power = 0;
+        self.cur_item = 0;
+        self.power_active = false;
+        self.item_active = false;
         if let Some(blade) = &carry.saber {
             let player = self.player_thing();
             self.saber.insert(player, blade.clone());
@@ -25065,7 +25137,9 @@ mod tests {
                 .map(|(_, label, _, _, id)| (label, id.map(|id| (id.source, id.source_type))))
                 .collect::<Vec<_>>()
         };
-        assert_eq!((rt.cur_item, rt.sith_inventory_find_next_type_id(-1, 2)), (-1, 40));
+        // `sithInventory_ResetInventory` (`0x4d2560:81`) leaves the slot at 0: not a bin, and the
+        // first item walk still starts above it.
+        assert_eq!((rt.cur_item, rt.sith_inventory_find_next_type_id(-1, 2)), (0, 40));
         rt.sith_inventory_select_item(player, 40);
         assert_eq!((rt.cur_item, sent(&mut rt)), (40, vec![("selected", Some((40, 1)))]));
         // The next item after 41 wraps to 40; the other two bins are skipped.
@@ -25193,9 +25267,25 @@ mod tests {
         key(&mut rt, true);
         assert_eq!(sent(&mut rt), [("activated", Some((21, 1)))], "the word reached, the press goes out");
 
-        // `sithDSS_SyncGameState` saves `+0x1350` and `DAT_008339e8` with the weapon slot.
+        // `sithDSS_SyncGameState` (`0x4fa420`) saves `+0x1348`, `+0x1350` and the key words, the
+        // "force" key's `DAT_008339e4` and the "item" key's `DAT_008339e8`.
+        rt.cur_item = 40;
+        rt.item_active = true;
+        // The same record carries the two words the verbs wrote over the templates'.
+        rt.thing_collide.insert(0, 4);
+        rt.thing_size.insert(0, 0.2);
         let restored = Snapshot::from_bytes(&rt.snapshot().to_bytes()).expect("the port's own layout");
         assert_eq!((restored.cur_power, restored.power_active), (21, true));
+        assert_eq!(restored.cur_item, Some((40, true)));
+        assert_eq!((restored.things[0].collide, restored.things[0].size), (Some(4), Some(0.2)));
+        let (mut reloaded, _) = selection_runtime();
+        reloaded.restore(&restored);
+        assert_eq!((reloaded.cur_item, reloaded.item_active), (40, true), "the item slot did not restore");
+        assert_eq!(
+            (reloaded.thing_collide.get(&0).copied(), reloaded.thing_size.get(&0).copied()),
+            (Some(4), Some(0.2)),
+            "the verbs' words did not restore"
+        );
 
         // `SetBinWait(player, bin, wait)` is the same word: `wait + now`, a registered bin only.
         assert_eq!(rt.bin_fire[&21].next_fire, 10.0);
@@ -25469,6 +25559,9 @@ mod tests {
         let motion_start = bytes.windows(4).rposition(|window| window == b"BKM1").unwrap();
         let ai_start = bytes.windows(4).rposition(|window| window == b"BKAI").unwrap();
         let puppet_start = bytes.windows(4).rposition(|window| window == b"BKPU").unwrap();
+        // The newer trailers: cut at one of these starts, the bytes are an older snapshot.
+        let item_start = bytes.windows(4).rposition(|window| window == b"BKG1").unwrap();
+        let words_start = bytes.windows(4).rposition(|window| window == b"BKT3").unwrap();
         assert_eq!(&bytes[extension_start..extension_start + 4], b"BKT1");
 
         let current = Snapshot::from_bytes(&bytes).unwrap();
@@ -25491,7 +25584,7 @@ mod tests {
         assert_eq!(item.things[0].type_flags, 0x80);
 
         for end in extension_start + 1..bytes.len() {
-            if ![path_start, attachment_start, event_start, pool_start, frames_start, motion_start, ai_start, puppet_start].contains(&end) {
+            if ![path_start, attachment_start, event_start, pool_start, frames_start, motion_start, ai_start, puppet_start, item_start, words_start].contains(&end) {
                 assert!(Snapshot::from_bytes(&bytes[..end]).is_none(), "accepted truncated extension at {end}");
             }
         }
@@ -25528,6 +25621,8 @@ mod tests {
         let motion_start = bytes.windows(4).rposition(|window| window == b"BKM1").unwrap();
         let ai_start = bytes.windows(4).rposition(|window| window == b"BKAI").unwrap();
         let puppet_start = bytes.windows(4).rposition(|window| window == b"BKPU").unwrap();
+        let item_start = bytes.windows(4).rposition(|window| window == b"BKG1").unwrap();
+        let words_start = bytes.windows(4).rposition(|window| window == b"BKT3").unwrap();
         let old = Snapshot::from_bytes(&bytes[..path_start]).unwrap();
         restored.things[0].path.remaining = 99.0;
         restored.things[0].target = None;
@@ -25537,7 +25632,7 @@ mod tests {
         assert_eq!(restored.things[0].target, None);
         assert!(!restored.things[0].paused);
         for end in path_start + 1..bytes.len() {
-            if ![attachment_start, event_start, pool_start, frames_start, motion_start, ai_start, puppet_start].contains(&end) {
+            if ![attachment_start, event_start, pool_start, frames_start, motion_start, ai_start, puppet_start, item_start, words_start].contains(&end) {
                 assert!(Snapshot::from_bytes(&bytes[..end]).is_none());
             }
         }
@@ -25613,6 +25708,10 @@ mod tests {
         leaving.call("SetInv", &[Value::Num(0.0), Value::Num(100.0), Value::Num(3.0)]);
         leaving.weapon = Some("+bryarbolt".to_string());
         leaving.cur_bin = 2;
+        leaving.cur_power = 21;
+        leaving.power_active = true;
+        leaving.cur_item = 40;
+        leaving.item_active = true;
         leaving.call(
             "jkSetSaberInfo",
             &[
@@ -25639,7 +25738,14 @@ mod tests {
             "the previous level's goal counter carried"
         );
         assert_eq!(arriving.weapon.as_deref(), Some("+bryarbolt"), "the weapon did not carry");
-        assert_eq!(arriving.cur_bin, 2, "the armed bin did not carry");
+        // `sithInventory_ResetInventory` (`0x4d2560:81-85`) clears the three selection slots and
+        // the two key words at every level open; retail's level-2 autosave reads 0 for all but the
+        // weapon, which the master cog's `startup` arms again.
+        assert_eq!(
+            (arriving.cur_bin, arriving.cur_power, arriving.cur_item, arriving.power_active, arriving.item_active),
+            (0, 0, 0, false, false),
+            "a selection slot or key word crossed the level open"
+        );
         let blade = arriving.saber.get(&arriving.player_thing()).cloned().unwrap_or_default();
         assert_eq!(blade.side, "side.mat", "the saber did not carry onto the new player");
         assert!((blade.length - 0.1).abs() < 1e-6, "the carried blade lost its length");
@@ -29592,8 +29698,10 @@ mod tests {
         assert_eq!(saber_attack(&sariss, 0.24, 0.4, 0.0), None);
     }
 
-    /// The live head of `sithAICmd_SaberFighting` (`0040fabc-0040faec`): a dark Jedi with a saber takes
-    /// armed mode 2 and the extend bit on every pass; typeflag `0x40000` keeps it out.
+    /// The live head of `sithAICmd_SaberFighting` (`0040fabc-0040faec`): a dark Jedi with a saber
+    /// takes armed mode 2 and the extend bit on every pass while its blade (`saber + 0xbc`) is
+    /// shorter than its full length (`saber + 0x94`); typeflag `0x40000` keeps it out, and at the
+    /// full length it leaves the mode alone.
     #[test]
     fn saberfighting_arms_a_live_body_with_its_saber_block() {
         let mut rt = door_runtime();
@@ -29601,7 +29709,7 @@ mod tests {
         rt.things = vec![base.clone(), base];
         rt.templates = vec!["walkplayer".into(), "yun".into()];
         rt.types = vec![10, 2];
-        rt.saber.insert(1, SaberInfo::default());
+        rt.saber.insert(1, SaberInfo { length: 0.3, ..Default::default() });
         rt.ai.insert(
             1,
             crate::ai::Ai {
@@ -29626,6 +29734,12 @@ mod tests {
         rt.armed_mode.remove(&1);
         rt.ai_tick(0, 1.0 / 30.0);
         assert_eq!(rt.armed_mode.get(&1), None, "a `0x40000` body armed its saber");
+        // The blade grown to its full length: `fcomp` clears `ah`'s bit 0, and the head is skipped.
+        rt.things[1].type_flags &= !0x40000;
+        rt.saber_length.insert(1, 0.3);
+        rt.ai_tick(0, 1.0 / 30.0);
+        assert_eq!(rt.armed_mode.get(&1), None, "a body with a full blade armed its saber block");
+        assert_eq!(rt.things[1].jk_flags & 4, 0, "a full blade took the extend bit");
     }
 
     /// The live half: a saber-armed dark Jedi inside range damages the player with `DAMAGE_SABER`,
