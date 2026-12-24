@@ -13960,3 +13960,7 @@ The stride keys' markers now reach `sithPuppet`'s callback (`LAB_004e4b10`): wal
   word `DAT_008bd020` is the control profile's `flags=%x` line and the mouse scale a `bind` row's
   fourth column (backlog 13). `tools/parity/verb-coverage.py`: 318 of 450 verbs routed, 132 absent,
   none of those called by a campaign script.
+- Census of the unnamed functions (Ghidra, `decomp/INDEX.txt` against the verb tables): of the 769
+  `FUN_`/`LAB_` entries before this round, 194 are COG verb bodies, 403 the renderer's and the CRT's,
+  160 the platform layer's and 12 the engine's own, each of the twelve named in the backlog. The
+  "unnamed functions outside the renderer" remainder is that list and nothing wider.
