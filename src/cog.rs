@@ -1852,6 +1852,21 @@ impl Vm {
                 self.trace.prints.push(format!("{}", args.first().map(|v| v.num() as i64).unwrap_or(0)));
                 Value::Nil
             }
+            // `PrintFlex(value)` (`0x505f70`) and `PrintVector(vector)` (`0x505ee0`): a `sprintf` of
+            // `"%f"` and of `"<%f %f %f>"` (`0054e13c`, `0054e124`), so C's six decimals. The four
+            // story scripts that call `PrintFlex` left it unanswered.
+            "printflex" => {
+                self.trace.prints.push(format!("{:.6}", args.first().map(|v| v.num()).unwrap_or(0.0)));
+                Value::Nil
+            }
+            "printvector" => {
+                let v = match args.first() {
+                    Some(Value::Vec(v)) => *v,
+                    _ => [0.0; 3],
+                };
+                self.trace.prints.push(format!("<{:.6} {:.6} {:.6}>", v[0], v[1], v[2]));
+                Value::Nil
+            }
             "rand" => Value::Num(pseudo_random()),
             "getparam" => args.first().cloned().unwrap_or(Value::Nil),
             "floor" => Value::Num(args.first().map(|v| v.num().floor()).unwrap_or(0.0)),
@@ -1869,6 +1884,24 @@ impl Vm {
                 }
                 _ => Value::Num(0.0),
             },
+            // `VectorCross(a, b)` (`0x506670`): `a x b` on 32-bit floats. `BitSet(a, b)` (`0x506af0`)
+            // and `BitClear(a, b)` (`0x506b50`): `a | b` and `a & ~b` on whole ints.
+            "vectorcross" => {
+                let (a, b) = (vector_parts(args.first()), vector_parts(args.get(1)));
+                Value::Vec([
+                    f64::from(a[1] as f32 * b[2] as f32 - a[2] as f32 * b[1] as f32),
+                    f64::from(a[2] as f32 * b[0] as f32 - a[0] as f32 * b[2] as f32),
+                    f64::from(a[0] as f32 * b[1] as f32 - a[1] as f32 * b[0] as f32),
+                ])
+            }
+            "bitset" => {
+                let (a, b) = (args.first().map(|v| v.int()).unwrap_or(0), args.get(1).map(|v| v.int()).unwrap_or(0));
+                Value::Num((a | b) as f64)
+            }
+            "bitclear" => {
+                let (a, b) = (args.first().map(|v| v.int()).unwrap_or(0), args.get(1).map(|v| v.int()).unwrap_or(0));
+                Value::Num((a & !b) as f64)
+            }
             // Neither the world nor the builtins know this verb: record it so the
             // unimplemented surface stays measurable, and answer 0 like a null.
             _ => {
@@ -1876,6 +1909,21 @@ impl Vm {
                 Value::Num(0.0)
             }
         }
+    }
+}
+
+/// A vector argument's three parts: a `Value::Vec`, or a `'x y z'` literal as written in the call.
+fn vector_parts(v: Option<&Value>) -> [f64; 3] {
+    match v {
+        Some(Value::Vec(v)) => *v,
+        Some(Value::Str(s)) => {
+            let mut out = [0.0; 3];
+            for (slot, part) in out.iter_mut().zip(s.split_whitespace()) {
+                *slot = part.parse().unwrap_or(0.0);
+            }
+            out
+        }
+        _ => [0.0; 3],
     }
 }
 
@@ -2200,6 +2248,31 @@ end
         assert_eq!(vm.trace.prints, vec!["7".to_string()]);
         // A VM nobody indexed answers -1, which is the engine's "no cog" index.
         assert_eq!(Vm::new().call_verb_inner("GetSelfCog", Vec::new(), &mut None, &mut Vec::new()), Value::Num(-1.0));
+    }
+
+    /// `PrintFlex` (`0x505f70`) and `PrintVector` (`0x505ee0`) are a `sprintf` of `"%f"` and of
+    /// `"<%f %f %f>"`: C's six decimals, where `Print` of the same value shows its shortest form.
+    #[test]
+    fn the_flex_and_vector_prints_use_the_engines_formats() {
+        let cog = parse("symbols\nvector v=0\nmessage startup\nend\ncode\nstartup:\n\tPrintFlex(0.1);\n\tVectorSet('v', 1, 2.5, 3);\n\tPrintVector(v);\n\treturn;\nend\n")
+            .expect("parses");
+        let mut vm = Vm::new();
+        vm.run_label(&cog, "startup").expect("runs");
+        assert_eq!(
+            vm.trace.prints,
+            vec!["0.100000".to_string(), "<1.000000 2.500000 3.000000>".to_string()]
+        );
+    }
+
+    /// `VectorCross` (`0x506670`), `BitSet` (`0x506af0`) and `BitClear` (`0x506b50`): the three
+    /// arithmetic verbs no shipped script calls. The cross product is taken on 32-bit floats.
+    #[test]
+    fn the_cross_product_and_the_bit_verbs_answer_the_engines_arithmetic() {
+        let cog = parse("symbols\nvector a=0\nvector b=0\nint r=0\nmessage startup\nend\ncode\nstartup:\n\tVectorSet('a', 1, 0, 0);\n\tVectorSet('b', 0, 1, 0);\n\ta = VectorCross(a, b);\n\tPrintVector(a);\n\tr = BitSet(5, 2);\n\tPrintInt(r);\n\tr = BitClear(7, 2);\n\tPrintInt(r);\n\treturn;\nend\n")
+            .expect("parses");
+        let mut vm = Vm::new();
+        vm.run_label(&cog, "startup").expect("runs");
+        assert_eq!(vm.trace.prints, vec!["<0.000000 0.000000 1.000000>".to_string(), "7".to_string(), "5".to_string()]);
     }
 
     /// The retail keyword table (`sithCog_Startup`) gives each message name a `SITH_MESSAGE_*` id, the

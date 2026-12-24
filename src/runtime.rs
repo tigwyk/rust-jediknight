@@ -3084,6 +3084,11 @@ pub struct Runtime {
     pub auto_switch: u32,
     /// `SetAutoPickup`/`GetAutoPickup`: the same, for items.
     pub auto_pickup: u32,
+    /// `GetAutoReload` (`0x4e1420`): the player's `autoReload` word outside `sithMulti`
+    /// (`DAT_008bd088`), which `sithWeapon_InitDefaults` (`0x4d3430`) sets to 0, `jk.cfg`'s
+    /// `autoreload=` and the options screen write, and `pow_*.cog` read: bit 1 reloads a weapon
+    /// its pickup emptied, bit 2 keeps the fists (bin 10) out of that.
+    pub auto_reload: u32,
     /// `jkGetSuperFlags`/`jkSetSuperFlags`/`jkClearSuperFlags`: the player's surge word. The light and
     /// dark powerups set bit `4` (`pow_keyyellow`/`pow_crossbow`) and "power" sets bit `1`
     /// (`pow_power`), and every one of them also reads it back with `& 4`/`& 1` to toggle off.
@@ -3244,6 +3249,11 @@ pub struct Runtime {
     /// Each sector's `VERTICES` rows as world positions: what `GetNumSectorVertices`
     /// (`0x4fef30`) counts and `GetSectorVertexPos` (`0x4fef90`) indexes.
     pub sector_vertices: Vec<Vec<[f32; 3]>>,
+    /// Each surface's vertices as world positions, in the row's order: what `GetNumSurfaceVertices`
+    /// (`0x4fff00`) counts and `GetSurfaceVertexPos` (`0x4fff30`) indexes.
+    pub surface_vertices: Vec<Vec<[f32; 3]>>,
+    /// Each surface's shipped normal (`Surface::normal`): what `GetSurfaceNormal` (`0x500aa0`) pushes.
+    pub surface_normals: Vec<[f32; 3]>,
     /// Sounds a script asked for, in order: the wav, its volume, and where it came from.
     ///
     /// `PlaySoundThing` names a thing and `PlaySoundPos` a position; a request with no place
@@ -3699,6 +3709,17 @@ impl Runtime {
                     .collect()
             })
             .collect();
+        let surface_vertices: Vec<Vec<[f32; 3]>> = level
+            .surfaces
+            .iter()
+            .map(|s| {
+                s.verts
+                    .iter()
+                    .map(|&(v, _)| level.vertices.get(v as usize).copied().unwrap_or([0.0; 3]))
+                    .collect()
+            })
+            .collect();
+        let surface_normals: Vec<[f32; 3]> = level.surfaces.iter().map(|s| s.normal).collect();
         // A surface's sector: the level groups surfaces per room (`SECTOR` rows carry
         // `(first, count)` over the surface list). The app hands the one geometry record over;
         // the fallback keeps a bare `Runtime::new` usable for tests and probes.
@@ -4176,6 +4197,7 @@ impl Runtime {
             // word `sithWeapon_WriteConf` prints as `autoSwitch`).
             auto_switch: 3,
             auto_pickup: 1,
+            auto_reload: 0,
             super_flags: 0,
             weapon_mesh: BTreeMap::new(),
             pov_model: BTreeMap::new(),
@@ -4415,6 +4437,8 @@ impl Runtime {
                 .collect(),
             surface_adjoin: level.surfaces.iter().map(|s| s.adjoin).collect(),
             sector_vertices,
+            surface_vertices,
+            surface_normals,
             surface_sector,
             surface_geomode: level
                 .surfaces
@@ -7629,6 +7653,11 @@ impl Runtime {
                 | "getsurfacesector"
                 | "getnumsectorvertices"
                 | "getsectorvertexpos"
+                | "getnumsurfacevertices"
+                | "getsurfacevertexpos"
+                | "getsurfacenormal"
+                | "getautoreload"
+                | "setautoreload"
                 | "clearadjoinflags"
                 | "setsectorflags"
                 | "clearsectorflags"
@@ -8470,8 +8499,8 @@ impl Runtime {
     /// nothing and a shot (2.0) is heard by every line under 2.0; the sector's **kind-1** slot must
     /// name a source; and `sithAI_CheckSightThing` (`0x4eb090`) must not answer 1 or 3. That call
     /// passes the class's `heardist` (`class + 0x18`) with a `-1.0` cone, so the check is a range
-    /// plus a clear line, not a view cone. One substitution: the arm's sound (mode `0x4f`) has no
-    /// name in the port's table, so it is not played.
+    /// plus a clear line, not a view cone. The alert's row is `fear` (mode `0x4f` in the retail
+    /// sound-mode table at `0x54b408`), played on the actor before the re-broadcast.
     fn sensedanger_from_awareness(&mut self, actor: usize, weight: f32) -> bool {
         let flags = self.ai_flags.get(&actor).copied().unwrap_or(0);
         if flags & 0x4 == 0 || flags & 0x800 != 0 {
@@ -8518,6 +8547,9 @@ impl Runtime {
         {
             self.ai_withdraw.entry(actor).or_insert((source, None));
         }
+        // `0050ba36`: `sithSoundClass_PlayModeRandom(thing, 0x4f)` — the `fear` row — whenever the
+        // alert bit is still clear, which the arm's gate has already made true.
+        self.queue_mode_sound(actor, "fear", from);
         // `0x4f2a90(ai->sector, thing.pos, 1, 0x40800000, thing)`: the arm re-broadcasts the event
         // at **4.0**. Raised inside the task's sweep, it is appended after the sweep's read and
         // wiped by the task's own `count = 0` (`0x4f2c1e`): in the engine it never reaches the
@@ -19114,6 +19146,15 @@ impl Runtime {
                 Value::Nil
             }
             "getautopickup" => Value::Num(self.auto_pickup as f64),
+            // `GetAutoReload()` (`0x4e1420`) answers the `autoReload` word. `SetAutoReload(value)`
+            // (`0x4e1460`) is the engine's own copy fault: `004e1477` stores into the **autoPickup**
+            // word (`DAT_008bd080`), so the getter never sees what it was given. No shipped script
+            // calls the setter; the twenty `pow_*.cog` call the getter.
+            "setautoreload" => {
+                self.auto_pickup = idx(0) as u32;
+                Value::Nil
+            }
+            "getautoreload" => Value::Num(self.auto_reload as f64),
             "jksetsuperflags" => {
                 self.super_flags |= idx(0) as u32;
                 Value::Nil
@@ -19759,6 +19800,24 @@ impl Runtime {
                 .get(idx(0) as usize)
                 .and_then(|v| usize::try_from(idx(1)).ok().and_then(|i| v.get(i).copied()))
                 .map_or(Value::Nil, |p| Value::Vec([p[0] as f64, p[1] as f64, p[2] as f64])),
+            // `GetNumSurfaceVertices(surface)` (`0x4fff00`): the face's vertex count (`surface +
+            // 0x28`), `-1` without a surface. `GetSurfaceVertexPos(surface, i)` (`0x4fff30`): the world
+            // vertex the `i`th index of `surface + 0x2c` names, and the zero vector (`DAT_00522af8`)
+            // for no surface or an `i` outside `0..count`. `GetSurfaceNormal(surface)` (`0x500aa0`):
+            // the shipped normal (`surface + 0x48`), the zero vector without a surface.
+            // `00_breakingglass.cog` seeds its shards between the face's centre and each vertex.
+            "getnumsurfacevertices" => Value::Num(
+                self.surface_vertices.get(idx(0) as usize).map_or(-1.0, |v| v.len() as f64),
+            ),
+            "getsurfacevertexpos" => self
+                .surface_vertices
+                .get(idx(0) as usize)
+                .and_then(|v| usize::try_from(idx(1)).ok().and_then(|i| v.get(i).copied()))
+                .map_or(Value::Vec([0.0; 3]), |p| Value::Vec([p[0] as f64, p[1] as f64, p[2] as f64])),
+            "getsurfacenormal" => self
+                .surface_normals
+                .get(idx(0) as usize)
+                .map_or(Value::Vec([0.0; 3]), |n| Value::Vec([n[0] as f64, n[1] as f64, n[2] as f64])),
             // `GetSurfaceSector(surface)` (`0x4ffec0`): `surface->parentSurface->sector`, pushed as
             // an int; `-1` when the surface or its sector is null. `09_fuelexplode` spawns each
             // explosion in it.
@@ -23642,6 +23701,53 @@ mod tests {
         rt.call("SetThingCollideSize", &[Value::Num(0.0), Value::Num(0.3)]);
         assert!((rt.thing_radius(0) - 0.3).abs() < 1e-6);
         assert_eq!(rt.move_size(0), swept, "the verb reached the move sweep's radius");
+    }
+
+    /// The pane's own verbs. `00_breakingglass.cog` seeds `density` shards at the face's centre
+    /// and `density` more between it and each of its vertices, so an unanswered count left every
+    /// vertex row out: five shards where a four-vertex pane draws twenty-five.
+    #[test]
+    fn a_surfaces_vertices_and_normal_answer_the_breaking_glass_verbs() {
+        let mut level = Level::default();
+        level.vertices = vec![[0.0, 0.0, 1.0], [2.0, 0.0, 1.0], [2.0, 1.0, 1.0], [0.0, 1.0, 1.0]];
+        level.surfaces.push(crate::jkl::Surface {
+            material: 0,
+            surfflags: 0x448,
+            faceflags: 0,
+            geo: 4,
+            adjoin: -1,
+            verts: vec![(0, 0), (1, 1), (2, 2), (3, 3)],
+            intensities: vec![1.0; 4],
+            normal: [0.0, 0.0, 1.0],
+        });
+        let mut rt = Runtime::new(&level);
+        let pane = [Value::Num(0.0)];
+        let none = [Value::Num(7.0)];
+        let zero = Value::Vec([0.0; 3]);
+        assert_eq!(rt.call("GetNumSurfaceVertices", &pane), Value::Num(4.0));
+        assert_eq!(rt.call("GetNumSurfaceVertices", &none), Value::Num(-1.0), "no surface");
+        assert_eq!(rt.call("GetSurfaceVertexPos", &[Value::Num(0.0), Value::Num(2.0)]), Value::Vec([2.0, 1.0, 1.0]));
+        // `sithCogExec_PopInt` floors a flex: `2.9` is still vertex 2.
+        assert_eq!(rt.call("GetSurfaceVertexPos", &[Value::Num(0.0), Value::Num(2.9)]), Value::Vec([2.0, 1.0, 1.0]));
+        assert_eq!(rt.call("GetSurfaceVertexPos", &[Value::Num(0.0), Value::Num(4.0)]), zero, "an index past the count");
+        assert_eq!(rt.call("GetSurfaceVertexPos", &[Value::Num(0.0), Value::Num(-1.0)]), zero, "a negative index");
+        assert_eq!(rt.call("GetSurfaceVertexPos", &[Value::Num(7.0), Value::Num(0.0)]), zero, "no surface");
+        assert_eq!(rt.call("GetSurfaceNormal", &pane), Value::Vec([0.0, 0.0, 1.0]));
+        assert_eq!(rt.call("GetSurfaceNormal", &none), zero, "no surface");
+    }
+
+    /// `GetAutoReload` (`0x4e1420`) answers the `autoReload` word, 0 by default
+    /// (`sithWeapon_InitDefaults` `0x4d3430`: `DAT_008bd088 = 0`), so `pow_bryar.cog`'s "Check for
+    /// Auto Reload" arm stays closed until the player's `jk.cfg` opens it. `SetAutoReload` (`0x4e1460`)
+    /// stores its argument into the autoPickup word instead (`004e1477`).
+    #[test]
+    fn auto_reload_starts_closed_and_its_setter_writes_the_pickup_word() {
+        let (mut rt, _) = selection_runtime();
+        assert_eq!(rt.call("GetAutoReload", &[]), Value::Num(0.0));
+        assert_eq!(rt.call("GetAutoPickup", &[]), Value::Num(1.0), "sithWeapon_InitDefaults sets autoPickup to 1");
+        rt.call("SetAutoReload", &[Value::Num(3.0)]);
+        assert_eq!(rt.call("GetAutoReload", &[]), Value::Num(0.0), "the setter does not reach the getter's word");
+        assert_eq!(rt.call("GetAutoPickup", &[]), Value::Num(3.0), "it lands on autoPickup, as in the engine");
     }
 
     #[test]
