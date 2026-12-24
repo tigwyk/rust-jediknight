@@ -17467,12 +17467,96 @@ impl Runtime {
     /// selected weapon, the saber, the `jkFlags` the force scripts set, and the health and shield
     /// bars. This build rebuilds the whole runtime from the incoming `.jkl`, so those pieces have
     /// to be handed over explicitly instead of coming out of the thing list.
-    /// `jkPlayer_GetChoice` (`0x405ce0`): the amount of inventory bin `0x12`, which *is* the
-    /// light/dark choice — `1` light, `2` dark (`jkMain_EndLevel` compares the value against both).
-    /// Retail's endgame screen grants it; `carry` takes it to the next level, and the `DECIDE` fork
-    /// reads it through `jkMain_EndLevel`'s carries rule and its arm.
+    /// `jkPlayer_GetChoice` (`0x405ce0`): the amount of inventory bin `0x12`, `1` light, `2` dark,
+    /// which `jkMain_EndLevel` reads for its carries rule and `jkPlayer_CalcAlignment` first of all.
+    /// No single-player code writes it: `jkPlayer_CreateConf` (`0x404910:35`) zeroes it and only a
+    /// player file's bins override that, so it stays 0; the `DECIDE` fork's arm is the alignment's
+    /// ([`Self::jk_gui_force_decision`]).
     pub fn choice(&self) -> i32 {
         self.inv.get(&0x12).copied().unwrap_or(0.0).floor() as i32
+    }
+
+    /// `jkPlayer_CalcAlignment` (`0x405cf0`): the player's alignment, 100 light to -100 dark, stored
+    /// in bin `0x4b`. A choice of 1 or 2 (bin `0x12`) is ±100 outright; otherwise every dark power
+    /// rank (bins 30 to 33) weighs 6.25 toward the dark and every light one (25 to 28) 6.25 toward
+    /// the light, and with `kills_term` — the caller's argument being zero, as the decision screen's
+    /// is — the share of pedestrians killed (72 of 73) costs up to 100 on a base of +20
+    /// (`_DAT_0052206c` 6.25, `_DAT_00522070` -6.25, `_DAT_00522074` -20.0, `_DAT_00522064` 100.0,
+    /// `_DAT_00522068` -100.0). The result is clamped to ±100.
+    pub fn jk_player_calc_alignment(&mut self, kills_term: bool) -> f32 {
+        let amount = |inv: &BTreeMap<i32, f32>, bin: i32| inv.get(&bin).copied().unwrap_or(0.0);
+        match amount(&self.inv, 0x12) as i32 {
+            1 => return 100.0,
+            2 => return -100.0,
+            _ => {}
+        }
+        let mut value = 0.0_f32;
+        for bin in 0x1e..0x22 {
+            value -= amount(&self.inv, bin) * 6.25;
+        }
+        for bin in 0x19..0x1d {
+            value -= amount(&self.inv, bin) * -6.25;
+        }
+        if kills_term {
+            let total = amount(&self.inv, 0x49);
+            if 0.0 < total {
+                value -= amount(&self.inv, 0x48) / total * 100.0;
+            }
+            value -= -20.0;
+        }
+        if 100.0 < value {
+            value = 100.0;
+        }
+        if value < -100.0 {
+            value = -100.0;
+        }
+        self.inv.insert(0x4b, value);
+        value
+    }
+
+    /// `jkPlayer_GetAlignment` (`0x406570`): 2 for a player with a dark power (bins 30 to 33) and no
+    /// light one (25 to 28) whose alignment, kills term included, is negative; 1 for light powers
+    /// alone and a positive alignment; 0 for a mixed path or none.
+    pub fn jk_player_get_alignment(&mut self) -> i32 {
+        let ranks = |inv: &BTreeMap<i32, f32>, bins: std::ops::Range<i32>| {
+            bins.filter(|bin| 0.0 < inv.get(bin).copied().unwrap_or(0.0)).count() > 0
+        };
+        let has_dark = ranks(&self.inv, 0x1e..0x22);
+        let has_light = ranks(&self.inv, 0x19..0x1d);
+        if has_dark {
+            if has_light {
+                return 0;
+            }
+            if self.jk_player_calc_alignment(true) < 0.0 {
+                return 2;
+            }
+        }
+        if !has_light {
+            return 0;
+        }
+        if !has_dark && 0.0 < self.jk_player_calc_alignment(true) {
+            return 1;
+        }
+        0
+    }
+
+    /// `jkGuiForce_Show`'s decision mode (`0x416480`, its third word nonzero), which the GUI's
+    /// state `0xb` enters on a `DECIDE` row (`jkMain_cd_swap_reverify` `0x403120:99`, the state's
+    /// entry `0x4044f0`): the arm `jkMain_StartNextLevelInEpisode(0, arm)` takes is 1, `gotoA`
+    /// (`+0x38`), when `jkPlayer_CalcAlignment` with the kills term is 0 or more, else 0, `gotoB`
+    /// (`+0x3c`). No button chooses it, and nothing writes bin `0x12` in a single-player game
+    /// (`jkPlayer_CreateConf` `0x404910:35` zeroes it; only a player file's bins override that). The
+    /// screen names the path, and a player `jkPlayer_GetAlignment` calls purely light or purely dark
+    /// is given that side's top power at rank 3, available: protection (29) or deadly sight (34).
+    /// Answers whether the arm is the dark one.
+    pub fn jk_gui_force_decision(&mut self) -> bool {
+        let dark = self.jk_player_calc_alignment(true) < 0.0;
+        let (bin, side) = if dark { (0x22, 2) } else { (0x1d, 1) };
+        if self.jk_player_get_alignment() == side {
+            self.inv_available.insert(bin, true);
+            self.inv.insert(bin, 3.0);
+        }
+        dark
     }
 
     /// The shield bar: inventory bin 60 (`SITHBIN_SHIELDS`, `items.dat` `shields 60 0 200`).
@@ -24303,6 +24387,68 @@ mod tests {
         assert_eq!(rt.call("PlaySoundClass", &[Value::Num(player as f64), Value::Num(96.0)]), Value::Num(-1.0));
         assert_eq!(rt.call("PlaySoundClass", &[Value::Num(player as f64), Value::Num(87.0)]), Value::Num(-1.0));
         assert_eq!(rt.call("PlaySoundClass", &[Value::Num(-1.0), Value::Num(79.0)]), Value::Num(-1.0));
+    }
+
+    /// `jkPlayer_CalcAlignment` (`0x405cf0`), `jkPlayer_GetAlignment` (`0x406570`) and the decision
+    /// screen's arm (`jkGuiForce_Show` `0x416480`, its third mode): each power rank weighs 6.25 and,
+    /// with the kills term, the share of pedestrians killed counts against a base of +20; the fork
+    /// is dark under 0, and a purely light or purely dark player is given the side's top power at 3.
+    #[test]
+    fn the_episode_fork_follows_the_force_alignment() {
+        let mut rt = door_runtime();
+        // No powers and nobody killed: the base alone, light.
+        assert_eq!(rt.jk_player_calc_alignment(true), 20.0);
+        assert_eq!(rt.inv[&75], 20.0, "the alignment is stored in bin 75");
+        // Two light ranks: 2 x 6.25 with no kills term, the base added with it.
+        rt.inv.insert(25, 1.0);
+        rt.inv.insert(28, 1.0);
+        assert_eq!(rt.jk_player_calc_alignment(false), 12.5);
+        assert_eq!(rt.jk_player_calc_alignment(true), 32.5);
+        // Ten of twenty pedestrians killed: 12.5 - 50 + 20, the dark side of the line.
+        rt.inv.insert(72, 10.0);
+        rt.inv.insert(73, 20.0);
+        assert_eq!(rt.jk_player_calc_alignment(true), -17.5);
+        // Four dark ranks alone: -25 + 20.
+        let mut rt = door_runtime();
+        for bin in 30..34 {
+            rt.inv.insert(bin, 1.0);
+        }
+        assert_eq!(rt.jk_player_calc_alignment(true), -5.0);
+        assert_eq!(rt.jk_player_get_alignment(), 2);
+        assert!(rt.jk_gui_force_decision(), "the dark arm");
+        assert_eq!((rt.inv[&34], rt.inv_available[&34]), (3.0, true), "deadly sight at rank 3");
+        assert!(rt.inv.get(&29).is_none(), "the dark side is not given protection");
+        // Three dark ranks alone stay above the line: the light arm, and pure dark is not
+        // light-aligned, so nothing is given.
+        let mut rt = door_runtime();
+        for bin in 30..33 {
+            rt.inv.insert(bin, 1.0);
+        }
+        assert_eq!(rt.jk_player_calc_alignment(true), 1.25);
+        assert_eq!(rt.jk_player_get_alignment(), 0);
+        assert!(!rt.jk_gui_force_decision(), "1.25 is the light arm");
+        assert!(rt.inv.get(&29).is_none(), "protection is for the light-aligned alone");
+        // A light player is given protection.
+        let mut rt = door_runtime();
+        rt.inv.insert(26, 2.0);
+        assert_eq!(rt.jk_player_get_alignment(), 1);
+        assert!(!rt.jk_gui_force_decision());
+        assert_eq!((rt.inv[&29], rt.inv_available[&29]), (3.0, true));
+        // A mixed path is aligned to neither side.
+        let mut rt = door_runtime();
+        rt.inv.insert(26, 2.0);
+        rt.inv.insert(31, 2.0);
+        assert_eq!(rt.jk_player_get_alignment(), 0);
+        assert!(!rt.jk_gui_force_decision());
+        assert!(rt.inv.get(&29).is_none() && rt.inv.get(&34).is_none(), "a mixed path is given nothing");
+        // A declared choice outranks the powers.
+        let mut rt = door_runtime();
+        rt.inv.insert(18, 2.0);
+        assert_eq!(rt.jk_player_calc_alignment(true), -100.0);
+        for bin in 25..29 {
+            rt.inv.insert(bin, 4.0);
+        }
+        assert!(rt.jk_gui_force_decision(), "a dark choice is the dark arm");
     }
 
     /// `sithItem_SetItemTaken` (`0x4fbea0`) and `sithItem_DestroyItem` (`0x4fbf30`): an item with

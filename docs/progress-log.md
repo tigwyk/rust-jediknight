@@ -14074,3 +14074,41 @@ multiplayer script alone (`c3_fanspuzzle`'s `GetColormap` among the ported). Tes
 `--weapons`, `--items`, `--save`, `--use-item`, `--pickup`, `--force jump`, `--ai`, `--boot` and
 `--walk all` pass; route gate 0 failures, the oracle unchanged on 1204 fields; audio gate 1 drift,
 0 failures.
+
+## The episode's decision is the alignment's
+
+The roadmap's Phase 3 remainder asked for "the engine code that would turn the screen's clicks into
+bin 18". There is none. Ghidra on `JK.EXE` (read only; the GUI state table's callbacks were defined
+as functions for the read and the database closed unsaved) shows what the `DECIDE` row does:
+
+- The GUI keeps three callbacks a state (enter, update, leave) in the table at `0x525478`, stride
+  `0xc`. State `0xb`'s enter callback is `0x4044f0`: `jkGuiForce_Show(0, 0, 1, 0, &arm, 1)`, then
+  `jkMain_StartNextLevelInEpisode(0, arm)`. `jkMain_cd_swap_reverify` (`0x403120:99`) enters that
+  state on an episode row of type 2, `DECIDE`.
+- `jkGuiForce_Show` (`0x416480`) in its third mode: `jkPlayer_CalcAlignment(0)` at 0 or more is the
+  light arm, 1, and under 0 the dark one, 0; the title names the path (`GUI_PATH_LIGHT`,
+  `GUI_PATH_DARK`), and the return key ends the screen. `jkEpisode_GetNextEntryInDecisionPath`
+  (`0x40dc60`) reads `+0x38` (`gotoA`) for 1 and `+0x3c` (`gotoB`) for 0.
+- `jkPlayer_CalcAlignment` (`0x405cf0`): a choice of 1 or 2 in bin `0x12` is ±100 outright; otherwise
+  each dark power rank (bins 30 to 33) takes 6.25 and each light one (25 to 28) gives 6.25, and when
+  the caller's argument is zero, as the decision screen's is, 100 times the share of pedestrians
+  killed (72 of 73) comes off a base of +20. Clamped to ±100 and stored in bin 75. The constants are
+  read from the image: `_DAT_0052206c` 6.25, `_DAT_00522070` -6.25, `_DAT_00522074` -20.0,
+  `_DAT_00522120` 0.0, `_DAT_00522064` 100.0, `_DAT_00522068` -100.0.
+- `jkPlayer_GetAlignment` (`0x406570`): 2 for a player with dark powers and no light one whose
+  alignment is negative, 1 for light powers alone over a positive one, 0 for a mixed path or none.
+  The screen gives that side's top power, available at rank 3: protection (29) or deadly sight (34).
+- Bin `0x12` has no single-player writer. `jkPlayer_CreateConf` (`0x404910:35`) zeroes it and
+  `jkPlayer_MPCParse` sets bins from a player file; no shipped script writes it, and the
+  `light_or_dark` record at `0x535c28` is the decision screen's first element. So `jkGetChoice()`
+  stays 0 in play and `jkMain_EndLevel`'s carries rule grants both rows.
+
+The port: `Runtime::jk_player_calc_alignment`, `jk_player_get_alignment` and
+`jk_gui_force_decision`; the level transition takes the arm when its walk crosses a `DECIDE` row
+(`FlowAfter::decide`) and nowhere else, before the carry is taken, so the side's power is the
+player's from then on. `choice()` stays what `jkMain_EndLevel` reads. Held by
+`the_episode_fork_follows_the_force_alignment`. The decision screen itself is not drawn.
+
+Tests 686 pass; headless `--tour`, `--save`, `--boot`, `--weapons`, `--items`, `--use-item`,
+`--pickup`, `--force jump`, `--ai` and `--walk all` pass; route gate 0 failures, the oracle unchanged
+on 1204 fields; audio gate 1 drift, 0 failures.

@@ -3557,8 +3557,9 @@ fn main() {
             Some("16aEscapeShip.jkl"),
             "the neutral arm of the decision is not the light one"
         );
-        // The arm the choice item selects (`GetChoice` = bin 0x12, 2 = dark): its own film and the
-        // dark branch's level 16. Both arms are in the shipped manifest, so both are checked.
+        // The dark arm the decision screen picks for a negative alignment (`jkGuiForce_Show`,
+        // `Runtime::jk_gui_force_decision`): its own film and the dark branch's level 16. Both arms
+        // are in the shipped manifest, so both are checked.
         let dark_decide = episode.flow_after_row_with(maw.id, true);
         assert_eq!(
             dark_decide.films.iter().map(|f| f.file.as_str()).collect::<Vec<_>>(),
@@ -13820,14 +13821,16 @@ fn swap_level(world: &mut bevy::prelude::World) {
     let reset_inventory = world
         .get_resource_mut::<FlowPlan>()
         .is_some_and(|mut plan| std::mem::take(&mut plan.reset_inventory));
+    // The endgame fork's arm is the player's alignment, taken from the old runtime before the carry
+    // is: the engine's decision screen runs on the `DECIDE` row alone (`jkGuiForce_Show`'s third
+    // mode, `Runtime::jk_gui_force_decision`) and its side's power is the player's from then on.
+    let dark_arm = episode.as_ref().is_some_and(|e| e.flow_after(&name).decide)
+        && world
+            .get_resource::<Sim>()
+            .is_some_and(|sim| sim.world.borrow_mut().jk_gui_force_decision());
     let carried = (!reset_inventory)
         .then(|| world.get_resource::<Sim>().map(|sim| sim.world.borrow().carry()))
         .flatten();
-    // The endgame fork's arm is the player's own choice (`jkPlayer_GetChoice`: bin `0x12`, `2` dark),
-    // read before the old runtime goes away — it is what `jkMain_EndLevel` passes down as the arm.
-    let dark_arm = world
-        .get_resource::<Sim>()
-        .is_some_and(|sim| sim.world.borrow().choice() == 2);
     // Everything the old level spawned, and nothing else: the cameras, lights and overlay are
     // not tagged `LevelEntity`.
     let stale: Vec<Entity> = world

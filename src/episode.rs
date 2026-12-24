@@ -154,9 +154,9 @@ impl Episode {
     }
 
     /// [`flow_after`](Self::flow_after) with the endgame fork's arm: `dark` picks the `gotoB` side of
-    /// a `DECIDE` row (`jkEpisode_GetNextEntryInDecisionPath`'s `arm != 0`), and the light arm is
-    /// `gotoA`. Retail's arm is the choice screen's button; the engine's own choice value is
-    /// `jkPlayer_GetChoice` — the amount of inventory bin `0x12` — which every level end carries.
+    /// a `DECIDE` row (`jkEpisode_GetNextEntryInDecisionPath`'s `arm == 0`, `+0x3c`), and the light
+    /// arm is `gotoA` (`arm != 0`, `+0x38`). Retail's arm is `jkGuiForce_Show`'s decision screen's
+    /// (`Runtime::jk_gui_force_decision`): the light one when the player's alignment is 0 or more.
     pub fn flow_after_with(&self, level_file: &str, dark: bool) -> FlowAfter<'_> {
         let Some(row) = self.row_for(level_file) else { return FlowAfter::default() };
         self.flow_after_row_with(row.id, dark)
@@ -188,7 +188,10 @@ impl Episode {
                 }
                 // The campaign's own fork after the Maw: `gotoA` is the light arm and `gotoB` the
                 // dark one (`jkEpisode_GetNextEntryInDecisionPath`, `arm != 0` selects `+0x38`).
-                Kind::Decide => at = if dark { next.goto_b } else { next.goto_a },
+                Kind::Decide => {
+                    flow.decide = true;
+                    at = if dark { next.goto_b } else { next.goto_a };
+                }
                 Kind::Level => {
                     flow.next = Some(next);
                     break;
@@ -207,6 +210,8 @@ impl Episode {
 pub struct FlowAfter<'a> {
     pub films: Vec<&'a Sequence>,
     pub next: Option<&'a Sequence>,
+    /// The walk crossed a `DECIDE` row: the engine shows its decision screen there, and only there.
+    pub decide: bool,
 }
 
 pub fn parse(text: &str) -> Episode {
@@ -343,10 +348,10 @@ mod tests {
     }
 
     /// The campaign's mid-game decision: two films and a `DECIDE` row sit between level 15 and the
-    /// next level, and the decision's two arms are the light and dark paths. The arm is the choice
-    /// item's (`jkPlayer_GetChoice`, bin `0x12`: `2` is dark) and defaults to the light one, since the
-    /// endgame screen that grants it is not implemented — and both films are kept so
-    /// the app plays the whole transition. This is the shipped manifest's own shape (row 143).
+    /// next level, and the decision's two arms are the light and dark paths. The arm is the player's
+    /// alignment's (`jkGuiForce_Show`'s decision screen: light at 0 or more), which
+    /// `Runtime::jk_gui_force_decision` decides and this graph only walks — and both films are kept
+    /// so the app plays the whole transition. This is the shipped manifest's own shape (row 143).
     #[test]
     fn the_level_end_grants_the_episode_arms_item() {
         // `jkMain_EndLevel`: bins 20..34 only, light unless choice 2, dark unless choice 1, amount 1.

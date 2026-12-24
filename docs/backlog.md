@@ -145,6 +145,21 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
     deltas, not DirectInput's, so it keeps `LOOK_SENSITIVITY` until the user says whether the
     defaults should set its feel.
 
+14. **The campaign's decision fork** (ported). The `DECIDE` row after the Maw has no button: the
+    GUI's state `0xb` enters on that row (`jkMain_cd_swap_reverify`, `0x403120:99`) and its entry
+    callback (`0x4044f0`, in the state table at `0x525478`) runs `jkGuiForce_Show`'s third mode
+    (`0x416480`): `jkPlayer_CalcAlignment(0)` (`0x405cf0`) at 0 or more is the light arm (1,
+    `gotoA`, `+0x38`), under 0 the dark one (0, `gotoB`, `+0x3c`), handed to
+    `jkMain_StartNextLevelInEpisode`. The alignment is -6.25 a dark rank (bins 30 to 33) and 6.25 a
+    light one (25 to 28), less 100 times the share of pedestrians killed (72 of 73) on a base of
+    +20, clamped to ±100 and stored in bin 75; `jkPlayer_GetAlignment` (`0x406570`) 1 gives
+    protection (29) and 2 deadly sight (34), available at rank 3. Nothing in single-player play
+    writes bin `0x12` (`jkPlayer_CreateConf` zeroes it; a player file's bins are the only other
+    writer), so `jkGetChoice()` stays 0. `Runtime::jk_player_calc_alignment`,
+    `jk_player_get_alignment` and `jk_gui_force_decision` are the port, run on a `DECIDE` row alone
+    before the carry (`the_episode_fork_follows_the_force_alignment`). The decision screen itself
+    (its title names the path) is not drawn.
+
 ## Tier 2: the tracker's own items
 
 The 17 `shortcut:` comments in `src/collide.rs`, `src/runtime.rs` and `src/main.rs` and the six roadmap
