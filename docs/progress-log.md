@@ -14009,3 +14009,27 @@ Tests 683 pass; headless `--weapons`, `--items`, `--save`, `--use-item`, `--pick
 `--force jump` pass; route gate: the replay matches the committed oracle on 1204 fields, the two
 retail drifts reported and unchanged; audio gate 1 drift, 0 failures. `docs/backlog.md` drops the
 ported group.
+
+## The owner chain compares serials on every mover
+
+`sithCollision_SearchForThingCollisions`'s owner chains (`0x4e8430:79-88`): "the same owner" and
+"the counterpart is the owner itself" both compare the weapon's recorded owner serial (`+0x84`)
+against a serial of the counterpart's, its recorded one or its own (`+0x74`), so a reused slot is a
+stranger (row 208's named remainder).
+
+- Every runtime mover now carries its thing's serial: `corpse_find_floor`, `rotate_riders`,
+  `sweep_path`, `move_fallback_parent`, `jk_saber_search`, `sith_ai_can_walk`,
+  `sith_weapon_presweep_actor`, `check_sight_thing`, `place_rigid_riders`,
+  `sith_weapon_instant_hit` and `restore` built theirs without one, and the counterpart clause
+  matched the slot alone. The movers with an owner carry the recorded owner serial too, the
+  thing update's `find_floor_for` mover among them; `None` is left to the collider's own probes,
+  which exclude no thing.
+- `sithActor_thing_anim_blocked` (`004ed3f0:107-108`) writes the blocker's own serial (`+0x74`)
+  to the weapon's `+0x84` with the owner. The port's block rewrote the owner slot and kept the
+  shooter's serial, so the chain took the blocker and the blocker's side for strangers.
+- `the_hits_chain_skips_the_mover_that_owns_the_weapon` holds the counterpart clause on both
+  serials and the same-owner clause on the mover's recorded one.
+
+Tests 683 pass; headless `--weapons`, `--items`, `--save`, `--use-item`, `--pickup`, `--force jump`,
+`--ai`, `--boot` and `--walk all` pass; route gate 0 failures, the oracle unchanged on 1204 fields;
+audio gate 1 drift, 0 failures.

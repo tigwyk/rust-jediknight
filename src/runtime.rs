@@ -5626,8 +5626,8 @@ impl Runtime {
                     pos: t.pos, sector, vel: t.vel, remainder: [0.0; 3],
                     phys_flags: t.phys_flags, kind: self.types.get(i).copied().unwrap_or(0) as u32,
                     move_type: 1, collide: 1, flags: t.flags, attach: t.floor_attach,
-                    attach_flags: t.attach_flags, water_surface: None, owner: None, type_flags: t.type_flags,
-                        owner_signature: None,
+                    attach_flags: t.attach_flags, water_surface: None, owner: t.owner, type_flags: t.type_flags,
+                        owner_signature: t.owner_signature,
                 };
                 let previous = state.attach;
                 solids.find_floor_for(&mut state, radius, height, self.gates(), true, Some(i), self.thing_up(i));
@@ -5997,7 +5997,7 @@ impl Runtime {
         let Ok(sector) = usize::try_from(t.sector) else { return };
         if sector >= solids.sectors.len() { return; }
         let height = self.thing_height(Some(i), radius);
-        let mut state = crate::collide::MoveState { signature: None,
+        let mut state = crate::collide::MoveState { signature: self.signature.get(i).copied(),
             pos: t.pos, sector, vel: t.vel, remainder: [0.0; 3],
             phys_flags: t.phys_flags, kind: 9, move_type: 1, collide: 1, flags: t.flags,
             attach: t.floor_attach, attach_flags: t.attach_flags, water_surface: None, owner: None, type_flags: t.type_flags,
@@ -6270,14 +6270,14 @@ impl Runtime {
                     let is_player = rt.local_player() == Some(index);
                     let eye = if is_player { rt.player_eye } else { 0.0 };
                     let radius = if is_player { rt.player_radius } else { rt.move_size(index) };
-                    Some((crate::collide::MoveState { signature: None,
+                    Some((crate::collide::MoveState { signature: rt.signature.get(index).copied(),
                         pos: [t.pos[0], t.pos[1], t.pos[2] - eye], sector, vel: t.vel,
                         remainder: [0.0; 3], phys_flags: t.phys_flags,
                         kind: rt.types.get(index).copied().unwrap_or(0) as u32,
                         move_type: rt.floor_parent_move(index), collide: rt.collide_type(index, rt.template_collide.get(name).copied().unwrap_or(0)),
                         flags: t.flags, attach: t.floor_attach, attach_flags: t.attach_flags,
                         owner: t.owner,
-                        type_flags: t.type_flags, owner_signature: None, water_surface: None,
+                        type_flags: t.type_flags, owner_signature: t.owner_signature, water_surface: None,
                     }, radius, rt.thing_height(Some(index), radius), eye, is_player))
                 });
                 if let (Some(solids), Some((mut state, radius, height, eye, is_player))) = (solids, prepared) {
@@ -6335,13 +6335,13 @@ impl Runtime {
             if sector >= solids?.sectors.len() { return None; }
             let name = rt.templates.get(index).map(String::as_str).unwrap_or("");
             let eye = if rt.local_player() == Some(index) { rt.player_eye } else { 0.0 };
-            Some(crate::collide::MoveState { signature: None,
+            Some(crate::collide::MoveState { signature: rt.signature.get(index).copied(),
                 pos: [thing.pos[0], thing.pos[1], thing.pos[2] - eye], sector, vel: thing.vel, remainder: [0.0; 3],
                 phys_flags: thing.phys_flags, kind: rt.types.get(index).copied().unwrap_or(0) as u32,
                 move_type: 2, collide: rt.collide_type(index, rt.template_collide.get(name).copied().unwrap_or(0)),
                 flags: thing.flags, attach: thing.floor_attach, attach_flags: thing.attach_flags,
                 owner: thing.owner,
-                type_flags: thing.type_flags, owner_signature: None, water_surface: None,
+                type_flags: thing.type_flags, owner_signature: thing.owner_signature, water_surface: None,
             })
         });
         if let (Some(solids), Some(state)) = (solids, &mut state) {
@@ -6479,13 +6479,13 @@ impl Runtime {
             if thing.phys_flags & 0x400000 == 0 && let Some(drive) = thrust.get(sector) {
                 for (value, drive) in vel.iter_mut().zip(drive) { *value += drive * dt; }
             }
-            Some((crate::collide::MoveState { signature: None,
+            Some((crate::collide::MoveState { signature: rt.signature.get(index).copied(),
                 pos: thing.pos, sector, vel, remainder: [0.0; 3], phys_flags: thing.phys_flags,
                 kind: rt.types.get(index).copied().unwrap_or(0) as u32,
                 move_type: rt.floor_parent_move(index), collide: rt.collide_type(index, rt.template_collide.get(name).copied().unwrap_or(0)),
                 flags: thing.flags, attach: thing.floor_attach, attach_flags: thing.attach_flags,
                 owner: thing.owner,
-                type_flags: thing.type_flags, owner_signature: None, water_surface: None,
+                type_flags: thing.type_flags, owner_signature: thing.owner_signature, water_surface: None,
             }, rt.thing_height(Some(index), radius)))
         })?;
         let start = state.pos;
@@ -7401,7 +7401,7 @@ impl Runtime {
         let mut base = world.pos;
         let sector = solids.find_sector_in_radius(sector, body.pos, &mut base, 0.0, self.gates());
         let name = self.templates.get(thing).map(|name| name.to_ascii_lowercase());
-        let mover = crate::collide::MoveState { signature: None,
+        let mover = crate::collide::MoveState { signature: self.signature.get(thing).copied(),
             pos: body.pos,
             sector,
             vel: body.vel,
@@ -7414,7 +7414,7 @@ impl Runtime {
             attach_flags: body.attach_flags,
             attach: body.floor_attach,
             owner: body.owner,
-            type_flags: body.type_flags, owner_signature: None,
+            type_flags: body.type_flags, owner_signature: body.owner_signature,
             water_surface: None,
         };
         let mut search = crate::collide::CollisionSearch::new();
@@ -8796,7 +8796,7 @@ impl Runtime {
         let height = self.thing_height(Some(index), move_size);
         let maxstep = self.ai.get(&index).map_or(0.5, |class| class.maxstep);
         let name = self.templates.get(index);
-        let mover = crate::collide::MoveState { signature: None,
+        let mover = crate::collide::MoveState { signature: self.signature.get(index).copied(),
             pos: t.pos, sector, vel: t.vel, remainder: [0.0; 3], phys_flags: t.phys_flags,
             kind: 2, move_type: 1, collide: self.collide_type(index, name.and_then(|n| self.template_collide.get(n)).copied().unwrap_or(1)),
             flags: t.flags, attach: t.floor_attach, attach_flags: t.attach_flags, owner: t.owner, type_flags: t.type_flags,
@@ -10284,7 +10284,7 @@ impl Runtime {
             projectile,
             self.templates.get(projectile).and_then(|name| self.template_collide.get(name)).copied().unwrap_or(1),
         );
-        let mover = crate::collide::MoveState { signature: None,
+        let mover = crate::collide::MoveState { signature: self.signature.get(projectile).copied(),
             pos: thing.pos,
             sector,
             vel: thing.vel,
@@ -10297,7 +10297,7 @@ impl Runtime {
             attach_flags: thing.attach_flags,
             attach: thing.floor_attach,
             owner: thing.owner,
-            type_flags: thing.type_flags, owner_signature: None,
+            type_flags: thing.type_flags, owner_signature: thing.owner_signature,
             water_surface: None,
         };
         let mut search = crate::collide::CollisionSearch::new();
@@ -10618,7 +10618,7 @@ impl Runtime {
         let mut at = eye;
         let sector = solids.find_sector_in_radius(sector, looker.pos, &mut at, 0.0, self.gates());
         let name = self.templates.get(observer).map(|name| name.to_ascii_lowercase());
-        let mover = crate::collide::MoveState { signature: None,
+        let mover = crate::collide::MoveState { signature: self.signature.get(observer).copied(),
             pos: looker.pos,
             sector,
             vel: looker.vel,
@@ -10631,7 +10631,7 @@ impl Runtime {
             attach_flags: looker.attach_flags,
             attach: looker.floor_attach,
             owner: looker.owner,
-            type_flags: looker.type_flags, owner_signature: None,
+            type_flags: looker.type_flags, owner_signature: looker.owner_signature,
             water_surface: None,
         };
         let dir = if len == 0.0 { [0.0; 3] } else { [d[0] / len, d[1] / len, d[2] / len] };
@@ -12188,7 +12188,7 @@ impl Runtime {
                 let is_player = rt.local_player() == Some(index);
                 let eye = if is_player { rt.player_eye } else { 0.0 };
                 let name = rt.templates.get(index).map(String::as_str).unwrap_or("");
-                let move_state = crate::collide::MoveState { signature: None,
+                let move_state = crate::collide::MoveState { signature: rt.signature.get(index).copied(),
                     pos: [next[0], next[1], next[2] - eye],
                     sector: usize::try_from(thing.sector).unwrap_or(state.sector), vel: thing.vel,
                     remainder: [0.0; 3], phys_flags: thing.phys_flags,
@@ -12196,7 +12196,7 @@ impl Runtime {
                     move_type: rt.floor_parent_move(index), collide: rt.collide_type(index, rt.template_collide.get(name).copied().unwrap_or(0)),
                     flags: thing.flags, attach: thing.floor_attach, attach_flags: thing.attach_flags,
                     owner: thing.owner,
-                    type_flags: thing.type_flags, owner_signature: None, water_surface: None,
+                    type_flags: thing.type_flags, owner_signature: thing.owner_signature, water_surface: None,
                 };
                 Some((next, eye, is_player, move_state))
             });
@@ -12677,6 +12677,9 @@ impl Runtime {
             rt.queue_mode_sound(weapon, "deflected", at);
             rt.sith_puppet_play_mode(target, mode);
             rt.things[weapon].owner = Some(target);
+            // `004ed3f0:108`: the new owner's own serial (`+0x74`) is recorded with it, so the
+            // owner chain knows the bolt for the blocker's from here on.
+            rt.things[weapon].owner_signature = rt.signature.get(target).copied();
             rt.sith_cog_thing_send_message(target, None, "blocked");
         });
         state.vel = velocity;
@@ -16105,7 +16108,7 @@ impl Runtime {
             && let Ok(here) = usize::try_from(sector)
             && here < solids.sectors.len()
         {
-            let mover = crate::collide::MoveState { signature: None,
+            let mover = crate::collide::MoveState { signature: self.signature.get(i).copied(),
                 pos, sector: here, vel: thing.vel, remainder: [0.0; 3], phys_flags: thing.phys_flags,
                 kind: 3, move_type: 1, collide: self.collide_type(i, self.template_collide.get(&template).copied().unwrap_or(0)),
                 flags: thing.flags, attach: None, attach_flags: 0, owner: thing.owner, type_flags: thing.type_flags, owner_signature: thing.owner_signature,
@@ -17237,7 +17240,7 @@ impl Runtime {
                         || floor.thing.is_some_and(|hit| hit.thing >= self.things.len()) { continue; }
                     let thing = &self.things[saved.child];
                     let name = self.templates.get(saved.child).map(String::as_str).unwrap_or("");
-                    let mut state = crate::collide::MoveState { signature: None,
+                    let mut state = crate::collide::MoveState { signature: self.signature.get(saved.child).copied(),
                         pos: thing.pos, sector: usize::try_from(thing.sector).unwrap_or(0), vel: thing.vel,
                         remainder: [0.0; 3], phys_flags: thing.phys_flags,
                         kind: self.types.get(saved.child).copied().unwrap_or(0) as u32,
@@ -17245,7 +17248,7 @@ impl Runtime {
                         collide: self.collide_type(saved.child, self.template_collide.get(name).copied().unwrap_or(0)),
                         flags: thing.flags, attach: Some(floor), attach_flags: saved.flags,
                         owner: thing.owner,
-                        type_flags: thing.type_flags, owner_signature: None, water_surface: None,
+                        type_flags: thing.type_flags, owner_signature: thing.owner_signature, water_surface: None,
                     };
                     self.floor_transition(&mut state, None, Some(saved.child), true);
                     let thing = &mut self.things[saved.child];
