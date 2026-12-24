@@ -4821,18 +4821,22 @@ fn main() {
             );
             assert!(pov.is_some(), "`activated:` did not name a first-person model");
             assert!(vertices > 0, "the named first-person model is empty");
-            // The clip the cog asks for with `jkPlayPOVKey` must load too, or `draw_viewmodel` animates
-            // a pose it cannot find. `selected:` plays the mount clip; a shot plays the recoil.
-            let clip = rt.pov_key.get(&player).cloned();
-            let frames = clip
-                .as_ref()
-                .and_then(|name| gobs.read(name))
-                .map(|raw| key::parse(&String::from_utf8_lossy(&raw)))
-                .map(|key| key.frames)
-                .unwrap_or(0);
-            println!("weapons: its `jkPlayPOVKey` clip is {clip:?} -- {frames} frame(s)");
-            assert!(clip.is_some(), "no first-person clip was asked for");
-            assert!(frames > 0, "the named first-person clip has no frames");
+            // The clip the cog asks for with `jkPlayPOVKey` must be on the puppet's slots, or
+            // `draw_viewmodel` has no pose to draw. `selected:` plays the mount clip; a shot plays
+            // the recoil.
+            let clips: Vec<(String, usize)> = rt
+                .pov_tracks
+                .get(&player)
+                .into_iter()
+                .flatten()
+                .filter_map(|(_, track)| {
+                    let raw = gobs.read(&track.key)?;
+                    Some((track.key.clone(), key::parse(&String::from_utf8_lossy(&raw)).frames))
+                })
+                .collect();
+            println!("weapons: its `jkPlayPOVKey` slots hold {clips:?}");
+            assert!(!clips.is_empty(), "no first-person clip was asked for");
+            assert!(clips.iter().all(|(_, frames)| *frames > 0), "a first-person clip has no frames");
         }
         println!("--- weapons check passed ---");
         return;
@@ -14831,15 +14835,13 @@ struct Viewmodel {
     /// One entity per material the model's faces use (`rdModel3_DrawFace` draws each face with its
     /// own material): the entity, its material index, and the bitmap size its UVs divide by.
     parts: Vec<(Entity, i32, (f32, f32))>,
-    /// The `.key` the cog last asked for (`jkPlayPOVKey`), with the clip's own frame cursor. A
-    /// viewmodel clip is short (`bryvpst1.key` is one shot's recoil), so its meshes are rebuilt on
-    /// each new frame -- a handful of vertices, unlike a body puppet's.
-    key: Option<String>,
-    phase: f32,
-    /// Where the weapon sits in the view (`draw_viewmodel`). Zero: the authored origin, which is what
-    /// retail draws with (`jkPlayer_DrawPov`), so only the `BK_VIEW` capture override moves it.
+    /// The puppet's slots as last drawn (`jkPlayPOVKey`): each track's key, frame and level. A
+    /// moved one re-poses the parts. A viewmodel clip is short (`bryvpst1.key` is one shot's
+    /// recoil), so its meshes are rebuilt on each new frame: a handful of vertices, unlike a body
+    /// puppet's.
+    tracks: Vec<(String, u32, u32, [i32; 2])>,
+    /// Where the weapon sits in the view (`draw_viewmodel`): the negated eye offset.
     base: Vec3,
-    frame: i32,
     /// `jkPlayer_DrawPov`'s sway phase, in degrees: the engine keeps it in a file global beside the
     /// waggle it is built from, so it outlives a weapon swap.
     sway_phase: f32,
@@ -22545,20 +22547,6 @@ fn model_mesh_posed(
     model_mesh_posed_aim(model, material, tex_size, key, 0.0)
 }
 
-/// `model_mesh_posed` with the keyframe's **rotations only**: the model keeps its own rest node
-/// positions and takes the clip's joint orientations. The first-person mount's key moves the hand
-/// (`pos`) as well, and applying the full frame puts the held model off the right edge of the view
-/// (measured in round 279: 669 lit pixels at x 1059..1084 of 1024). This isolates the orientation
-/// from the translation so the two can be compared on a rendered frame.
-fn model_mesh_posed_rot(
-    model: &tdo::Model,
-    material: i32,
-    tex_size: (f32, f32),
-    key: Option<(&key::Key, f32)>,
-) -> Mesh {
-    model_mesh_posed_with(model, material, tex_size, key, 0.0, true)
-}
-
 /// `model_mesh_posed` plus the head aim: `head_pitch` is degrees and is applied to the `k_neck` and
 /// `k_head` nodes (0.5x and 0.3x, the engine's two joint-angle scales).
 fn model_mesh_posed_aim(
@@ -22568,7 +22556,7 @@ fn model_mesh_posed_aim(
     key: Option<(&key::Key, f32)>,
     head_pitch: f32,
 ) -> Mesh {
-    model_mesh_posed_with(model, material, tex_size, key, head_pitch, false)
+    model_mesh_posed_with(model, material, tex_size, key, head_pitch)
 }
 
 /// `model_mesh_posed_aim` with the pose from the runtime's blended tracks
@@ -22584,24 +22572,15 @@ fn model_mesh_posed_tracks(
     posed_mesh(model, material, tex_size, &mut world, head_pitch)
 }
 
-/// The shared body of `model_mesh_posed_aim` and `model_mesh_posed_rot`.
+/// The shared body of `model_mesh_posed` and `model_mesh_posed_aim`.
 fn model_mesh_posed_with(
     model: &tdo::Model,
     material: i32,
     tex_size: (f32, f32),
     key: Option<(&key::Key, f32)>,
     head_pitch: f32,
-    rot_only: bool,
 ) -> Mesh {
-    let (clip, at) = match key {
-        Some((k, f)) => (Some(k), f),
-        None => (None, 0.0),
-    };
-    let mut world = if rot_only {
-        tdo::pose_nodes_rot_only(model, clip, at)
-    } else {
-        tdo::pose_nodes(model, clip, at)
-    };
+    let mut world = tdo::pose_nodes(model, key.map(|(k, f)| k), key.map_or(0.0, |(_, f)| f));
     posed_mesh(model, material, tex_size, &mut world, head_pitch)
 }
 
@@ -23651,6 +23630,7 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
                                 key: rt.keys.get(&track.key)?,
                                 frame: if fading { track.frame } else { track.frame.floor() },
                                 level: track.level,
+                                priority: track.priority,
                             },
                         })
                     })
@@ -26782,18 +26762,6 @@ fn rotate_quat(pitch: f32, yaw: f32, roll: f32) -> Quat {
     ))
 }
 
-/// The frame a POV clip shows at `phase`, in frames. A one-shot clip (`looping == false`) holds its
-/// last frame; a looping clip wraps. `bryvmnt.key` is a mount the cog plays with loop 0, so wrapping
-/// it replayed the weapon's raise from frame 0 and made the viewmodel flicker.
-fn pov_clip_frame(phase: f32, frames: usize, looping: bool) -> i32 {
-    let last = frames.max(1) as f32 - 1.0;
-    if looping {
-        (phase % (last + 1.0)).floor() as i32
-    } else {
-        phase.floor().min(last) as i32
-    }
-}
-
 /// The sway phase one frame later: `phase += clamp(moved, 0.02) * rate`, and back to zero as soon as
 /// that product is zero (a cog ends a recoil with `jkSetWaggle(thing, '0 0 0', 0)`). `moved` is the
 /// distance the body actually covered this frame (`thing + 0x264`), not the velocity.
@@ -26804,10 +26772,10 @@ fn pov_sway_step(phase: f32, moved: f32, rate: f32) -> f32 {
 
 /// The first-person weapon model a weapon cog named with `jkSetPOVModel`.
 ///
-/// The engine draws the cog's `povModel` (the bryar's is `bryv.3do`) in front of the eye and plays
-/// its `jkPlayPOVKey` keyframe on it. This draws the model, held off the view like a weapon in hand,
-/// and follows `jkSetWaggle`'s sway. It is one mesh per weapon change, rebuilt only when the name
-/// changes, because a `.3do` parse and pose per frame would cost more than it shows.
+/// `jkPlayer_DrawPov` (`0x4051e0`) draws the cog's `povModel` (the bryar's is `bryv.3do`) with the
+/// camera's orientation, the eye offset's translation and the sway, posed by its own puppet's slots
+/// (`jkPlayPOVKey`). This does the same: one entity per material, posed whenever a slot's clock or
+/// level moves, because a `.3do` parse on every frame would cost more than it shows.
 fn draw_viewmodel(
     mut commands: Commands,
     archives: Option<Res<Archives>>,
@@ -26823,7 +26791,6 @@ fn draw_viewmodel(
     // The weapon rides the viewmodel camera, so its transform is the local one the camera sees.
     cam: Query<(Entity, &GlobalTransform, &Projection, &Camera), With<WorldCamera>>,
     mut tick: Local<u32>,
-    mut last_clock: Local<f32>,
 ) {
     let (Some(gobs), Some(sim), Some(view)) = (archives, sim, view.as_mut()) else { return };
     // `jkPlayer_DrawPov` (`004051e0:28-29`) draws the weapon only from the POV camera, and only
@@ -26832,14 +26799,6 @@ fn draw_viewmodel(
     for mut visibility in &mut visibility {
         *visibility = if pov { Visibility::Visible } else { Visibility::Hidden };
     }
-    // `BK_VIEW=x,y,z`: an explicit placement for framing a capture. Without it the weapon is
-    // placed from the model's own geometry (see the spawn below), which is what makes a pistol and
-    // a rifle frame themselves without a table of magic numbers.
-    let view_override = std::env::var("BK_VIEW").ok().and_then(|v| {
-        let n: Vec<f32> = v.split(",").filter_map(|p| p.trim().parse().ok()).collect();
-        (n.len() == 3).then_some(Vec3::new(n[0], n[1], n[2]))
-    });
-
     let want = {
         let rt = sim.world.borrow();
         let player = rt.player_thing();
@@ -26850,12 +26809,46 @@ fn draw_viewmodel(
             .filter(|_| !crate::runtime::Runtime::is_saber(&weapon))
             .cloned()
     };
+    // `jkPlayer_DrawPov` (`004051e0:79-84`) pre-translates the POV matrix by the negated
+    // `thing + 0x168`: the player's `eyeoffset=(x/y/z)` (`sithActor_ParseArg` `0x4ed7e0`, case
+    // `0x35`), the vector `sithCamera_Update` (`004c56b0:102`) puts the eye at above the body. The
+    // model is therefore drawn `eyeoffset` below the eye, and the sway below turns it about the eye.
+    // The port keeps the offset's height on the body (`walkplayer`: 0.037); its x and y are 0 in
+    // every shipped player template.
+    view.base = Vec3::new(0.0, -player.as_ref().map_or(0.0, |player| player.body.eye), 0.0);
+    // The puppet's slots (`jkPlayPOVKey`), read as `animate_actors` reads a body's: the key, the
+    // track's frame clock and its level. The signature says when one moved, and only then, or for a
+    // new weapon, are the keys cloned out of the runtime: no borrow is held across the frame,
+    // because the schedule runs its systems on several threads.
+    let signature: Vec<(String, u32, u32, [i32; 2])> = {
+        let rt = sim.world.borrow();
+        rt.pov_tracks
+            .get(&rt.player_thing())
+            .into_iter()
+            .flatten()
+            .map(|(_, track)| (track.key.clone(), track.frame.to_bits(), track.level.to_bits(), track.priority))
+            .collect()
+    };
+    let owned: Vec<(key::Key, f32, f32, [i32; 2])> = if signature != view.tracks || want != view.name {
+        let rt = sim.world.borrow();
+        signature
+            .iter()
+            .filter_map(|(name, frame, level, priority)| {
+                Some((rt.keys.get(name)?.clone(), f32::from_bits(*frame), f32::from_bits(*level), *priority))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let tracks: Vec<tdo::Track> = owned
+        .iter()
+        .map(|(key, frame, level, priority)| tdo::Track { key, frame: *frame, level: *level, priority: *priority })
+        .collect();
     // `jkPlayer_DrawPov`: the weapon is swayed by a rotation about the eye, built from the waggle the
     // current weapon cog set (`jkSetWaggle`: three amplitudes in degrees and a phase rate), the
     // distance the body actually moved this frame (`thing + 0x264`) and its speed over `maxvel`
     // (`thing + 0x21c`). The phase lives on the view model because the engine keeps it in a file
-    // global, so it survives a weapon swap. `thing + 0x168`'s eye offset is zero, so the eye is the
-    // rotation's centre.
+    // global, so it survives a weapon swap.
     let (amp, rate) = {
         let rt = sim.world.borrow();
         let player = rt.player_thing();
@@ -26882,90 +26875,36 @@ fn draw_viewmodel(
     *tick += 1;
     if std::env::var_os("BK_VIEWMODEL_TRACE").is_some() && (*tick % 60 == 0 || *tick < 4) {
         eprintln!(
-            "viewmodel-trace: frame {} want {want:?} name {:?} parts {} key {:?} sway-phase {:.4} moved {moved:.4} speed {speed_norm:.3} base {:?}",
-            *tick, view.name,
+            "viewmodel-trace: frame {} want {want:?} name {:?} parts {} tracks {:?} sway-phase {:.4} moved {moved:.4} speed {speed_norm:.3} base {:?}",
+            *tick,
+            view.name,
             view.parts.len(),
-            view.key,
+            signature,
             view.sway_phase,
             view.base
         );
     }
+    // The weapon rides the view in camera space: `T(-eyeoffset)` first, then the sway about the eye.
+    let local = Transform { translation: sway * view.base, rotation: sway, ..default() };
     if want == view.name && (want.is_none() || !view.parts.is_empty()) {
-        // Same weapon: the sway moves, and a `jkPlayPOVKey` clip advances if the cog started one.
-        let (key, looping, clock) = {
-            let rt = sim.world.borrow();
-            let player = rt.player_thing();
-            // The POV clip is a **skeleton** track (`K_Rshouldr`/`K_Rhand` in `bryvmnt.key`). The
-            // `.3do` parser now keeps each node's `hnodename`, but applying the mount's last frame
-            // still leaves the weapon off the right edge (measured: 669 pixels at x 1059..1084,
-            // against the fitted rest pose's x 473..714), so the rest pose stays until the clip's
-            // frame direction/rest-pose relation is settled.
-            // `BK_POV_CLIP=1` re-enables the POV mount/fire clip for measurement; the shipped
-            // view keeps the rest pose until the model frame is reconciled.
-            let static_pose = std::env::var_os("BK_POV_CLIP").is_none();
-            // The clip cursor advances by the **frame delta**. It used to advance by the absolute
-            // world clock, so a mount animation (which is meant to play once) replayed faster and
-            // faster as the level clock grew — the viewmodel visibly flickered.
-            let now = rt.time;
-            let dt = (now - *last_clock).clamp(0.0, 0.1);
-            *last_clock = now;
-            (
-                (!static_pose).then(|| rt.pov_key.get(&player).cloned()).flatten(),
-                (!static_pose) && rt.pov_key_loop.get(&player).copied().unwrap_or(false),
-                dt,
-            )
-        };
-        // A new clip restarts from its first frame; the same clip keeps its cursor.
-        if key != view.key {
-            view.key = key;
-            view.phase = 0.0;
-            view.frame = -1;
-        }
-        if let Some(name) = view.key.clone()
-            && let Some(keyfile) = gobs
-                .0
-                .read(&name)
-                .map(|raw| key::parse(&String::from_utf8_lossy(&raw)))
-        {
-            let last = keyfile.frames.max(1) as f32 - 1.0;
-            let frame = pov_clip_frame(view.phase, keyfile.frames, looping);
-            if frame != view.frame {
-                view.frame = frame;
-                if std::env::var_os("BK_VIEWMODEL_TRACE").is_some() {
-                    eprintln!("viewmodel-trace: clip {name} frame {frame} phase {:.2} loop {looping}", view.phase);
+        // Same weapon: the sway moves, and a slot whose clock or level moved re-poses the parts.
+        // A viewmodel clip is short (`bryvpst1.key` is one shot's recoil), so its meshes are
+        // rebuilt on each new frame: a handful of vertices, unlike a body puppet's.
+        if signature != view.tracks {
+            view.tracks = signature;
+            if let Some(raw) = view.name.as_ref().and_then(|name| gobs.0.read(name)) {
+                let model = tdo::parse(&String::from_utf8_lossy(&raw));
+                // Every material part is rebuilt from its own slice of the same pose, because
+                // each part is a separate mesh with its own material index.
+                for (entity, material, tex_size) in view.parts.clone() {
+                    let posed = model_mesh_posed_tracks(&model, material, tex_size, &tracks, 0.0);
+                    commands.entity(entity).insert(Mesh3d(meshes.add(posed)));
                 }
-                if let Some(raw) = gobs.0.read(&name.replace(".key", ".3do")).or_else(|| {
-                    // The model is the weapon's, not the clip's: reuse the one already drawn.
-                    view.name.as_ref().and_then(|n| gobs.0.read(n))
-                }) {
-                    let model = tdo::parse(&String::from_utf8_lossy(&raw));
-                    // Every material part is rebuilt from its own slice of the same pose, because
-                    // each part is a separate mesh with its own material index.
-                    // `BK_POV_ROT_ONLY=1` poses the mount's rotations on the model's own rest
-                    // positions: the full key frame's `pos` moves the hand far enough to leave the
-                    // view, so the two halves are captured separately before one is chosen.
-                    let rot_only = std::env::var_os("BK_POV_ROT_ONLY").is_some();
-                    for (entity, material, tex_size) in view.parts.clone() {
-                        let posed = if rot_only {
-                            model_mesh_posed_rot(&model, material, tex_size, Some((&keyfile, frame as f32)))
-                        } else {
-                            model_mesh_posed(&model, material, tex_size, Some((&keyfile, frame as f32)))
-                        };
-                        commands.entity(entity).insert(Mesh3d(meshes.add(posed)));
-                    }
-                }
-            }
-            if looping || view.phase < last {
-                view.phase += keyfile.fps * clock;
             }
         }
         for (entity, _, _) in view.parts.clone() {
             if let Ok(mut transform) = drawn.get_mut(entity) {
-                // Camera-local: right is +X, up is +Y, forward is -Z. Retail pre-multiplies the sway
-                // rotation into the POV matrix, so it turns the weapon about the eye; a `BK_VIEW`
-                // offset rides that rotation rather than staying put.
-                transform.translation = sway * view.base;
-                transform.rotation = sway;
+                *transform = local;
             }
         }
         return;
@@ -26973,7 +26912,8 @@ fn draw_viewmodel(
     if std::env::var_os("BK_VIEWMODEL_TRACE").is_some() {
         eprintln!(
             "viewmodel-trace: respawn at frame {}: old {:?} ({} part(s)) -> {want:?}",
-            *tick, view.name,
+            *tick,
+            view.name,
             view.parts.len()
         );
     }
@@ -26981,6 +26921,7 @@ fn draw_viewmodel(
         commands.entity(entity).despawn();
     }
     view.name = want.clone();
+    view.tracks = signature.clone();
     let Some(name) = want else { return };
     let Some(raw) = gobs.0.read(&name) else {
         println!("viewmodel: `{name}` is not in the archives");
@@ -27014,38 +26955,14 @@ fn draw_viewmodel(
     let Some((camera, camera_rot, _projection, camera_component)) = cam.iter().next() else {
         return;
     };
-    // The weapon is drawn **exactly as authored**, in camera space — which is what retail does:
-    // `jkPlayer_DrawPov` builds its matrix from the camera's own view, pre-translates the negated eye
-    // offset (`thing + 0x168`, which nothing writes, so it is zero) and pre-multiplies a small sway
-    // rotation, then `rdThing_Draw`s the model with it. `rdModel3_Draw` applies no scale and no
-    // offset of its own. `--model bryv.3do` shows what the author put there: x 0.020..0.032 (right of
-    // the eye), y −0.033..−0.007 (below it), z −0.062..0.010 (in front of it) — a bottom-right gun at
-    // arm's length. The old code recentred that box on the origin and scaled it to fill a fraction of
-    // the view, on the assumption that a 0.07-unit model had to be enlarged; the model is authored at
-    // that size *because* it sits 0.06 units from the eye.
-    // The engine's POV thing sits at the player's hand, not at the eye: the authored `bryv.3do`
-    // box (x 0.020..0.032, y -0.033..-0.007) needs the hand's offset to frame the held weapon.
-    // Measured against retail's isolated weapon mask (the fist-vs-bryar capture pair). The
-    // authoritative `jkPlayer_DrawPov` transform is `view * pretranslate(-eye) * sway`; applying it
-    // alone still leaves this model's rest frame off the right edge (4,172 edge pixels in the
-    // measurement), so the fitted hand offset remains until the POV model frame is reconciled.
-    view.base = view_override.unwrap_or(Vec3::from(VIEW_BASE));
-    // `BK_VIEW_SCALE`: the POV model's drawn scale. The authored `bryv.3do` box is 0.012 x 0.026 x
-    // 0.072 units and the model sits at that distance from the eye, which draws it several times
-    // retail's size on screen; the engine's own factor is not recovered, so the value is fitted
-    // against retail's armed frame (same pose, weapon isolated) rather than assumed.
-    let view_scale = std::env::var("BK_VIEW_SCALE")
-        .ok()
-        .and_then(|v| v.trim().parse::<f32>().ok())
-        .unwrap_or_else(viewmodel_scale);
-    let local = Transform {
-        translation: sway * view.base,
-        // `model_mesh` already converts the file's frame to the renderer's. The rotation is the sway
-        // `jkPlayer_DrawPov` pre-multiplies into the POV matrix.
-        scale: Vec3::splat(view_scale),
-        rotation: sway,
-        ..default()
-    };
+    // The weapon is drawn **exactly as authored**, in camera space, at the engine's own size:
+    // `rdModel3_Draw` applies no scale and no offset of its own, and `jkPlayer_DrawPov`'s matrix is
+    // the camera's orientation with the eye offset's translation and the sway. The old code
+    // recentred the rest pose's box on the origin, scaled it and then moved it by an offset fitted
+    // to a retail frame: the rest pose is never what the engine shows. `jkPlayPOVKey` poses the
+    // model from its first `selected` on (the mount's last frame is the held pose), and with the
+    // eye offset that puts the bryar's muzzle at the bottom of the view, just right of centre,
+    // where retail's level-2 spawn frame has it.
     let mut parts = Vec::new();
     for index in used {
         let mat_name = model
@@ -27061,19 +26978,7 @@ fn draw_viewmodel(
             .as_ref()
             .map(|bitmap| (bitmap.width as f32, bitmap.height as f32))
             .unwrap_or((1.0, 1.0));
-        let mesh_data = model_mesh(&model, index, tex_size);
-        // `rdModel3_Draw` culls each mesh when its bounding sphere is outside the frustum; a part
-        // whose vertices reach the eye plane (`HND-WRT`, the wrist) projects a tall sliver at the
-        // right edge here because this build culls per entity only. Drop a part that does not clear
-        // the near plane.
-        if let Some(bevy::mesh::VertexAttributeValues::Float32x3(points)) =
-            mesh_data.attribute(Mesh::ATTRIBUTE_POSITION)
-        {
-            let nearest = points.iter().map(|p| p[2]).fold(f32::MIN, f32::max);
-            if nearest > -0.005 {
-                continue;
-            }
-        }
+        let mesh_data = model_mesh_posed_tracks(&model, index, tex_size, &tracks, 0.0);
         if std::env::var_os("BK_VIEWMODEL_TRACE").is_some()
             && let Some(bevy::mesh::VertexAttributeValues::Float32x3(points)) =
                 mesh_data.attribute(Mesh::ATTRIBUTE_POSITION)
@@ -35937,120 +35842,8 @@ mod plan_view_tests {
     }
 }
 
-/// Where the POV weapon sits in the view frame (a hand offset on top of the authored coordinates).
-///
-/// Fitted against a **same-pose retail measurement with the HUD off** (`BK_NO_HUD=1`, level 1's
-/// `spawn_pose`, both sides in the 1170x730 box retail's fullscreen crop shows). The authored box is
-/// `bryv.3do`'s own z -0.062..+0.010 against the eye: the camera sat *inside* the arm and gun, so the
-/// near plane sliced a slab out of the model and the weapon covered 11.9 % of the lower band against
-/// retail's 4.0 %. The offset below clears the eye plane (nearest vertex z -0.092) and lands the mask at
-/// 2.5 % of the band, bottom-anchored, which is retail's shape.
-const VIEW_BASE: [f32; 3] = [-0.026, -0.02, -0.03];
-
-/// The POV model's drawn scale. The engine applies none of its own (`rdModel3_Draw`), so the authored
-/// `bryv.3do` box (0.012 x 0.026 x 0.072 units) at its authored distance from the eye draws the weapon
-/// several times retail's size; this factor is fitted against retail's armed frame at the same pose.
-const VIEW_SCALE: f32 = 1.0;
-
-/// Drawing scale for the first-person weapon: `BK_VIEW_SCALE` overrides it for measurement.
-fn viewmodel_scale() -> f32 {
-    env_f32("BK_VIEW_SCALE", VIEW_SCALE)
-}
-
 #[cfg(test)]
-mod viewmodel_framing_tests {
-    use super::VIEW_BASE;
-
-    /// `bryv.3do`'s drawn geometry, measured by `--model bryv.3do`: the bounding box over the vertices
-    /// of the picked geoset after the node transforms, in model units (`[min, max]`). The engine draws
-    /// a first-person weapon with the camera's own matrix and no placement of its own
-    /// (`jkPlayer_DrawPov`; `rdModel3_Draw` applies no scale or offset), so these authored numbers are
-    /// the framing — this check is what the old recentre-and-scale guess got wrong twice.
-    const BRYV: ([f32; 3], [f32; 3]) = ([0.020, -0.033, -0.062], [0.032, -0.007, 0.010]);
-
-    /// The projection the world camera actually draws with at a 4:3 window: `vertical_fov` derives
-    /// the vertical angle from the engine's 90-degree horizontal one, so this is not a made-up number
-    /// (the old `1.02` rad here was 58 degrees and never matched the render).
-    const ASPECT: f32 = 4.0 / 3.0;
-
-    #[test]
-    fn the_authored_weapon_box_lands_in_the_lower_right_corner() {
-        let (lo, hi) = BRYV;
-        let fov = super::vertical_fov(ASPECT);
-        let half = (fov * 0.5).tan();
-        let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
-        let (mut min_y, mut max_y) = (f32::MAX, f32::MIN);
-        let mut seen = 0;
-        for x in [lo[0], hi[0]] {
-            for y in [lo[1], hi[1]] {
-                for z in [lo[2], hi[2]] {
-                    // Behind (or on) the eye's near plane: not drawn.
-                    if -z <= super::NEAR_PLANE {
-                        continue;
-                    }
-                    let ndc_x = x / (-z * half * ASPECT);
-                    let ndc_y = y / (-z * half);
-                    min_x = min_x.min(ndc_x);
-                    max_x = max_x.max(ndc_x);
-                    min_y = min_y.min(ndc_y);
-                    max_y = max_y.max(ndc_y);
-                    seen += 1;
-                }
-            }
-        }
-        assert!(seen >= 4, "no part of the weapon is in front of the eye");
-        // In frame, in the lower-right quadrant: right of centre and below it.
-        assert!(
-            min_x > -1.0 && max_x < 1.0 && min_y > -1.0 && max_y < 1.0,
-            "the authored box leaves the frame: x {min_x:.2}..{max_x:.2}, y {min_y:.2}..{max_y:.2}"
-        );
-        assert!(
-            max_x > 0.0 && min_y < 0.0,
-            "the authored box is not in the lower-right corner: x {min_x:.2}..{max_x:.2}, y {min_y:.2}..{max_y:.2}"
-        );
-        // Big enough to read as the weapon, not a speck: it covers a real part of the view.
-        // The drawn weapon (authored box + the hand offset) must land in retail's measured band: its top
-        // was y 337 of 731 in the same-pose retail frame (NDC +0.078), so the check pins "near the middle,
-        // not over it" instead of the below-centre rule an earlier round invented from a player report.
-        // The invariant that was actually broken: the offset must put the whole box in front of the
-        // eye, not straddle it. The authored box's near corner is `lo[2]`, and `VIEW_BASE[2]` moves it
-        // away; a camera left inside the model is what the near plane turned into a slab.
-        let nearest_z = lo[2] + VIEW_BASE[2];
-        assert!(
-            nearest_z < -super::NEAR_PLANE,
-            "the camera is still inside the weapon: nearest vertex z {nearest_z:.3} against near plane {}",
-            super::NEAR_PLANE
-        );
-        let drawn_top = hi[1] + VIEW_BASE[1];
-        let drawn_ndc_y = drawn_top / (-nearest_z * half);
-        assert!(
-            drawn_ndc_y <= 0.0,
-            "the drawn weapon reaches above the centre line: top NDC {drawn_ndc_y:.2}"
-        );
-        assert!(
-            (max_x - min_x) > 0.15 || (max_y - min_y) > 0.15,
-            "the authored box is a speck: {:.2} by {:.2} of the frame",
-            max_x - min_x,
-            max_y - min_y
-        );
-    }
-
-    /// `bryvmnt.key` has 13 frames (0..12) and the cog plays it with loop 0
-    /// (`jkPlayPOVKey(player, mountAnim, 0, 0x14)`), so the clip must hold frame 12 rather than wrap to
-    /// 0. Wrapping replayed the weapon's raise every 0.8 s and made the viewmodel flicker; this is the
-    /// rule the draw system uses now.
-    #[test]
-    fn a_one_shot_pov_clip_holds_its_last_frame() {
-        assert_eq!(super::pov_clip_frame(0.0, 13, false), 0);
-        assert_eq!(super::pov_clip_frame(1.9, 13, false), 1);
-        assert_eq!(super::pov_clip_frame(12.9, 13, false), 12);
-        assert_eq!(super::pov_clip_frame(13.0, 13, false), 12);
-        assert_eq!(super::pov_clip_frame(30.0, 13, false), 12);
-        // A looping clip still wraps; the old code applied this to every clip.
-        assert_eq!(super::pov_clip_frame(13.0, 13, true), 0);
-        assert_eq!(super::pov_clip_frame(12.5, 13, true), 12);
-    }
-
+mod viewmodel_sway_tests {
     /// The engine basis with pitch and roll at zero is a **positive** rotation about Z: a drawn
     /// thing's pose must use `thing_quat` (or `from_rotation_z(+yaw)`), never `(-yaw)`, which mirrors
     /// the model about its facing — the form the runtime pose paths used until round 316.
@@ -36105,39 +35898,6 @@ mod viewmodel_framing_tests {
         ));
     }
 
-    /// The sway is a **rotation about the eye**, not a translation: `jkPlayer_DrawPov` pre-multiplies it
-    /// into the POV matrix. At the bryar's full firing waggle (`jkSetWaggle(player, '10.0 7.0 0.0',
-    /// 350)`) with the body at `maxvel`, the authored box's corners move by at most a centimetre of
-    /// level units (≈ the 10-degree amplitude over the box's 0.06-unit reach), and the rotation itself
-    /// is in degrees, not radians. The old code passed `amp[0]` to a **translation** — 10 level units,
-    /// a thousand times further than any corner can be from the eye — which this bounds out.
-    #[test]
-    fn the_full_firing_waggle_rotates_the_box_about_the_eye_by_its_amplitude() {
-        let [pitch, yaw, roll] = super::pov_sway_deg(0.0, [10.0, 7.0, 0.0], 1.0);
-        assert!(
-            pitch.abs() <= 10.0 + 1e-3 && yaw.abs() <= 7.0 + 1e-3,
-            "the bryar's waggle is in degrees, not radians: {pitch} {yaw} {roll}"
-        );
-        let sway = super::rotate_quat(pitch, yaw, roll);
-        let angle = sway.to_axis_angle().1.to_degrees();
-        assert!(angle <= 12.0 + 1e-3, "the sway turned the weapon {angle} degrees");
-        let (lo, hi) = BRYV;
-        let mut furthest = 0.0f32;
-        for x in [lo[0], hi[0]] {
-            for y in [lo[1], hi[1]] {
-                for z in [lo[2], hi[2]] {
-                    let p = bevy::math::Vec3::new(x, y, z);
-                    furthest = furthest.max((sway * p - p).length());
-                }
-            }
-        }
-        // A rotation of an 0.06-unit model by 12 degrees moves a corner at most 0.0126;
-        // the old translation moved it by the amplitude itself (10 units).
-        assert!(
-            furthest <= 0.02,
-            "the sway moved a corner {furthest:.3} units — that is a translation, not a rotation"
-        );
-    }
 }
 
 #[cfg(test)]

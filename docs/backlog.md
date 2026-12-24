@@ -42,7 +42,10 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
    `jkSaber_UpdateCollision` and the `PlayKey` verb reads its words as the engine does. The ignition and retract
    are ported too (`jkSaber_UpdateLength` `0x40b6d0:8-61`: 0.3 units of blade a second, lit when fully out;
    the blade is no longer tied to `jkDisableSaber`, so a drawn saber shows before its first fire). What
-   remains is the weapon thing itself (`sithWeapon_SyncPuppet`'s mount wait) and the first-person hilt. The original finding:
+   remains is the weapon a carried body shows in its hand (`jkSetWeaponMesh` `0x40a4f0`, drawn by
+   `jkPlayer_renderSaberWeaponMesh` `0x405520`) and the saber's own hilt in the first person. The
+   first-person weapon is drawn where `jkPlayer_DrawPov` puts it, on its own puppet's slots.
+   The original finding:
    An actor's arming is ported too: a live dark Jedi with a saber takes armed mode 2 and the extend
    bit on every pass of `saberfighting` (`0040fabc-0040faec`, `saberfighting_arms_a_live_body_with_its_saber_block`);
    its dead arm (`thingflags & 0x202`) is dead content, `sithAI_Process` (`0x4e9e20`) admitting no `0x202` body.
@@ -189,7 +192,7 @@ and in the save, the saber head's blade test):
 
 | Item | Engine | Size |
 |---|---|---|
-| No weapon thing of the shooter's own: an unplaced shot now leaves the shooter's position as `sithWeapon_WeaponFireProjectile` leaves it (`004d45a0:26-29`), but the weapon thing's own position, mount and puppet (`sithWeapon_SyncPuppet`'s model) are not modelled | `sithWeapon_FireProjectile` `0x4d5f20` | L |
+| No weapon thing of the shooter's own: an unplaced shot now leaves the shooter's position as `sithWeapon_WeaponFireProjectile` leaves it (`004d45a0:26-29`). The mount and the first-person puppet are modelled (`sithWeapon_SyncPuppet`, `jkPlayer_DrawPov`); what is left is the weapon thing's own position for a placed shot | `sithWeapon_FireProjectile` `0x4d5f20` | S |
 | A vertical wall's polygon coverage is a 2D mask in the port's sweep, so the reach test's wall crossing is held only for the floor face | `sithAI_sub_4EB300` `0x4eb300`, its `0x2102` sweep | S |
 | `--walk all`'s nine off-path lines sit outside the worst-drop and stray bounds; each records its own outcome instead | none (the check, not the port) | S |
 | A face changed by `SetFaceType` or `SetSurfaceMat` draws from an entity built once: a cel animation, a scroll or a light change on it does not reach it, and it keeps a standard material under the level shader | the surface pass of `sithRender_Draw` `0x4c63b0` | M |

@@ -1994,6 +1994,12 @@ pub struct CarryOver {
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeyTrack {
     pub key: String,
+    /// The track's two hierarchy levels (`rdPuppet_AddTrack` `0x43e780`: `puppet + 8` and `+ 0xc`):
+    /// the verb's third argument (`PlayKey(thing, key, priority, flags)`) or a puppet row's own
+    /// low and high, and two above it for the nodes whose type meets the key's. The pose builder
+    /// blends the highest level alone while its levels reach 1, and the next under it as that
+    /// falls (`rdPuppet_BuildJointMatrices` `0x43eeb0`).
+    pub priority: [i32; 2],
     pub flags: u32,
     pub frame: f32,
     /// The blend level (`+0x18`): 0 at `rdPuppet_AddTrack`, 1 after `rdPuppet_PlayTrack`. It
@@ -2013,11 +2019,19 @@ impl KeyTrack {
     /// end (`0x20`), `0x20` fades it (`0x80`), `0x4` pauses there (`0x40`); flag `0x1` stops the
     /// clock; `0x10` plays at once (`rdPuppet_PlayTrack`, level 1) and without it the track fades
     /// in over 0.1 s (`rdPuppet_FadeInTrack`).
-    pub fn start(existing: Option<&KeyTrack>, key: String, flags: u32) -> KeyTrack {
+    pub fn start(existing: Option<&KeyTrack>, key: String, flags: u32, priority: [i32; 2]) -> KeyTrack {
         let reset = flags & 8 != 0 && existing.is_some_and(|track| track.key == key);
         let mut track = match existing.filter(|_| reset) {
-            Some(track) => KeyTrack { frame: 0.0, paused: false, flags: 3, ..track.clone() },
-            None => KeyTrack { key: key.clone(), flags: 1, frame: 0.0, level: 0.0, rate: 1.0, paused: false },
+            Some(track) => KeyTrack { frame: 0.0, paused: false, flags: 3, priority, ..track.clone() },
+            None => KeyTrack {
+                key: key.clone(),
+                priority,
+                flags: 1,
+                frame: 0.0,
+                level: 0.0,
+                rate: 1.0,
+                paused: false,
+            },
         };
         let status = if flags & 2 != 0 {
             0x20
@@ -2522,12 +2536,11 @@ fn saber_attack(
     Some((damage, mode, arg(3 + entry * 3)))
 }
 
-/// `jkPlayPOVKey`'s flags word, as `sithPuppet_PlayKey` turns it into a track status: `0x4` holds
-/// the last frame, `0x20` fades the track out at its end, `0x2` ends it through the callback. A clip
-/// that sets none of those loops. The shipped calls are mount `0x14` (hold), fire `0x38` (fade) and
-/// dismount `0x18` (neither bit, so the engine loops it until the weapon switch replaces it).
-fn pov_key_loops(flags: u32) -> bool {
-    flags & 0x26 == 0
+/// `rdPuppet_FadeOutTrack` (`0x43e9b0`): the track fades out at `1 / seconds` a step, or at once
+/// when the time is not above zero.
+fn fade_out_track(track: &mut KeyTrack, seconds: f32) {
+    track.flags = track.flags & !4 | 8;
+    track.rate = if 0.0 < seconds { 1.0 / seconds } else { 1.0 };
 }
 
 
@@ -3173,14 +3186,11 @@ pub struct Runtime {
     /// unit of movement (`jkPlayer_SetWaggle(thing, velocities, rate)`); `jkPlayer_DrawPov` uses both.
     pub weapon_mesh: BTreeMap<usize, String>,
     pub pov_model: BTreeMap<usize, String>,
-    pub pov_key: BTreeMap<usize, String>,
-    /// Whether the `jkPlayPOVKey` clip loops, from the verb's **fourth** argument (the flags word).
-    /// The third argument is the start frame (the mount passes 0, the fire clip 1). The mount flags
-    /// `0x14` and the fire flags `0x38` both clear `0x26`, so both play once -- `0x4` is the
-    /// hold-last "no loop" status, `0x20` the fade/callback status, `0x2` the end-callback status
-    /// (`sithPuppet_PlayKey`/`rdPuppet_AdvanceTrack`). This build used to loop every clip, so the
-    /// mount animation replayed from its first frame and the weapon flickered out and back.
-    pub pov_key_loop: BTreeMap<usize, bool>,
+    /// The first-person model's own puppet, its four slots as [`Runtime::key_tracks`] keeps a
+    /// body's: `jkPlayer_SetPovModel` (`0x405190`) makes it (`rdPuppet_New`), `jkPlayPOVKey`
+    /// (`0x40a620`) plays on it through `sithPuppet_PlayKey`, and `jkPlayer_DrawPov` (`0x4051e0:35`)
+    /// is what advances it. Keyed by the player thing.
+    pub pov_tracks: BTreeMap<usize, BTreeMap<u8, KeyTrack>>,
     pub waggle: BTreeMap<usize, [f32; 3]>,
     pub waggle_rate: BTreeMap<usize, f32>,
     /// `.key` name -> frame count, for `GetKeyLen`. The loader fills it.
@@ -4293,8 +4303,7 @@ impl Runtime {
             super_flags: 0,
             weapon_mesh: BTreeMap::new(),
             pov_model: BTreeMap::new(),
-            pov_key: BTreeMap::new(),
-            pov_key_loop: BTreeMap::new(),
+            pov_tracks: BTreeMap::new(),
             waggle: BTreeMap::new(),
             waggle_rate: BTreeMap::new(),
             key_lengths: BTreeMap::new(),
@@ -5306,8 +5315,7 @@ impl Runtime {
         self.last_sound.retain(|(thing, _), _| *thing != index);
         self.weapon_mesh.remove(&index);
         self.pov_model.remove(&index);
-        self.pov_key.remove(&index);
-        self.pov_key_loop.remove(&index);
+        self.pov_tracks.remove(&index);
         self.waggle.remove(&index);
         self.waggle_rate.remove(&index);
         self.last_shot.remove(&index);
@@ -5884,6 +5892,8 @@ impl Runtime {
         self.sith_weapon_update_actor_weapon_state();
         self.sith_inventory_send_fire();
         let Some(p) = self.local_player() else { return };
+        // `jkPlayer_DrawPov` advances the first-person model's puppet once a frame.
+        self.sith_player_update_pov_tracks(p, dt);
         let fall = self.player_fall.unwrap_or((0.0, false, 0));
         let physics = self.templates.get(p).is_some_and(|n| self.template_move.get(n).is_some_and(|m| m == "physics"));
         let falling = crate::fall_death_rule(fall.0, self.sector_flags.get(fall.2).copied().unwrap_or(0));
@@ -6997,13 +7007,16 @@ impl Runtime {
             track.flags = (track.flags & !0x14) | 8;
             track.rate = 10.0;
         }
-        let Some((key, flags, _, _)) = self.puppet_row(index, mode).cloned() else { return };
+        let Some((key, flags, low, high)) = self.puppet_row(index, mode).cloned() else { return };
         if !self.keys.contains_key(&key) {
             return;
         }
         let tracks = self.key_tracks.entry(index).or_default();
         let slot = [2, 1].into_iter().find(|slot| !tracks.contains_key(slot)).unwrap_or(2);
-        tracks.insert(slot, KeyTrack::start(tracks.get(&slot), key, flags));
+        tracks.insert(
+            slot,
+            KeyTrack::start(tracks.get(&slot), key, flags, [i32::from(low), i32::from(high)]),
+        );
         self.stride_track.insert(index, slot);
     }
 
@@ -7048,14 +7061,18 @@ impl Runtime {
             return -1;
         }
         self.play_mode.insert(index, mode as i32);
-        let Some((key, flags, _low, _high)) = self.puppet_row(index, mode).cloned() else {
+        let Some((key, flags, low, high)) = self.puppet_row(index, mode).cloned() else {
             return -1;
         };
         // `sithPuppet_PlayKey` (`0x4e48b0`) gives the row's track to `rdPuppet_AddTrack`
-        // (`0x43e780`), which zeroes the track's frame (`+0x48`, `+0x49`): the row's low and high
-        // frames go to the pose builder, not the clock. The default callback is `LAB_004e4b10`.
+        // (`0x43e780`), which zeroes the track's frame (`+0x48`, `+0x49`) and keeps the row's low
+        // and high as the track's two hierarchy levels for the pose builder. The default callback
+        // is `LAB_004e4b10`.
         let tracks = self.key_tracks.entry(index).or_default();
-        tracks.insert(0, KeyTrack::start(tracks.get(&0), key, flags));
+        tracks.insert(
+            0,
+            KeyTrack::start(tracks.get(&0), key, flags, [i32::from(low), i32::from(high)]),
+        );
         if mode != 0x21 && mode != 0x22 {
             let idle = self.puppet_idle.entry(index).or_default();
             idle.stamp_ms = (self.time * 1000.0) as u32;
@@ -7115,10 +7132,13 @@ impl Runtime {
         let key = self.puppet_row(index, row).cloned();
         // `sithPuppet_PlayKey` on the row, its handle into the mode slot (`0x4e3de0:39-92`); an
         // empty row answers -1 and takes nothing.
-        if let Some((key, flags, _, _)) = key
+        if let Some((key, flags, low, high)) = key
             && self.keys.contains_key(&key)
         {
-            self.key_tracks.entry(index).or_default().insert(3, KeyTrack::start(None, key, flags));
+            self.key_tracks
+                .entry(index)
+                .or_default()
+                .insert(3, KeyTrack::start(None, key, flags, [i32::from(low), i32::from(high)]));
             self.puppet_idle.entry(index).or_default().mode_slot = Some(3);
         }
         if row == 0x21 {
@@ -7135,7 +7155,37 @@ impl Runtime {
     /// marker's message goes to [`Self::sith_puppet_marker`], and message 0 follows when the track
     /// ends. Answers `(slot, message)` in the order they went out.
     fn sith_puppet_update_tracks(&mut self, index: usize, dt: f32) -> Vec<(u8, u32)> {
-        let Some(tracks) = self.key_tracks.get(&index) else { return Vec::new() };
+        let Some(mut tracks) = self.key_tracks.remove(&index) else { return Vec::new() };
+        let fired = self.advance_key_tracks(index, true, &mut tracks, dt);
+        self.key_tracks.insert(index, tracks);
+        for &(slot, message) in &fired {
+            self.sith_puppet_marker(index, slot, message);
+        }
+        fired
+    }
+
+    /// The same pass over the first-person model's puppet, which `jkPlayer_DrawPov` (`0x4051e0:35`)
+    /// advances once a frame. The tracks are the player's own, so the stride row is not consulted.
+    fn sith_player_update_pov_tracks(&mut self, player: usize, dt: f32) {
+        let Some(mut tracks) = self.pov_tracks.remove(&player) else { return };
+        let fired = self.advance_key_tracks(player, false, &mut tracks, dt);
+        self.pov_tracks.insert(player, tracks);
+        // The callback reads its level from the body's own puppet (`LAB_004e4b10`: `thing + 0xd8`,
+        // the slot's `+0x18`), whichever puppet's track passed the marker.
+        for &(slot, message) in &fired {
+            self.sith_puppet_marker(player, slot, message);
+        }
+    }
+
+    /// `rdPuppet_UpdateTracks` over one puppet's slots. `body` says they are a body's, whose
+    /// stride row may move one of them and whose slot 1 a `PlayKey` pose reads back.
+    fn advance_key_tracks(
+        &mut self,
+        index: usize,
+        body: bool,
+        tracks: &mut BTreeMap<u8, KeyTrack>,
+        dt: f32,
+    ) -> Vec<(u8, u32)> {
         let slots: Vec<(u8, KeyTrack)> = tracks.iter().map(|(slot, track)| (*slot, track.clone())).collect();
         let mut fired = Vec::new();
         for (slot, mut track) in slots {
@@ -7152,7 +7202,7 @@ impl Runtime {
                 // the stride row, flagged `1` and so paused, by the distance the body covered,
                 // `|speed| * dt * 280`. Either moves it; neither stops a fade.
                 let (clock, stride) = (if track.paused || dt == 0.0 { 0.0 } else { key.fps * dt }, {
-                    let stride = if self.stride_track.get(&index) == Some(&slot) {
+                    let stride = if body && self.stride_track.get(&index) == Some(&slot) {
                         self.puppet_stride
                             .get(&index)
                             .copied()
@@ -7233,7 +7283,7 @@ impl Runtime {
             };
             match dropped {
                 Some(announce) => {
-                    self.key_tracks.get_mut(&index).and_then(|tracks| tracks.remove(&slot));
+                    tracks.remove(&slot);
                     if announce {
                         fired.push((slot, 0));
                     }
@@ -7242,17 +7292,15 @@ impl Runtime {
                 None => {}
             }
             if held {
-                self.key_tracks.get_mut(&index).and_then(|tracks| tracks.remove(&slot));
+                tracks.remove(&slot);
                 fired.push((slot, 0));
-            } else if let Some(tracks) = self.key_tracks.get_mut(&index) {
+            } else {
                 tracks.insert(slot, track);
             }
         }
-        for &(slot, message) in &fired {
-            self.sith_puppet_marker(index, slot, message);
-        }
         // The pose the renderer draws for a `PlayKey` reads the track's clock through `play_key`.
-        if let Some(frame) = self.key_tracks.get(&index).and_then(|tracks| tracks.get(&1)).map(|track| track.frame)
+        if body
+            && let Some(frame) = tracks.get(&1).map(|track| track.frame)
             && let Some(entry) = self.play_key.get_mut(&index)
         {
             entry.2 = frame as i32;
@@ -19012,7 +19060,7 @@ impl Runtime {
                     self.play_key.insert(thing, (key.clone(), status, lo));
                     let tracks = self.key_tracks.entry(thing).or_default();
                     // Flag `0x8` resets the track already playing this key; see `KeyTrack::start`.
-                    tracks.insert(1, KeyTrack::start(tracks.get(&1), key.clone(), flags as u32));
+                    tracks.insert(1, KeyTrack::start(tracks.get(&1), key.clone(), flags as u32, [lo, lo + 2]));
                     // A key on a **thing** (a script camera's `MAcamera.key`) moves its pose; the key's
                     // node transform is relative to where the thing stood when the key started.
                     if let Some(t) = self.things.get(thing) {
@@ -19480,25 +19528,71 @@ impl Runtime {
             }
             "jksetpovmodel" => {
                 if let Some(Value::Str(model)) = args.get(1) {
+                    // `jkPlayer_SetPovModel` (`0x405190`): a different model frees the entry and
+                    // makes a new one, and `rdPuppet_New` with it, so the slots start empty.
+                    if self.pov_model.get(&ti(0)).is_some_and(|old| !old.eq_ignore_ascii_case(model)) {
+                        self.pov_tracks.remove(&ti(0));
+                    }
                     self.pov_model.insert(ti(0), model.clone());
                 }
                 Value::Nil
             }
+            // `jkPlayPOVKey(thing, key, priority, flags)` (`0x40a620`): the thing must be an actor or
+            // the player with a POV model (`thing + 0x2a4` then `+ 0x60`, the puppet
+            // `jkPlayer_SetPovModel` made), and the answer is the slot the key took, which
+            // `jkStopPOVKey` names back; -1 when there is none. The flags are `sithPuppet_PlayKey`'s
+            // (`0x4e48b0`): `0x8` restarts the slot already on this key, else a free slot of the four
+            // is taken, else one that is fading out (`rdPuppet_AddTrack` `0x43e780`); `0x4` holds the
+            // last frame, `0x20` fades the track out at its end, `0x2` ends it; `0x10` plays at once.
+            // The shipped calls are mount `0x14` (hold), fire `0x38` (restart, fade) and dismount
+            // `0x18` (restart; neither end bit, so it loops until the switch replaces it).
             "jkplaypovkey" => {
-                if let Some(Value::Str(key)) = args.get(1) {
-                    self.pov_key.insert(ti(0), key.clone());
-                    // `jkPlayer_PlayPOVKey(thing, key, startFrame, flags)`: the third number is the
-                    // start frame, the fourth the flags word `sithPuppet_PlayKey` turns into a track
-                    // status. `0x4` holds the last frame, `0x20` fades it out, `0x2` ends it; a clip
-                    // that sets none of them loops. Mount `0x14` and fire `0x38` are both one-shot.
-                    let flags = num(3) as u32;
-                    self.pov_key_loop.insert(ti(0), pov_key_loops(flags));
+                let thing = ti(0);
+                let key = args.get(1).map(render).unwrap_or_default().to_ascii_lowercase();
+                let flags = num(3) as u32;
+                let plays = !key.is_empty()
+                    && matches!(self.types.get(thing), Some(2 | 10))
+                    && self.pov_model.contains_key(&thing);
+                let slot = plays.then(|| {
+                    let tracks = self.pov_tracks.entry(thing).or_default();
+                    let restart = (flags & 8 != 0)
+                        .then(|| tracks.iter().find(|(_, track)| track.key == key).map(|(slot, _)| *slot))
+                        .flatten();
+                    restart
+                        .or_else(|| (0u8..4).find(|slot| !tracks.contains_key(slot)))
+                        .or_else(|| {
+                            tracks
+                                .iter()
+                                .find(|(_, track)| track.flags & 8 != 0 && track.flags & 0x140 == 0)
+                                .map(|(slot, _)| *slot)
+                        })
+                });
+                if let Some(slot) = slot.flatten() {
+                    let priority = num(2) as i32;
+                    let tracks = self.pov_tracks.entry(thing).or_default();
+                    tracks.insert(slot, KeyTrack::start(tracks.get(&slot), key, flags, [priority, priority + 2]));
                 }
-                Value::Num(0.0)
+                Value::Num(slot.flatten().map_or(-1.0, |slot| f64::from(slot)))
             }
+            // `jkStopPOVKey(thing, track, blendTime)` (`0x40a6b0`): `sithPuppet_StopKey` (`0x4e49c0`)
+            // on the named slot of the same puppet. A time above zero fades the track out at
+            // `1 / time` a step (`rdPuppet_FadeOutTrack`), otherwise the slot is dropped at once.
             "jkstoppovkey" => {
-                self.pov_key.remove(&ti(0));
-                self.pov_key_loop.remove(&ti(0));
+                let thing = ti(0);
+                let slot = num(1) as i32;
+                let blend = args.get(2).map(|v| v.num() as f32).unwrap_or(0.0);
+                if matches!(self.types.get(thing), Some(2 | 10))
+                    && self.pov_model.contains_key(&thing)
+                    && let Some(slot) = u8::try_from(slot).ok().filter(|slot| *slot < 4)
+                    && let Some(tracks) = self.pov_tracks.get_mut(&thing)
+                    && let Some(track) = tracks.get_mut(&slot)
+                {
+                    if 0.0 < blend {
+                        fade_out_track(track, blend);
+                    } else {
+                        tracks.remove(&slot);
+                    }
+                }
                 Value::Nil
             }
             "jksetwaggle" => {
@@ -27807,6 +27901,11 @@ mod tests {
         rt.sith_puppet_marker(1, 0, 8);
         assert_eq!(played(&rt), ["lwalkhard.wav", "lrunhard.wav"]);
         rt.sounds.clear();
+        // The update pass itself hands a passed marker over, with the track back on its slots.
+        rt.keys.get_mut("walker.key").unwrap().markers.push((1.5, 1));
+        rt.sith_puppet_update_tracks(1, 0.1);
+        assert_eq!(played(&rt), ["lwalkhard.wav"], "the pass's own marker made no footstep");
+        rt.sounds.clear();
         rt.surface_flags = vec![0x10000];
         rt.sith_puppet_marker(1, 0, 1);
         rt.sounds.clear();
@@ -28040,7 +28139,15 @@ mod tests {
         );
         rt.key_tracks.entry(0).or_default().insert(
             1,
-            KeyTrack { key: "swing.key".into(), flags: 0x38, frame: 0.0, level: 1.0, rate: 1.0, paused: false },
+            KeyTrack {
+                key: "swing.key".into(),
+                priority: [0, 0],
+                flags: 0x38,
+                frame: 0.0,
+                level: 1.0,
+                rate: 1.0,
+                paused: false,
+            },
         );
         rt.jk_saber_update_length(0, 0.0);
         assert!(rt.saber_record[&0].surfaces.is_empty(), "the hilt followed the mode row while a body key played");
@@ -29597,13 +29704,52 @@ mod tests {
         assert_eq!(volume, Some((Some(0), Some(owner_signature))), "the volume carries the owner chain");
     }
 
-    /// The POV key flags: mount `0x14` and fire `0x38` both carry an end bit, so neither loops; the
-    /// old build wrapped every clip and the mount's raise replayed into a visible flicker.
+    /// `jkPlayPOVKey` plays on the first-person model's own puppet, which `jkPlayer_SetPovModel`
+    /// makes: without a model the verb answers -1 (`0x40a620`). The mount (`0x14`, `0x10` so at
+    /// once, `0x4` so held) takes slot 0, runs its 13 frames at 15 a second and pauses on the last,
+    /// where it stays. The fire clip (`0x38`) takes slot 1 at priority 1, ends on `0x80` and fades
+    /// out at 4 a step, which leaves the mount's slot as it was. A second fire takes the free slot
+    /// again, and `jkStopPOVKey` drops the slot it names.
     #[test]
-    fn the_shipped_pov_clips_do_not_loop_unless_their_flags_say_so() {
-        assert!(!pov_key_loops(0x14), "the mount clip must hold its last frame");
-        assert!(!pov_key_loops(0x38), "the fire clip must not loop");
-        assert!(pov_key_loops(0x18), "the dismount flags have no end bit");
+    fn pov_keys_play_on_the_first_person_models_puppet() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        rt.things = vec![base.clone(), base];
+        rt.types = vec![10, 2];
+        for name in ["bryvmnt.key", "bryvpst1.key"] {
+            rt.keys.insert(name.into(), crate::key::Key { frames: 13, fps: 15.0, ..Default::default() });
+        }
+        let mount = [crate::cog::Value::Num(0.0), crate::cog::Value::Str("bryvmnt.key".into()), crate::cog::Value::Num(0.0), crate::cog::Value::Num(0x14 as f64)];
+        assert_eq!(rt.call("jkPlayPOVKey", &mount).num(), -1.0, "a POV key played with no POV model");
+        assert!(rt.pov_tracks.get(&0).is_none_or(BTreeMap::is_empty), "the refused key took a slot");
+        rt.call("jkSetPOVModel", &[crate::cog::Value::Num(0.0), crate::cog::Value::Str("bryv.3do".into())]);
+        assert_eq!(rt.call("jkPlayPOVKey", &mount).num(), 0.0, "the mount did not take the first slot");
+        assert_eq!(rt.pov_tracks[&0][&0].priority, [0, 2]);
+        assert_eq!(rt.pov_tracks[&0][&0].level, 1.0, "flag `0x10` plays the mount at once");
+        for _ in 0..30 {
+            rt.sith_player_update_pov_tracks(0, 1.0 / 30.0);
+        }
+        let held = &rt.pov_tracks[&0][&0];
+        assert!(held.paused, "the mount did not hold its last frame");
+        assert!((held.frame - 13.0).abs() < 1e-3, "the mount is on frame {}", held.frame);
+
+        let fire = [crate::cog::Value::Num(0.0), crate::cog::Value::Str("bryvpst1.key".into()), crate::cog::Value::Num(1.0), crate::cog::Value::Num(0x38 as f64)];
+        assert_eq!(rt.call("jkPlayPOVKey", &fire).num(), 1.0, "the fire clip did not take the free slot");
+        assert_eq!(rt.pov_tracks[&0][&1].priority, [1, 3]);
+        // 13 frames at half a frame a step is 26; the fade then takes 0.25 s.
+        for _ in 0..28 {
+            rt.sith_player_update_pov_tracks(0, 1.0 / 30.0);
+        }
+        assert!(rt.pov_tracks[&0].get(&1).is_some_and(|track| track.flags & 8 != 0 && track.paused), "the fire clip did not end in a fade");
+        for _ in 0..8 {
+            rt.sith_player_update_pov_tracks(0, 1.0 / 30.0);
+        }
+        assert!(!rt.pov_tracks[&0].contains_key(&1), "the faded fire clip kept its slot");
+        assert!(rt.pov_tracks[&0][&0].paused, "the fire clip moved the mount");
+        assert_eq!(rt.call("jkPlayPOVKey", &fire).num(), 1.0, "the second fire did not reuse the free slot");
+        rt.call("jkStopPOVKey", &[crate::cog::Value::Num(0.0), crate::cog::Value::Num(0.0), crate::cog::Value::Num(0.0)]);
+        assert!(!rt.pov_tracks[&0].contains_key(&0), "`jkStopPOVKey` did not drop the mount's slot");
+        assert!(rt.pov_tracks[&0].contains_key(&1), "`jkStopPOVKey` dropped a slot it was not given");
     }
 
     /// `forcepowers` (`0x40ff40`) reads the shipped line as three `(range, chance, cooldown)`
