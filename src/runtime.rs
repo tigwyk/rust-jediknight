@@ -390,6 +390,25 @@ pub struct ParticleCloud {
     pub radius: f32,
 }
 
+/// The engine's sound-mode table (`0x54b408`): 96 names, the number `PlaySoundClass(thing, mode)`
+/// and `sithSoundClass_PlayModeRandom` (`0x4e6b70`)'s callers index it by. Read from the shipped
+/// image; the port's other callers name their row directly.
+const SOUND_MODES: [&str; 96] = [
+    "--reserved--", "create", "activate", "startmove", "stopmove", "moving", "lwalkhard", "rwalkhard",
+    "lrunhard", "rrunhard", "lwalkmetal", "rwalkmetal", "lrunmetal", "rrunmetal", "lwalkwater",
+    "rwalkwater", "lrunwater", "rrunwater", "lwalkpuddle", "rwalkpuddle", "lrunpuddle", "rrunpuddle",
+    "lwalkearth", "rwalkearth", "lrunearth", "rrunearth", "enterwater", "enterwaterslow", "exitwater",
+    "exitwaterslow", "lswimsurface", "rswimsurface", "treadsurface", "lswimunder", "rswimunder",
+    "treadunder", "jump", "jumpmetal", "jumpwater", "jumpearth", "landhard", "landmetal", "landwater",
+    "landpuddle", "landearth", "landhurt", "hithard", "hitmetal", "hitearth", "deflected", "scrapehard",
+    "scrapemetal", "scrapeearth", "hitdamaged", "falling", "corpsehit", "hurtimpact", "hurtenergy",
+    "hurtfire", "hurtmagic", "hurtspecial", "drowning", "choking", "death1", "death2", "deathunder",
+    "drowned", "splattered", "pant", "breath", "gasp", "fire1", "fire2", "fire3", "fire4", "curious",
+    "alert", "idle", "gloat", "fear", "boast", "happy", "victory", "help", "flee", "search", "calm",
+    "surprise", "reserved1", "reserved2", "reserved3", "reserved4", "reserved5", "reserved6",
+    "reserved7", "reserved8",
+];
+
 /// `rand() * _DAT_00523130` (1/32767 as a float), the uniform draw the particle code multiplies
 /// in, kept unrounded as the x87 does.
 fn engine_frand() -> f64 {
@@ -3132,6 +3151,9 @@ pub struct Runtime {
     pub key_tracks: BTreeMap<usize, BTreeMap<u8, KeyTrack>>,
     /// `GetThingClassCog`: the cog a thing's class names.
     pub thing_class_cog: BTreeMap<usize, i32>,
+    /// `SetThingCaptureCog`'s (`0x504b90`) word (`thing + 0x2a0`): the Cog a capture would run,
+    /// which `GetThingCaptureCog` (`0x504b50`) answers. Nothing in the engine reads it otherwise.
+    pub capture_cog: BTreeMap<usize, i32>,
     /// Lowercase template name to its shared class COG instance.
     pub template_class_cog: std::collections::HashMap<String, usize>,
     pub(crate) static_cog_start: Option<usize>,
@@ -4611,6 +4633,7 @@ impl Runtime {
             ai_flee_until: BTreeMap::new(),
             ai_withdraw: BTreeMap::new(),
             fire_offsets: BTreeMap::new(),
+            capture_cog: BTreeMap::new(),
             ai_view: BTreeMap::new(),
             ai_fire_view: BTreeMap::new(),
             ai_aim_point: BTreeMap::new(),
@@ -7705,6 +7728,27 @@ impl Runtime {
                 | "getthingcount"
                 | "getgravity"
                 | "setgravity"
+                | "getcollidetype"
+                | "getcolormap"
+                | "getsectorcolormap"
+                | "getsurfacelight"
+                | "setsurfacelight"
+                | "surfacelight"
+                | "getthingtemplatecount"
+                | "getinvmin"
+                | "getinvcog"
+                | "setinvflags"
+                | "setthingtype"
+                | "setthingclasscog"
+                | "getthingcapturecog"
+                | "setthingcapturecog"
+                | "getthingrespawn"
+                | "getparticlegrowthspeed"
+                | "attachthingtosurf"
+                | "playsoundclass"
+                | "getmaterialcel"
+                | "setmaterialcel"
+                | "getfacelightmode"
                 | "clearadjoinflags"
                 | "setsectorflags"
                 | "clearsectorflags"
@@ -20086,6 +20130,207 @@ impl Runtime {
                 self.gravity = num(0) as f32;
                 Value::Nil
             }
+            // `GetCollideType(thing)` (`0x503c80`): the collide word (`thing + 0x28`) `SetCollideType`
+            // writes, else the template's; `-1` without a thing. `GetColormap(sector)` and its
+            // `GetSectorColormap` spelling (`0x4feb50`): the sector's colormap (`sector + 0xc`) as its
+            // index in the world's table, `-1` without one.
+            "getcollidetype" => self.things.get(ti(0)).map_or(Value::Num(-1.0), |_| {
+                let from = self
+                    .templates
+                    .get(ti(0))
+                    .and_then(|name| self.template_collide.get(&name.to_ascii_lowercase()))
+                    .copied()
+                    .unwrap_or(0);
+                Value::Num(self.collide_type(ti(0), from) as f64)
+            }),
+            "getcolormap" | "getsectorcolormap" => {
+                Value::Num(self.sectors.get(idx(0) as usize).map_or(-1.0, |s| f64::from(s.colormap)))
+            }
+            // `GetSurfaceLight(surface)` (`0x5009f0`): `surface + 0x44`, and no value at all without a
+            // surface. `SetSurfaceLight(surface, value, time)` and its `SurfaceLight` spelling
+            // (`0x500950`): a value of 0 or more lands at once on a time of 0, and any other time
+            // ramps there through `sithSurface_SurfaceLightAnim` (`0x4f03f0`); a negative value is nothing.
+            "getsurfacelight" => self.surface(idx(0)).map_or(Value::Nil, |s| Value::Num(f64::from(s.light))),
+            "setsurfacelight" | "surfacelight" => {
+                let (value, time) = (num(1) as f32, num(2) as f32);
+                if let Some(surface) = usize::try_from(idx(0)).ok().filter(|&s| self.surfaces.get(s).is_some())
+                    && value >= 0.0
+                {
+                    if time == 0.0 {
+                        self.surfaces[surface].light = value;
+                    } else {
+                        self.sith_surface_surface_light_anim(surface, value, time);
+                    }
+                    self.surface_epoch += 1;
+                }
+                Value::Nil
+            }
+            // `GetThingTemplateCount(template)` (`0x506be0`): the world's things of that template,
+            // a free or a corpse slot left out; a template the world does not know answers nothing.
+            // The port's templates are names (`LoadTemplate` answers one).
+            "getthingtemplatecount" => match args.first() {
+                Some(Value::Str(name)) => Value::Num(
+                    self.things
+                        .iter()
+                        .zip(self.types.iter())
+                        .zip(self.templates.iter())
+                        .filter(|((thing, kind), template)| {
+                            !thing.destroyed && **kind != 0 && **kind != 9 && template.eq_ignore_ascii_case(name)
+                        })
+                        .count() as f64,
+                ),
+                _ => Value::Nil,
+            },
+            // `GetInvMin(player, bin)` (`0x503de0`): the items.dat minimum of a player's bin, `-1.0`
+            // for anything but a player. `GetInvCog(player, bin)` (`0x5030f0`): the Cog a registered
+            // bin (`items.dat` flag 1, `sithInventory_GetInventoryType` `0x4d30f0`) names, `-1`
+            // otherwise. `SetInvFlags(player, bin, flags)` (`0x506ea0`): `sithInventory_SetInventoryFlags`
+            // (`0x4d2340`) ORs the flags into the bin's word, registered or not.
+            "getinvmin" => match self.types.get(ti(0)) {
+                Some(10) => Value::Num(self.item_min.get(&(idx(1) as i32)).copied().unwrap_or(0.0) as f64),
+                _ => Value::Num(-1.0),
+            },
+            "getinvcog" => {
+                let bin = usize::try_from(idx(1)).ok().filter(|&bin| bin < 200);
+                match (self.types.get(ti(0)), bin) {
+                    (Some(10), Some(bin))
+                        if self.item_flags.get(&(bin as i32)).is_some_and(|flags| flags & 1 != 0) =>
+                    {
+                        Value::Num(self.bin_cog_index.get(&(bin as i32)).copied().unwrap_or(-1) as f64)
+                    }
+                    _ => Value::Num(-1.0),
+                }
+            }
+            "setinvflags" => {
+                if self.types.get(ti(0)) == Some(&10)
+                    && let Some(bin) = usize::try_from(idx(1)).ok().filter(|&bin| bin < 200)
+                {
+                    *self.item_flags.entry(bin as i32).or_insert(0) |= idx(2) as u32;
+                }
+                Value::Nil
+            }
+            // `SetThingType(thing, type)` (`0x503c50`): `thing + 0xc`, 0 to 11 only.
+            "setthingtype" => {
+                if let Some(kind) = self.types.get_mut(ti(0))
+                    && (0..12).contains(&idx(1))
+                {
+                    *kind = idx(1) as i32;
+                }
+                Value::Nil
+            }
+            // `SetThingClassCog(thing, cog)` (`0x504b20`, `thing + 0x29c`) and `SetThingCaptureCog`
+            // (`0x504b90`, `+ 0x2a0`): the Cog index, on a thing that is there. `GetThingCaptureCog`
+            // (`0x504b50`) answers it, `-1` without.
+            "setthingclasscog" | "setthingcapturecog" => {
+                if self.things.get(ti(0)).is_some()
+                    && let Ok(cog) = i32::try_from(idx(1))
+                    && cog >= 0
+                {
+                    let word = if verb.eq_ignore_ascii_case("setthingclasscog") { &mut self.thing_class_cog } else { &mut self.capture_cog };
+                    word.insert(ti(0), cog);
+                }
+                Value::Nil
+            }
+            "getthingcapturecog" => Value::Num(
+                self.things.get(ti(0)).and_then(|_| self.capture_cog.get(&ti(0))).copied().map_or(-1.0, f64::from),
+            ),
+            // `GetThingRespawn(thing)` (`0x504bc0`): the `respawn=` an item (type 5) was created with
+            // (`thing + 0x144`); no value for any other thing.
+            "getthingrespawn" => match self.types.get(ti(0)) {
+                Some(5) => Value::Num(
+                    self.templates
+                        .get(ti(0))
+                        .and_then(|name| self.template_respawn.get(&name.to_ascii_lowercase()))
+                        .copied()
+                        .unwrap_or(0.0) as f64,
+                ),
+                _ => Value::Nil,
+            },
+            // `GetParticleGrowthSpeed(thing)` (`0x504d60`): `thing + 0x140` of a particle, the word
+            // `SetParticleGrowthSpeed` writes; `-1.0` for any other thing.
+            "getparticlegrowthspeed" => Value::Num(
+                self.types
+                    .get(ti(0))
+                    .filter(|kind| **kind == 11)
+                    .and_then(|_| self.particles.get(&ti(0)))
+                    .map_or(-1.0, |cloud| f64::from(cloud.maxthrust)),
+            ),
+            // `AttachThingToSurf(thing, surface)` (`0x503520`, the engine's registered spelling):
+            // `sithThing_AttachThingToSurface` (`0x4cde80`) with its third word set, so the attach
+            // record, the exit and entry messages and the scroll-velocity take run and the landing
+            // effects do not.
+            "attachthingtosurf" => {
+                let thing = ti(0);
+                let surface = usize::try_from(idx(1)).ok().filter(|&s| self.surface_normals.get(s).is_some());
+                if let (Some(t), Some(surface)) = (self.things.get(thing), surface) {
+                    let point = self
+                        .surface_geo
+                        .faces
+                        .get(surface)
+                        .and_then(|&(_, start, _)| self.surface_geo.pool.get(start as usize))
+                        .map_or(t.pos, |v| [v[0], v[1], v[2]]);
+                    let mut state = crate::collide::MoveState {
+                        signature: self.signature.get(thing).copied(),
+                        pos: t.pos, sector: usize::try_from(t.sector).unwrap_or(0), vel: t.vel, remainder: [0.0; 3],
+                        phys_flags: t.phys_flags, kind: self.types.get(thing).copied().unwrap_or(0) as u32,
+                        move_type: match self.templates.get(thing).and_then(|name| self.template_move.get(name)).map(String::as_str) {
+                            Some("physics") => 1, Some("path") => 2, _ => 0,
+                        },
+                        collide: 1, flags: t.flags,
+                        attach: Some(crate::collide::Attach { normal: self.surface_normals[surface], point, surface: Some(surface), thing: None, friction: 1.0 }),
+                        attach_flags: 1, owner: t.owner, type_flags: t.type_flags, owner_signature: t.owner_signature,
+                        water_surface: None,
+                    };
+                    state.phys_flags &= !0x100;
+                    let previous = t.floor_attach;
+                    self.floor_transition(&mut state, previous, Some(thing), true);
+                    let thing = &mut self.things[thing];
+                    thing.floor_attach = state.attach;
+                    thing.attach_flags = state.attach_flags;
+                    thing.phys_flags = state.phys_flags;
+                    thing.vel = state.vel;
+                }
+                Value::Nil
+            }
+            // `PlaySoundClass(thing, mode)` (`0x4ff8c0`): `sithSoundClass_PlayModeRandom` (`0x4e6b70`)
+            // on the thing's own class, the mode read from the engine's table ([`SOUND_MODES`]); the
+            // channel it opens, or -1 without a class, a row or a play. The multiplayer sync tail is left out.
+            "playsoundclass" => {
+                let thing = ti(0);
+                let row = u32::try_from(idx(1))
+                    .ok()
+                    .and_then(|mode| SOUND_MODES.get(mode as usize))
+                    .copied()
+                    .and_then(|mode| self.chatter_wav(thing, mode));
+                match row {
+                    Some(row) => {
+                        let before = self.sound_volume.len();
+                        let at = self.things[thing].pos;
+                        self.queue_sound_class_entry(thing, row, at, 1.0, "cog PlaySoundClass -> sithSoundClass_PlayModeRandom (0x4e6b70)");
+                        Value::Num(if self.sound_volume.len() == before { -1.0 } else { before as f64 })
+                    }
+                    None => Value::Num(-1.0),
+                }
+            }
+            // `GetMaterialCel(material)` (`0x506e20`): the cel the material draws (`material + 0x68`),
+            // which a surface without a cel of its own uses. `SetMaterialCel(material, cel)` (`0x506de0`)
+            // takes 0 up to the material's cel count (`+ 100`) and always answers -1.
+            "getmaterialcel" => Value::Num(
+                self.material_cels
+                    .contains_key(&(idx(0) as i32))
+                    .then(|| self.material_cel.get(&(idx(0) as i32)).copied().unwrap_or(0.0))
+                    .map_or(-1.0, f64::from),
+            ),
+            "setmaterialcel" => {
+                let material = idx(0) as i32;
+                if let Some(&cels) = self.material_cels.get(&material)
+                    && idx(1) >= 0
+                    && idx(1) < i64::from(cels)
+                {
+                    self.material_cel.insert(material, idx(1) as f32);
+                }
+                Value::Num(-1.0)
+            }
             // `GetSurfaceSector(surface)` (`0x4ffec0`): `surface->parentSurface->sector`, pushed as
             // an int; `-1` when the surface or its sector is null. `09_fuelexplode` spawns each
             // explosion in it.
@@ -23911,6 +24156,153 @@ mod tests {
         assert_eq!(rt.call("GetGravity", &[]), Value::Num(4.0));
         rt.call("SetGravity", &[Value::Num(8.0)]);
         assert_eq!(rt.call("GetGravity", &[]), Value::Num(8.0));
+    }
+
+    /// The inventory and thing words: `GetInvMin` (`0x503de0`), `GetInvCog` (`0x5030f0`),
+    /// `SetInvFlags` (`0x506ea0`), `SetThingType` (`0x503c50`), `SetThingClassCog` (`0x504b20`),
+    /// `Get/SetThingCaptureCog` (`0x504b50`, `0x504b90`), `GetThingRespawn` (`0x504bc0`),
+    /// `GetParticleGrowthSpeed` (`0x504d60`), `GetCollideType` (`0x503c80`) and
+    /// `GetThingTemplateCount` (`0x506be0`).
+    #[test]
+    fn the_inventory_and_thing_word_verbs_move_the_engine_fields() {
+        let mut rt = door_runtime();
+        let player = rt.local_player().expect("door_runtime has a player");
+        let player_arg = [Value::Num(player as f64)];
+        let item = rt.things.len();
+        rt.things.push(rt.things[0].clone());
+        rt.types.push(5);
+        rt.templates.push("+shieldrecharge".into());
+        // A registered bin names its Cog; the flags OR in, registered or not.
+        rt.item_flags.insert(22, 1);
+        rt.bin_cog_index.insert(22, 7);
+        rt.item_min.insert(22, 2.5);
+        assert_eq!(rt.call("GetInvCog", &[Value::Num(player as f64), Value::Num(22.0)]), Value::Num(7.0));
+        assert_eq!(rt.call("GetInvMin", &[Value::Num(player as f64), Value::Num(22.0)]), Value::Num(2.5));
+        assert_eq!(rt.call("GetInvMin", &[Value::Num(player as f64), Value::Num(23.0)]), Value::Num(0.0));
+        assert_eq!(rt.call("GetInvMin", &[Value::Num(item as f64), Value::Num(22.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("GetInvCog", &[Value::Num(player as f64), Value::Num(200.0)]), Value::Num(-1.0));
+        rt.call("SetInvFlags", &[Value::Num(player as f64), Value::Num(22.0), Value::Num(8.0)]);
+        rt.call("SetInvFlags", &[Value::Num(player as f64), Value::Num(23.0), Value::Num(4.0)]);
+        rt.call("SetInvFlags", &[Value::Num(item as f64), Value::Num(24.0), Value::Num(4.0)]);
+        assert_eq!((rt.item_flags[&22], rt.item_flags[&23], rt.item_flags.get(&24)), (9, 4, None));
+        rt.item_flags.insert(22, 8);
+        assert_eq!(rt.call("GetInvCog", &[Value::Num(player as f64), Value::Num(22.0)]), Value::Num(-1.0), "an unregistered bin");
+        // The type word, 0 to 11; the class and capture Cogs by index.
+        rt.call("SetThingType", &[Value::Num(item as f64), Value::Num(7.0)]);
+        assert_eq!(rt.types[item], 7);
+        rt.call("SetThingType", &[Value::Num(item as f64), Value::Num(12.0)]);
+        assert_eq!(rt.types[item], 7);
+        rt.call("SetThingClassCog", &[Value::Num(item as f64), Value::Num(5.0)]);
+        rt.call("SetThingCaptureCog", &[Value::Num(item as f64), Value::Num(6.0)]);
+        assert_eq!(rt.thing_class_cog[&item], 5);
+        assert_eq!(rt.call("GetThingCaptureCog", &[Value::Num(item as f64)]), Value::Num(6.0));
+        assert_eq!(rt.call("GetThingCaptureCog", &player_arg), Value::Num(-1.0));
+        assert_eq!(rt.call("GetThingCaptureCog", &[Value::Num(-1.0)]), Value::Num(-1.0));
+        // `respawn=` is an item's word alone.
+        rt.template_respawn.insert("+shieldrecharge".into(), 30.0);
+        rt.types[item] = 5;
+        assert_eq!(rt.call("GetThingRespawn", &[Value::Num(item as f64)]), Value::Num(30.0));
+        assert_eq!(rt.call("GetThingRespawn", &player_arg), Value::Nil);
+        // The collide word: the template's, then what `SetCollideType` wrote.
+        assert_eq!(rt.call("GetCollideType", &player_arg), Value::Num(0.0));
+        rt.call("SetCollideType", &[Value::Num(player as f64), Value::Num(2.0)]);
+        assert_eq!(rt.call("GetCollideType", &player_arg), Value::Num(2.0));
+        assert_eq!(rt.call("GetCollideType", &[Value::Num(-1.0)]), Value::Num(-1.0));
+        // A particle's growth speed; any other thing answers -1.
+        let cloud = rt.things.len();
+        rt.things.push(rt.things[0].clone());
+        rt.types.push(11);
+        rt.templates.push("+spark".into());
+        rt.particles.insert(
+            cloud,
+            ParticleCloud { elements: Vec::new(), cels: 1, maxthrust: 2.5, size: 1.0, age: 0.0, radius: 1.0 },
+        );
+        assert_eq!(rt.call("GetParticleGrowthSpeed", &[Value::Num(cloud as f64)]), Value::Num(2.5));
+        assert_eq!(rt.call("GetParticleGrowthSpeed", &player_arg), Value::Num(-1.0));
+        // The template's things: a live one each, a corpse left out, an unknown name none.
+        let trooper = rt.things.len();
+        rt.things.push(rt.things[0].clone());
+        rt.types.push(2);
+        rt.templates.push("troop".into());
+        rt.things.push(rt.things[0].clone());
+        rt.types.push(9);
+        rt.templates.push("troop".into());
+        let count = |rt: &mut Runtime, name: &str| rt.call("GetThingTemplateCount", &[Value::Str(name.into())]);
+        assert_eq!(count(&mut rt, "troop"), Value::Num(1.0));
+        assert_eq!(count(&mut rt, "WalkPlayer"), Value::Num(1.0));
+        assert_eq!(count(&mut rt, "nobody"), Value::Num(0.0));
+        assert_eq!(rt.call("GetThingTemplateCount", &[Value::Num(3.0)]), Value::Nil);
+        rt.things[trooper].destroyed = true;
+        assert_eq!(count(&mut rt, "troop"), Value::Num(0.0));
+    }
+
+    /// The surface, material, attach and sound verbs: `GetColormap` (`0x4feb50`),
+    /// `Get/SetSurfaceLight` (`0x5009f0`, `0x500950`), `Get/SetMaterialCel` (`0x506e20`,
+    /// `0x506de0`), `AttachThingToSurf` (`0x503520`, the engine's registered spelling) and
+    /// `PlaySoundClass` (`0x4ff8c0`).
+    #[test]
+    fn the_surface_material_attach_and_sound_verbs_run_the_engine_paths() {
+        let mut rt = door_runtime();
+        let player = rt.local_player().expect("door_runtime has a player");
+        rt.call("SetColormap", &[Value::Num(0.0), Value::Num(3.0)]);
+        assert_eq!(rt.call("GetColormap", &[Value::Num(0.0)]), Value::Num(3.0));
+        assert_eq!(rt.call("GetSectorColormap", &[Value::Num(9.0)]), Value::Num(-1.0));
+        // A zero time lands the light at once; any other ramps there over its seconds
+        // (`(0.2 - 1.0) / 0.25` = -3.2 a second); a negative value is nothing.
+        rt.surfaces.push(SurfaceState { center: [0.0; 3], cel: 0.0, offset: [0.0; 2], light: 0.0 });
+        assert_eq!(rt.call("GetSurfaceLight", &[Value::Num(9.0)]), Value::Nil);
+        rt.call("SetSurfaceLight", &[Value::Num(0.0), Value::Num(1.0), Value::Num(0.0)]);
+        assert_eq!(rt.call("GetSurfaceLight", &[Value::Num(0.0)]), Value::Num(1.0));
+        rt.call("SetSurfaceLight", &[Value::Num(0.0), Value::Num(-1.0), Value::Num(0.0)]);
+        assert_eq!(rt.surfaces[0].light, 1.0);
+        rt.call("SurfaceLight", &[Value::Num(0.0), Value::Num(0.2), Value::Num(0.25)]);
+        assert_eq!(rt.surfaces[0].light, 1.0, "a ramp should not snap to its target");
+        rt.step(None, 0.1);
+        assert!((rt.surfaces[0].light - 0.68).abs() < 1e-4);
+        rt.step(None, 0.15);
+        assert!((rt.surfaces[0].light - 0.2).abs() < 1e-5);
+        // The material's cel, 0 up to its own count, and -1 for every answer of the setter.
+        rt.material_cels.insert(0, 4);
+        assert_eq!(rt.call("GetMaterialCel", &[Value::Num(9.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("GetMaterialCel", &[Value::Num(0.0)]), Value::Num(0.0));
+        assert_eq!(rt.call("SetMaterialCel", &[Value::Num(0.0), Value::Num(2.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("GetMaterialCel", &[Value::Num(0.0)]), Value::Num(2.0));
+        rt.call("SetMaterialCel", &[Value::Num(0.0), Value::Num(4.0)]);
+        assert_eq!(rt.call("GetMaterialCel", &[Value::Num(0.0)]), Value::Num(2.0), "the count itself is out");
+        // The attach: the record lands on the surface with its flag word 1 and the landing effects
+        // skipped (no fall hurt from the walker's own velocity).
+        rt.surface_normals = vec![[0.0, 0.0, 1.0]];
+        rt.things[player].vel = [0.0, 0.0, -50.0];
+        rt.call("AttachThingToSurf", &[Value::Num(player as f64), Value::Num(0.0)]);
+        let attach = rt.things[player].floor_attach.expect("attached to the surface");
+        assert_eq!((attach.surface, attach.normal), (Some(0), [0.0, 0.0, 1.0]));
+        assert_eq!((rt.things[player].attach_flags, rt.things[player].phys_flags & 0x100), (1, 0));
+        assert_eq!(rt.things[player].health, 100.0, "the verb ran the landing effects");
+        // The sound class: mode 79 (`0x4f`) is the table's `fear`, played on the thing's own class;
+        // the channel it opened, and -1 for a mode past the table, a row the class lacks (`surprise`,
+        // 87) or no thing.
+        rt.template_soundclass.insert("walkplayer".into(), "ky.snd".into());
+        rt.sound_classes.insert(
+            "ky.snd".into(),
+            std::collections::BTreeMap::from([(
+                "fear".to_string(),
+                vec![std::sync::Arc::new(SoundClassRow {
+                    wav: "fear.wav".into(),
+                    class: "ky.snd".into(),
+                    event: "fear".into(),
+                    min: 0.0,
+                    max: 0.0,
+                    volume: 1.0,
+                    flags: 0,
+                })],
+            )]),
+        );
+        let played = rt.call("PlaySoundClass", &[Value::Num(player as f64), Value::Num(79.0)]);
+        assert_eq!(played, Value::Num(0.0), "the first channel");
+        assert_eq!(rt.sounds.last().map(|sound| sound.name.as_str()), Some("fear.wav"));
+        assert_eq!(rt.call("PlaySoundClass", &[Value::Num(player as f64), Value::Num(96.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("PlaySoundClass", &[Value::Num(player as f64), Value::Num(87.0)]), Value::Num(-1.0));
+        assert_eq!(rt.call("PlaySoundClass", &[Value::Num(-1.0), Value::Num(79.0)]), Value::Num(-1.0));
     }
 
     /// `sithItem_SetItemTaken` (`0x4fbea0`) and `sithItem_DestroyItem` (`0x4fbf30`): an item with

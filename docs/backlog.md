@@ -11,9 +11,9 @@ The table comes from three static sources; the gate run and the unit test named 
 | Measure | Value | What it covers |
 |---|---|---|
 | Engine COG verbs registered (`sithCogFunction*_Startup`, `jkCog_RegisterVerbs`) | 450 | every verb a script can call |
-| Of those, routed by the port (`Runtime::handles`, the interpreter's early routes or its builtins) | 353 | routed means answered, not correct |
-| Absent from the port | 97 | each answers `0.0` and does nothing |
-| Absent and called by a shipped script | 11 | the multiplayer scripts: `ctf_main` and the CTF levels' |
+| Of those, routed by the port (`Runtime::handles`, the interpreter's early routes or its builtins) | 374 | routed means answered, not correct |
+| Absent from the port | 76 | each answers `0.0` and does nothing |
+| Absent and called by a shipped script | 10 | the multiplayer scripts: `ctf_main` and the CTF levels' |
 | Absent and called by a script a level loads | 10 | placed in a `.jkl` cog list, or attached by `items.dat`'s `cog=` column |
 | Absent and called by a story script a level loads | 0 | the campaign: every one is ported |
 
@@ -196,20 +196,34 @@ port has no netcode, so these are gaps only if multiplayer is wanted.
 
 ## Read, not ported
 
-The 86 absent verbs no shipped script calls were decompiled whole in Ghidra. Each is a field getter
+The 66 absent verbs no shipped script calls were decompiled whole in Ghidra. Each is a field getter
 or setter, and what a port needs sorts them:
 
-- No new state: ported (`GetNumSurfaceVertices` first, then the rest in one group held by
-  `the_thing_field_verbs_read_and_write_the_fields_the_engine_names` and
-  `the_sector_surface_and_world_verbs_read_the_fields_the_engine_names`).
-- Fields the port has no render state for: a thing's and a face's geo, light and texture modes
-  (`GetThingGeoMode` to `SetThingTexMode`, `GetFaceLightMode`, `SetFaceTexMode`),
-  `SetHeadLightIntensity`, `GetMaterialCel`/`SetMaterialCel`, `SetInvFlags`, `GetInvCog`,
-  `PlaySoundClass` (a sound mode by number), `SetThingType`, `SetThingThrust`, `SetThingClassCog`/
-  `GetThingCaptureCog`/`SetThingCaptureCog`, `SetThingRespawn`, `GetThingRespawn`, `GetTemplateCount`,
-  `GetParticleSystemSize`/`Rate`.
+- No new state: ported. `GetNumSurfaceVertices` first; then the thing, sector, surface and world
+  fields (`the_thing_field_verbs_read_and_write_the_fields_the_engine_names`,
+  `the_sector_surface_and_world_verbs_read_the_fields_the_engine_names`); then the inventory and
+  thing words, the surface light, the material cel, the attach and the sound class (`GetInvMin`,
+  `GetInvCog`, `SetInvFlags`, `GetThingTemplateCount`, `SetThingType`, `SetThingClassCog`,
+  `Get/SetThingCaptureCog`, `GetThingRespawn`, `GetParticleGrowthSpeed`, `GetCollideType`,
+  `GetColormap`, `Get/SetSurfaceLight`, `Get/SetMaterialCel`, `AttachThingToSurf`,
+  `PlaySoundClass`: `the_inventory_and_thing_word_verbs_move_the_engine_fields`,
+  `the_surface_material_attach_and_sound_verbs_run_the_engine_paths`).
+- Fields the port has no render state for: a thing's and a face's light and texture modes
+  (`SetThingLightMode` to `SetThingCurTexMode`, `GetFaceTexMode`/`SetFaceTexMode`), and
+  `Get/SetHeadLightIntensity`: the headlight (`thing + 0x194`) that the software renderer adds to
+  each span's light (`rdActive_BuildSpans`, `0x44be00`); the port's lighting has none.
+- `SetThingGeoMode` (`0x5041a0`) writes the desired mode (`thing + 0xcc`) that `jkSetInvis`
+  (`0x40a730`) copies to the drawn one (`+ 0xf8`); the port's `SetThingCurGeoMode` writes the drawn
+  mode itself.
+- `SetThingThrust` (`0x504540`): the physics thrust (`thing + 0x1ec`) the engine's movers write and
+  `sithPhysics_UpdateThingPhysics` (`0x4f6270`) reads; the port's physics has no per-thing thrust.
+- `Get/SetParticleSystemSize`: `rdParticle_New` reads the size once, at creation
+  (`sithParticle_Initalize`, `0x4f1da0`), so a later setter changes nothing drawn.
+  `Get/SetParticleTimeoutRate`: a word only `sithParticle_ParseArg` (`0x4f1a60`) writes.
+- `GetThingModel` (`0x5039b0`): the model's joint array pointer (`rdModel3 + 0x20`) pushed as an int,
+  which no script can read back.
 - Multiplayer: the player, score, team, backpack and sync verbs (`0x4e0d40` to `0x4e1490`,
-  `SyncThingState`, `SyncSector`, `ReleaseThing`) and the twelve a CTF script calls.
+  `SyncThingState`, `SyncSector`, `ReleaseThing`) and the ten a CTF script calls.
 - Debug and tooling: `heapNew`/`heapSet`/`heapGet`/`heapFree`, the sub-mode and debug-mode flag
   words, `GetSithMode`, `GetGameTime`, `Reset`, `ParseArg`, `LoadKeyframe`, `LoadModel`, `Rotate`,
   `AIGetMovePos`, `IsAITargetInSight`, `jkSetForceSpeed`, `jkSetInvis`, `jkSetInvulnerable`,

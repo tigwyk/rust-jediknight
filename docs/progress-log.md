@@ -14033,3 +14033,44 @@ stranger (row 208's named remainder).
 Tests 683 pass; headless `--weapons`, `--items`, `--save`, `--use-item`, `--pickup`, `--force jump`,
 `--ai`, `--boot` and `--walk all` pass; route gate 0 failures, the oracle unchanged on 1204 fields;
 audio gate 1 drift, 0 failures.
+
+## The inventory, surface, material, attach and sound-class verbs
+
+The second group of verbs with state the runtime already kept, each its engine body:
+
+- The inventory words (`the_inventory_and_thing_word_verbs_move_the_engine_fields`): `GetInvMin`
+  (`0x503de0`) is the items.dat minimum of a player's bin, `-1.0` for any other thing. `GetInvCog`
+  (`0x5030f0`) answers the Cog a registered bin names (`items.dat` flag 1, the engine's
+  `sithInventory_GetInventoryType` `0x4d30f0`), `-1` without. `SetInvFlags` (`0x506ea0`) is
+  `sithInventory_SetInventoryFlags` (`0x4d2340`): the flags OR into the bin's word, registered or not.
+- The thing words: `SetThingType` (`0x503c50`, 0 to 11), `SetThingClassCog` (`0x504b20`) and
+  `SetThingCaptureCog` (`0x504b90`, the new `Runtime::capture_cog`), `GetThingCaptureCog`
+  (`0x504b50`), `GetThingRespawn` (`0x504bc0`, an item's `respawn=` alone), `GetParticleGrowthSpeed`
+  (`0x504d60`), `GetCollideType` (`0x503c80`) and `GetThingTemplateCount` (`0x506be0`: the world's
+  things of a template, a free or a corpse slot left out; the port's templates are names).
+- `GetColormap`/`GetSectorColormap` (`0x4feb50`), `GetSurfaceLight` (`0x5009f0`) and
+  `SetSurfaceLight` (`0x500950`: a value of 0 or more lands at once on a time of 0, any other time
+  ramps through `sithSurface_SurfaceLightAnim` `0x4f03f0`, `_DAT_00523234` read from the image as
+  0.0), `GetMaterialCel`/`SetMaterialCel` (`0x506e20`, `0x506de0`: the material's drawn cel, 0 up
+  to its own count, the setter always answering -1)
+  (`the_surface_material_attach_and_sound_verbs_run_the_engine_paths`).
+- `AttachThingToSurf` (`0x503520`, the engine's registered spelling): `sithThing_AttachThingToSurface`
+  (`0x4cde80`) with its third word set, run through `floor_transition`: the attach record with its
+  flag word 1, the exit and entry messages and the scroll-velocity take, the landing effects skipped.
+- `PlaySoundClass` (`0x4ff8c0`): `sithSoundClass_PlayModeRandom` (`0x4e6b70`) on the thing's own
+  class by mode number. The number indexes the engine's sound-mode table at `0x54b408`, 96 names
+  read from the shipped image into `SOUND_MODES` (`0x4f` is `fear`, `0x57` `surprise`, as the port's
+  other callers cite them); the verb answers the channel it opened, or -1 without a class, a row or
+  a play.
+- `GetFaceLightMode` was answered but not routed; `Runtime::handles` names it now.
+- Read and left alone, each for the reason the backlog records: the thing and face light and
+  texture modes and the headlight (render state the port has not), `SetThingGeoMode` (the desired
+  mode `jkSetInvis` copies to the drawn one), `SetThingThrust` (the physics thrust the port's movers
+  do not carry), the particle size and timeout rate (read at creation or never) and `GetThingModel`
+  (a pointer pushed as an int).
+
+`tools/parity/verb-coverage.py`: 374 of 450 verbs routed, 76 absent, 10 of those called by a
+multiplayer script alone (`c3_fanspuzzle`'s `GetColormap` among the ported). Tests 685 pass; headless
+`--weapons`, `--items`, `--save`, `--use-item`, `--pickup`, `--force jump`, `--ai`, `--boot` and
+`--walk all` pass; route gate 0 failures, the oracle unchanged on 1204 fields; audio gate 1 drift,
+0 failures.
