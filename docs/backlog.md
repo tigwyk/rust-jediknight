@@ -220,5 +220,13 @@ or setter, and what a port needs sorts them:
   `AIGetMovePos`, `IsAITargetInSight`, `jkSetForceSpeed`, `jkSetInvis`, `jkSetInvulnerable`,
   `jkStringConcatFormattedFlex`.
 
-Still unread: the unnamed functions outside the renderer, `sithSound`, `sithCamera` and the HUD
-beyond the subsystem reads above.
+The unnamed functions outside the renderer are counted (a Ghidra census of `decomp/INDEX.txt` against the
+verb tables). Of the 769 `FUN_`/`LAB_` entries before this round, 194 are COG verb bodies, 403 the
+renderer's and the CRT's, 160 the platform layer's (DirectSound and the `std*` file, GOB, bitmap and
+config code from `0x475960` to `0x4bffff`, which the port replaces) and 12 the engine's own: the COG
+string pool's load and free (`0x40a0f0` reads `misc\cogStrings.uni`, `0x40a0d0` frees it), three
+single-caller helpers of `0x4237b0` (`0x424750`, `0x424bc0`, `0x424e80`), six 2834-byte table entries
+from `0x4c0370` to `0x4c3b10` that nothing calls, and one unregistered verb body (`0x5022b0`, a
+create-at-position-with-angles that no table names).
+
+Still unread: `sithSound`, `sithCamera` and the HUD beyond the subsystem reads above.
