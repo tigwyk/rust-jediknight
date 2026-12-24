@@ -42,9 +42,23 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
    `jkSaber_UpdateCollision` and the `PlayKey` verb reads its words as the engine does. The ignition and retract
    are ported too (`jkSaber_UpdateLength` `0x40b6d0:8-61`: 0.3 units of blade a second, lit when fully out;
    the blade is no longer tied to `jkDisableSaber`, so a drawn saber shows before its first fire). What
-   remains is the weapon a carried body shows in its hand (`jkSetWeaponMesh` `0x40a4f0`, drawn by
-   `jkPlayer_renderSaberWeaponMesh` `0x405520`) and the saber's own hilt in the first person. The
-   first-person weapon is drawn where `jkPlayer_DrawPov` puts it, on its own puppet's slots.
+   remains, and all of it is drawing. `sithRender_RenderThing` (`0x4c8070`) calls an extra thing
+   callback after each draw (`sithRender_SetExtraThingRenderFunc` `0x4c8600` installs
+   `jkPlayer_renderSaberWeaponMesh` `0x405520`), for every thing flagged `0x200000`, which is each
+   saber wielder. It draws a lit blade (`jkThing + 0x2a8` bit 0) from the hilt node
+   (`actor + 0x104c`, a second at `+0x1050` under bit `0x10`): `rdPolyline_Draw` (`0x448b10`) makes
+   a camera-facing strip from the node's origin along its second axis for `jkThing + 0xbc`, the
+   growing length, with the side material, and caps it in the side and tip materials at the two
+   radii; `jkSaber_PolylineRand` (`0x40b590`) walks `+0x100` by `(rand * 3.05e-5 - 0.8) * 80` and
+   zeroes it every 16 frames. The same callback draws the mesh `jkSetWeaponMesh` (`0x40a4f0`) named
+   for the player at the hilt node, unless the current geo mode is 0 or bit `0x20` is set. No dark
+   Jedi shows a blade in the port, and the player's own is still a plain quad (`saber_blade`).
+   The first-person weapon is drawn where `jkPlayer_DrawPov` puts it, on its own puppet's slots;
+   `sabv.3do` is not, because the quad stands in for it.
+   **A question for a retail capture:** `jkSaber_Draw` (`0x40b5e0`) draws the first-person blade at
+   joint 8 of the POV puppet (its joint array plus `0xf0`), and `sabv.3do` has 7 nodes, so that read
+   lands past the array. Where does retail's first-person blade start, and does it follow the mount
+   clip? The answer decides whether the port mounts it on `K_Rhand` (joint 5) or elsewhere.
    The original finding:
    An actor's arming is ported too: a live dark Jedi with a saber takes armed mode 2 and the extend
    bit on every pass of `saberfighting` (`0040fabc-0040faec`, `saberfighting_arms_a_live_body_with_its_saber_block`);
