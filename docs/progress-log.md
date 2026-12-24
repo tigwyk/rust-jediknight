@@ -14250,7 +14250,7 @@ The rest of the ledger was read and closed without code: the comments on `step_b
 `sithSoundMixer_ResumeMusic(1)` now state the engine fact, and `docs/backlog.md` lists them under
 "Checked and not gaps". Three `shortcut:` comments remain, each a row of its table.
 
-**Readings.** Tests: 681 pass. Headless (`BK_HEADLESS=1`): `--carry-check`, `--tour`, `--save`,
+**Readings.** Tests: 688 pass. Headless (`BK_HEADLESS=1`): `--carry-check`, `--tour`, `--save`,
 `--boot`, `--weapons`, `--items`, `--use-item`, `--pickup`, `--cog-check`, `--walk all`, `--ai`,
 `--force jump`, `--force speed` and `--force healing` pass. Route gate: the replay matches the
 committed oracle on 1204 fields; the retail prefix reads its 2 mismatches of 342. Audio gate: 1
