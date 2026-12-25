@@ -47,13 +47,16 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
    (`jkPlayer_renderSaberWeaponMesh` `0x405520`), which draws `jkThing + 0x2a8` bit 0 from the hilt
    node (`actor + 0x104c`, a second at `+0x1050` under bit `0x10`) through `rdPolyline_Draw`
    (`0x448b10`): a strip across the view from the node's origin `jkThing + 0xbc` up its second
-   axis, and a square at each end. No blade has been seen on screen: headless play exits on its
-   first frame. Still to do under it: `jkSaber_PolylineRand` (`0x40b590`), which walks the
-   polyline's `+0x64` by `(rand * 3.05e-5 - 0.8) * 80` and zeroes it every 16 frames, and whose
-   reader in `rdPolyline_DrawFace` (`0x448fa0`) is not found; the faces' texel corners, which the
-   port maps 0..1; the material's own blend; and the second blade, which the port's sweep has and
-   its draw has not. The same callback draws the mesh `jkSetWeaponMesh` (`0x40a4f0`) names for the
-   player at the hilt node, which the port records and does not draw.
+   axis, and a square at each end. The flag is `jkPlayer_InitThings`' (`00404830`): every player and
+   every actor whose typeflags carry `0x200` take it at load, and no template carries it. A blade
+   has been seen on screen once, in third person at `07yun`: Kyle's own, green, from the hilt node
+   of his drawn saber stance. No dark Jedi's has: none ignites within a minute of a spawn in the
+   port, and what draws one there is not yet read. Still to do under it: `jkSaber_PolylineRand`
+   (`0x40b590`), which walks the polyline's `+0x64` by `(rand * 3.05e-5 - 0.8) * 80` and zeroes it
+   every 16 frames, and whose reader in `rdPolyline_DrawFace` (`0x448fa0`) is not found; the faces'
+   texel corners, which the port maps 0..1; the material's own blend; and the second blade, which
+   the port's sweep has and its draw has not. The same callback draws the mesh `jkSetWeaponMesh`
+   (`0x40a4f0`) names for the player at the hilt node, which the port records and does not draw.
    The first-person weapon is drawn where `jkPlayer_DrawPov` puts it, on its own puppet's slots.
    The first-person blade is still the plain quad (`saber_blade`): retail's level-14 spawn frame
    (`tools/parity/retail-level14-spawn.png`) shows a blade rising from the bottom, a little left of
