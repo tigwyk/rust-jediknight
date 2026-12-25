@@ -14311,12 +14311,12 @@ steps. The callback now runs after the slots are back, and it reads the level fr
 puppet whichever puppet passed the marker (`LAB_004e4b10`: `thing + 0xd8`, the slot's `+0x18`),
 which `a_tracks_markers_play_the_sound_rows_from_half_blend` holds for the pass's own marker.
 
-**Readings.** With the mount's last frame (`bryvmnt.key`, 11) and the eye offset, the pose puts the
-gun's front (`BRYVFTP`, `BRYVFSD`, `BRYVGNTP`) at screen x 346..419 and y 365..435 of the 520x390
-view at the engine's 90 degrees: the bottom of the view, just right of centre, the hand below it.
-Retail's level-2 spawn frame (`tools/parity/retail-level2-spawn.png`) shows the barrel's coil at
-x 350..395, y 385..435. Retail's level-1 spawn frame shows an arm across the lower left as well,
-which this model has no geometry for; it is not explained and is left as a question.
+**Readings.** None of this reached the screen. The headless reading taken here (the gun's front at
+the bottom of the view) was worked out in the wrong camera frame, and the first windowed look drew
+nothing; the section "The viewmodel's camera frame, key rows by node index, and every body's
+blade" has both. Retail's level-1 spawn frame (`tools/parity/retail-episode-1-spawn.png`) shows
+the barrel's coil at the bottom centre and a dead body across the lower left: the body is the
+scene's, not the weapon's.
 
 **Held by** `pov_keys_play_on_the_first_person_models_puppet` (the mount holds its last frame, the
 fire clip outranks it and fades out to leave it, `jkStopPOVKey` drops the slot it names) and
@@ -14330,3 +14330,79 @@ Tests: 685 pass. Headless (`BK_HEADLESS=1`): `--weapons` (its slots hold `bryvmn
 fields; the retail prefix reads its 2 mismatches of 342. Audio gate: 1 drift (the tick-180 row), 0
 failures. Encounter gate: 0 drifts, 0 failures. The three in a shell with no `BK_*` variable set.
 Nothing windowed was run: the viewmodel has not been seen on screen in this build.
+
+## The viewmodel's camera frame, key rows by node index, and every body's blade
+
+**What the windowed look showed.** With the user's leave, `--shot` was taken on `02narshadda` with
+`BK_ARM=11`. The first cut drew nothing: under `BK_VIEWMODEL_TRACE` every vertex of the held pose
+sat behind the eye (camera z -0.001..0.054, none in front of the near plane). Two defects, one in
+the frame and one in the pose.
+
+**Frame.** `sithRender_RenderThing` draws a world thing with `rdThing_Draw(thing + 0xc4, thing +
+0x88)`, its orientation columns and its position, and `jkPlayer_DrawPov` gives the POV thing the
+camera's own matrix in that place. The model is therefore drawn in the engine's camera axes, which
+are a model's own: right, forward, up. The Bevy camera's space is right, up, back. `ENGINE_CAMERA`
+carries the sway into it and `engine_camera` each posed mesh, `(x, y, z)` to `(x, z, -y)`.
+
+**Pose.** `rdPuppet_BuildJointMatrices` takes the key's node at the model node's own index:
+`rdModel3_LoadEntry` writes each node's number to `hNode + 0x44` (`00443e80:410`) and the builder
+reads it (`0x43eeb0:124,154`), bounded by the key's node count. It compares no name. The port had
+matched rows by node name and never matched a `$$$DUMMY` root, so `bryv.3do`'s root kept its rest
+pose while `bryvmnt.key`'s row 0 turned it 31 degrees, and the held pose was another pose.
+`key_entry` is now the row. Of the 504 keys, 478 list their nodes in the order of the best model of
+the same node count; the others are camera keys and the four `ky*.key` that carry a nineteenth
+node. What the change reaches is every root row that moves: `kystand0.key`'s row 0 sits 0.015
+below the rest pose and its row 1 turns the body to yaw 316.8, `tkidle.key`'s row 0 is at z
+-0.073, and `kysabrf1.key`'s row 1 carries the same turn as the stand's. `Model::node_mesh_name`
+is gone, and `a_key_row_poses_the_node_of_its_own_index` holds the rule. Those root turns are the
+engine's arithmetic and have not been seen on a screen: a standing Kyle now faces 43 degrees off
+his thing's yaw, and whether that is what retail shows is a question for a frame of his model.
+
+**Reading.** With both, `02narshadda` at 200 frames shows the bryar's coil at the bottom centre of
+the 1024x768 frame, x 570..690 from y 630 down, the ship and the HUD about it as in retail's
+level-2 spawn frame (`tools/parity/retail-level2-spawn.png`), where the coil's top is about a
+twentieth of the view's height lower. `01narshadda` without `BK_ARM` shows the same coil and the
+dead body across the lower left that retail's level-1 spawn frame shows
+(`retail-episode-1-spawn.png`). No
+constant was fitted: `view.base` is the negated `eyeoffset` and nothing else.
+
+**Bodies' blades.** `sithRender_RenderThing` (`0x4c8070`) ends by calling the extra thing callback
+for every thing with thingflag `0x200000` (`sithRender_SetExtraThingRenderFunc` `0x4c8600`
+installs `jkPlayer_renderSaberWeaponMesh` `0x405520`). With `jkThing + 0x2a8` bit 0 set and a geo
+mode above 0 it draws the blade entry at the hilt node (`actor + 0x104c`, a second at `+0x1050`
+under bit `0x10`): the node's world frame, the hilt at its origin and the tip `jkThing + 0xbc` up
+its second axis. `rdPolyline_Draw` (`0x448b10`) makes three faces in camera space: the tip's
+square, `tip_rad` half-wide in the tip material (`poly + 0x28`, `+0x98`); the hilt's square,
+`base_rad` in the side material (`+0x24`, `+0x58`); and a strip between them, turned in the
+right/up plane by `asin(-dx / span)`, the `-180` or `180` arm by the two signs, `tip_rad` wide at
+the tip and `base_rad` at the hilt, each end at its own depth, in the side material. Each square
+sits 0.001 farther than its end. `jkSaber_InitializeSaberInfo`'s call (`0040b513`-`0040b540`) puts
+the verb's second material on the hilt's square and the strip and its third on the tip's.
+
+`draw_saber_blades` builds the three faces in world space each frame for every body whose thing is
+flagged and lit, from the hilt node's frame `animate_actors` records with the body's last pose
+(`Actor::hilt`, from the same `build_joint_matrices` or `pose_nodes` the parts were built with).
+`a_blades_faces_follow_the_engine_arithmetic` holds the faces. The local player's own blade in
+first person stays `saber_blade`'s quad: retail draws no local body there. Not drawn:
+`jkSaber_PolylineRand`'s walk of the polyline's `+0x64` (`0x40b590`), whose reader in
+`rdPolyline_DrawFace` was not found; the faces' texel corners (`rdPolyline_DrawFace` `0x448fa0`,
+a `shortcut:` at `saber_faces`); and the material's blend, which the port takes as additive.
+
+**Not seen.** No blade has been seen on screen. Headless play exits on its first frame
+(`bevy_window: No windows are open, exiting`), so `BK_HEADLESS=1 --start 07yun --frames 900` ran
+`draw_saber_blades` once and never with a lit wielder. `BK_BLADE_TRACE=1` prints each lit blade's
+hilt and tip in camera space for the windowed run that is still to be made.
+
+**`--saber`.** The check had stopped exercising the sweep: it called `jkEnableSaber` without
+`jkSetSaberInfo`, and `jkSaber_UpdateLength`'s port has needed the entry since the ignition was
+ported. It now makes `04_endlevel.cog`'s call first. It also put its victim once on the blade's
+line and left the actor to its physics; the victim is now put back on the line every update, at
+the swing track's own clock, which is what `jk_saber_search` reads. The sweep takes it.
+
+Tests: 686 pass. Headless (`BK_HEADLESS=1`): `--weapons`, `--tour`, `--save`, `--boot`, `--items`,
+`--use-item`, `--pickup`, `--cog-check`, `--walk all`, `--ai`, `--saber`, `--force jump`,
+`--force speed`, `--force healing`, `--force-grant --start 03katarn` and `--carry-check` pass.
+Route gate: the replay matches the committed oracle on 1204 fields; the retail prefix reads its 2
+mismatches of 342. Audio gate: the oracle matches, 1 drift against retail (the tick-180 row), 0
+failures. Encounter gate: 0 drifts, 0 failures. The three in a shell with no `BK_*` variable set.
+Windowed, with the user's leave and only for the viewmodel: the two `--shot` runs above.
