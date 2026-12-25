@@ -485,6 +485,16 @@ pub fn parse(text: &str) -> Result<Cog, String> {
     if cog.labels.is_empty() {
         return Err("no code labels".into());
     }
+    // `sithCogExec_ExecuteMessage` (`0x4e2350`) sets the VM's pc to a label's address in the one
+    // linear code array, and `sithCogExec_Execute` (`0x4e1f60`) runs on from there: a label is a
+    // position, not a block, so a handler keeps going into the next label's code until a `return`
+    // or the end. The shipped scripts lean on it: `darkjedi_yun.cog`'s `startup:` sits directly
+    // above `newplayer:`, so only the fall-through reaches the saber lines they share.
+    let labels = std::sync::Arc::make_mut(&mut cog.labels);
+    for k in (0..labels.len().saturating_sub(1)).rev() {
+        let tail = labels[k + 1].1.clone();
+        labels[k].1.extend(tail);
+    }
     Ok(cog)
 }
 
@@ -2128,6 +2138,23 @@ end
         let locked = cog.symbols.iter().find(|s| s.name == "locked").unwrap();
         assert!(locked.local);
         assert_eq!(locked.init.as_deref(), Some("0"));
+    }
+
+    /// `sithCogExec_ExecuteMessage` (`0x4e2350`) sets the pc to a label's address in the one linear
+    /// code array, so a label runs on into the next one until a `return`. The shipped scripts share
+    /// one body between two messages (`darkjedi_yun.cog`: `startup:` directly above `newplayer:`)
+    /// and sometimes leave a handler without a `return`.
+    #[test]
+    fn a_label_runs_on_into_the_next_until_a_return() {
+        let cog = parse(
+            "symbols\nfloat n=0\nend\ncode\nstartup:\nnewplayer:\n\tn = n + 1;\n\treturn;\nactivated:\n\tn = n + 10;\ntimer:\n\tn = n + 100;\n\treturn;\nend\n",
+        )
+        .expect("parses");
+        let mut vm = Vm::new();
+        vm.run_label(&cog, "startup").expect("runs");
+        assert_eq!(vm.var("n"), Value::Num(1.0), "the body shared with `newplayer:`");
+        vm.run_label(&cog, "activated").expect("runs");
+        assert_eq!(vm.var("n"), Value::Num(111.0), "no `return`, so it runs on into `timer:`");
     }
 
     /// The engine saves the *statement* pointer, so a `sleep` inside a branch continues with the

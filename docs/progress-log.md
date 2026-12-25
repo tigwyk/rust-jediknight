@@ -14472,3 +14472,49 @@ oracle matches, 1 drift against retail, 0 failures. Encounter gate: 0 drifts, 0 
 in a shell with no `BK_*` variable set. Windowed, with the user's leave, all `BK_NO_GRAB=1`: the
 `03katarn` and `09FuelStation` vantages, the blade at `07yun`, and the blade scan of the nine levels
 that start with a dark Jedi, ten seconds each and `07yun` for sixty.
+
+## A dark Jedi's blade, and the fall-through a COG label needs
+
+**The question.** What draws a dark Jedi's saber. `darkjedi_yun.cog` gives Yun his at `startup`:
+`jkSetSaberInfo(darkjedi, side_mat, tip_mat, 0.003, 0.001, 0.100, tpl_wall, tpl_blood, tpl_saber)`
+and `jkSetFlags(darkjedi, 0x5)`, lit and collision, with the blade at length 0. The port already
+had the rest: `saberfighting`'s live head (`0x40fabc-0040faec`) puts a body with a saber record
+whose blade is short of its full length into armed mode 2 with the extend bit (`4`), and
+`jkSaber_UpdateLength` (`0x40b6d0`) grows it by `DAT_00836c0c * 0.3` a frame until it clamps at the
+full length. No cog sets that bit for a dark Jedi and none needs to. At `07yun` the trace showed
+Yun's pass reaching the head for most of a minute after `07_Rahnlines.cog` cleared his `0x2000`
+(`ai: sees 1 range 0.18`, over and over) and finding `saber false` and `jk_flags` 0: his cog's
+`startup` had installed nothing.
+
+**The cause: a label is a position, not a block.** In that cog `startup:` sits directly above
+`newplayer:`, and the three lines under them serve both messages. The port's parser ended each
+label's body at the next label, so a label with nothing above the next one ran no statement. The
+engine does otherwise: `sithCogExec_ExecuteMessage` (`0x4e2350`) reads the label's address from
+`cog + 0x34 + message * 0xc`, sets the VM's pc to it, and `sithCogExec_Execute` (`0x4e1f60`) runs
+the one linear code array from there until a `return` or the end. A handler with no `return` runs
+on into the next label's code. `cog::parse` now gives every label its own statements followed by
+the next label's, so a `return` alone ends a run, as it does in the engine.
+
+**How far it reaches.** By a line scan of the shipped scripts, 49 of the 484 cogs with code lean
+on it. Twenty have a label directly above another: the eight `darkjedi_*.cog` share `startup` with
+`newplayer`, `pow_lightside.cog` and `pow_darkside.cog` share it with `shutdown`, and the others
+are level handlers (`touched`, `damaged`, `entered`, `crossed`, `user0`, `timer`) that share a body
+with the next label. Thirty have a handler whose last statement is not a `return`, the twelve
+`force_*.cog` among them: their `killed:` is `if(GetSenderRef() != player) Return;` above
+`newplayer:`, which is how dying with a power active resets it. None of that had run in the port.
+
+**Reading.** `07yun`, 1950 frames, camera at the spawn vantage. Yun's blade traces from the first
+frame, lit at length 0, and grows once his pass reaches the head after the opening: at 32.5 s the
+hilt is `[-0.0996, 0.4935, -0.1649]` and the tip `[-0.0900, 0.4251, -0.0903]` in camera space,
+0.101 apart, `saberyellow1.mat` and `saberyellow0.mat`. The frame shows Yun with the yellow blade
+raised in front of him. The other dark Jedi levels were not looked at: each of them wakes its own
+way, and the fix is not theirs alone to test.
+
+Tests: 688 pass, `a_label_runs_on_into_the_next_until_a_return` among them. Headless
+(`BK_HEADLESS=1`): `--weapons`, `--tour`, `--save`, `--boot`, `--items`, `--use-item`, `--pickup`,
+`--cog-check`, `--walk all`, `--ai`, `--saber`, `--force jump`, `--force speed`, `--force healing`,
+`--force-grant --start 03katarn` and `--carry-check` pass. Route gate: the replay matches the
+committed oracle on 1204 fields, retail prefix 2 mismatches of 342. Audio gate: the oracle matches,
+1 drift against retail, 0 failures. Encounter gate: 0 drifts, 0 failures, all in a shell with no
+`BK_*` variable set. The fall-through moved no gate. Windowed, with the user's leave,
+`BK_NO_GRAB=1`: the `07yun` runs above.

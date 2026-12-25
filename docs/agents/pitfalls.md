@@ -161,3 +161,16 @@ replay, in a plain build. Do not print `Update`'s order from `schedule.initializ
 `app.run()`: the render plugin adds systems in `finish()`, and that print is not the order the app
 runs (it pointed at `use_key`, which does not move the route). Print it after one `app.update()`,
 with `bevy/debug` for the names.
+
+## 9. A COG label is a position, not a block
+
+`sithCogExec_ExecuteMessage` (`0x4e2350`) sets the VM's pc to the label's address in one linear
+code array, and execution runs on from there until a `return`. So a label that sits directly above
+another runs that one's code, and a handler whose last statement is not a `return` runs into the
+next label. `cog::parse` gives every label its own statements followed by the next label's. When a
+shipped script's `startup` seems to do nothing, look at the label under it: the eight
+`darkjedi_*.cog` put `startup:` directly above `newplayer:`, and no dark Jedi had a saber in the
+port until the parser fell through (round after #246). The same held for the twelve `force_*.cog`,
+whose `killed:` falls into `newplayer:` to reset a power on death. Each body now holds the rest of
+the code section: the parse is still small, but a test that counts a label's statements counts the
+tail too.
