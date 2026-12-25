@@ -27641,7 +27641,9 @@ fn draw_saber_blades(
     };
     // `jkPlayer_renderSaberWeaponMesh` (`0x405520`): the blade from the hilt node (`actor +
     // 0x104c`) and, under bit `0x10`, the same polyline again from the second (`+0x1050`), one
-    // `jkSaber_PolylineRand` before both.
+    // `jkSaber_PolylineRand` before both. It draws only while `0 < thing + 0xf8`, the body's
+    // current geometry mode (`SetThingCurGeoMode`, `0x5042c0`, writes it), so a body taken off
+    // screen takes its blade with it.
     let lit: Vec<(usize, [[[f32; 3]; 4]; 3], u8, [String; 2])> = {
         let mut rt = sim.world.borrow_mut();
         let (pov, player) = (rt.pov_camera(), rt.player_thing());
@@ -27651,6 +27653,7 @@ fn draw_saber_blades(
             if (actor.thing == player && pov && !third)
                 || thing.jk_flags & 1 == 0
                 || thing.flags & 0x200000 == 0
+                || rt.thing_geomode.get(&actor.thing).copied().unwrap_or(1) == 0
             {
                 continue;
             }
@@ -27765,10 +27768,8 @@ struct Held {
 /// (`0x40a4f0`) makes with `rdThing_NewEntry` and `rdThing_SetModel3`; each weapon cog binds its
 /// own `*g.3do` on its mount (`weap_saber.cog`: `sabg.3do`) and nothing unbinds it. The body's own
 /// hand mesh stays drawn under it, as in the engine, where no node is hidden: the shipped models
-/// carry the same hand over the same frame. A part is rebuilt when the hilt's frame moves.
-///
-/// shortcut: the callback's own gate, `0 < thing + 0xf8`, is not read; a posed hilt stands in for
-/// it, as it does for the blade.
+/// carry the same hand over the same frame. A part is rebuilt when the hilt's frame moves. Like
+/// the blade, it draws only while the body's geometry mode (`thing + 0xf8`) is above 0.
 fn draw_weapon_meshes(
     mut commands: Commands,
     actors: Option<Res<Actors>>,
@@ -27792,7 +27793,10 @@ fn draw_weapon_meshes(
             .iter()
             .filter_map(|actor| {
                 let thing = rt.things.get(actor.thing)?;
-                if (actor.thing == player && pov && !third) || thing.flags & 0x200000 == 0 {
+                if (actor.thing == player && pov && !third)
+                    || thing.flags & 0x200000 == 0
+                    || rt.thing_geomode.get(&actor.thing).copied().unwrap_or(1) == 0
+                {
                     return None;
                 }
                 let name = rt.weapon_mesh.get(&actor.thing)?;

@@ -59,12 +59,21 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
    `rdPolyline_NewEntry`'s (`0x448770`), both end squares take the tip material and the strip the
    side's, the second blade of a `0x10` body is drawn from `actor + 0x1050`, and the mesh
    `jkSetWeaponMesh` (`0x40a4f0`) names is drawn at the hilt node (`draw_weapon_meshes`). Boc's
-   two purple blades and Kyle's hilt have been seen on screen. Still to do under it: the material's
-   own blend, which `rdCache_SendFaceListToHardware` (`0x43b1c0`) picks and which the port
-   replaces with an unlit additive face; the callback's own gate, `0 < thing + 0xf8`, which the
-   port replaces with a posed hilt; and the walk, which the port steps once per update frame
-   where retail steps it once per render pass. The first-person weapon is drawn where
-   `jkPlayer_DrawPov` puts it, on its own puppet's slots.
+   two purple blades and Kyle's hilt have been seen on screen. The callback draws only while the
+   body's geometry mode is above 0 (`thing + 0xf8`, which `SetThingCurGeoMode` `0x5042c0` writes),
+   and the port reads the same. Still to do under it: the face's blend, which the port replaces
+   with an unlit additive face; and the walk, which the port steps once per update frame where
+   retail steps it once per render pass. The first-person weapon is drawn where `jkPlayer_DrawPov`
+   puts it, on its own puppet's slots.
+   **A question for the blend:** `rdCache_SendFaceListToHardware` (`0x43b1c0`) gives each cached
+   face a state word (`0x33`; `| 0x8000` while fog is on or `rdSetColorEffects` (`0x43abb0`) has
+   a colour set; `| 0x200` for a textured face; `| 0x400` when the texture info's first flag is set
+   and `DAT_0055c7dc + 0x10` is not 0), and `std3D_AddRenderListTrisAttributes` (`0x429c80`) turns
+   its bits `0x600` into the Direct3D render states `0x13`, `0x14`, `0x15` and `0x1b`, set to
+   `2, 1, 2, 0` when the bits are clear and `5, 6, (2 or 4), 1` when one is set. Which
+   `D3DRENDERSTATE_*` are those in the `d3d.h` Jedi Knight was built against? The header is in
+   neither the repo nor the image, and its numbering moved between DirectX releases, so whether a
+   blade is alpha blended, alpha tested or additive cannot be named from this read.
    The first-person blade is still the plain quad (`saber_blade`): retail's level-14 spawn frame
    (`tools/parity/retail-level14-spawn.png`) shows a blade rising from the bottom, a little left of
    centre and leaning left, with no hand or arm about it.

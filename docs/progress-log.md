@@ -14583,6 +14583,13 @@ the hilt's frame in the world changes (`weapon_nodes`: the weapon's own nodes un
 It is skipped for the local player under the POV camera, as the blade is, since the callback runs
 from the thing's own draw.
 
+**The gate.** `jkPlayer_renderSaberWeaponMesh` draws the weapon and the blade only while
+`0 < thing + 0xf8`. `SetThingCurGeoMode` (`0x5042c0`, found through its row in the verb table at
+`0x5017dd`) writes that word, and `rdThing_NewEntry` (`0x43e200`) gives a thing's render thing the
+geometry mode 4 at `rdThing + 0x34`: `thing + 0xf8` is the body's current geometry mode, so a body
+taken off screen takes its blade and its weapon with it. Both draws read `thing_geomode` for it,
+as `things_follow_geomode` does.
+
 **Reading.** Windowed, with the user's leave (`BK_NO_GRAB=1 BK_NO_HUD=1`, scratch frames outside
 the repo). `07yun`, 1950 frames from the spawn vantage: Yun's yellow blade has a bright core and
 a tip dot. `07yun`, 300 frames from a camera 0.7 units in front of the player looking back:
@@ -14591,10 +14598,13 @@ Kyle's body holds the green blade, with the hilt of `sabg.3do` under his hands. 
 his two saber hands across his body; at 1100 the second is a nub as it points at the camera.
 `01narshadda` from a camera inside the spawn's wall drew level geometry only; it says nothing.
 
-**Still open under it.** The material's blend: `rdCache_SendFaceListToHardware` (`0x43b1c0`) picks
-it from the face's flags and material, and the port draws an unlit additive face. The callback's
-own gate, `0 < thing + 0xf8`, is not read; a posed hilt stands in for it. The first-person blade
-is the plain quad, and its question for a retail capture stays in the backlog.
+**Still open under it.** The material's blend: `rdCache_SendFaceListToHardware` (`0x43b1c0`) gives
+each cached face a state word and `std3D_AddRenderListTrisAttributes` (`0x429c80`) turns its bits
+into four Direct3D render states by number, `0x13`, `0x14`, `0x15` and `0x1b`; the `d3d.h` that
+numbered them is in neither the repo nor the image, so whether a blade is alpha blended, alpha
+tested or additive is a question for the user, written in the backlog. The port draws an unlit
+additive face. The first-person blade is the plain quad, and its question for a retail capture
+stays in the backlog.
 
 Tests: 691 pass, `a_blades_strip_walk_steps_once_an_update_frame`,
 `a_blades_faces_follow_the_engine_arithmetic`,
