@@ -53,14 +53,18 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
    raised in front of him once his `saberfighting` head (`0x40fabc`) has extended it. What had kept
    every dark Jedi's blade dark was the cog parser: a COG label is a position in one linear code
    array (`sithCogExec_ExecuteMessage`, `0x4e2350`), and the port cut each label's body at the next
-   label, so `startup:` sitting directly above `newplayer:` ran nothing. Still to do under it:
-   `jkSaber_PolylineRand` (`0x40b590`), which walks the polyline's `+0x64` by
-   `(rand * 3.05e-5 - 0.8) * 80` and zeroes it every 16 frames, and whose reader in
-   `rdPolyline_DrawFace` (`0x448fa0`) is not found; the faces'
-   texel corners, which the port maps 0..1; the material's own blend; and the second blade, which
-   the port's sweep has and its draw has not. The same callback draws the mesh `jkSetWeaponMesh`
-   (`0x40a4f0`) names for the player at the hilt node, which the port records and does not draw.
-   The first-person weapon is drawn where `jkPlayer_DrawPov` puts it, on its own puppet's slots.
+   label, so `startup:` sitting directly above `newplayer:` ran nothing. The draw is ported further
+   (`draw_saber_blades`, `draw_weapon_meshes`): the strip's walk is `jkSaber_PolylineRand`
+   (`0x40b590`) and its reader `rdPrimit3_ClipFace` (`0x447a60`), the texel corners are
+   `rdPolyline_NewEntry`'s (`0x448770`), both end squares take the tip material and the strip the
+   side's, the second blade of a `0x10` body is drawn from `actor + 0x1050`, and the mesh
+   `jkSetWeaponMesh` (`0x40a4f0`) names is drawn at the hilt node (`draw_weapon_meshes`). Boc's
+   two purple blades and Kyle's hilt have been seen on screen. Still to do under it: the material's
+   own blend, which `rdCache_SendFaceListToHardware` (`0x43b1c0`) picks and which the port
+   replaces with an unlit additive face; the callback's own gate, `0 < thing + 0xf8`, which the
+   port replaces with a posed hilt; and the walk, which the port steps once per update frame
+   where retail steps it once per render pass. The first-person weapon is drawn where
+   `jkPlayer_DrawPov` puts it, on its own puppet's slots.
    The first-person blade is still the plain quad (`saber_blade`): retail's level-14 spawn frame
    (`tools/parity/retail-level14-spawn.png`) shows a blade rising from the bottom, a little left of
    centre and leaning left, with no hand or arm about it.

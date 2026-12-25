@@ -3240,6 +3240,10 @@ pub struct Runtime {
     /// Each saber thing's blade length (`saber + 0xbc`), which `jkSaber_UpdateLength` (`0x40b6d0`)
     /// grows to the `jkSetSaberInfo` length (`+0x94`) at 0.3 a second and shrinks at that rate.
     pub saber_length: std::collections::BTreeMap<usize, f32>,
+    /// `jkSaber_PolylineRand`'s word (`poly + 0x64`) by thing: the strip's texel v offset in
+    /// pixels, and the update frame it last stepped in ([`Self::jk_saber_polyline_rand`]).
+    pub saber_walk: std::collections::BTreeMap<usize, f32>,
+    saber_walk_frame: std::collections::BTreeMap<usize, u32>,
     /// Whether the thing's current weapon was the saber on the previous tick: the engine's
     /// weapon code requests the blade out (`thing + 0x2a8` bit 4) when it becomes one and in
     /// (bit 8) when it stops; that code is outside `decomp/`, so the edge is watched here.
@@ -4329,6 +4333,8 @@ impl Runtime {
             thing_capture_cog: BTreeMap::new(),
             class_skill: BTreeMap::new(),
             saber_length: Default::default(),
+            saber_walk: Default::default(),
+            saber_walk_frame: Default::default(),
             saber_armed: Default::default(),
             saber_cam: 0,
             item_max: BTreeMap::new(),
@@ -7521,6 +7527,27 @@ impl Runtime {
         if self.things[thing].jk_flags & 0x10 != 0 && second >= 0 {
             self.jk_saber_update_collision(thing, second as usize);
         }
+    }
+
+    /// `jkSaber_PolylineRand` (`0x40b590`), which `jkPlayer_renderSaberWeaponMesh` (`0x405520`)
+    /// calls before each draw of a lit blade: the strip's word starts over at 0 every sixteenth
+    /// update frame (`DAT_008ee640 & 0xf`), and every call adds `(rand() * 3.0518509e-05 - 0.8) * 80`
+    /// (`_DAT_005220b8` is 1/32767, `_DAT_005220bc` 0.8, `_DAT_005220c0` 80) to it.
+    /// `rdPrimit3_ClipFace` (`0x447a60`)
+    /// adds that word to each corner's v of the one face that carries it, the strip's, which is
+    /// the blade's flicker; the two squares' word is never written. The engine steps once per
+    /// rendered frame; the port once per update frame, on the first draw that finds it.
+    pub(crate) fn jk_saber_polyline_rand(&mut self, thing: usize) -> f32 {
+        if self.saber_walk_frame.get(&thing) != Some(&self.update_frame) {
+            self.saber_walk_frame.insert(thing, self.update_frame);
+            let walk = self.saber_walk.entry(thing).or_insert(0.0);
+            if self.update_frame & 0xf == 0 {
+                *walk = 0.0;
+            }
+            // `pseudo_random` is already `rand() / 32768`, the product the engine makes in f32.
+            *walk += (crate::cog::pseudo_random() as f32 * 32768.0 * f32::from_bits(0x3800_0100) - 0.8) * 80.0;
+        }
+        self.saber_walk[&thing]
     }
 
     /// `jkSaber_UpdateCollision` (`0x40b860`) up to its first solid. The ray starts at the hilt
@@ -28142,6 +28169,27 @@ mod tests {
             rt.jk_saber_update_length(0, step);
         }
         assert!(!rt.saber_shown(0), "a dead thing's blade stayed out");
+    }
+
+    /// `jkSaber_PolylineRand` (`0x40b590`): the strip's word starts over on the sixteenth update
+    /// frame and every draw adds `(rand() * 3.0518509e-05 - 0.8) * 80` to it, the constant being
+    /// `_DAT_005220b8`. From seed 0 the engine's `rand()` answers 38 and then 7719, so the word
+    /// walks to -63.9072237 and on to -109.0614338; two draws in one frame read one step.
+    #[test]
+    fn a_blades_strip_walk_steps_once_an_update_frame() {
+        let mut rt = door_runtime();
+        crate::cog::set_random_seed(0);
+        rt.update_frame = 1;
+        let first = rt.jk_saber_polyline_rand(0);
+        assert!((first - -63.9072237).abs() < 1e-4, "{first}");
+        assert_eq!(rt.jk_saber_polyline_rand(0), first, "a second draw in the frame drew again");
+        rt.update_frame = 2;
+        let second = rt.jk_saber_polyline_rand(0);
+        assert!((second - -109.0614338).abs() < 1e-4, "{second}");
+        // The sixteenth frame starts the walk over before its own step.
+        rt.update_frame = 16;
+        let again = rt.jk_saber_polyline_rand(0);
+        assert!((again - -12.1478317).abs() < 1e-4, "{again}");
     }
 
     /// `weap_saber.cog` swings the body with `PlayKey(player, KYsabrr1.key, 1, 0x38)`, whose
