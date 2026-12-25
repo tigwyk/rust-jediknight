@@ -49,11 +49,14 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
    (`0x448b10`): a strip across the view from the node's origin `jkThing + 0xbc` up its second
    axis, and a square at each end. The flag is `jkPlayer_InitThings`' (`00404830`): every player and
    every actor whose typeflags carry `0x200` take it at load, and no template carries it. A blade
-   has been seen on screen once, in third person at `07yun`: Kyle's own, green, from the hilt node
-   of his drawn saber stance. No dark Jedi's has: none ignites within a minute of a spawn in the
-   port, and what draws one there is not yet read. Still to do under it: `jkSaber_PolylineRand`
-   (`0x40b590`), which walks the polyline's `+0x64` by `(rand * 3.05e-5 - 0.8) * 80` and zeroes it
-   every 16 frames, and whose reader in `rdPolyline_DrawFace` (`0x448fa0`) is not found; the faces'
+   has been seen on screen: Kyle's own, green, in third person at `07yun`, and Yun's there, yellow,
+   raised in front of him once his `saberfighting` head (`0x40fabc`) has extended it. What had kept
+   every dark Jedi's blade dark was the cog parser: a COG label is a position in one linear code
+   array (`sithCogExec_ExecuteMessage`, `0x4e2350`), and the port cut each label's body at the next
+   label, so `startup:` sitting directly above `newplayer:` ran nothing. Still to do under it:
+   `jkSaber_PolylineRand` (`0x40b590`), which walks the polyline's `+0x64` by
+   `(rand * 3.05e-5 - 0.8) * 80` and zeroes it every 16 frames, and whose reader in
+   `rdPolyline_DrawFace` (`0x448fa0`) is not found; the faces'
    texel corners, which the port maps 0..1; the material's own blend; and the second blade, which
    the port's sweep has and its draw has not. The same callback draws the mesh `jkSetWeaponMesh`
    (`0x40a4f0`) names for the player at the hilt node, which the port records and does not draw.
