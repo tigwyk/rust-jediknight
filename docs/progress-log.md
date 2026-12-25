@@ -14406,3 +14406,69 @@ Route gate: the replay matches the committed oracle on 1204 fields; the retail p
 mismatches of 342. Audio gate: the oracle matches, 1 drift against retail (the tick-180 row), 0
 failures. Encounter gate: 0 drifts, 0 failures. The three in a shell with no `BK_*` variable set.
 Windowed, with the user's leave and only for the viewmodel: the two `--shot` runs above.
+
+## A body's facing against retail's frames, and the blade on a body
+
+**The two looks, with the user's leave.** The last section left two things unseen and one worry: a
+Kyle body under the key-row rule, and a lit blade. Both were looked at windowed.
+
+**Kyle's body is retail's.** Retail's spawn frames for levels 3 and 9
+(`tools/parity/retail-level3-spawn.png`, `retail-level9-spawn.png`) show the player's own body
+from a camera that sits on the thing's forward axis, 0.25 to 0.28 units in front of it, at eye
+height, looking back. What places that camera was not found. The port was shot from the same
+vantage at `03katarn`'s spawn, in third person: the player settles at `(-0.757, -4.730, -0.204)`,
+which is the pose retail's own `coords` gives for that spawn (`(-0.76, -4.75, -0.20)`, sector 370,
+in `tools/parity/aistatus-03katarn-spawn.txt`), and the frame is
+`BK_CHASE=1 --shot-at "-0.757,-4.45,-0.12,180,0"`. The two frames agree: the same stance,
+both hands low on the bryar, the torso bladed to his right and the face turned back to the camera,
+in front of the same ivy wall with the stone wall at the upper right. At `09FuelStation` the retail
+frame has Kyle in `kystand0.key`, right hand raised and left at the hip; the port stands there in
+the aimed stance, `kystand2.key`, so the frames differ by pose and not by facing: the building's
+open window and the wall's corner behind him sit within one degree of where the port's frame from
+that axis puts them. So the worry is settled by retail's own frames: the root rows turn the body,
+and the row above turns the head back. `kystand0.key` reads yaw 316.85 on node 1, 10.42 on the
+torso and 31.0 on the head, a sum of -1.7 degrees, which is a face to the camera on a body turned
+43.2 degrees. The bladed idle is the animation's design, not a defect of the rule.
+
+**The blade.** No dark Jedi's blade was drawn within a minute of a spawn in the port: the nine
+levels with one at their start were run for ten seconds each with `BK_BLADE_TRACE=1`, `07yun` for
+sixty. Yun leaves his place once `07_Rahnlines.cog` clears his AI mode, and his blade stays
+unlit; what draws a dark Jedi's saber was not read this time. The blade there is the player's own:
+the same cog selects the saber and `jkSetFlags(player, 0x1)`. In third person Kyle's body drew none
+of it. Three causes, all fixed.
+
+- *The wielder flag.* `draw_saber_blades` draws a thing with thingflag `0x200000`, and nothing in
+  the port set it: no template carries it, `walkplayer` reads `0x20000401`. `jkPlayer_InitThings`
+  (`00404830`) does: its first loop gives every player the flag, and its second every actor whose
+  typeflags carry `0x200`. `Runtime::jk_player_init_things` is that rule, run at load and again
+  after the app's level setup, which rewrites every thingflags word. The trace showed the player
+  with `jk_flags` 1, a saber entry, a hilt and no flag.
+- *Third person.* `draw_saber_blades` left the player out whenever the runtime camera was the POV,
+  which the port's third-person rig keeps, and `saber_blade`'s quad drew there instead. The body's
+  blade now draws when the body does, and the quad only in first person.
+- *A focused camera.* The first run with the flag showed the two rules disagreeing on one view.
+  `07_Rahnlines.cog` puts camera 0 on `camera1` for the opening, and there the blade drew alone:
+  a green blade over the chair and no Kyle under it. `sithRender_RenderThings` (`0x4c7be0`) leaves
+  out one thing only, the one the POV camera (type `& 0xfc == 0`) is focused on. Every other view
+  draws the player's thing: the external camera, the death camera and camera 0 while a script has
+  it on another thing. `cull_sectors`'s `seen` list and `draw_player_body` asked
+  `external_camera()`; they ask `pov_camera()` now, as `draw_saber_blades` does.
+
+**Reading.** `07yun`, third person, `--shot-at "-1.55,-1.3,-0.04,42,0"`, 400 frames: the trace
+prints the player's blade for 359 of them, hilt `[0.042, 0.708, -0.017]` and tip `[0.097, 0.736,
+0.065]` in camera space at the last, `sabergreen1.mat` and `sabergreen0.mat`; the frame shows the
+green strip rising from the hilt node of the drawn-saber stance, with the tip's square. Yun stands
+on his ledge above with his arms out and no blade. In the opening's own view, camera 0 on
+`camera1`, Kyle stands in front of the chair facing the camera with the blade raised beside him,
+the first time the port has drawn the local body under a script's camera. Retail's
+`retail-level7-spawn.png` is black, the level's fade, so the two openings are not compared.
+
+Tests: 687 pass, `a_player_and_a_saber_actor_take_the_wielder_flag` among them. Headless
+(`BK_HEADLESS=1`): `--weapons`, `--tour`, `--save`, `--boot`, `--items`, `--use-item`, `--pickup`,
+`--cog-check`, `--walk all`, `--ai`, `--saber`, `--force jump`, `--force speed`, `--force healing`,
+`--force-grant --start 03katarn` and `--carry-check` pass. Route gate: the replay matches the
+committed oracle on 1204 fields; the retail prefix reads its 2 mismatches of 342. Audio gate: the
+oracle matches, 1 drift against retail, 0 failures. Encounter gate: 0 drifts, 0 failures. The three
+in a shell with no `BK_*` variable set. Windowed, with the user's leave, all `BK_NO_GRAB=1`: the
+`03katarn` and `09FuelStation` vantages, the blade at `07yun`, and the blade scan of the nine levels
+that start with a dark Jedi, ten seconds each and `07yun` for sixty.

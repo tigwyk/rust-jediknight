@@ -23181,10 +23181,11 @@ fn cull_sectors(
         // `sithRender_RenderThings`' own clip (`rdClip_SphereInFrustrum`, `004c7be0`); the sector
         // test is the port's (`cull_sectors`), so it can fire a frame early for something in the
         // same room behind a pillar. `sithRender_RenderThings` (`0x4c7be0`) skips flags `0x80012`
-        // and `0x8`, and the first-person camera's own thing.
-        // Camera 1, the external one, draws the player's thing as the toggle does: `sithPlayer_Update`'s
-        // pit arm leaves it current (`Runtime::external_camera`).
-        let first_person = chase.as_deref().is_none_or(|chase| !chase.third_person()) && !rt.external_camera();
+        // and `0x8`, and the one thing the POV camera (type `& 0xfc == 0`) is focused on. Every other
+        // view draws the player's thing: the external camera (`sithPlayer_Update`'s pit arm leaves
+        // it current), the death camera, and camera 0 while a script has it on another thing, as
+        // `07_Rahnlines.cog` does for its opening.
+        let first_person = chase.as_deref().is_none_or(|chase| !chase.third_person()) && rt.pov_camera();
         let player = rt.local_player();
         let seen: Vec<usize> = rt
             .things
@@ -27128,19 +27129,19 @@ fn draw_player_body(
     mut parts: Query<&mut Visibility, With<PlayerBodyMesh>>,
 ) {
     // The body is spawned by `spawn_models` as an ordinary actor, so `animate_actors` gives it the same
-    // stand/walk/fire states every NPC gets; this system only decides whether it is drawn. First person
-    // never shows it — the camera is inside it — and third person hides it too when the boom's pull-in
-    // has parked the camera closer than the body is big, where `cull_mode: None` shows its inside.
+    // stand/walk/fire states every NPC gets; this system only decides whether it is drawn. The POV
+    // camera never shows it — the camera is inside it — and any other view hides it too when it has
+    // parked closer than the body is big, where `cull_mode: None` shows its inside.
     let Some(sim) = sim else { return };
     let player = sim.world.borrow().player_thing();
-    let (pos, placed, external) = {
+    let (pos, placed, pov) = {
         let rt = sim.world.borrow();
         let Some(thing) = rt.things.get(player) else { return };
-        (thing.pos, !thing.destroyed && rt.created_thing_serial(player).is_none(), rt.external_camera())
+        (thing.pos, !thing.destroyed && rt.created_thing_serial(player).is_none(), rt.pov_camera())
     };
-    // Under 0.6 the boom has pulled the camera inside him, where `cull_mode: None` shows his insides;
-    // retail never meets this because it draws no local body at all.
-    let shown = placed && (chase.third_person() || external)
+    // Under 0.6 the camera is inside him, where `cull_mode: None` shows his insides. Retail has no
+    // boom, and from the POV it leaves the thing out, so it never meets this.
+    let shown = placed && (chase.third_person() || !pov)
         && cam
             .iter()
             .next()
@@ -27578,12 +27579,15 @@ fn saber_faces(
 
 /// `sithRender_RenderThing` (`0x4c8070`) ends by calling the extra thing callback
 /// (`sithRender_SetExtraThingRenderFunc` `0x4c8600` installs `jkPlayer_renderSaberWeaponMesh`
-/// `0x405520`) for every thing with thingflag `0x200000`. A lit blade (`jkThing + 0x2a8` bit 0) is
-/// `rdThing_Draw(jkThing + 0x15c, thing + 0xe4 + hilt * 0x30)`: the hilt node's world frame
-/// (`actor + 0x104c`, a second at `+0x1050` under bit `0x10`), the hilt at its origin and the tip
-/// a length `jkThing + 0xbc` up the node's second axis, through `saber_faces`. The local player's
-/// own blade in first person is `jkSaber_Draw`'s (`saber_blade`): retail draws no local body
-/// there, so the callback never runs for it.
+/// `0x405520`) for every thing with thingflag `0x200000`, which `jkPlayer_InitThings` (`00404830`)
+/// gives every player and every actor whose typeflags carry `0x200`. A lit blade (`jkThing + 0x2a8`
+/// bit 0) is `rdThing_Draw(jkThing + 0x15c, thing + 0xe4 + hilt * 0x30)`: the hilt node's world
+/// frame (`actor + 0x104c`, a second at `+0x1050` under bit `0x10`), the hilt at its origin and the
+/// tip a length `jkThing + 0xbc` up the node's second axis, through `saber_faces`. In first person
+/// `sithRender_RenderThings` (`0x4c7be0`) leaves the POV camera's own thing out, so the callback
+/// never runs for the local player there and `jkSaber_Draw` (`saber_blade`) draws his blade. Any
+/// other view draws the player's thing, and the callback runs for it as for any other flagged one
+/// (`0x4c8070:35-37`).
 ///
 /// shortcut: the faces are drawn unlit and additive, which is what makes the blade's materials
 /// glow; `rdPolyline_DrawFace`'s own blend is the material's and was not read.
@@ -27593,6 +27597,7 @@ fn draw_saber_blades(
     sim: Option<Res<Sim>>,
     world: Option<Res<World>>,
     archives: Option<Res<Archives>>,
+    chase: Option<Res<Chase>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
@@ -27603,6 +27608,7 @@ fn draw_saber_blades(
     let (Some(actors), Some(sim), Some(world), Some(archives)) = (actors, sim, world, archives) else { return };
     let Some(camera) = cam.iter().next() else { return };
     let inverse = camera.affine().inverse();
+    let third = chase.as_deref().is_some_and(|chase| chase.third_person());
     // The engine's camera space is (right, depth, up); the Bevy camera's is (right, up, back).
     let to_camera = |p: [f32; 3]| {
         let local = inverse.transform_point3(Vec3::from(p));
@@ -27616,7 +27622,10 @@ fn draw_saber_blades(
             .iter()
             .filter_map(|actor| {
                 let thing = rt.things.get(actor.thing)?;
-                if (actor.thing == player && pov) || thing.jk_flags & 1 == 0 || thing.flags & 0x200000 == 0 {
+                if (actor.thing == player && pov && !third)
+                    || thing.jk_flags & 1 == 0
+                    || thing.flags & 0x200000 == 0
+                {
                     return None;
                 }
                 let info = rt.saber.get(&actor.thing)?;
@@ -27696,13 +27705,16 @@ fn saber_blade(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     camera: Query<&GlobalTransform, (With<Camera3d>, Without<OverlayQuad>)>,
+    chase: Option<Res<Chase>>,
     mut drawn: Query<&mut Transform, With<SaberBladeMesh>>,
     mut visibility: Query<&mut Visibility, With<SaberBladeMesh>>,
 ) {
     let (Some(sim), Some(blade)) = (sim, blade.as_mut()) else { return };
     let Some(view) = camera.iter().next() else { return };
     // The blade is the POV weapon too (`jkPlayer_DrawPov`'s gate): none from the other cameras.
-    let pov = sim.world.borrow().pov_camera();
+    // The third-person rig shows the body's own blade (`draw_saber_blades`) in its place.
+    let pov = sim.world.borrow().pov_camera()
+        && !chase.as_deref().is_some_and(|chase| chase.third_person());
     for mut visibility in &mut visibility {
         *visibility = if pov { Visibility::Visible } else { Visibility::Hidden };
     }
@@ -29498,6 +29510,8 @@ fn setup(
         // Static identities are resolved to vector slots after all level Cogs are allocated.
         class_links.push((instance, index));
     }
+    // The loop above rewrites every thingflags word, so the wielder flag goes back on.
+    sim.world.borrow_mut().jk_player_init_things();
     let static_start = sim.instances.len();
     sim.world.borrow_mut().static_cog_start = Some(static_start);
     for instance in template_cogs.values_mut() {

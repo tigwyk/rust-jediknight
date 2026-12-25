@@ -4819,6 +4819,7 @@ impl Runtime {
         runtime.free_things = (0..capacity).rev().filter(|&i| {
             i >= level.things.len() || excluded[i]
         }).collect();
+        runtime.jk_player_init_things();
         for index in 0..level.things.len().min(capacity) {
             if !excluded[index] {
                 runtime.signature[index] = runtime.next_thing_serial;
@@ -4832,6 +4833,19 @@ impl Runtime {
             .map(|(index, thing)| (!excluded[index]).then(|| thing.clone()))
             .collect();
         runtime
+    }
+
+    /// `jkPlayer_InitThings` (`00404830`): every player, and every actor whose typeflags carry
+    /// `0x200`, takes thingflag `0x200000` and with it a saber entry. `sithRender_RenderThing`
+    /// (`0x4c8070:35-37`) runs the extra thing callback, which draws a lit blade and the hand
+    /// weapon mesh, for that flag alone, and no template's `thingflags=` carries it. A caller that
+    /// rewrites the thingflags word calls it again afterwards.
+    pub fn jk_player_init_things(&mut self) {
+        for (thing, kind) in self.things.iter_mut().zip(&self.types) {
+            if thing.flags != 0 && (*kind == 10 || (*kind == 2 && thing.type_flags & 0x200 != 0)) {
+                thing.flags |= 0x200000;
+            }
+        }
     }
 
     pub fn handle(level: &Level) -> World {
@@ -25579,6 +25593,33 @@ mod tests {
         let world = World::new(door_runtime());
         let _held = world.borrow();
         let _second = world.borrow_mut();
+    }
+
+    #[test]
+    fn a_player_and_a_saber_actor_take_the_wielder_flag() {
+        // `jkPlayer_InitThings` (`00404830`): the flag follows the thing's type and typeflags, not
+        // its template's `thingflags=`, and an excluded row (flags 0) is left alone.
+        let mut rt = door_runtime();
+        while rt.things.len() < 4 {
+            let spare = rt.things[0].clone();
+            rt.things.push(spare);
+        }
+        rt.types.resize(rt.things.len().max(4), 2);
+        rt.things[0].flags = 0x400;
+        rt.things[1].flags = 0x20000000;
+        rt.things[1].type_flags = 0x2000201;
+        rt.things[2].flags = 0x20000000;
+        rt.things[2].type_flags = 0x1;
+        rt.things[3].flags = 0;
+        rt.things[3].type_flags = 0x200;
+        rt.types[0] = 10;
+        rt.types[1] = 2;
+        rt.types[2] = 2;
+        rt.types[3] = 2;
+        rt.jk_player_init_things();
+        let wielder: Vec<bool> = rt.things[..4].iter().map(|t| t.flags & 0x200000 != 0).collect();
+        assert_eq!(wielder, [true, true, false, false]);
+        assert_eq!(rt.things[0].flags, 0x200400, "the flag is added to the word, not put in its place");
     }
 
     #[test]
