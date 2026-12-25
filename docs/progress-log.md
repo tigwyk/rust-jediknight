@@ -14813,3 +14813,32 @@ Tests: 700 pass. Headless (`BK_HEADLESS=1`): `--weapons`, `--tour`, `--save`, `-
 `--force speed`, `--force healing`, `--force-grant --start 03katarn` and `--carry-check` pass.
 Route gate: the oracle matches, retail prefix 2 mismatches of 342, 0 failures. Audio gate: 1
 drift, 0 failures. Encounter gate: 0 drifts, 0 failures. No oracle moved and no gate line changed.
+
+## A changed face is laid again when the scene moves (backlog tier 2)
+
+**What was wrong.** A face a script changed (`SetSurfaceMat`, `SetFaceType`) leaves the level's
+batches and draws from its own entity, whose mesh `rebuild_surfaces` built once. The level's
+batches are patched on every rebuild the epochs ask for — a cel step, a scroll, a light change —
+so a face `03_paddlepool.cog` had given `water.mat` kept the cel, the scroll offset and the light
+of the moment it changed while every face around it moved.
+
+**The fix.** `rebuild_surfaces` already runs `SurfaceScene::single` for each changed face on
+every rebuild that passes the epoch test, with the scene's cel, scroll and light in it. The
+entity table now keeps each entity's mesh handle, and an entity that is kept takes the new
+layout in place, as `SurfaceBatches::apply` patches a batch's mesh; one that changed again is
+still replaced. No new state and no new pass: the polygon was already built on every rebuild
+and thrown away.
+
+`a_changed_face_draws_once_and_is_replaced_when_it_changes_again` holds it: under the bare
+sector the face sits at the batches' `0.02` floor, `SetSurfaceLight(face, 1.0)` (`0x500950`)
+brings the same entity and the same mesh to `1.0`, and `SetFaceType(face, 2)` still replaces
+the entity for the blend. Not seen on screen, and no windowed run was made. What is left of
+the row is the material: the entity keeps a `StandardMaterial` while `--level-shader` draws the
+level's own faces through the level shader, so a changed face can stand out from its neighbours
+there.
+
+Tests: 699 pass. Headless (`BK_HEADLESS=1`): `--weapons`, `--tour`, `--save`, `--boot`, `--items`,
+`--use-item`, `--pickup`, `--cog-check`, `--walk all`, `--ai`, `--saber`, `--force jump`,
+`--force speed`, `--force healing`, `--force-grant --start 03katarn` and `--carry-check` pass.
+Route gate: the oracle matches, retail prefix 2 mismatches of 342, 0 failures. Audio gate: 1
+drift, 0 failures. Encounter gate: 0 drifts, 0 failures. No oracle moved and no gate line changed.

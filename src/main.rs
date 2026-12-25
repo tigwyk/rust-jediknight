@@ -22787,7 +22787,7 @@ fn rebuild_surfaces(
     mut commands: Commands,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
-    mut face_entities: Local<std::collections::BTreeMap<(usize, usize), (i32, bool, Entity)>>,
+    mut face_entities: Local<std::collections::BTreeMap<(usize, usize), (i32, bool, Entity, Handle<Mesh>)>>,
     mut face_materials: Local<HashMap<(i32, bool), Handle<StandardMaterial>>>,
     mut seen: Local<(u32, u32, u32)>,
 ) {
@@ -22855,9 +22855,9 @@ fn rebuild_surfaces(
         );
     }
     // A changed face's own entity: unlit and double-sided as the level's materials, blended when
-    // the script set the `0x2` face flag. shortcut: the entity's mesh is built once, so a cel
-    // animation, a scroll or a light change on such a face does not reach it, and it keeps a
-    // standard material when the level shader is on.
+    // the script set the `0x2` face flag. Its mesh is laid again on every rebuild that reaches
+    // this point, with the scene's cel, scroll and light, as the level's batches are.
+    // shortcut: it keeps a standard material when the level shader is on.
     // A face that changed again (its material, or the blend) is replaced, not kept. It has one
     // entity per sector that claims it, as the batch build draws it in each, so hiding one
     // claimant leaves the others; a face nobody claims has none (`usize::MAX`, as its batch key).
@@ -22870,7 +22870,7 @@ fn rebuild_surfaces(
             .cloned()
             .unwrap_or_else(|| vec![usize::MAX])
     };
-    face_entities.retain(|(surface, sector), (material, blended, entity)| {
+    face_entities.retain(|(surface, sector), (material, blended, entity, _)| {
         let keep = own.contains(&(*surface, *material, *blended)) && claimed(*surface).contains(sector);
         if !keep {
             commands.entity(*entity).despawn();
@@ -22897,13 +22897,18 @@ fn rebuild_surfaces(
             })
             .clone();
         for sector in claimed(surface) {
-            if face_entities.contains_key(&(surface, sector)) {
+            let built = to_mesh(batch.clone());
+            if let Some((_, _, _, mesh)) = face_entities.get_mut(&(surface, sector)) {
+                if let Some(mut slot) = meshes.get_mut(mesh) {
+                    *slot = built;
+                }
                 continue;
             }
+            let mesh = meshes.add(built);
             let entity = commands
-                .spawn((Mesh3d(meshes.add(to_mesh(batch.clone()))), MeshMaterial3d(handle.clone()), SectorId(sector), LevelEntity))
+                .spawn((Mesh3d(mesh.clone()), MeshMaterial3d(handle.clone()), SectorId(sector), LevelEntity))
                 .id();
-            face_entities.insert((surface, sector), (material, blended, entity));
+            face_entities.insert((surface, sector), (material, blended, entity, mesh));
         }
     }
 }
@@ -33422,6 +33427,30 @@ mod registration_tests {
         assert_eq!(drawn.len(), 1, "the changed face draws once: {drawn:?}");
         assert_eq!(drawn[0].3, 0, "under the sector the level lists it in");
         assert_ne!(blend(&app, &drawn[0].2), Some(AlphaMode::Blend), "opaque until a script says otherwise");
+
+        // A light change reaches the face's own mesh, as it reaches the level's batches. The bare
+        // sector carries no ambient, so the face sits at the batches' `0.02` floor;
+        // `SetSurfaceLight(face, 1.0)` (`0x500950`) puts the script's 1.0 on top of the baked term
+        // through the same product, and the same entity's mesh is laid again, not left as built.
+        let colour = |app: &App, mesh: &Handle<Mesh>| {
+            app.world()
+                .resource::<Assets<Mesh>>()
+                .get(mesh)
+                .and_then(|mesh| mesh.attribute(Mesh::ATTRIBUTE_COLOR))
+                .and_then(|values| match values {
+                    bevy::mesh::VertexAttributeValues::Float32x4(colours) => colours.first().map(|c| c[0]),
+                    _ => None,
+                })
+        };
+        let before = colour(&app, &drawn[0].1).expect("the face's vertex colour");
+        assert_eq!(before, 0.02, "a face under a sector without light sits at the floor");
+        handle.borrow_mut().call("SetSurfaceLight", &[cog::Value::Num(0.0), cog::Value::Num(1.0)]);
+        app.update();
+        let relaid = faces(&mut app);
+        assert_eq!(relaid.len(), 1, "the lit face draws once: {relaid:?}");
+        assert_eq!((relaid[0].0, &relaid[0].1), (drawn[0].0, &drawn[0].1), "laid again in place, the same entity and mesh");
+        let after = colour(&app, &drawn[0].1).expect("the face's vertex colour");
+        assert_eq!(after, 1.0, "the light reaches a face a script changed");
 
         // Then `SetFaceType(face, 2)`, the cog's next line.
         handle.borrow_mut().call("SetFaceType", &[cog::Value::Num(0.0), cog::Value::Num(2.0)]);
