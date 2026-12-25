@@ -218,6 +218,16 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
     tally, the strip in `jk_gui_force_decision`, and the flag word in `inventory_sections`. The
     decision screen's pacing (a rank a second, with its sound) is not drawn.
 
+16. **`FireProjectile`'s sixth argument** (ported; **not seen on screen**). The verb (`0x507650`) pops
+    it as a vector and `sithWeapon_FireProjectile` (`004d6041-004d6082`) pre-rotates the aim by it,
+    `rdMatrix_PreRotate34` (`0x4419d0`) with the vector's pitch, yaw and roll in degrees, unless it
+    is the zero vector. `weap_crossbow.cog` fans its four bolts with `'0 6 0'`, `'0 -6 0'`,
+    `'0 12 0'` and `'0 -12 0'`; `weap_repeater.cog` passes `'4.0 0 0'`, `'-2.5 2.5 0'` and
+    `'-2.5 -2.5 0'`; `weap_strifle.cog` rolls its own pair, `((Rand() - 0.5) * 5, (Rand() - 0.5) * 5,
+    0)`. The port had read the vector's roll as a random cone to roll, and every shipped call leaves
+    that at 0, so no scripted shot turned. `fire_projectile` now turns the spawned bolt's velocity
+    by the vector (`a_fire_projectile_sixth_argument_turns_the_shot`).
+
 ## Tier 2: the tracker's own items
 
 The three `shortcut:` comments left in `src/runtime.rs` and `src/main.rs`, and the roadmap rows that
@@ -228,8 +238,8 @@ and in the save, the saber head's blade test):
 
 | Item | Engine | Size |
 |---|---|---|
-| No weapon thing of the shooter's own: an unplaced shot now leaves the shooter's position as `sithWeapon_WeaponFireProjectile` leaves it (`004d45a0:26-29`). The mount and the first-person puppet are modelled (`sithWeapon_SyncPuppet`, `jkPlayer_DrawPov`); what is left is the weapon thing's own position for a placed shot | `sithWeapon_FireProjectile` `0x4d5f20` | S |
-| A vertical wall's polygon coverage is a 2D mask in the port's sweep, so the reach test's wall crossing is held only for the floor face | `sithAI_sub_4EB300` `0x4eb300`, its `0x2102` sweep | S |
+| No weapon thing of the shooter's own: an unplaced shot now leaves the shooter's position as `sithWeapon_WeaponFireProjectile` leaves it (`004d45a0:26-29`), and `fire_toward` sweeps it to the muzzle and stops it at the first wall, as `sithCollision_MoveThing` does. What is left is `turretfire` (`FUN_0050a0f0`): it reaches `WeaponFire` straight from the fire point `ai + 0x82`, with the head PYR walked to the target and clamped to `±arg2`/`±arg3`, no accuracy gate and no lead, and its damaged arm fires from the body's own position on a random head PYR; the port sends both arms through `sith_ai_fire_weapon`, and the articulation is not drawn | `sithWeapon_FireProjectile` `0x4d5f20` | S to M |
+| The reach test's wall crossing is held for both walls the test room gives a polygon. The wall's polygon coverage was never a 2D mask: the test room's two wall faces were wound the other way from the shipped levels, and `sithIntersect_TestSphereFaceHit`'s edge walk reads that order, so a sweep into them recorded nothing | `sithAI_sub_4EB300` `0x4eb300`, its `0x2102` sweep | closed |
 | `--walk all`'s nine off-path lines sit outside the worst-drop and stray bounds; each records its own outcome instead | none (the check, not the port) | S |
 | A face changed by `SetFaceType` or `SetSurfaceMat` draws from an entity built once: a cel animation, a scroll or a light change on it does not reach it, and it keeps a standard material under the level shader | the surface pass of `sithRender_Draw` `0x4c63b0` | M |
 

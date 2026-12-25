@@ -14113,7 +14113,6 @@ impl Runtime {
             self.templates.get(index).and_then(|name| self.template_weapon.get(name).cloned())
         });
         let Some(weapon) = weapon else { return Value::Num(-1.0) };
-        let error = args.get(5).map(vec3).map(|v| v[2]).unwrap_or(0.0);
         // `FireProjectile(sender, template, sound, mode, offset, …)`: the sound is played only when
         // the script names one (`weap_bryar.cog` passes `pistol-1.wav`); the offset is the muzzle the
         // engine moves the shot to (`sithWeapon_FireProjectile`, `0x4d5f20`, `004d5f20:40-52`).
@@ -14122,11 +14121,25 @@ impl Runtime {
             _ => None,
         };
         let offset = args.get(4).map(vec3).unwrap_or([0.0; 3]);
+        // The sixth argument is the shot's own turn, not a spread to roll: the verb (`0x507650`)
+        // pops it as a vector and `sithWeapon_FireProjectile` (`004d6041-004d6082`) pre-rotates the
+        // aim by it with `rdMatrix_PreRotate34` (`0x4419d0`), the vector read as pitch, yaw and
+        // roll in degrees, whenever it is not zero. `weap_crossbow.cog` fans its four bolts with
+        // `'0 6 0'`, `'0 -6 0'`, `'0 12 0'` and `'0 -12 0'`; `weap_repeater.cog` passes `'4.0 0 0'`,
+        // `'-2.5 2.5 0'` and `'-2.5 -2.5 0'`; `weap_strifle.cog` rolls its own pair,
+        // `((Rand() - 0.5) * 5, (Rand() - 0.5) * 5, 0)`. The rotation is of the whole oriented
+        // shot, so it is the spawned bolt's velocity that turns.
+        let spray = args.get(5).map(vec3).unwrap_or([0.0; 3]);
         // `FireProjectile(sender, template, sound, mode, offset, aimError, scale, flags, fov, dist)`:
         // flags `0x20` lets `sithWeapon_GetAimOrient` aim the shot, inside the two angles.
         let number = |argument: usize| args.get(argument).map_or(0.0, |v| v.num() as f32);
         let assist = (number(7) as u32 & 0x20 != 0).then_some((number(8), number(9)));
-        let shot = self.fire_toward(index as i64, &weapon, error, sound, None, None, Some(offset), assist, dispatch);
+        let shot = self.fire_toward(index as i64, &weapon, 0.0, sound, None, None, Some(offset), assist, dispatch);
+        if let (Some(shot), true) = (shot, spray != [0.0; 3])
+            && let Some(thing) = self.things.get_mut(shot)
+        {
+            thing.vel = rotate_by_angles(thing.vel, spray[0], spray[1], spray[2]);
+        }
         Value::Num(shot.map(|i| i as f64).unwrap_or(-1.0))
     }
 
@@ -26708,6 +26721,57 @@ mod tests {
         );
     }
 
+    /// `FireProjectile`'s sixth argument turns the shot: `sithWeapon_FireProjectile`
+    /// (`004d6041-004d6082`) pre-rotates the aim by it, `rdMatrix_PreRotate34` with the vector's
+    /// pitch, yaw and roll in degrees, unless it is the zero vector. A bolt thrown at 6 along +y
+    /// with `'0 12 0'` leaves at `6 * (-sin 12, cos 12, 0)`, and with `'0 -12 0'` at
+    /// `6 * (sin 12, cos 12, 0)`: the crossbow's two outer bolts, 24 degrees apart. The port read
+    /// the vector's roll as a random cone to roll, which every shipped call leaves at 0.
+    #[test]
+    fn a_fire_projectile_sixth_argument_turns_the_shot() {
+        // The verb reads its vectors as the COG parser hands them on, `'x y z'` already a value.
+        let fire = |spray: Option<[f64; 3]>| {
+            let mut rt = door_runtime();
+            let mut player = rt.things[0].clone();
+            player.pos = [-1.2, 0.04, 0.5];
+            player.yaw = 0.0;
+            player.pitch = 0.0;
+            player.head_pitch = 0.0;
+            rt.things = vec![player];
+            rt.template_vel.insert("+ebolt".into(), [0.0, 6.0, 0.0]);
+            rt.template_damage.insert("+ebolt".into(), 12.0);
+            add_spawn_slots(&mut rt, 1);
+            let shot = match spray {
+                None => rt.call("FireProjectile", &[super::Value::Num(0.0), super::Value::Str("+ebolt".into())]),
+                Some(spray) => rt.call(
+                    "FireProjectile",
+                    &[
+                        super::Value::Num(0.0),
+                        super::Value::Str("+ebolt".into()),
+                        super::Value::Str(String::new()),
+                        super::Value::Num(8.0),
+                        super::Value::Vec([0.0; 3]),
+                        super::Value::Vec(spray),
+                    ],
+                ),
+            };
+            assert_ne!(shot.num(), -1.0, "the verb's shot did not spawn");
+            rt.things[shot.num() as usize].vel
+        };
+        let (sin, cos) = 12f32.to_radians().sin_cos();
+        let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-4);
+        let straight = fire(None);
+        let left = fire(Some([0.0, 12.0, 0.0]));
+        let right = fire(Some([0.0, -12.0, 0.0]));
+        let lifted = fire(Some([4.0, 0.0, 0.0]));
+        assert!(near(straight, [0.0, 6.0, 0.0]), "{straight:?}");
+        assert!(near(left, [-6.0 * sin, 6.0 * cos, 0.0]), "{left:?}");
+        assert!(near(right, [6.0 * sin, 6.0 * cos, 0.0]), "{right:?}");
+        // Pitch 4 lifts the bolt: the repeater's first shot leaves 4 degrees high.
+        let (sin, cos) = 4f32.to_radians().sin_cos();
+        assert!(near(lifted, [0.0, 6.0 * cos, 6.0 * sin]), "{lifted:?}");
+    }
+
     /// `sithWeapon_FireProjectile` (`0x4d5f20`), which the Cog verb `FireProjectile` (`0x507650`)
     /// reaches, raises kind 1 at `0x40800000` = 4.0 with the firing thing as the source, in that
     /// thing's sector (`+0x5c`) and at its position (`+0xb8`), only when its third argument — the
@@ -33761,13 +33825,18 @@ mod tests {
         assert_eq!(code, 0, "a clear line across the room was refused");
         assert!((dist - 2.0).abs() < 1e-4 && dir[0] > 0.99, "the direction and distance: {dir:?} {dist}");
         assert_eq!(rt.sith_ai_sub_4eb300(1, [-1.0, 0.0, -0.93], [1.0, 0.0, -0.93], 1.5, -1.0, 0.0).0, 1, "past maxsightdist");
-        // Down through the floor: the `0x2102` sweep hits the floor face. shortcut: a *vertical*
-        // wall's polygon coverage is the port's 2D mask, so a wall crossing is not pinned here.
+        // Down through the floor: the `0x2102` sweep hits the floor face.
         assert_eq!(
             rt.sith_ai_sub_4eb300(1, [0.0, 0.0, -0.5], [0.0, 0.0, -2.0], 10.0, -1.0, 0.0).0,
             3,
             "a goal through the floor"
         );
+        // Level, through either wall the test room gives a polygon: the sweep hits the face. The
+        // room's -y wall has no polygon, so a goal through it is clear.
+        let wall = |from: [f32; 3], goal: [f32; 3]| rt.sith_ai_sub_4eb300(1, from, goal, 10.0, -1.0, 0.0).0;
+        assert_eq!(wall([1.0, 0.0, -0.5], [3.0, 0.0, -0.5]), 3, "a goal through the +x wall");
+        assert_eq!(wall([-1.0, 0.0, -0.5], [-3.0, 0.0, -0.5]), 3, "a goal through the -x wall");
+        assert_eq!(wall([0.0, -1.0, -0.5], [0.0, -3.0, -0.5]), 0, "a goal through the wall with no polygon");
         // The cone arm (`BlindFire` passes 0.8): the mover faces +Y, so a goal level and ahead,
         // or above and ahead, passes; a goal behind it or farther off its facing axis than
         // `|rvec . dir| <= 0.2` is code 2; a negative limit refuses only a goal that is behind

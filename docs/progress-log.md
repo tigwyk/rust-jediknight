@@ -14617,3 +14617,51 @@ committed oracle, retail prefix 2 mismatches of 342, 0 failures. Audio gate: the
 1 drift against retail, 0 failures. Encounter gate: 0 drifts, 0 failures. The gates ran with no
 `BK_*` variable set; the shell here carries `BK_BLADE_TRACE`, `BK_NO_GRAB` and `BK_NO_HUD`, which
 were unset for them.
+
+## `FireProjectile`'s sixth argument, and the test room's walls (backlog tier 1, item 16; tier 2)
+
+**The sixth argument turns the shot.** The Cog verb `FireProjectile` (`0x507650`) pops its ten
+arguments and calls `sithWeapon_FireProjectile` (`0x4d5f20`) with the fifth, the fire offset, as
+`param_5` and the sixth as `param_6`. That sixth argument is not an error to roll: unless it is the
+zero vector, the aim matrix is pre-rotated by it (`004d6041-004d6082`), `rdMatrix_PreRotate34`
+(`0x4419d0`) building `rdMatrix_BuildRotate34` (`0x43fcf0`) from the vector and pre-multiplying it
+into the orientation (`rdMatrix_PreMultiply34` `0x441020`: in the engine's row-vector convention
+the shot's world velocity is turned by the vector's pitch, yaw and roll, in degrees). The same call
+at `004d5f49-004d5f5a` puts a type 2 or 10 shooter's head PYR on the orientation first. The port
+read the vector's roll as a random cone to roll through `sithAI_RandomFireVector`, and every
+shipped call leaves that roll at 0, so no scripted shot turned: the crossbow's four bolts left
+parallel and the repeater's three with one aim.
+
+By a scan of the shipped scripts, 27 calls pass the argument: 19 pass `'0 0 0'`;
+`weap_crossbow.cog` passes `'0 6 0'`, `'0 -6 0'`, `'0 12 0'` and `'0 -12 0'`; `weap_repeater.cog`
+passes `'4.0 0 0'`, `'-2.5 2.5 0'` and `'-2.5 -2.5 0'`; and `weap_strifle.cog` passes its own
+`randVec`, `VectorSet((Rand()-0.5)*5, (Rand()-0.5)*5, 0.0)`. `fire_projectile` now turns the
+spawned bolt's velocity by the vector through `rotate_by_angles`, the port's `rdMatrix_Build34`,
+whose rows are the engine's. `a_fire_projectile_sixth_argument_turns_the_shot`: a bolt thrown at 6
+along +y leaves at `6 * (-sin 12, cos 12, 0)` with `'0 12 0'`, at `6 * (sin 12, cos 12, 0)` with
+`'0 -12 0'` and at `6 * (0, cos 4, sin 4)` with `'4.0 0 0'`. Not seen on screen: it needs the
+crossbow fired live.
+
+**The test room's walls were wound the other way.** Tier 2 held the reach test's wall crossing
+back with the note that a vertical wall's polygon coverage was a 2D mask in the port's sweep. It is
+not: a probe from `[1, 0, -0.5]` to `[3, 0, -0.5]` through the test room's +x wall recorded nothing
+under any search flags, while the same sweep through its floor recorded the floor face. The cause is
+the fixture. `sithIntersect_TestSphereFaceHit` (`0x508750`) projects to the two axes the normal is
+not dominant on and walks the edges, and an edge whose cross product is negative puts the point
+outside: it reads the vertex order. `collide::test_room` had wound its two wall faces so that the
+polygon's own normal pointed out of the room, where level 1's 2 335 solid vertical surfaces all
+wound theirs to agree with the shipped normal, which points in. `boxed` was already wound the
+shipped way. The two faces are reversed, and the reach test now holds a goal through either wall
+at code 3 and one through the -y wall, which has no polygon, at 0. No port code moved: a real
+level's walls were always hit.
+
+**Tier 2's first row is rewritten** to what remains of it: `turretfire` (`FUN_0050a0f0`), whose
+healthy arm reaches `WeaponFire` straight from the fire point with the head PYR clamped to
+`±arg2`/`±arg3`, and whose damaged arm fires from the body's own position on a random head PYR.
+
+Tests: 692 pass. Headless (`BK_HEADLESS=1`): `--weapons`, `--tour`, `--save`, `--boot`, `--items`,
+`--use-item`, `--pickup`, `--cog-check`, `--walk all`, `--ai`, `--saber`, `--force jump`,
+`--force speed`, `--force healing`, `--force-grant --start 03katarn` and `--carry-check` pass.
+Route gate: the oracle matches, retail prefix 2 mismatches of 342, 0 failures. Audio gate: 1
+drift, 0 failures. Encounter gate: 0 drifts, 0 failures. No oracle moved: the gates fire no
+turned shot, or their traces do not read one.
