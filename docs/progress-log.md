@@ -14665,3 +14665,87 @@ Tests: 692 pass. Headless (`BK_HEADLESS=1`): `--weapons`, `--tour`, `--save`, `-
 Route gate: the oracle matches, retail prefix 2 mismatches of 342, 0 failures. Audio gate: 1
 drift, 0 failures. Encounter gate: 0 drifts, 0 failures. No oracle moved: the gates fire no
 turned shot, or their traces do not read one.
+
+## `turretfire` aims its own head (backlog tier 2, row 1)
+
+**The handler is its own now.** A turret's class ships no `PrimaryFire` (the four shipped lines
+are `turdefault.ai` `750, 75, 160, 160, 5.0, 0.20, 500, 10000, 0` and the `turb*` ones
+`1500, 120, 180, 180`, ..., `1.0`), so the port had been firing turrets through the `PrimaryFire`
+arm of the per-actor pass: from the body, on that arm's jittered cadence, with the class's
+`sightdist` for a reach, a random sweep once damaged, and no head. `turretfire` (`0x50a0f0`) now
+runs from the instinct clock as `sith_ai_cmd_turret_fire`, and a turret leaves that pass before
+the facing and fire in it, since the handler calls neither `SetLookFrame` nor `SetMovePos`.
+
+The engine's handler, read from the disassembly: a null fire target or no weapon clears the target
+bit and answers 1 (`0050a122-0050a12a`); a target flagged `0x202` swaps `0x22` for the searching bit
+`4` and answers 1 (`0050a130`); then `SetArmedMode(thing, 1)`. Below `arg5` of full health is the
+damaged arm (`0050a189-0050a2f2`): the first call sets the block's `lastFire` to `now - 1` and arms
+`arg7` seconds on the block's second float, a later call past that arm kills the body through
+`sithActor_KillActor(thing, thing, 2)`, and otherwise two draws of `rand` put the head yaw
+(`thing + 0x160`) in `±arg2` and the head pitch (`+0x15c`) in `±arg3`, yaw first; a shot leaves
+from the **body's position** while `lastFire < now`, `lastFire = arg6 / 1000 + now`, and the next
+call is 50 ticks on. The healthy arm (`0050a2f3-0050a689`) refreshes the fire line and answers 1
+with the same swap when the code is not 0; it draws one `rand` whatever follows, and leads a
+physics target that is moving by `normalize(vel + weaponspeed x aim)` (`0050a391-0050a3fd`, the
+weapon record's `+ 0x1d8`, with no dot gate) only under `arg8`, which the three `turb*` classes
+ship at 1.0. The aim direction goes to the thing's frame and through `rdVector_ExtractAngle`
+(`0x44a0ce`): the pitch is `ArcSin3(z)` and the yaw `ArcTan4(y, x)`, which is `atan2(-x, y)` in
+degrees with left positive, the convention of the thing's own yaw; both are clamped to `±arg2` and
+`±arg3`, the head walks toward both by `arg1 x dt` (`DAT_00836c0c` is the frame in seconds), and
+with `arg2 >= 180` the target yaw first steps ±360 onto the head's side of the seam
+(`0050a4fb-0050a535`), the walked yaw then through `stdMath_NormalizeAngleAcute`. The shot leaves
+from the fire point (`ai + 0x208`) while `lastFire < now`, along the body's orientation
+pre-rotated by the head PYR, `lastFire = arg0 / 1000 + now`, and the next call is the next tick.
+
+Two readings are worth keeping. `stdMath_ArcTan4(param_1, param_2)` negates its result when its
+**second** argument is not negative (`bVar2 = 0 <= param_2`), so the target on a turret's right is
+the negative yaw the pre-rotated head turns to; and the handler's walk tests are
+`test ah,1 / jne` for below and `test ah,0x41 / je` for above, the x87 word's `C0` and `C3 | C0`.
+A capstone listing that starts in the middle of an instruction runs on misaligned, and it showed
+`fld` where the bytes are `fsub`; the listing was rebuilt from the function's entry and the wrap
+block's bytes read by hand.
+
+**The handler plays a row.** The port's comments said `turretfire` reaches `WeaponFire` with no
+sound and no class row, and `a_turret_fires_and_does_not_walk` held that a turret with a class
+row raises no awareness event. The handler calls `sithSoundClass_PlayModeFirst(thing, 0x47)`
+before each shot (`0050a27f`, `0050a619`): the **first** `fire1` row, with no draw, through the
+class seam, so a `move=path` turret's shot raises the kind-0 event at `row[4] x 0.6` as
+`sithAI_FireWeapon`'s random row does. The shot now queues that row itself and passes
+`fire_class_row = false`, which leaves `sith_ai_fire_weapon`'s bit `0x200` with no caller: it is
+gone from the word's doc and from the row test.
+
+**The self-destruct is a kill, not damage.** The stand-in dealt `health + 1` to the turret through
+`damage_typed_from`; the engine calls `sithActor_KillActor` directly. Through the damage path an
+actor's blow on an actor is a tenth, so a call past the arm took 1.1 health and the handler's
+one-second re-arm made the self-destruct ten more seconds. The kill's effects were inline in
+`damage_tail`; they are `sith_actor_kill_actor` now, called from there for a lethal blow exactly
+as before, and from the handler with zeroed params, the message a three-argument call carries.
+
+**What is new in the port.** `ThingState::head_yaw` (`thing + 0x160`; not saved: a turret's swing
+starts over at a load), `Runtime::ai_turret_last_fire` (the block's `lastFire`), the frame's `dt`
+threaded through `ai_process` to the handlers, and three small functions from the engine's
+arithmetic: `direction_in_frame` (`rdMatrix_TransformVectorOrtho34`), `normalize_angle_acute` and
+`head_step`.
+
+Tests (697): `a_turret_head_walks_at_the_class_speed_and_its_shot_follows_the_head` (2.5 a call
+from the line off the fire point, the walk stopping on the target and on the clamps, the first
+shot at the first call and the next 750 ms on, the bolt's velocity the template's through the head
+PYR, born at the fire point),
+`a_turret_head_crosses_the_seam_by_the_short_way_only_at_a_full_yaw_limit`,
+`a_turret_leads_a_moving_physics_target_under_the_lead_chance`,
+`a_turret_without_a_line_drops_or_swaps_its_mode_bits`, and
+`a_damaged_turret_sweeps_at_random_and_fires_from_its_body` (the two draws in order and their
+exact values, the shot from the body, the 500 ms cadence, the 50-tick re-arm, the kill on the
+first call past the arm). The two older turret tests hold the handler's numbers now: six shots in
+three seconds damaged, the head at 75 degrees after thirty calls healthy, two shots, the body
+still, and the row and its event.
+
+Not ported: `sithActor_turretfireidk` (`0x4ed3a0`), the head PYR copied onto the puppet's two aim
+joints, which is drawing only and is tier 2's row now; and the `noaishots` debug bit
+`DAT_008ee66c & 0x80`, which the port has no console for.
+
+Tests: 697 pass. Headless (`BK_HEADLESS=1`): `--weapons`, `--tour`, `--save`, `--boot`, `--items`,
+`--use-item`, `--pickup`, `--cog-check`, `--walk all`, `--ai`, `--saber`, `--force jump`,
+`--force speed`, `--force healing`, `--force-grant --start 03katarn` and `--carry-check` pass.
+Route gate: the oracle matches, retail prefix 2 mismatches of 342, 0 failures. Audio gate: 1
+drift, 0 failures. Encounter gate: 0 drifts, 0 failures. No oracle moved and no gate line changed.
