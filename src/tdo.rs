@@ -232,7 +232,16 @@ pub(crate) fn local_matrix(pos: [f32; 3], rot: [f32; 3]) -> Xform {
 /// world rotations). Post-multiplying by `Rx(degrees)` turns the node and its own mesh about the
 /// node's local X; child nodes keep their composed positions until the caller poses them.
 pub fn add_local_pitch(xform: &mut Xform, degrees: f32) {
-    let r = rotate(degrees, 0.0, 0.0);
+    pre_rotate(xform, [degrees, 0.0, 0.0]);
+}
+
+/// `rdMatrix_PreRotate34` (`0x4419d0`): the rotation built from `pyr` (degrees) applied in a
+/// node's own frame before the node's own rotation. `rdMatrix_PreMultiply34` (`0x441020`) leaves
+/// the translation alone and turns the 3x3 by the standard product `R x M` in the engine's
+/// layout (`00441020:36-63`); this file keeps the engine's rows as columns, so the same step is
+/// `M x R` here.
+pub fn pre_rotate(xform: &mut Xform, pyr: [f32; 3]) {
+    let r = rotate(pyr[0], pyr[1], pyr[2]);
     let mut m = [[0.0f32; 3]; 3];
     for row in 0..3 {
         for col in 0..3 {
@@ -263,7 +272,19 @@ pub fn add_local_pitch(xform: &mut Xform, degrees: f32) {
 /// `x y z` — and replaces the rest values for that frame (`rdPuppet_BuildJointMatrices`
 /// subtracts the rest pose, blends, and adds it back).
 pub fn pose_nodes(model: &Model, key: Option<&crate::key::Key>, frame: f32) -> Vec<Xform> {
-    pose_nodes_with(model, key, frame, false)
+    pose_nodes_pre(model, key, frame, &[])
+}
+
+/// [`pose_nodes`] with each node's local pose pre-rotated by `pre[node]` — the per-node angles
+/// `rdPuppet_BuildJointMatrices` keeps at `thing + 0xe8` and applies unless they are all zero
+/// (`0043eeb0:295-298`): the aim joints' angles. An empty slice turns none.
+pub fn pose_nodes_pre(
+    model: &Model,
+    key: Option<&crate::key::Key>,
+    frame: f32,
+    pre: &[[f32; 3]],
+) -> Vec<Xform> {
+    pose_nodes_with(model, key, frame, false, pre)
 }
 
 /// The keyframe's **rotations** with the model's own rest positions. The first-person mount's key
@@ -271,7 +292,7 @@ pub fn pose_nodes(model: &Model, key: Option<&crate::key::Key>, frame: f32) -> V
 /// the rest pose because the full key frame lands off the fitted framing. This isolates which half
 /// is the pose and which is the translation.
 pub fn pose_nodes_rot_only(model: &Model, key: Option<&crate::key::Key>, frame: f32) -> Vec<Xform> {
-    pose_nodes_with(model, key, frame, true)
+    pose_nodes_with(model, key, frame, true, &[])
 }
 
 fn pose_nodes_with(
@@ -279,6 +300,7 @@ fn pose_nodes_with(
     key: Option<&crate::key::Key>,
     frame: f32,
     rot_only: bool,
+    pre: &[[f32; 3]],
 ) -> Vec<Xform> {
     let tracks = key.map(|key| [Track { key, frame, level: 1.0, priority: [0, 0] }]);
     let locals: Vec<([f32; 3], [f32; 3])> = (0..model.nodes.len())
@@ -296,7 +318,7 @@ fn pose_nodes_with(
             }
         })
         .collect();
-    compose_chain(model, &locals)
+    compose_chain(model, &locals, pre)
 }
 
 /// A key's entry for one node at a frame: `rdPuppet_BuildJointMatrices` takes the key's node at
@@ -371,9 +393,14 @@ fn normalize_acute(degrees: f32) -> f32 {
 /// `(1 - high) * low + high`, below that (`:283-290`). The rest pose goes back on and the chain
 /// above the node is composed, as for one key.
 pub fn build_joint_matrices(model: &Model, tracks: &[Track]) -> Vec<Xform> {
+    build_joint_matrices_pre(model, tracks, &[])
+}
+
+/// [`build_joint_matrices`] with the per-node pre-rotations of [`pose_nodes_pre`].
+pub fn build_joint_matrices_pre(model: &Model, tracks: &[Track], pre: &[[f32; 3]]) -> Vec<Xform> {
     let locals: Vec<([f32; 3], [f32; 3])> =
         (0..model.nodes.len()).map(|i| blended_local(model, i, tracks)).collect();
-    compose_chain(model, &locals)
+    compose_chain(model, &locals, pre)
 }
 
 /// One node's local pose under the tracks: [`build_joint_matrices`]'s sums for node `i`.
@@ -429,13 +456,15 @@ fn blended_local(model: &Model, i: usize, tracks: &[Track]) -> ([f32; 3], [f32; 
 }
 
 /// `rdThing_AccumulateMatrices`: each node's local pose placed in its parent's frame, parents
-/// resolved first even when they follow their children in the node table.
-fn compose_chain(model: &Model, locals: &[([f32; 3], [f32; 3])]) -> Vec<Xform> {
+/// resolved first even when they follow their children in the node table. A node's entry in `pre`
+/// (`thing + 0xe8`) turns its own frame first, so its pivot's turn and every node under it follow.
+fn compose_chain(model: &Model, locals: &[([f32; 3], [f32; 3])], pre: &[[f32; 3]]) -> Vec<Xform> {
     let mut out: Vec<Option<Xform>> = vec![None; model.nodes.len()];
     fn resolve(
         i: usize,
         model: &Model,
         locals: &[([f32; 3], [f32; 3])],
+        pre: &[[f32; 3]],
         out: &mut Vec<Option<Xform>>,
     ) -> Xform {
         if let Some(done) = out[i] {
@@ -443,7 +472,10 @@ fn compose_chain(model: &Model, locals: &[([f32; 3], [f32; 3])]) -> Vec<Xform> {
         }
         let node = model.nodes[i].clone();
         let (pos, rot) = locals[i];
-        let local = local_matrix(pos, rot);
+        let mut local = local_matrix(pos, rot);
+        if let Some(pyr) = pre.get(i).filter(|pyr| **pyr != [0.0; 3]) {
+            pre_rotate(&mut local, *pyr);
+        }
         let pivot = node.pivot;
         let rotated_pivot = [
             local.rot[0][0] * pivot[0] + local.rot[0][1] * pivot[1] + local.rot[0][2] * pivot[2],
@@ -462,7 +494,7 @@ fn compose_chain(model: &Model, locals: &[([f32; 3], [f32; 3])]) -> Vec<Xform> {
             Some(p) => {
                 let pp = model.nodes[p].pivot;
                 place = [place[0] - pp[0], place[1] - pp[1], place[2] - pp[2]];
-                resolve(p, model, locals, out).then(&Xform { rot: local.rot, pos: place })
+                resolve(p, model, locals, pre, out).then(&Xform { rot: local.rot, pos: place })
             }
             None => Xform { rot: local.rot, pos: place },
         };
@@ -470,7 +502,7 @@ fn compose_chain(model: &Model, locals: &[([f32; 3], [f32; 3])]) -> Vec<Xform> {
         world
     }
     for i in 0..model.nodes.len() {
-        resolve(i, model, locals, &mut out);
+        resolve(i, model, locals, pre, &mut out);
     }
     out.into_iter().map(Option::unwrap_or_default).collect()
 }
@@ -793,6 +825,71 @@ FACE NORMALS
         let p = x.apply([0.0, 1.0, 0.0]);
         assert!(p[0].abs() < 1e-5, "{p:?}");
         assert!((p[2].abs() - 1.0).abs() < 1e-5 && p[1].abs() < 1e-5, "{p:?}");
+    }
+
+    /// `rdMatrix_PreRotate34` (`0x4419d0`) turns a node's own frame first: the pre-rotated
+    /// matrix maps a point as the node's own rotation maps the point the PYR already turned.
+    #[test]
+    fn a_pre_rotation_turns_the_frame_before_the_nodes_own() {
+        let r = Xform { rot: rotate(20.0, -35.0, 10.0), pos: [0.0; 3] };
+        let mut node = Xform { rot: rotate(5.0, 50.0, -15.0), pos: [1.0, 2.0, 3.0] };
+        let mut pre = node;
+        pre_rotate(&mut pre, [20.0, -35.0, 10.0]);
+        for v in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.3, -0.7, 0.2]] {
+            let expected = node.apply(r.apply(v));
+            let got = pre.apply(v);
+            assert!((got[0] - expected[0]).abs() < 1e-5 && (got[1] - expected[1]).abs() < 1e-5 && (got[2] - expected[2]).abs() < 1e-5, "{v:?}: {got:?} vs {expected:?}");
+        }
+        // The translation is the node's own: `rdMatrix_PreMultiply34` adds `R`'s, which is zero.
+        assert_eq!(pre.pos, [1.0, 2.0, 3.0]);
+        let mut identity = Xform::default();
+        pre_rotate(&mut identity, [0.0, 90.0, 0.0]);
+        assert_eq!(identity.rot, rotate(0.0, 90.0, 0.0));
+    }
+
+    /// `sithActor_turretfireidk` (`0x4ed3a0`) puts the head PYR on a turret's aim joints — the
+    /// pitch on joint 7's node, `tur1.3do`'s `barrel`, the yaw on joint 8's, its `head`, the
+    /// barrel's parent — and `rdPuppet_BuildJointMatrices` pre-rotates each by it
+    /// (`0043eeb0:295-298`). A head yawed 90 takes its own +Y to -X, as a thing's yaw of 90 does;
+    /// the barrel under it, pitched 30, points `(-cos 30, 0, sin 30)`; and the barrel's place
+    /// turns about the head's pivot with the yaw, through the pitch on its own pivot. A zero entry
+    /// turns nothing, and an empty table is the plain pose.
+    #[test]
+    fn a_turrets_aim_joints_turn_its_head_and_barrel() {
+        let node = |parent: i32, pos: [f32; 3], pivot: [f32; 3]| Node {
+            mesh: -1,
+            parent,
+            pos,
+            rot: [0.0; 3],
+            pivot,
+            name: String::new(),
+            kind: 0,
+        };
+        let mut model = Model::default();
+        model.nodes.push(node(-1, [0.0; 3], [0.0; 3]));
+        model.nodes.push(node(0, [0.0, 0.0, 0.1], [0.0, 0.0, 0.05]));
+        model.nodes.push(node(1, [0.0, 0.05, 0.12], [0.0, 0.02, 0.0]));
+        let pre = [[0.0; 3], [0.0, 90.0, 0.0], [30.0, 0.0, 0.0]];
+        let world = pose_nodes_pre(&model, None, 0.0, &pre);
+        let near = |a: [f32; 3], b: [f32; 3]| {
+            assert!((0..3).all(|i| (a[i] - b[i]).abs() < 1e-5), "{a:?} vs {b:?}")
+        };
+        let forward = |x: &Xform| {
+            let p = x.apply([0.0, 1.0, 0.0]);
+            [p[0] - x.pos[0], p[1] - x.pos[1], p[2] - x.pos[2]]
+        };
+        near(forward(&world[0]), [0.0, 1.0, 0.0]);
+        near(forward(&world[1]), [-1.0, 0.0, 0.0]);
+        // `pos + R x pivot - parent's pivot`, then the parent's frame.
+        near(world[1].pos, [0.0, 0.0, 0.15]);
+        let (s30, c30) = 30_f32.to_radians().sin_cos();
+        near(forward(&world[2]), [-c30, 0.0, s30]);
+        near(world[2].pos, [-(0.05 + 0.02 * c30), 0.0, 0.12 + 0.02 * s30 - 0.05 + 0.15]);
+        // The plain pose: nothing turned, the barrel where its own place, its pivot and the
+        // head's put it, `0.12 - 0.05 + 0.15` up.
+        let plain = pose_nodes(&model, None, 0.0);
+        near(plain[2].pos, [0.0, 0.07, 0.22]);
+        near(forward(&plain[2]), [0.0, 1.0, 0.0]);
     }
 
     /// `rdPuppet_BuildJointMatrices` (`0x43eeb0:124,154`) takes the key's node at the model

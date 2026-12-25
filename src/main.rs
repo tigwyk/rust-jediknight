@@ -22217,6 +22217,10 @@ struct Actor {
     /// The second blade's node (`actor + 0x1050`'s, the puppet's joint 4), posed with the first:
     /// where a `0x10` double blade's other end starts.
     hilt2: Option<tdo::Xform>,
+    /// The head pitch and yaw the parts were last built with, `None` for a body whose puppet
+    /// names no aim joints: a turret's barrel is rebuilt when its head moves, though its
+    /// animation stands still.
+    aim_drawn: Option<(f32, f32)>,
 }
 
 /// Every placed actor with a puppet (`walkplayer`, stormtroopers, droids), animated by
@@ -22450,6 +22454,7 @@ fn spawn_models(
                 drawing: None,
                 hilt: None,
                 hilt2: None,
+                aim_drawn: None,
             });
         }
     }
@@ -22583,7 +22588,7 @@ fn model_mesh_posed(
     tex_size: (f32, f32),
     key: Option<(&key::Key, f32)>,
 ) -> Mesh {
-    model_mesh_posed_aim(model, material, tex_size, key, 0.0)
+    model_mesh_posed_aim(model, material, tex_size, key, 0.0, &[])
 }
 
 /// `model_mesh_posed` plus the head aim: `head_pitch` is degrees and is applied to the `k_neck` and
@@ -22594,32 +22599,36 @@ fn model_mesh_posed_aim(
     tex_size: (f32, f32),
     key: Option<(&key::Key, f32)>,
     head_pitch: f32,
+    pre: &[[f32; 3]],
 ) -> Mesh {
-    model_mesh_posed_with(model, material, tex_size, key, head_pitch)
+    model_mesh_posed_with(model, material, tex_size, key, head_pitch, pre)
 }
 
 /// `model_mesh_posed_aim` with the pose from the runtime's blended tracks
-/// (`tdo::build_joint_matrices`).
+/// (`tdo::build_joint_matrices`). `pre` is each node's pre-rotation (`tdo::pose_nodes_pre`).
 fn model_mesh_posed_tracks(
     model: &tdo::Model,
     material: i32,
     tex_size: (f32, f32),
     tracks: &[tdo::Track],
     head_pitch: f32,
+    pre: &[[f32; 3]],
 ) -> Mesh {
-    let mut world = tdo::build_joint_matrices(model, tracks);
+    let mut world = tdo::build_joint_matrices_pre(model, tracks, pre);
     posed_mesh(model, material, tex_size, &mut world, head_pitch)
 }
 
-/// The shared body of `model_mesh_posed` and `model_mesh_posed_aim`.
+/// The shared body of `model_mesh_posed` and `model_mesh_posed_aim`. `pre` is each node's
+/// pre-rotation (`tdo::pose_nodes_pre`).
 fn model_mesh_posed_with(
     model: &tdo::Model,
     material: i32,
     tex_size: (f32, f32),
     key: Option<(&key::Key, f32)>,
     head_pitch: f32,
+    pre: &[[f32; 3]],
 ) -> Mesh {
-    let mut world = tdo::pose_nodes(model, key.map(|(k, f)| k), key.map_or(0.0, |(_, f)| f));
+    let mut world = tdo::pose_nodes_pre(model, key.map(|(k, f)| k), key.map_or(0.0, |(_, f)| f), pre);
     posed_mesh(model, material, tex_size, &mut world, head_pitch)
 }
 
@@ -23657,6 +23666,23 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
             let template = rt.templates.get(actor.thing)?.to_ascii_lowercase();
             usize::try_from(rt.saber_nodes.get(&template)?[1]).ok()
         });
+        // `sithActor_turretfireidk` (`0x4ed3a0`): a puppet with aim joints takes the head PYR on
+        // them, the pitch on joint 7's node and the yaw on joint 8's, and
+        // `rdPuppet_BuildJointMatrices` pre-rotates each of those nodes by it (`0043eeb0:295-298`),
+        // so a turret's barrel turns with the shots its handler aims. `None` without the joints.
+        let aim = runtime.as_ref().and_then(|rt| {
+            let t = rt.things.get(actor.thing)?;
+            let template = rt.templates.get(actor.thing)?.to_ascii_lowercase();
+            let [pitch, yaw] = *rt.aim_nodes.get(&template)?;
+            let angles = (t.head_pitch, t.head_yaw);
+            let mut pre = vec![[0.0f32; 3]; model.nodes.len()];
+            for (node, pyr) in [(pitch, [t.head_pitch, 0.0, 0.0]), (yaw, [0.0, t.head_yaw, 0.0])] {
+                if let Some(slot) = usize::try_from(node).ok().and_then(|node| pre.get_mut(node)) {
+                    *slot = pyr;
+                }
+            }
+            Some((angles, pre))
+        });
         struct Played<'a> {
             slot: u8,
             pose: tdo::Track<'a>,
@@ -23704,6 +23730,7 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
                             *tex_size,
                             &tracks.iter().map(|track| track.pose).collect::<Vec<_>>(),
                             head_pitch,
+                            aim.as_ref().map_or(&[], |(_, pre)| pre.as_slice()),
                         );
                     }
                 }
@@ -23717,10 +23744,13 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
             continue;
         }
         actor.tracks_drawn.clear();
-        if frame == actor.drawn {
+        let aim_angles = aim.as_ref().map(|(angles, _)| *angles);
+        if frame == actor.drawn && actor.aim_drawn == aim_angles {
             continue;
         }
         actor.drawn = frame;
+        actor.aim_drawn = aim_angles;
+        let pre = aim.map_or_else(Vec::new, |(_, pre)| pre);
         for (handle, material, tex_size) in &actor.parts {
             if let Some(mut slot) = meshes.get_mut(handle) {
                 *slot = model_mesh_posed_aim(
@@ -23729,11 +23759,12 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
                     *tex_size,
                     Some((key, frame as f32)),
                     head_pitch,
+                    &pre,
                 );
             }
         }
         if hilt.is_some() || second.is_some() {
-            let nodes = tdo::pose_nodes(model, Some(key), frame as f32);
+            let nodes = tdo::pose_nodes_pre(model, Some(key), frame as f32, &pre);
             actor.hilt = hilt.and_then(|node| nodes.get(node).copied());
             actor.hilt2 = second.and_then(|node| nodes.get(node).copied());
         }
@@ -26982,7 +27013,7 @@ fn draw_viewmodel(
                 // Every material part is rebuilt from its own slice of the same pose, because
                 // each part is a separate mesh with its own material index.
                 for (entity, material, tex_size) in view.parts.clone() {
-                    let mut posed = model_mesh_posed_tracks(&model, material, tex_size, &tracks, 0.0);
+                    let mut posed = model_mesh_posed_tracks(&model, material, tex_size, &tracks, 0.0, &[]);
                     engine_camera(&mut posed);
                     commands.entity(entity).insert(Mesh3d(meshes.add(posed)));
                 }
@@ -27064,7 +27095,7 @@ fn draw_viewmodel(
             .as_ref()
             .map(|bitmap| (bitmap.width as f32, bitmap.height as f32))
             .unwrap_or((1.0, 1.0));
-        let mut mesh_data = model_mesh_posed_tracks(&model, index, tex_size, &tracks, 0.0);
+        let mut mesh_data = model_mesh_posed_tracks(&model, index, tex_size, &tracks, 0.0, &[]);
         engine_camera(&mut mesh_data);
         if std::env::var_os("BK_VIEWMODEL_TRACE").is_some()
             && let Some(bevy::mesh::VertexAttributeValues::Float32x3(points)) =
@@ -35909,6 +35940,7 @@ mod rules_tests {
             drawing: None,
             hilt: None,
             hilt2: None,
+            aim_drawn: None,
         };
         assert_eq!(animating_key(&actor, false), "kystand0.key");
         assert_eq!(animating_key(&actor, true), "kyftdeth.key");

@@ -14740,11 +14740,57 @@ first call past the arm). The two older turret tests hold the handler's numbers 
 three seconds damaged, the head at 75 degrees after thirty calls healthy, two shots, the body
 still, and the row and its event.
 
-Not ported: `sithActor_turretfireidk` (`0x4ed3a0`), the head PYR copied onto the puppet's two aim
-joints, which is drawing only and is tier 2's row now; and the `noaishots` debug bit
-`DAT_008ee66c & 0x80`, which the port has no console for.
+Not ported here: `sithActor_turretfireidk` (`0x4ed3a0`), the head PYR copied onto the puppet's two
+aim joints, which the next section ports; and the `noaishots` debug bit `DAT_008ee66c & 0x80`,
+which the port has no console for.
 
 Tests: 697 pass. Headless (`BK_HEADLESS=1`): `--weapons`, `--tour`, `--save`, `--boot`, `--items`,
+`--use-item`, `--pickup`, `--cog-check`, `--walk all`, `--ai`, `--saber`, `--force jump`,
+`--force speed`, `--force healing`, `--force-grant --start 03katarn` and `--carry-check` pass.
+Route gate: the oracle matches, retail prefix 2 mismatches of 342, 0 failures. Audio gate: 1
+drift, 0 failures. Encounter gate: 0 drifts, 0 failures. No oracle moved and no gate line changed.
+
+## A turret's aim joints turn its head and barrel (backlog tier 2)
+
+**What the handler's copy is.** `sithActor_turretfireidk` (`0x4ed3a0`), which both arms of
+`turretfire` run after they write the head PYR, copies `thing + 0x15c` into the pitch slot of the
+node joint 7 names and `thing + 0x160` into the yaw slot of joint 8's node, in the per-node
+array at `thing + 0xe8` (`-1 < node` is its only guard). The shipped `tur1.pup` and `tur2.pup`
+are joints only: `7=1 # aim pitch`, `8=2 # aim yaw`; in `tur1.3do` node 1 is `barrel`, a child
+of node 2 `head`, a child of `base`, so the yaw turns the head and the pitch the barrel under
+it. `rdPuppet_BuildJointMatrices` builds each node's local matrix with `rdMatrix_Build34` and,
+unless that node's entry is all zero, calls `rdMatrix_PreRotate34(joint, entry)` on it
+(`0043eeb0:295-298`) — `rdMatrix_PreMultiply34` (`0x441020`) turns the 3x3 by the standard
+product `R x M` and leaves the translation — before `rdThing_AccumulateMatrices` composes the
+chain, so the node's pivot's placement and every node under it follow.
+
+**In the port.** `tdo::pre_rotate` is that step (the file keeps the engine's rows as columns, so
+the same product is `M x R` there), `compose_chain` applies a node's entry to its local pose
+before the pivot and the parent are composed, and `pose_nodes_pre` and
+`build_joint_matrices_pre` carry the per-node table (the plain functions pass an empty one).
+`Level::aim_nodes` maps each template's joints 7 and 8 to nodes beside `saber_nodes`, through
+one `joint_nodes`; `animate_actors` fills the table from the thing's head pitch and yaw for a
+body whose puppet names the joints, passes it where the parts are posed, and rebuilds the parts
+when the head moves, since a turret's animation stands still and the frame test alone never
+drew it again. `add_local_pitch` is `pre_rotate` with a pitch.
+
+The port's actor head pitch is unchanged: `posed_mesh` pitches the `k_neck` and `k_head` nodes
+by name at 0.5 and 0.3, and `sithActor_SetHeadPYR` (`0x4ed280`) gives joints 1 and 2
+`pitch x _DAT_005230d4` and joints 5 and 6 `pitch x _DAT_005230d8`, which are 0.5 and 0.3: the
+same two scales by joint instead of by name, on the composed node instead of before its own
+rotation, with the nodes under it not re-posed.
+
+Tests (699): `a_pre_rotation_turns_the_frame_before_the_nodes_own` (the pre-rotated node maps a
+point as its own rotation maps the point the PYR turned, and keeps its translation) and
+`a_turrets_aim_joints_turn_its_head_and_barrel` (a head yawed 90 takes its +Y to -X, the barrel
+under it pitched 30 points `(-cos 30, 0, sin 30)`, their places follow the pivots, and the plain
+pose turns nothing); `the_saber_record_and_hilt_nodes_come_from_the_verbs_and_the_puppet` now
+reads `tur1.pup`'s shipped lines through `Level::aim_nodes` (`[1, 2]`, and `[-1, -1]` for a
+puppet without them). Not seen on screen: the turrets are `boxturret` and `roundturret` in
+`06bbarons`, `08escape88`, `09fuelstation`, `10cargo`, `12escape`, `14tower` and `18ascend`, and
+no windowed run was made for this.
+
+Tests: 699 pass. Headless (`BK_HEADLESS=1`): `--weapons`, `--tour`, `--save`, `--boot`, `--items`,
 `--use-item`, `--pickup`, `--cog-check`, `--walk all`, `--ai`, `--saber`, `--force jump`,
 `--force speed`, `--force healing`, `--force-grant --start 03katarn` and `--carry-check` pass.
 Route gate: the oracle matches, retail prefix 2 mismatches of 342, 0 failures. Audio gate: 1

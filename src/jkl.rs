@@ -312,11 +312,10 @@ impl Level {
             .collect()
     }
 
-    /// Each template's saber hilt nodes `[joint 3, joint 4]`, or -1 where the puppet names none.
+    /// Each template's nodes for two puppet joints, or -1 where the puppet names none.
     /// `sithAnimClass_LoadPupEntry` (`0x4e5180`) stores every `joints` line's node at
-    /// `0x1040 + 4 * joint`; `jkSaber_UpdateLength` (`0x40b6d0:63-66`) sweeps `+0x104c` (joint 3,
-    /// `ky.pup`'s "primary weapon fire") and, for a `0x10` double blade, `+0x1050` (joint 4).
-    pub fn saber_nodes(&self) -> std::collections::BTreeMap<String, [i32; 2]> {
+    /// `0x1040 + 4 * joint`.
+    fn joint_nodes(&self, joints: [u8; 2]) -> std::collections::BTreeMap<String, [i32; 2]> {
         self.templates
             .iter()
             .filter_map(|t| {
@@ -325,9 +324,23 @@ impl Level {
                 let node = |joint: u8| {
                     puppet.joints.iter().find(|(j, _)| *j == joint).map_or(-1, |(_, n)| i32::from(*n))
                 };
-                Some((t.name.to_ascii_lowercase(), [node(3), node(4)]))
+                Some((t.name.to_ascii_lowercase(), [node(joints[0]), node(joints[1])]))
             })
             .collect()
+    }
+
+    /// Each template's saber hilt nodes `[joint 3, joint 4]`: `jkSaber_UpdateLength`
+    /// (`0x40b6d0:63-66`) sweeps `+0x104c` (joint 3, `ky.pup`'s "primary weapon fire") and, for a
+    /// `0x10` double blade, `+0x1050` (joint 4).
+    pub fn saber_nodes(&self) -> std::collections::BTreeMap<String, [i32; 2]> {
+        self.joint_nodes([3, 4])
+    }
+
+    /// Each template's aim joints `[joint 7, joint 8]` — "aim pitch" and "aim yaw" in `tur1.pup`
+    /// and `tur2.pup`: `sithActor_turretfireidk` (`0x4ed3a0`) writes the head pitch into
+    /// `+0x105c`'s node and the head yaw into `+0x1060`'s.
+    pub fn aim_nodes(&self) -> std::collections::BTreeMap<String, [i32; 2]> {
+        self.joint_nodes([7, 8])
     }
 
     /// A numeric template parameter, following the same chain.

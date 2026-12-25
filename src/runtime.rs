@@ -3703,6 +3703,9 @@ pub struct Runtime {
     pub saber_record: BTreeMap<usize, SaberRecord>,
     /// Each template's `[joint 3, joint 4]` nodes (`Level::saber_nodes`): the blades' hilts.
     pub saber_nodes: BTreeMap<String, [i32; 2]>,
+    /// Each template's `[joint 7, joint 8]` nodes (`Level::aim_nodes`): a turret's aim pitch and
+    /// aim yaw, which take the head PYR.
+    pub aim_nodes: BTreeMap<String, [i32; 2]>,
     /// The bodies the saber's sweep poses, by template: the model of each template's `model3d`.
     pub body_models: BTreeMap<String, std::sync::Arc<crate::tdo::Model>>,
     /// The armed inventory bin (`SITHBIN_*`), which is how the engine names a weapon or a
@@ -4362,6 +4365,7 @@ impl Runtime {
                 .map(|t| t.name.to_ascii_lowercase()).collect(),
             puppet_tables: level.puppet_tables(),
             saber_nodes: level.saber_nodes(),
+            aim_nodes: level.aim_nodes(),
             body_models: BTreeMap::new(),
             thing_class_cog: BTreeMap::new(),
             template_class_cog: std::collections::HashMap::new(),
@@ -10541,8 +10545,12 @@ impl Runtime {
     /// (`sithSoundClass_PlayModeFirst(thing, 0x47)`); `lastFire = arg0 / 1000 + now`, and the next
     /// call is the next tick.
     ///
-    /// Not ported: `FUN_004ed3a0`, the head PYR copied onto the puppet's aim joints (drawing only),
-    /// and the `noaishots` debug bit `DAT_008ee66c & 0x80`.
+    /// Both arms then run `sithActor_turretfireidk` (`0x4ed3a0`), which copies the head PYR onto
+    /// the puppet's aim joints — the pitch on joint 7's node, the yaw on joint 8's — where
+    /// `rdPuppet_BuildJointMatrices` pre-rotates each of them (`0043eeb0:295-298`); the port's
+    /// renderer builds that table from the head each frame it poses a body
+    /// (`Level::aim_nodes`, `tdo::pose_nodes_pre`). Not ported: the `noaishots` debug bit
+    /// `DAT_008ee66c & 0x80`.
     fn sith_ai_cmd_turret_fire(
         &mut self,
         index: usize,
@@ -28097,6 +28105,25 @@ mod tests {
             std::sync::Arc::new(crate::pup::parse("stand\twalker.key\t0\t0\t0\njoints\n0=15\n3=12\nend\n")),
         );
         assert_eq!(level.saber_nodes()["tuskan"], [12, -1]);
+        // `sithActor_turretfireidk` (`0x4ed3a0`) reads `+0x105c` and `+0x1060`, joints 7 and 8:
+        // `tur1.pup` is joints only, and names them "aim pitch" and "aim yaw". A puppet without
+        // them answers -1, as the hilt pair does for the turret.
+        level.templates.push(crate::jkl::Template {
+            name: "turret".into(),
+            base: None,
+            params: vec![("puppet".into(), "tur1.pup".into())],
+            model3d: None,
+            sprite: None,
+        });
+        level.puppets.insert(
+            "tur1.pup".into(),
+            std::sync::Arc::new(crate::pup::parse(
+                "# Puppet file for turret - used to identify joints significant for AI use\njoints\n7=1\t\t# aim pitch\n8=2             # aim yaw\nend\n",
+            )),
+        );
+        assert_eq!(level.aim_nodes()["turret"], [1, 2]);
+        assert_eq!(level.saber_nodes()["turret"], [-1, -1]);
+        assert_eq!(level.aim_nodes()["tuskan"], [-1, -1]);
 
         let mut rt = door_runtime();
         let swing = |damage: f64, dist: f64, third: f64| {
