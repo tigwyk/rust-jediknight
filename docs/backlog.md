@@ -42,19 +42,22 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
    `jkSaber_UpdateCollision` and the `PlayKey` verb reads its words as the engine does. The ignition and retract
    are ported too (`jkSaber_UpdateLength` `0x40b6d0:8-61`: 0.3 units of blade a second, lit when fully out;
    the blade is no longer tied to `jkDisableSaber`, so a drawn saber shows before its first fire). What
-   remains, and all of it is drawing. `sithRender_RenderThing` (`0x4c8070`) calls an extra thing
-   callback after each draw (`sithRender_SetExtraThingRenderFunc` `0x4c8600` installs
-   `jkPlayer_renderSaberWeaponMesh` `0x405520`), for every thing flagged `0x200000`, which is each
-   saber wielder. It draws a lit blade (`jkThing + 0x2a8` bit 0) from the hilt node
-   (`actor + 0x104c`, a second at `+0x1050` under bit `0x10`): `rdPolyline_Draw` (`0x448b10`) makes
-   a camera-facing strip from the node's origin along its second axis for `jkThing + 0xbc`, the
-   growing length, with the side material, and caps it in the side and tip materials at the two
-   radii; `jkSaber_PolylineRand` (`0x40b590`) walks `+0x100` by `(rand * 3.05e-5 - 0.8) * 80` and
-   zeroes it every 16 frames. The same callback draws the mesh `jkSetWeaponMesh` (`0x40a4f0`) named
-   for the player at the hilt node, unless the current geo mode is 0 or bit `0x20` is set. No dark
-   Jedi shows a blade in the port, and the player's own is still a plain quad (`saber_blade`).
-   The first-person weapon is drawn where `jkPlayer_DrawPov` puts it, on its own puppet's slots;
-   `sabv.3do` is not, because the quad stands in for it.
+   remains, and it is drawing. A body's lit blade is drawn (`draw_saber_blades`): the extra thing
+   callback `sithRender_RenderThing` (`0x4c8070`) runs for every thing flagged `0x200000`
+   (`jkPlayer_renderSaberWeaponMesh` `0x405520`), which draws `jkThing + 0x2a8` bit 0 from the hilt
+   node (`actor + 0x104c`, a second at `+0x1050` under bit `0x10`) through `rdPolyline_Draw`
+   (`0x448b10`): a strip across the view from the node's origin `jkThing + 0xbc` up its second
+   axis, and a square at each end. No blade has been seen on screen: headless play exits on its
+   first frame. Still to do under it: `jkSaber_PolylineRand` (`0x40b590`), which walks the
+   polyline's `+0x64` by `(rand * 3.05e-5 - 0.8) * 80` and zeroes it every 16 frames, and whose
+   reader in `rdPolyline_DrawFace` (`0x448fa0`) is not found; the faces' texel corners, which the
+   port maps 0..1; the material's own blend; and the second blade, which the port's sweep has and
+   its draw has not. The same callback draws the mesh `jkSetWeaponMesh` (`0x40a4f0`) names for the
+   player at the hilt node, which the port records and does not draw.
+   The first-person weapon is drawn where `jkPlayer_DrawPov` puts it, on its own puppet's slots.
+   The first-person blade is still the plain quad (`saber_blade`): retail's level-14 spawn frame
+   (`tools/parity/retail-level14-spawn.png`) shows a blade rising from the bottom, a little left of
+   centre and leaning left, with no hand or arm about it.
    **A question for a retail capture:** `jkSaber_Draw` (`0x40b5e0`) draws the first-person blade at
    joint 8 of the POV puppet (its joint array plus `0xf0`), and `sabv.3do` has 7 nodes, so that read
    lands past the array. Where does retail's first-person blade start, and does it follow the mount

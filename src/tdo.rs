@@ -104,26 +104,14 @@ pub struct Model {
 }
 
 impl Model {
-    /// The name of the mesh a node owns, in the geoset that is drawn: how a `.key` names
-    /// the node it poses. `None` for a `$$$DUMMY` node, which owns no mesh.
-    /// The hierarchy node's own skeleton name (`hnodename`), when it has one. `$$$DUMMY`
-    /// marks a node with no skeleton identity and is not a usable key name.
+    /// The hierarchy node's own skeleton name (`hnodename`). `None` for a `$$$DUMMY` root, which
+    /// has none. It names the head nodes for `posed_mesh`'s pitch; a key's rows are read by
+    /// index (`key_entry`), never by this name.
     pub fn node_name(&self, node: usize) -> Option<&str> {
         self.nodes
             .get(node)
             .map(|n| n.name.as_str())
             .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("$$$DUMMY"))
-    }
-
-    pub fn node_mesh_name(&self, node: usize) -> Option<&str> {
-        let n = self.nodes.get(node)?;
-        let m = usize::try_from(n.mesh).ok()?;
-        let at = if self.meshes_per_geoset > 0 {
-            self.pick_geoset() * self.meshes_per_geoset + m
-        } else {
-            m
-        };
-        self.meshes.get(at).map(|x| x.name.as_str()).filter(|n| !n.is_empty())
     }
 
     pub fn is_drawable(&self) -> bool {
@@ -292,23 +280,14 @@ fn pose_nodes_with(
     frame: f32,
     rot_only: bool,
 ) -> Vec<Xform> {
-    // The key lists its nodes **alphabetically by mesh name** (`K_Hip`, `K_Lcalf`, …)
-    // while the model lists its meshes in authoring order (`k_torso`, `k_neck`, …), so
-    // the names are the mapping. Index order only agrees by luck (`3do/at.3do` happens
-    // to match `atstand.key` row for row).
-    let by_index = key.map(|k| k.nodes.len() == model.nodes.len()).unwrap_or(false);
     let tracks = key.map(|key| [Track { key, frame, level: 1.0, priority: [0, 0] }]);
     let locals: Vec<([f32; 3], [f32; 3])> = (0..model.nodes.len())
         .map(|i| {
             let tracks: &[Track] = tracks.as_ref().map(|tracks| &tracks[..]).unwrap_or(&[]);
             match tracks.is_empty() {
-                // The key lists its nodes **alphabetically by mesh name** (`K_Hip`, `K_Lcalf`, …)
-                // while the model lists its meshes in authoring order (`k_torso`, `k_neck`, …),
-                // so the names are the mapping. Index order only agrees by luck (`3do/at.3do`
-                // happens to match `atstand.key` row for row), and is the last resort.
                 true => (model.nodes[i].pos, model.nodes[i].rot),
                 false => {
-                    let (mut pos, rot) = blended_local(model, i, tracks, by_index.then_some(i));
+                    let (mut pos, rot) = blended_local(model, i, tracks);
                     if rot_only {
                         pos = model.nodes[i].pos;
                     }
@@ -320,22 +299,14 @@ fn pose_nodes_with(
     compose_chain(model, &locals)
 }
 
-/// A key's entry for one node at a frame: the node is found by the model node's name, else by
-/// its mesh's name, else, when the two files describe the same node list, by row.
-fn key_entry<'k>(
-    key: &'k crate::key::Key,
-    name: Option<&str>,
-    mesh_name: Option<&str>,
-    row: Option<usize>,
-    frame: f32,
-) -> Option<&'k crate::key::Frame> {
-    let node = name
-        .and_then(|name| key.nodes.iter().find(|n| n.mesh.eq_ignore_ascii_case(name)))
-        .or_else(|| {
-            mesh_name.and_then(|name| key.nodes.iter().find(|n| n.mesh.eq_ignore_ascii_case(name)))
-        })
-        .or_else(|| row.and_then(|i| key.nodes.get(i)))?;
-    node.at(frame)
+/// A key's entry for one node at a frame: `rdPuppet_BuildJointMatrices` takes the key's node at
+/// the model node's own index (`hNode + 0x44`, the number `rdModel3_LoadEntry` writes at
+/// `00443e80:410`; read at `0x43eeb0:124,154`), when that is under the key's node count
+/// (`:154`). The names either file prints are not compared: every shipped pair lists the same
+/// nodes in the same order, a `$$$DUMMY` root included, and a root's row carries its own offset
+/// and turn (`kystand0.key`'s first row sits 0.0148 below the rest pose).
+fn key_entry<'k>(key: &'k crate::key::Key, row: usize, frame: f32) -> Option<&'k crate::key::Frame> {
+    key.nodes.get(row)?.at(frame)
 }
 
 /// One track of a puppet as `rdPuppet_BuildJointMatrices` reads it: the key, the track's frame
@@ -401,31 +372,17 @@ fn normalize_acute(degrees: f32) -> f32 {
 /// above the node is composed, as for one key.
 pub fn build_joint_matrices(model: &Model, tracks: &[Track]) -> Vec<Xform> {
     let locals: Vec<([f32; 3], [f32; 3])> =
-        (0..model.nodes.len()).map(|i| blended_local(model, i, tracks, None)).collect();
+        (0..model.nodes.len()).map(|i| blended_local(model, i, tracks)).collect();
     compose_chain(model, &locals)
 }
 
-/// One node's local pose under the tracks: [`build_joint_matrices`]'s sums, with `row` as the
-/// entry lookup's last resort (a key whose node list is the model's).
-fn blended_local(
-    model: &Model,
-    i: usize,
-    tracks: &[Track],
-    row: Option<usize>,
-) -> ([f32; 3], [f32; 3]) {
+/// One node's local pose under the tracks: [`build_joint_matrices`]'s sums for node `i`.
+fn blended_local(model: &Model, i: usize, tracks: &[Track]) -> ([f32; 3], [f32; 3]) {
     let node = &model.nodes[i];
     let mut top = PrioritySum::default();
     let mut next = PrioritySum::default();
     for track in tracks.iter().filter(|track| track.level > 0.0) {
-        let Some(f) = key_entry(
-            track.key,
-            model.node_name(i),
-            model.node_mesh_name(i),
-            row,
-            track.frame,
-        ) else {
-            continue;
-        };
+        let Some(f) = key_entry(track.key, i, track.frame) else { continue };
         let k = track.frame - f.frame as f32;
         let weight = if track.level < 1.0 { track.level } else { 1.0 };
         let priority =
@@ -838,11 +795,12 @@ FACE NORMALS
         assert!((p[2].abs() - 1.0).abs() < 1e-5 && p[1].abs() < 1e-5, "{p:?}");
     }
 
-    /// A viewmodel key names its tracks by **skeleton** name (`K_Rshouldr`), not by mesh name.
-    /// The `.3do` hierarchy carries that name in its last column; `pose_nodes` must use it, or a
-    /// two-node model whose key rows are in the other order gets row-order poses.
+    /// `rdPuppet_BuildJointMatrices` (`0x43eeb0:124,154`) takes the key's node at the model
+    /// node's own index (`hNode + 0x44`), not by the name either file prints: a key whose rows
+    /// are named in the other order poses row for row, a node the key has no row for keeps its
+    /// rest pose, and `build_joint_matrices` reads a `$$$DUMMY` root's row like any other.
     #[test]
-    fn a_key_track_maps_to_a_hierarchy_node_by_hnodename() {
+    fn a_key_row_poses_the_node_of_its_own_index() {
         let mut model = Model::default();
         model.nodes.push(Node {
             mesh: -1,
@@ -891,8 +849,19 @@ FACE NORMALS
             ],
         };
         let posed = pose_nodes(&model, Some(&key), 0.0);
-        assert_eq!(posed[0].pos, [3.0, 0.0, 0.0], "K_A's row did not reach node 0");
-        assert_eq!(posed[1].pos, [2.0, 0.0, 0.0], "K_B's row did not reach node 1");
+        assert_eq!(posed[0].pos, [2.0, 0.0, 0.0], "node 0 did not take the key's row 0");
+        assert_eq!(posed[1].pos, [3.0, 0.0, 0.0], "node 1 did not take the key's row 1");
+        let mut short = key.clone();
+        short.nodes.truncate(1);
+        let posed = pose_nodes(&model, Some(&short), 0.0);
+        assert_eq!(posed[1].pos, [0.0, 0.0, 0.0], "a node past the key's node count was posed");
+        model.nodes[0].name = "$$$DUMMY".into();
+        let built = build_joint_matrices(
+            &model,
+            &[Track { key: &key, frame: 0.0, level: 1.0, priority: [0, 2] }],
+        );
+        assert_eq!(built[0].pos, [2.0, 0.0, 0.0], "the dummy root's row did not reach node 0");
+        assert_eq!(built[1].pos, [3.0, 0.0, 0.0], "the dummy root's row did not reach node 1");
     }
 
     /// `rdPuppet_BuildJointMatrices` (`0x43eeb0`): each track poses the node from its rest, its

@@ -6663,6 +6663,22 @@ fn main() {
             };
             let nodes = rt.saber_nodes.get("walkplayer").copied();
             assert_eq!(nodes, Some([12, 12]), "ky.pup's `joints` block gives both blades node 12: {nodes:?}");
+            // `04_endlevel.cog`'s own call: the entry `jkSaber_UpdateLength` grows and sweeps, which
+            // the check left out, so the sweep never ran.
+            let _ = rt.call(
+                "jkSetSaberInfo",
+                &[
+                    cog::Value::Num(player as f64),
+                    cog::Value::Str("sabergreen1.mat".into()),
+                    cog::Value::Str("sabergreen0.mat".into()),
+                    cog::Value::Num(0.003),
+                    cog::Value::Num(0.001),
+                    cog::Value::Num(0.12),
+                    cog::Value::Str("+ssparks_wall".into()),
+                    cog::Value::Str("+ssparks_blood".into()),
+                    cog::Value::Str("+ssparks_saber".into()),
+                ],
+            );
             assert_eq!(
                 rt.call(
                     "jkEnableSaber",
@@ -6692,20 +6708,32 @@ fn main() {
             runtime::Runtime::sith_thing_update(&sim_world, Some(&solids), 1.0 / 60.0, |_| {});
             let mut rt = sim_world.borrow_mut();
             let bit = rt.things[player].jk_flags & 2 != 0;
-            if let None = victim && bit {
-                // The blade's line a quarter frame on: the posed hilt's world matrix.
+            if bit {
+                // The blade's line a quarter frame on, where the next update's sweep finds it: the
+                // posed hilt's world matrix at the swing track's clock (`jk_saber_search` reads
+                // slot 1) plus the quarter frame an update advances it. The victim is put back on
+                // it every update: an actor left to its own physics walks or falls off the line.
                 let model = rt.body_models["walkplayer"].clone();
                 let key = rt.keys["kysabrf1.key"].clone();
-                let frame = rt.play_key[&player].2 as f32 + 0.25;
+                let tracks = &rt.key_tracks[&player];
+                let frame = tracks.get(&1).or_else(|| tracks.get(&0)).map_or(0.0, |track| track.frame) + 0.25;
                 let hilt = tdo::pose_nodes(&model, Some(&key), frame)[12];
                 let body = &rt.things[player];
                 let blade = tdo::local_matrix(body.pos, [body.pitch, body.yaw, body.roll]).then(&hilt);
                 let dir = [blade.rot[0][1], blade.rot[1][1], blade.rot[2][1]];
                 let at = [blade.pos[0] + dir[0] * 0.07, blade.pos[1] + dir[1] * 0.07, blade.pos[2] + dir[2] * 0.07];
                 let sector = rt.things[player].sector;
-                victim = Some(rt.spawn_at(victim_template.clone(), at, sector, [0.0; 3]).unwrap_or_else(|| {
-                    panic!("`{victim_template}` did not spawn on the blade's line")
-                }));
+                match victim {
+                    None => {
+                        victim = Some(rt.spawn_at(victim_template.clone(), at, sector, [0.0; 3]).unwrap_or_else(|| {
+                            panic!("`{victim_template}` did not spawn on the blade's line")
+                        }));
+                    }
+                    Some(victim) => {
+                        rt.things[victim].pos = at;
+                        rt.things[victim].sector = sector;
+                    }
+                }
             }
             raised |= bit;
             if let Some(victim) = victim
@@ -13158,6 +13186,7 @@ fn main() {
                     // (`004cc1e0:92`), so a stride is picked from the frame's moved velocity.
                     animate_actors.after(sith_update),
                     actors_follow_runtime,
+                    draw_saber_blades,
                     things_follow_geomode,
                     autosave,
                     restore_pending.after(swap_level).after(quick_save).before(sith_update),
@@ -22180,6 +22209,10 @@ struct Actor {
     /// The puppet's mode slot (`puppet+0x1c`): a draw or holster row, or one `sithPuppet_PlayMode`
     /// started, still playing, with the level time it ends.
     drawing: Option<(String, f32)>,
+    /// The hilt node's frame in the model (`actor + 0x104c`'s node), from the last pose the parts
+    /// were built with: where `draw_saber_blades` starts a lit blade. `None` for a body whose
+    /// puppet names no hilt.
+    hilt: Option<tdo::Xform>,
 }
 
 /// Every placed actor with a puppet (`walkplayer`, stormtroopers, droids), animated by
@@ -22411,6 +22444,7 @@ fn spawn_models(
                 drawn_vis: thing_quat(0.0, thing.yaw, 0.0),
                 drawn_mode: 0,
                 drawing: None,
+                hilt: None,
             });
         }
     }
@@ -23606,6 +23640,12 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
         // the slot makes the pose the runtime's whatever clip the app counted on. The frames step on integers, as the clip does, except
         // while a track fades, so a still body builds no mesh.
         let runtime = sim.as_deref().map(|sim| sim.world.borrow());
+        // The node a drawn blade starts from: the puppet's joint 3 (`actor + 0x104c`), for a body
+        // whose puppet names one.
+        let hilt = runtime.as_ref().and_then(|rt| {
+            let template = rt.templates.get(actor.thing)?.to_ascii_lowercase();
+            usize::try_from(rt.saber_nodes.get(&template)?[0]).ok()
+        });
         struct Played<'a> {
             slot: u8,
             pose: tdo::Track<'a>,
@@ -23656,6 +23696,10 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
                         );
                     }
                 }
+                if let Some(node) = hilt {
+                    let poses: Vec<tdo::Track> = tracks.iter().map(|track| track.pose).collect();
+                    actor.hilt = tdo::build_joint_matrices(model, &poses).get(node).copied();
+                }
             }
             continue;
         }
@@ -23674,6 +23718,9 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
                     head_pitch,
                 );
             }
+        }
+        if let Some(node) = hilt {
+            actor.hilt = tdo::pose_nodes(model, Some(key), frame as f32).get(node).copied();
         }
     }
 }
@@ -26776,6 +26823,22 @@ fn pov_sway_step(phase: f32, moved: f32, rate: f32) -> f32 {
 /// camera's orientation, the eye offset's translation and the sway, posed by its own puppet's slots
 /// (`jkPlayPOVKey`). This does the same: one entity per material, posed whenever a slot's clock or
 /// level moves, because a `.3do` parse on every frame would cost more than it shows.
+/// The engine's camera space is (right, forward, up), the same axes a model is authored in; the Bevy
+/// camera's own space is (right, up, back). This is the rotation between the two, `(x, y, z)` to
+/// `(x, z, -y)`, for the first-person weapon, which `jkPlayer_DrawPov` draws in camera space.
+const ENGINE_CAMERA: Quat = Quat::from_xyzw(-std::f32::consts::FRAC_1_SQRT_2, 0.0, 0.0, std::f32::consts::FRAC_1_SQRT_2);
+
+/// Turns a posed mesh from the engine's camera space into the Bevy camera's (`ENGINE_CAMERA`).
+fn engine_camera(mesh: &mut Mesh) {
+    for attribute in [Mesh::ATTRIBUTE_POSITION, Mesh::ATTRIBUTE_NORMAL] {
+        if let Some(bevy::mesh::VertexAttributeValues::Float32x3(points)) = mesh.attribute_mut(attribute) {
+            for p in points.iter_mut() {
+                *p = [p[0], p[2], -p[1]];
+            }
+        }
+    }
+}
+
 fn draw_viewmodel(
     mut commands: Commands,
     archives: Option<Res<Archives>>,
@@ -26884,8 +26947,15 @@ fn draw_viewmodel(
             view.base
         );
     }
-    // The weapon rides the view in camera space: `T(-eyeoffset)` first, then the sway about the eye.
-    let local = Transform { translation: sway * view.base, rotation: sway, ..default() };
+    // The weapon rides the view in camera space: `T(-eyeoffset)` first, then the sway about the eye
+    // (`rdMatrix_PreTranslate34` and `rdMatrix_PreMultiply34` both left-multiply). The engine's
+    // camera space is (right, forward, up) and the model's own axes are the same, so both the pose
+    // and the sway are turned into the Bevy camera's (right, up, back) by `ENGINE_CAMERA`.
+    let local = Transform {
+        translation: sway * view.base,
+        rotation: ENGINE_CAMERA * sway * ENGINE_CAMERA.inverse(),
+        ..default()
+    };
     if want == view.name && (want.is_none() || !view.parts.is_empty()) {
         // Same weapon: the sway moves, and a slot whose clock or level moved re-poses the parts.
         // A viewmodel clip is short (`bryvpst1.key` is one shot's recoil), so its meshes are
@@ -26897,7 +26967,8 @@ fn draw_viewmodel(
                 // Every material part is rebuilt from its own slice of the same pose, because
                 // each part is a separate mesh with its own material index.
                 for (entity, material, tex_size) in view.parts.clone() {
-                    let posed = model_mesh_posed_tracks(&model, material, tex_size, &tracks, 0.0);
+                    let mut posed = model_mesh_posed_tracks(&model, material, tex_size, &tracks, 0.0);
+                    engine_camera(&mut posed);
                     commands.entity(entity).insert(Mesh3d(meshes.add(posed)));
                 }
             }
@@ -26978,7 +27049,8 @@ fn draw_viewmodel(
             .as_ref()
             .map(|bitmap| (bitmap.width as f32, bitmap.height as f32))
             .unwrap_or((1.0, 1.0));
-        let mesh_data = model_mesh_posed_tracks(&model, index, tex_size, &tracks, 0.0);
+        let mut mesh_data = model_mesh_posed_tracks(&model, index, tex_size, &tracks, 0.0);
+        engine_camera(&mut mesh_data);
         if std::env::var_os("BK_VIEWMODEL_TRACE").is_some()
             && let Some(bevy::mesh::VertexAttributeValues::Float32x3(points)) =
                 mesh_data.attribute(Mesh::ATTRIBUTE_POSITION)
@@ -27455,6 +27527,162 @@ fn sector_light(sim: &Sim, level: &jkl::Level) -> f32 {
     let scripted = rt.sectors.get(sector).map(|s| s.light).unwrap_or(0.0);
     (baked + scripted).clamp(0.0, 1.0)
 }
+/// One face of a body's drawn blade: 0 is the tip's square, 1 the hilt's, 2 the strip. Tagged with
+/// the runtime thing, rebuilt in world space every frame it stays lit.
+#[derive(Component)]
+struct SaberFace(usize, u8);
+
+/// The three faces `rdPolyline_Draw` (`0x448b10`) builds for one blade, in the engine's camera
+/// space (right, depth, up): the tip's square (`poly + 0x28`, its material at `+0x98`), the hilt's
+/// (`poly + 0x24`, the material at `+0x58`) and the strip between them (`+0x28` wide at the tip,
+/// `+0x24` at the hilt, the material at `+0x58`). Each square sits 0.001 farther than its end
+/// (`_DAT_00522cdc`), in the right/up plane; the strip is turned in that plane by the angle from
+/// the hilt to the tip (`stdMath_ArcSin3`, then `-180` or `180` by the two signs), and keeps each
+/// end's own depth. A corner is `(position, uv)`.
+///
+/// shortcut: `rdPolyline_DrawFace`'s texel corners are not read, so each face maps its texture
+/// 0..1 across and along; upgrade when a blade's texture is compared with retail's.
+#[allow(clippy::type_complexity)]
+fn saber_faces(
+    hilt: [f32; 3],
+    tip: [f32; 3],
+    base_rad: f32,
+    tip_rad: f32,
+) -> [[([f32; 3], [f32; 2]); 4]; 3] {
+    let square = |p: [f32; 3], r: f32| {
+        [
+            ([p[0] - r, p[1] + 0.001, p[2] - r], [0.0, 0.0]),
+            ([p[0] + r, p[1] + 0.001, p[2] - r], [1.0, 0.0]),
+            ([p[0] - r, p[1] + 0.001, p[2] + r], [0.0, 1.0]),
+            ([p[0] + r, p[1] + 0.001, p[2] + r], [1.0, 1.0]),
+        ]
+    };
+    let (dx, dz) = (tip[0] - hilt[0], tip[2] - hilt[2]);
+    let span = (dz * dz + dx * dx).sqrt();
+    let mut degrees = (-dx / span).asin().to_degrees();
+    if dz < 0.0 {
+        degrees = if dx <= 0.0 { -(degrees + 180.0) } else { 180.0 - degrees };
+    }
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    [
+        square(tip, tip_rad),
+        square(hilt, base_rad),
+        [
+            ([tip_rad * cos - span * sin + hilt[0], tip[1], tip_rad * sin + span * cos + hilt[2]], [1.0, 1.0]),
+            ([-tip_rad * cos - span * sin + hilt[0], tip[1], -tip_rad * sin + span * cos + hilt[2]], [0.0, 1.0]),
+            ([-base_rad * cos + hilt[0], hilt[1], -base_rad * sin + hilt[2]], [0.0, 0.0]),
+            ([base_rad * cos + hilt[0], hilt[1], base_rad * sin + hilt[2]], [1.0, 0.0]),
+        ],
+    ]
+}
+
+/// `sithRender_RenderThing` (`0x4c8070`) ends by calling the extra thing callback
+/// (`sithRender_SetExtraThingRenderFunc` `0x4c8600` installs `jkPlayer_renderSaberWeaponMesh`
+/// `0x405520`) for every thing with thingflag `0x200000`. A lit blade (`jkThing + 0x2a8` bit 0) is
+/// `rdThing_Draw(jkThing + 0x15c, thing + 0xe4 + hilt * 0x30)`: the hilt node's world frame
+/// (`actor + 0x104c`, a second at `+0x1050` under bit `0x10`), the hilt at its origin and the tip
+/// a length `jkThing + 0xbc` up the node's second axis, through `saber_faces`. The local player's
+/// own blade in first person is `jkSaber_Draw`'s (`saber_blade`): retail draws no local body
+/// there, so the callback never runs for it.
+///
+/// shortcut: the faces are drawn unlit and additive, which is what makes the blade's materials
+/// glow; `rdPolyline_DrawFace`'s own blend is the material's and was not read.
+fn draw_saber_blades(
+    mut commands: Commands,
+    actors: Option<Res<Actors>>,
+    sim: Option<Res<Sim>>,
+    world: Option<Res<World>>,
+    archives: Option<Res<Archives>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    cam: Query<&GlobalTransform, With<WorldCamera>>,
+    mut faces: Local<HashMap<(usize, u8), Entity>>,
+    mut textures: Local<HashMap<String, Handle<StandardMaterial>>>,
+) {
+    let (Some(actors), Some(sim), Some(world), Some(archives)) = (actors, sim, world, archives) else { return };
+    let Some(camera) = cam.iter().next() else { return };
+    let inverse = camera.affine().inverse();
+    // The engine's camera space is (right, depth, up); the Bevy camera's is (right, up, back).
+    let to_camera = |p: [f32; 3]| {
+        let local = inverse.transform_point3(Vec3::from(p));
+        [local.x, -local.z, local.y]
+    };
+    let lit: Vec<(usize, [[([f32; 3], [f32; 2]); 4]; 3], [String; 2])> = {
+        let rt = sim.world.borrow();
+        let (pov, player) = (rt.pov_camera(), rt.player_thing());
+        actors
+            .0
+            .iter()
+            .filter_map(|actor| {
+                let thing = rt.things.get(actor.thing)?;
+                if (actor.thing == player && pov) || thing.jk_flags & 1 == 0 || thing.flags & 0x200000 == 0 {
+                    return None;
+                }
+                let info = rt.saber.get(&actor.thing)?;
+                let length = rt.saber_length.get(&actor.thing).copied().unwrap_or(0.0);
+                let node = tdo::local_matrix(thing.pos, [thing.pitch, thing.yaw, thing.roll]).then(actor.hilt.as_ref()?);
+                let tip = [
+                    node.pos[0] + node.rot[0][1] * length,
+                    node.pos[1] + node.rot[1][1] * length,
+                    node.pos[2] + node.rot[2][1] * length,
+                ];
+                Some((actor.thing, saber_faces(to_camera(node.pos), to_camera(tip), info.base_rad, info.tip_rad), [info.side.clone(), info.tip.clone()]))
+            })
+            .collect()
+    };
+    if std::env::var_os("BK_BLADE_TRACE").is_some() {
+        for (thing, blade, names) in &lit {
+            eprintln!("blade: thing {thing} ({names:?}) hilt {:?} tip {:?}", blade[1][0].0, blade[0][0].0);
+        }
+    }
+    let mut live = std::collections::HashSet::new();
+    for (thing, blade, names) in &lit {
+        for (index, face) in blade.iter().enumerate() {
+            let key = (*thing, index as u8);
+            // The tip's square takes the tip material, the hilt's and the strip the side's.
+            let name = &names[usize::from(index == 0)];
+            let material = match textures.get(name) {
+                Some(handle) => handle.clone(),
+                None => {
+                    let bitmap = archives.0.read(name).as_deref().and_then(tex::parse_mat);
+                    let texture = bitmap.map(|bitmap| images.add(to_image(&bitmap, &tex::Palette(world.palette.to_vec()))));
+                    let handle = materials.add(StandardMaterial {
+                        base_color_texture: texture,
+                        unlit: true,
+                        alpha_mode: AlphaMode::Add,
+                        cull_mode: None,
+                        ..default()
+                    });
+                    textures.insert(name.clone(), handle.clone());
+                    handle
+                }
+            };
+            let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+            mesh.insert_attribute(
+                Mesh::ATTRIBUTE_POSITION,
+                face.iter().map(|(p, _)| camera.transform_point(Vec3::new(p[0], p[2], -p[1])).to_array()).collect::<Vec<[f32; 3]>>(),
+            );
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, face.iter().map(|(_, uv)| *uv).collect::<Vec<[f32; 2]>>());
+            // A face's four corners come in strip order.
+            mesh.insert_indices(Indices::U32(vec![0, 1, 2, 2, 1, 3]));
+            let entity = *faces.entry(key).or_insert_with(|| {
+                commands
+                    .spawn((SaberFace(*thing, index as u8), Transform::default(), bevy::camera::visibility::NoFrustumCulling))
+                    .id()
+            });
+            commands.entity(entity).insert((Mesh3d(meshes.add(mesh)), MeshMaterial3d(material)));
+            live.insert(key);
+        }
+    }
+    for (key, entity) in faces.iter() {
+        if !live.contains(key) {
+            commands.entity(*entity).despawn();
+        }
+    }
+    faces.retain(|key, _| live.contains(key));
+}
+
 /// The player's lightsaber blade, drawn from the eye when `jkSetSaberInfo` armed one.
 ///
 /// The engine hangs a polyline of `length` from the player's hand; this build has no first-person
@@ -32439,7 +32667,7 @@ mod model_face_tests {
 
 #[cfg(test)]
 mod draw_row_tests {
-    use super::draw_row;
+    use super::{draw_row, saber_faces};
 
     /// The body's own draw and holster rows, and nothing for a mode that did not change.
     /// The view model has to land **inside the frame and in front of the near plane**; a scale or a
@@ -32460,6 +32688,38 @@ mod draw_row_tests {
         // No shipped script sets mode 3 (`weap_fists.cog` holsters with 0), so the `drawfists` row
         // those 24 puppets ship stays unselected rather than being guessed at.
         assert_eq!(draw_row(0, 3), None);
+    }
+
+    /// `rdPolyline_Draw` (`0x448b10`) on a blade that rises straight up the view from a hilt two
+    /// metres ahead: `dx` is 0 and `dz` is the length, so the angle stays at 0 (`asin(0)`, with
+    /// `dz` not under 0), and the strip runs from the tip's width to the hilt's with each end's
+    /// own depth. A tip to the right and down takes the `180 - angle` arm; the squares are each
+    /// radius wide and 0.001 farther than their end.
+    #[test]
+    fn a_blades_faces_follow_the_engine_arithmetic() {
+        let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-5);
+        let faces = saber_faces([0.05, 2.0, -0.1], [0.05, 2.0, 0.02], 0.003, 0.001);
+        // The tip's square: half-width 0.001 about (0.05, 0.02), 0.001 farther than the tip.
+        assert!(near(faces[0][0].0, [0.049, 2.001, 0.019]), "{:?}", faces[0][0].0);
+        assert!(near(faces[0][3].0, [0.051, 2.001, 0.021]), "{:?}", faces[0][3].0);
+        // The hilt's square: half-width 0.003 about (0.05, -0.1).
+        assert!(near(faces[1][0].0, [0.047, 2.001, -0.103]), "{:?}", faces[1][0].0);
+        assert!(near(faces[1][3].0, [0.053, 2.001, -0.097]), "{:?}", faces[1][3].0);
+        // The strip: angle 0, so `cos` is 1 and `sin` 0; the tip end at depth 2 with half-width
+        // 0.001, the hilt end at the hilt with 0.003.
+        assert!(near(faces[2][0].0, [0.051, 2.0, 0.02]), "{:?}", faces[2][0].0);
+        assert!(near(faces[2][1].0, [0.049, 2.0, 0.02]), "{:?}", faces[2][1].0);
+        assert!(near(faces[2][2].0, [0.047, 2.0, -0.1]), "{:?}", faces[2][2].0);
+        assert!(near(faces[2][3].0, [0.053, 2.0, -0.1]), "{:?}", faces[2][3].0);
+        // Tip to the right and down: `dx` 0.1, `dz` -0.2, span sqrt(0.05); the angle is
+        // `180 - asin(-0.1 / sqrt(0.05))` in degrees.
+        let faces = saber_faces([0.0, 1.0, 0.0], [0.1, 1.0, -0.2], 0.003, 0.001);
+        let degrees = 180.0 - (-0.1f32 / 0.05f32.sqrt()).asin().to_degrees();
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let span = 0.05f32.sqrt();
+        assert!(near(faces[2][0].0, [0.001 * cos - span * sin, 1.0, 0.001 * sin + span * cos]), "{:?}", faces[2][0].0);
+        // The far end of that strip is back on the hilt, sideways by the tip's radius.
+        assert!(near(faces[2][2].0, [-0.003 * cos, 1.0, -0.003 * sin]), "{:?}", faces[2][2].0);
     }
 }
 
@@ -35415,6 +35675,7 @@ mod rules_tests {
             drawn_yaw: None,
             drawn_mode: 0,
             drawing: None,
+            hilt: None,
         };
         assert_eq!(animating_key(&actor, false), "kystand0.key");
         assert_eq!(animating_key(&actor, true), "kyftdeth.key");
