@@ -15279,3 +15279,64 @@ degrees up, the frame's up is `(0, -s, s)`; the shake's angles leave the pose un
 which runs the audio and encounter gates as prerequisites): route gate 0 failures (oracle PASS,
 retail prefix 2 mismatches of 342); audio gate 1 drift, 0 failures; encounter gate 0 drifts, 0
 failures. No trace reads the camera pose.
+
+## The mixer places each sound every frame, and pans it (backlog, tier 1 second pass)
+
+**The engine.** `sithSoundMixer_TickPlayingSound` (`0x4dc790:88-132`) runs each channel with `0x40`
+or `0x80` in its flags through two steps every frame. `sithSoundMixer_UpdatePlayingSoundPosition`
+(`0x4dd190`) copies the thing's position into the channel unless `0x40` is set, and otherwise keeps
+the position the channel was played at; it measures the offset from the listener inside a box of
+half-size `maxRadius`, where the distance is the offset's length and the direction its unit vector,
+and outside it reads `maxRadius + 1.0` and leaves the direction alone (`:47-88`). When that
+distance passes `maxRadius` the tick frees a one-shot, and returns for a loop (`0x4dc790:96-125`).
+`sithSoundMixer_UpdateSoundPos` (`0x4dcc00`), the mixer's 2D path, pans by the dot of the
+listener's right with the direction unless the flags carry `0x4`, pulls a sound behind the listener
+down by `dot * 0.3` under the same condition, fades over the radii with `atan = 1 / (max - min)`
+(`sithSoundMixer_PlaySoundThing` `0x4dba60:105-108`), clamps to 1.5 and writes the volume times
+0.75. A channel with neither `0x40` nor `0x80` is never placed: it plays at its own volume
+(`0x4dc790:91-99`, `sithSoundMixer_PlaySound` `0x4db4f0:58-64`). The listener is the camera:
+`sithCamera_RenderScene` hands the `rdCamera` to the mixer as `DAT_0082f104`, whose matrix rows
+are the right and the look and whose position is the eye. `stdSound_BufferSetPan` scales the dot by
+2000 into DirectSound's hundredths of a decibel (`0x437360`), so the far ear keeps `10^-dot` of
+its amplitude.
+
+**The port.** `play_requested_sounds` measured each request once, from the body's position and a
+two-axis facing, and fixed the gain on the player; `snd::volume` clamped to 1 and nothing panned.
+`snd::measure` is the box, `snd::volume` takes the flags, and `channel_gain` is the two functions
+together over `listener_frame`, the eye and the body's three-axis look and right.
+`sound_channels_follow_their_fades` places each one-shot again every frame, from its thing while
+the flags lack `0x40`, and ends it outside its box; `play_script_loops` reads the same functions
+and follows a loop's thing. `SoundRequest::flags` carries the channel's flags as the engine stores
+them: `PlaySoundThing` adds `0x80`, `PlaySoundPos` adds `0x40` (`0x4dba60:81`, `0x4db880:33`),
+`PlaySound` and `PlaySoundLocal` clear `0x40`, a class entry takes the path its row's `0x40` picks
+(`sithSoundClass_PlayModeEntry` `004e6cd0:33-42`), and a named shot is `0x180`
+(`sithWeapon_WeaponFireProjectile` `0x4d45a0:81`). `bevy_audio`'s sink has no pan, so `src/pan.rs`
+applies it where the samples are read: `PannedWav` is an `AudioSource` and an `AtomicU32` the
+mixer writes, and its decoder gives a mono wav to both ears and scales each ear on every sample by
+`pan::gains`. The schedule verifier read the clamp as 1.0; it is 1.5.
+
+**Teeth.** `the_distance_is_measured_inside_a_box`: `(3, 4, 0)` reads 5 and its unit vector, the
+wall of the box is inside it, one axis past it reads `maxRadius + 1.0` with no direction.
+`volume_falls_off_and_a_sound_behind_is_quieter` holds `0x4` and the 1.5 clamp;
+`the_far_ear_loses_ten_decibels_per_unit` and
+`a_mono_sample_reaches_both_ears_and_a_frame_keeps_its_channels` hold the pan. In
+`static_template_class_cog_is_shared_across_level_things`, a one-shot bound to thing 0 plays at
+0.375 one unit into a 0..2 ramp, keeps 0.7 of that behind the listener, and is gone when the thing
+leaves the box on one axis.
+
+**Oracles.** The listener moved to the eye and the look to three axes, and the gains moved with
+it, all in `@gain` and the same events in the same order: eleven rows of
+`tools/parity/audiotrace/level1-audio-port.tsv`, four of the door trace and twenty-one of
+`tools/parity/routetrace/level1-route-port.tsv`; every one of the 41 schedule rows moved in
+`distance` at the fourth decimal, and seven in `gain` past the gate's 0.02. Six are `kwalk01.wav`:
+the player's own footsteps come from the player's position, `0.037` below the eye, so the direction
+is straight down and the three-axis dot is `-sin(pitch)`: looking up puts them behind the listener.
+The seventh is `reeyee02.wav` at tick 30, 0.750 to 1.125: the script asks for 1.5, and the engine's
+clamp is 1.5 (`0x4dcc00:57-59`); the port's 1.0 had hidden it.
+
+**Not heard.** No windowed run was started.
+
+**Checks.** Tests: 712 pass (709 and the three new ones). Headless, in a shell with no `BK_*`
+variable set (`route-gate.ps1`, which runs the audio and encounter gates as prerequisites): route
+gate 0 failures (oracle PASS, retail prefix 2 mismatches of 342); audio gate 1 drift, 0 failures,
+each perturbed copy rejected; encounter gate 0 drifts, 0 failures.
