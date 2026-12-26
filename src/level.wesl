@@ -16,7 +16,7 @@ struct LevelParams {
     fade_end: f32,
     infra: f32,
     cels: f32,
-    pad0: f32,
+    translucent: f32,
     pad1: f32,
     pad2: f32,
 };
@@ -40,18 +40,21 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     let tex = textureSample(base_color_texture, base_color_sampler, uv);
     // Alpha is the cel channel here, not coverage, so the light term multiplies the colour only.
-    var base = vec4<f32>(tex.rgb * in.color.rgb, 1.0);
+    // A face with the `0x2` flag draws at the engine's one alpha, `0x5a` of 255
+    // (`rdCache_SendFaceListToHardware`, `0043b1c0:139`); every other face is opaque.
+    var cover = select(1.0, 0x5a / 255.0, params.translucent > 0.5);
+    var base = vec4<f32>(tex.rgb * in.color.rgb, cover);
     // The light ramp's distance term: near geometry is untouched, far geometry walks toward the
     // colormap's darkest table, which is what the retail renderer does with its brightness tables.
     let d = distance(in.world_position.xyz, view.world_position.xyz);
     let t = clamp((d - params.fade_start) / max(params.fade_end - params.fade_start, 0.001), 0.0, 1.0);
     let far = vec3<f32>(params.far_r, params.far_g, params.far_b);
-    base = vec4<f32>(mix(base.rgb, far, t), base.a);
+    base = vec4<f32>(mix(base.rgb, far, t), cover);
 
     // Force seeing: lift the reds and drop the blues, the way the infrared pass reads.
     if (params.infra > 0.5) {
         let grey = dot(base.rgb, vec3<f32>(0.3, 0.6, 0.1));
-        base = vec4<f32>(vec3<f32>(grey * 1.4, grey * 0.6, grey * 0.4), base.a);
+        base = vec4<f32>(vec3<f32>(grey * 1.4, grey * 0.6, grey * 0.4), cover);
     }
     return base;
 }

@@ -111,9 +111,11 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
 7. **`SetParticleGrowthSpeed`** (ported): `0x504da0`; `force_heal` and `force_absorb` shrink their spheres with it.
 8. **`SetCollideType`** (ported): `0x503cb0`; the three Dark Jedi cogs and `kyle.cog` use it to keep a
    pulled weapon's powerup untakeable for 0.3 s.
-9. **`SetFaceType`** `0x5006a0` and **`SetSurfaceMat`** `0x500410` (ported, draw included; **not seen on
-   screen**): `03_paddlepool` swaps its water face's material and marks it translucent. A changed
-   face leaves the level's batches and draws as its own entity. **`SetThingCollideSize`** `0x505200`
+9. **`SetFaceType`** `0x5006a0` and **`SetSurfaceMat`** `0x500410` (ported, draw included; seen on
+   screen with the verbs called by hand, not through the pool's two keyed switches):
+   `03_paddlepool` swaps its water face's material and marks it translucent. A changed face leaves
+   the level's batches and draws as its own entity, with the level's own material under
+   `--level-shader`, and a translucent one at the engine's `0x5a` alpha. **`SetThingCollideSize`** `0x505200`
    is ported: the thing's `+0x30` size, read by the sphere tests.
 10. **The auto-switch default** (ported). `Runtime::auto_switch` starts at 3, the word
     `sithWeapon_InitDefaults` (`0x4d3430`) sets (`DAT_008bd084`, the one `sithWeapon_WriteConf` prints
@@ -241,7 +243,8 @@ and in the save, the saber head's blade test):
 | A turret's aim joints are held: `sithActor_turretfireidk` (`0x4ed3a0`) writes the head pitch into the pitch slot of joint 7's node and the head yaw into the yaw slot of joint 8's (`thing + 0xe8`), and `rdPuppet_BuildJointMatrices` pre-rotates each by it (`0043eeb0:295-298`). The port builds that table from the head each frame it poses a body (`Level::aim_nodes`, `tdo::pose_nodes_pre`), and a turret's parts are rebuilt when its head moves, though its template has no `animclass` and so no keyfile; seen on screen in `10cargo` | `sithActor_turretfireidk` `0x4ed3a0` | closed |
 | The reach test's wall crossing is held for both walls the test room gives a polygon. The wall's polygon coverage was never a 2D mask: the test room's two wall faces were wound the other way from the shipped levels, and `sithIntersect_TestSphereFaceHit`'s edge walk reads that order, so a sweep into them recorded nothing | `sithAI_sub_4EB300` `0x4eb300`, its `0x2102` sweep | closed |
 | `--walk all`'s nine off-path lines sit outside the worst-drop and stray bounds; each records its own outcome instead | none (the check, not the port) | S |
-| A face changed by `SetFaceType` or `SetSurfaceMat` draws from its own entity, laid again with the scene's cel, scroll and light on every rebuild (the `0.02` floor to the script's `SetSurfaceLight` reaches it, `a_changed_face_draws_once_and_is_replaced_when_it_changes_again`); what is left is that it keeps a standard material while `--level-shader` draws the level's own faces through the shader | the surface pass of `sithRender_Draw` `0x4c63b0` | S |
+| A face changed by `SetFaceType` or `SetSurfaceMat` draws from its own entity, laid again with the scene's cel, scroll and light on every rebuild, with the level's own material under `--level-shader` and at the engine's `0x5a` alpha when translucent (`a_changed_face_draws_once_and_is_replaced_when_it_changes_again`, `a_changed_face_takes_the_level_material_under_the_level_shader`); seen on screen | the surface pass of `sithRender_Draw` `0x4c63b0` | closed |
+| A face shipped translucent draws opaque in the level's batches. `03katarn` has 18 with faceflags `0x2` (eight of `00fwater.mat`, nine of `00fsldge.mat`, each an adjoin's own face). `sithRender_RenderSectors` sends a face with that bit to the blended pass at the same `0x5a` a changed face now takes (`004c6c40:112-119`, `rdCache_SendFaceListToHardware` `0043b1c0:134-146`); the batch build puts every face of a sector and material in one opaque mesh, and under `--level-shader` in one `LevelMaterial` | the surface pass of `sithRender_RenderSectors` `0x4c6c40` | M |
 
 The AI awareness remainder (row 210) is closed. `sithAIAwareness_ProcessEvent` (`0x4f2c30:37-52`)
 re-broadcasts an event through each surface of the sector's list (`sector + 0x2c`, `+0x10` next) to the

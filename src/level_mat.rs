@@ -11,6 +11,10 @@
 //! the **distance** term (a fade toward the colormap's darkest table) and the infrared pass. The
 //! engine's own distance-to-level curve is not recovered — this reproduces its shape, with the fade
 //! stops calibrated against the retail screenshots rather than read out of the binary.
+//!
+//! A face flagged translucent (`0x2`) draws at one alpha, in the blended pass. `StandardMaterial`
+//! cannot do that here: a vertex colour replaces its base colour, alpha included, and the alpha
+//! channel of a level mesh carries the surface's cel.
 
 use bevy::asset::uuid::Uuid;
 use bevy::prelude::*;
@@ -37,9 +41,28 @@ pub struct LevelParams {
     /// the vertex colour's alpha (see `Batch::push_polygon`), and `level.wesl` maps it into the packed
     /// column; 1 means "no animation" and the term is skipped.
     pub cels: f32,
-    pub _pad0: f32,
+    /// A face with the `0x2` flag: 1.0 draws it translucent, at the one alpha the engine draws such
+    /// a face, `0x5a` where an opaque face is `0xff` (`rdCache_SendFaceListToHardware`,
+    /// `0043b1c0:134-141`). `level.wesl` writes the number.
+    pub translucent: f32,
     pub _pad1: f32,
     pub _pad2: f32,
+}
+
+/// The level's own parameters, short of a material's cel count. The fade colours come from the
+/// level's colormap, so the shader's distance term walks the same darkest table the CPU-side ramp
+/// does (§6). A fade test closes the stops, so a screenshot shows the gradient across one room.
+pub fn params(fade_test: bool) -> LevelParams {
+    let [r, g, b] = crate::tex::Palette::installed_far_colour();
+    let (fade_start, fade_end) = if fade_test { (0.0, 40.0) } else { (30.0, 320.0) };
+    LevelParams {
+        far_r: r as f32 / 255.0,
+        far_g: g as f32 / 255.0,
+        far_b: b as f32 / 255.0,
+        fade_start,
+        fade_end,
+        ..Default::default()
+    }
 }
 
 impl Default for LevelParams {
@@ -53,7 +76,7 @@ impl Default for LevelParams {
             fade_end: 320.0,
             infra: 0.0,
             cels: 1.0,
-            _pad0: 0.0,
+            translucent: 0.0,
             _pad1: 0.0,
             _pad2: 0.0,
         }
@@ -72,6 +95,11 @@ pub struct LevelMaterial {
 impl Material for LevelMaterial {
     fn fragment_shader() -> ShaderRef {
         LEVEL_HANDLE.into()
+    }
+
+    // A translucent face blends after the opaque level, as `StandardMaterial::alpha_mode` does.
+    fn alpha_mode(&self) -> AlphaMode {
+        if self.params.translucent > 0.5 { AlphaMode::Blend } else { AlphaMode::Opaque }
     }
 
     // Draw both sides, like the CPU path does (§16.13). `StandardMaterial` says `cull_mode: None`

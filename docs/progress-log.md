@@ -14842,3 +14842,54 @@ Tests: 699 pass. Headless (`BK_HEADLESS=1`): `--weapons`, `--tour`, `--save`, `-
 `--force speed`, `--force healing`, `--force-grant --start 03katarn` and `--carry-check` pass.
 Route gate: the oracle matches, retail prefix 2 mismatches of 342, 0 failures. Audio gate: 1
 drift, 0 failures. Encounter gate: 0 drifts, 0 failures. No oracle moved and no gate line changed.
+
+## A changed face draws with the level's material, and a translucent one draws at all (backlog tier 2)
+
+**What was wrong.** Two things, the row's and one found under it. Under `--level-shader` the level's
+own faces draw through the level shader, and a changed face kept a `StandardMaterial`, so force
+seeing's pass and the distance fade went by it. And a changed face a script flagged translucent
+(`SetFaceType(face, 2)`, the line `03_paddlepool.cog`'s `arrived` gives its `adjoin3`) drew nothing.
+`StandardMaterial` takes a vertex colour in place of its base colour, alpha included
+(`pbr_fragment.wesl`, `material.base_color = in.color`), and the alpha channel of a level mesh is the
+surface's cel (`Batch::push_polygon`). At cel 0 the face was fully transparent. On screen, the
+paddle pool as its script leaves it showed the twin water face under `adjoin3`, and a wall panel
+flagged translucent showed the sky through it.
+
+**What the engine does.** `sithRender_RenderSectors` (`0x4c6c40`) sends a face with `faceflags & 2`,
+or a translucent material, down its own branch (`004c6c40:112-119`), as triangles. There it is one
+more cached face: the difference is made on the way to the hardware, where
+`rdCache_SendFaceListToHardware` gives it alpha `0x5a` where an opaque face takes `0xff`, and sets
+the render list's `0x200` (`0043b1c0:134-141`). An 8-bit display has no alpha to blend with: there
+the alpha goes back to `0xff` and the face is drawn from a second, dithered copy of its texture
+(`local_54`, `0043b1c0:143-147` and `256-260`).
+
+**The fix.** `rebuild_surfaces` gives a changed face the level's own material when the level shader
+is on, and gives a translucent changed face that material in the standard renderer too, because the
+standard one has no alpha of its own while its vertex alpha is the cel. `LevelParams`'s first pad
+is now `translucent`; `level.wesl` writes `0x5a / 255` for it, and `Material::alpha_mode` answers
+`Blend`. The material takes the texture's cel count and the level's parameters. `level_mat::params`
+is those parameters, moved out of the batch setup so that the batch and the face read one function.
+The material also reads force seeing's state when it is made: the toggle that would set it has run
+before the face changes, and with `--ir` the first shot showed the changed face still coloured.
+
+**On screen** (`03katarn`, windowed, `--level-shader`; the verbs were called by a throwaway trigger
+that is not in the tree, since the pool's switches want two keys). Panel 3093 in the paddle pool
+room, given `04tpractice.mat`: before, it keeps its colour in a wall the infrared pass has drained;
+after, it takes the pass. The same panel given `00fwater.mat` and the `0x2` flag: before, the sky
+through the panel; after, water at `0x5a`. The pool as its script leaves it (its six adjoins
+cleared, `adjoin3` water and translucent) is `0x5a` of water over its twin's: a shade darker and no
+more, the twin being the same water. Picture: `target/parity/shots/changed-face-level-shader.png`
+(not committed).
+
+Tests: `a_changed_face_takes_the_level_material_under_the_level_shader` (one level material, with
+the material's 8 cels, a fade test's stops and force seeing on; no standard material) and
+`a_changed_face_draws_once_and_is_replaced_when_it_changes_again`, which now ends with the
+translucent face on a level material that blends. Tests: 701 pass. Headless (`BK_HEADLESS=1`):
+`--weapons`, `--tour`, `--save`, `--boot`, `--items`, `--use-item`, `--pickup`, `--cog-check`,
+`--walk all`, `--ai`, `--saber`, `--force jump`, `--force speed`, `--force healing`,
+`--force-grant --start 03katarn` and `--carry-check` pass. Route gate: the oracle matches, retail
+prefix 2 mismatches of 342, 0 failures. Audio gate: 1 drift, 0 failures. Encounter gate: 0 drifts,
+0 failures. No oracle moved and no gate line changed.
+
+**Left as a row of its own.** A face shipped with the `0x2` flag draws opaque in the level's
+batches, both renderers: the batch build puts every face of a sector and material in one mesh.

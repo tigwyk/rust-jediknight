@@ -22787,8 +22787,11 @@ fn rebuild_surfaces(
     mut commands: Commands,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    mut level_materials: ResMut<Assets<level_mat::LevelMaterial>>,
+    level_shader: Res<LevelShader>,
+    fade_test: Res<FadeTest>,
     mut face_entities: Local<std::collections::BTreeMap<(usize, usize), (i32, bool, Entity, Handle<Mesh>)>>,
-    mut face_materials: Local<HashMap<(i32, bool), Handle<StandardMaterial>>>,
+    mut face_materials: Local<HashMap<(i32, bool), Drawn>>,
     mut seen: Local<(u32, u32, u32)>,
 ) {
     let _span = Span::new("rebuild_surfaces");
@@ -22854,10 +22857,14 @@ fn rebuild_surfaces(
             hidden.len()
         );
     }
-    // A changed face's own entity: unlit and double-sided as the level's materials, blended when
-    // the script set the `0x2` face flag. Its mesh is laid again on every rebuild that reaches
-    // this point, with the scene's cel, scroll and light, as the level's batches are.
-    // shortcut: it keeps a standard material when the level shader is on.
+    // A changed face's own entity, unlit and double-sided as the level's materials. Its mesh is
+    // laid again on every rebuild that reaches this point, with the scene's cel, scroll and light,
+    // as the level's batches are.
+    // Under the level shader it takes the level's own material — the same texture, cel count and
+    // fade as the batch it left — and a face the script flagged translucent takes it in the standard
+    // renderer too: the engine draws such a face at one alpha, `0x5a` of 255, in the blended pass
+    // (`rdCache_SendFaceListToHardware`, `0043b1c0:134-146`), and `StandardMaterial` has no alpha
+    // of its own once a vertex colour stands in for its base colour — that channel is the cel here.
     // A face that changed again (its material, or the blend) is replaced, not kept. It has one
     // entity per sector that claims it, as the batch build draws it in each, so hiding one
     // claimant leaves the others; a face nobody claims has none (`usize::MAX`, as its batch key).
@@ -22877,23 +22884,36 @@ fn rebuild_surfaces(
         }
         keep
     });
+    let level = level_shader.0;
+    // Force seeing may already be on: a face's material is made after the toggle that would set it.
+    let level_params = level_mat::LevelParams {
+        infra: f32::from(sim.world.borrow().ir_mode),
+        ..level_mat::params(fade_test.0)
+    };
     for (surface, material, blended) in own {
         let Some(batch) = scene.single(&world.level, &collisions.0, &world.images, surface, material) else {
             continue;
         };
-        let handle = face_materials
+        let drawn = face_materials
             .entry((material, blended))
             .or_insert_with(|| {
-                let mut drawn = StandardMaterial { unlit: true, double_sided: true, cull_mode: None, ..default() };
+                if level || blended {
+                    return Drawn::Level(level_materials.add(level_mat::LevelMaterial {
+                        base_color_texture: world.images.get(&material).map(|image| images.add(image.clone())),
+                        params: level_mat::LevelParams {
+                            cels: world.material_cels.get(&material).copied().unwrap_or(1) as f32,
+                            translucent: if blended { 1.0 } else { 0.0 },
+                            ..level_params
+                        },
+                    }));
+                }
+                let mut plain = StandardMaterial { unlit: true, double_sided: true, cull_mode: None, ..default() };
                 if let Some(image) = world.images.get(&material) {
-                    drawn.base_color_texture = Some(images.add(image.clone()));
+                    plain.base_color_texture = Some(images.add(image.clone()));
                 } else {
-                    drawn.base_color = Color::srgb(0.42, 0.42, 0.46);
+                    plain.base_color = Color::srgb(0.42, 0.42, 0.46);
                 }
-                if blended {
-                    drawn.alpha_mode = AlphaMode::Blend;
-                }
-                materials.add(drawn)
+                Drawn::Standard(materials.add(plain))
             })
             .clone();
         for sector in claimed(surface) {
@@ -22905,12 +22925,24 @@ fn rebuild_surfaces(
                 continue;
             }
             let mesh = meshes.add(built);
-            let entity = commands
-                .spawn((Mesh3d(mesh.clone()), MeshMaterial3d(handle.clone()), SectorId(sector), LevelEntity))
-                .id();
+            let entity = match &drawn {
+                Drawn::Level(shaded) => commands
+                    .spawn((Mesh3d(mesh.clone()), MeshMaterial3d(shaded.clone()), SectorId(sector), LevelEntity))
+                    .id(),
+                Drawn::Standard(plain) => commands
+                    .spawn((Mesh3d(mesh.clone()), MeshMaterial3d(plain.clone()), SectorId(sector), LevelEntity))
+                    .id(),
+            };
             face_entities.insert((surface, sector), (material, blended, entity, mesh));
         }
     }
+}
+
+/// What a changed face draws with: the level's own material, or the standard one.
+#[derive(Clone)]
+enum Drawn {
+    Level(Handle<level_mat::LevelMaterial>),
+    Standard(Handle<StandardMaterial>),
 }
 
 /// Triangles a model contributes, counting each face as `nverts - 2`.
@@ -29343,25 +29375,7 @@ fn setup(
     let mut handles: HashMap<i32, Handle<StandardMaterial>> = HashMap::new();
     let shader_on = level_shader.0;
     let mut shader_handles: HashMap<i32, Handle<level_mat::LevelMaterial>> = HashMap::new();
-    // The fade colours come from the level's own colormap, so the shader's distance term walks the
-    // same darkest table the CPU-side ramp does (§6).
-    let level_params = {
-        let [r, g, b] = tex::Palette::installed_far_colour();
-        let fade = if fade_test.0 {
-            // Close stops, so the screenshot shows the gradient across one room.
-            (0.0, 40.0)
-        } else {
-            (30.0, 320.0)
-        };
-        level_mat::LevelParams {
-            far_r: r as f32 / 255.0,
-            far_g: g as f32 / 255.0,
-            far_b: b as f32 / 255.0,
-            fade_start: fade.0,
-            fade_end: fade.1,
-            ..Default::default()
-        }
-    };
+    let level_params = level_mat::params(fade_test.0);
     let mut by_sector: Vec<Vec<Entity>> = vec![Vec::new(); level.sectors.len()];
     let mut surface_batches = SurfaceBatches::default();
     surface_batches.1 = keys;
@@ -33365,11 +33379,9 @@ mod registration_tests {
         assert_eq!((cur_power, power_active), (22, false), "the key first, then the walk cleared its word");
     }
 
-    /// The draw for a changed face: `SetSurfaceMat` and `SetFaceType` take the face out of the
-    /// level's batches and give it one entity of its own, which is replaced, not duplicated, when
-    /// the face changes again.
-    #[test]
-    fn a_changed_face_draws_once_and_is_replaced_when_it_changes_again() {
+    /// A one-face world with `rebuild_surfaces` in its schedule: the face draws `first.mat` under
+    /// sector 0, `water.mat` is material 1, and the material table says it holds eight cels.
+    fn changed_face_app(shader: bool, fade_test: bool) -> (App, runtime::World) {
         let mut world = bare_world(HashMap::new());
         world.level.vertices = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
         world.level.texverts = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
@@ -33385,6 +33397,7 @@ mod registration_tests {
             intensities: vec![1.0; 3],
             normal: [0.0, 0.0, 1.0],
         }];
+        world.material_cels.insert(1, 8);
         let geometry = collide::build(&world.level);
         let handle = runtime::Runtime::handle(&world.level);
         let mut app = App::new();
@@ -33401,32 +33414,52 @@ mod registration_tests {
             .insert_resource(Collision(std::sync::Arc::new(geometry)))
             .insert_resource(Assets::<Mesh>::default())
             .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Assets::<level_mat::LevelMaterial>::default())
             .insert_resource(Assets::<Image>::default())
+            .insert_resource(LevelShader(shader))
+            .insert_resource(FadeTest(fade_test))
             .add_systems(Update, rebuild_surfaces);
-        fn faces(app: &mut App) -> Vec<(Entity, Handle<Mesh>, Handle<StandardMaterial>, usize)> {
-            let mut query = app
-                .world_mut()
-                .query_filtered::<(Entity, &Mesh3d, &MeshMaterial3d<StandardMaterial>, &SectorId), With<crate::LevelEntity>>();
-            query
-                .iter(app.world())
-                .map(|(entity, mesh, material, sector)| (entity, mesh.0.clone(), material.0.clone(), sector.0))
-                .collect()
-        }
-        fn blend(app: &App, material: &Handle<StandardMaterial>) -> Option<AlphaMode> {
-            app.world().resource::<Assets<StandardMaterial>>().get(material).map(|m| m.alpha_mode)
-        }
+        (app, handle)
+    }
 
+    /// The changed faces in `app` that draw with the material `M`: `(entity, mesh, material, sector)`.
+    fn drawn_faces<M: Material>(app: &mut App) -> Vec<(Entity, Handle<Mesh>, Handle<M>, usize)> {
+        let mut query = app
+            .world_mut()
+            .query_filtered::<(Entity, &Mesh3d, &MeshMaterial3d<M>, &SectorId), With<crate::LevelEntity>>();
+        query
+            .iter(app.world())
+            .map(|(entity, mesh, material, sector)| (entity, mesh.0.clone(), material.0.clone(), sector.0))
+            .collect()
+    }
+
+    /// The level's material on a changed face: its parameters, and how it covers.
+    fn level_face(app: &App, material: &Handle<level_mat::LevelMaterial>) -> (level_mat::LevelParams, AlphaMode) {
+        let material = app
+            .world()
+            .resource::<Assets<level_mat::LevelMaterial>>()
+            .get(material)
+            .expect("the face draws with a level material");
+        (material.params, material.alpha_mode())
+    }
+
+    /// The draw for a changed face: `SetSurfaceMat` and `SetFaceType` take the face out of the
+    /// level's batches and give it one entity of its own, which is replaced, not duplicated, when
+    /// the face changes again.
+    #[test]
+    fn a_changed_face_draws_once_and_is_replaced_when_it_changes_again() {
+        let (mut app, handle) = changed_face_app(false, false);
         app.update();
-        assert!(faces(&mut app).is_empty(), "an unchanged face stays in its level batch");
+        assert!(drawn_faces::<StandardMaterial>(&mut app).is_empty(), "an unchanged face stays in its level batch");
 
         // `SetSurfaceMat(face, water)`, as `03_paddlepool.cog` passes a material name.
         handle.borrow_mut().material_names.insert("water.mat".into(), 1);
         handle.borrow_mut().call("SetSurfaceMat", &[cog::Value::Num(0.0), cog::Value::Str("water.mat".into())]);
         app.update();
-        let drawn = faces(&mut app);
+        let drawn = drawn_faces::<StandardMaterial>(&mut app);
         assert_eq!(drawn.len(), 1, "the changed face draws once: {drawn:?}");
         assert_eq!(drawn[0].3, 0, "under the sector the level lists it in");
-        assert_ne!(blend(&app, &drawn[0].2), Some(AlphaMode::Blend), "opaque until a script says otherwise");
+        assert_ne!(app.world().resource::<Assets<StandardMaterial>>().get(&drawn[0].2).map(|m| m.alpha_mode), Some(AlphaMode::Blend), "opaque until a script says otherwise");
 
         // A light change reaches the face's own mesh, as it reaches the level's batches. The bare
         // sector carries no ambient, so the face sits at the batches' `0.02` floor;
@@ -33446,20 +33479,46 @@ mod registration_tests {
         assert_eq!(before, 0.02, "a face under a sector without light sits at the floor");
         handle.borrow_mut().call("SetSurfaceLight", &[cog::Value::Num(0.0), cog::Value::Num(1.0)]);
         app.update();
-        let relaid = faces(&mut app);
+        let relaid = drawn_faces::<StandardMaterial>(&mut app);
         assert_eq!(relaid.len(), 1, "the lit face draws once: {relaid:?}");
         assert_eq!((relaid[0].0, &relaid[0].1), (drawn[0].0, &drawn[0].1), "laid again in place, the same entity and mesh");
         let after = colour(&app, &drawn[0].1).expect("the face's vertex colour");
         assert_eq!(after, 1.0, "the light reaches a face a script changed");
 
-        // Then `SetFaceType(face, 2)`, the cog's next line.
+        // Then `SetFaceType(face, 2)`, the cog's next line. The engine draws a translucent face at
+        // one alpha, `0x5a` of 255, in the blended pass (`0043b1c0:134-141`), and only the level's
+        // material can do that here: a standard one's vertex colour carries the cel in its alpha,
+        // so at cel 0 the face vanished. The face is replaced, and not by a standard material.
         handle.borrow_mut().call("SetFaceType", &[cog::Value::Num(0.0), cog::Value::Num(2.0)]);
         app.update();
-        let next = faces(&mut app);
+        let next = drawn_faces::<level_mat::LevelMaterial>(&mut app);
         assert_eq!(next.len(), 1, "the face is replaced, not drawn twice: {next:?}");
         assert_ne!(next[0].0, drawn[0].0, "with its own entity");
         assert!(app.world().get_entity(drawn[0].0).is_err(), "the old entity is despawned");
-        assert_eq!(blend(&app, &next[0].2), Some(AlphaMode::Blend), "the `0x2` face flag blends");
+        assert!(drawn_faces::<StandardMaterial>(&mut app).is_empty(), "the standard material cannot draw it translucent");
+        let (params, cover) = level_face(&app, &next[0].2);
+        assert_eq!(cover, AlphaMode::Blend, "the `0x2` face flag blends");
+        assert_eq!((params.translucent, params.cels), (1.0, 8.0), "at the engine's translucent alpha, with the material's cels");
+    }
+
+    /// Under the level shader a changed face draws with the level's own material: the texture's cel
+    /// count and the level's fade stops, as the batch it left had them.
+    #[test]
+    fn a_changed_face_takes_the_level_material_under_the_level_shader() {
+        let (mut app, handle) = changed_face_app(true, true);
+        handle.borrow_mut().material_names.insert("water.mat".into(), 1);
+        // Force seeing turned on before the face changed, as `--ir` does at a level's start.
+        handle.borrow_mut().ir_mode = true;
+        handle.borrow_mut().call("SetSurfaceMat", &[cog::Value::Num(0.0), cog::Value::Str("water.mat".into())]);
+        app.update();
+        assert!(drawn_faces::<StandardMaterial>(&mut app).is_empty(), "no standard material under the level shader");
+        let shaded = drawn_faces::<level_mat::LevelMaterial>(&mut app);
+        assert_eq!(shaded.len(), 1, "the changed face draws once: {shaded:?}");
+        assert_eq!(shaded[0].3, 0, "under the sector the level lists it in");
+        let (params, cover) = level_face(&app, &shaded[0].2);
+        assert_eq!(cover, AlphaMode::Opaque, "opaque until a script says otherwise");
+        assert_eq!((params.cels, params.translucent, params.infra), (8.0, 0.0, 1.0), "the material's cels; force seeing, already on");
+        assert_eq!((params.fade_start, params.fade_end), (0.0, 40.0), "the level's fade stops");
     }
 
     /// A turret's template carries no `animclass`: `tur1.pup` and `tur2.pup` are joints only, so
