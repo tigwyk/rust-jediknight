@@ -15541,3 +15541,41 @@ the audio gate alone, port oracle PASS, door oracle PASS, schedule PASS, 1 drift
 (`ambient_vol` tick 180, the known one), 0 failures; `route-gate.ps1`: route gate 0 failures (oracle
 PASS, retail prefix 2 mismatches of 342), the audio and encounter gates pass as its prerequisites
 (encounter 0 drifts, 0 failures). No oracle moved. PR #263, stacked on #254 to #262.
+
+## A sound across the water line is measured one and a half times as far (backlog, tier 1 second pass)
+
+**The engine.** `sithSoundMixer_UpdatePlayingSoundPosition` (`0x4dd190`) places a channel each frame.
+One not flagged `0x40` copies its thing's position (`thing + 0xb8`) into its own, takes the direction
+to the current camera (`DAT_0082f104 + 100`, `+0x68`, `+0x6c`), and writes the channel's `0x2000`
+word from its thing's sector (`thing + 0x5c`) `+0x34` bit 2 (`:23-49`); a `0x40` channel only takes
+the direction from the position it has, and keeps the word. Then the distance (`:54-89`): when any
+component of the direction exceeds the channel's max radius (`+0x1c`) it is the radius plus 1 (the
+store is `max - (-1.0)`, `_DAT_00522f90`); otherwise `rdVector_Normalize3QuickAcc` gives the length,
+which is kept when it is at or past the radius, and otherwise, when the channel's `0x2000` and the
+camera's sector's own bit (`DAT_0082f104 + 0x18 + 0x34`) disagree, is times 1.5 (`_DAT_00522f74`).
+Both under water or neither: the length.
+
+**The port.** `channel_gain` takes `water: (bool, bool)` and, inside the box, measures the sound at
+`1.5 *` its distance when the two differ; outside the box `snd::measure` already answers `max + 1`.
+`under_water` reads the sound's word from the runtime's `sector_flags` for the channel's thing
+(`collide::SECTOR_UNDERWATER`, the same bit `0x2`), or clear for a `0x40` channel or a channel with
+no thing, and the listener's from the player's sector, the port's listener standing in for the
+camera's. The one-shots, the fade follower and the script loops pass both words.
+
+**Left open.** The row's title calls it a muffle; the factor is the mixer's whole of it in the decomp
+that reads a sector. What else changes under water is `sithSoundMixer_Update`'s `stdSound_IA3D_idk`
+(`0x4dc2f0:35-44`, `0x437540`), 2.0 on entering an under-water sector and 1.0 on leaving, a method
+of the A3D listener at vtable `+0x1c` whose property nothing in `decomp/` names: it is a new backlog
+row, a question for the user.
+
+**Teeth.** `a_sound_with_one_side_under_water_is_meant_to_be_farther`: a sound two units away is
+measured at 3 when exactly one side is under water and at 2 when both or neither are, with the lower
+gain, and a sound outside the box stays at `max + 1`.
+
+**Not heard.** No windowed run was started, no level with water was loaded, and nothing was listened
+to; the captured route shows nothing of the factor, and no trace moved.
+
+**Checks.** Tests: 722 pass (721 and the new one). Headless, in a shell with no `BK_*` variable set
+(`route-gate.ps1`, which runs the audio and encounter gates as prerequisites): route gate 0 failures
+(oracle PASS, retail prefix 2 mismatches of 342); the audio and encounter gates pass as its
+prerequisites (encounter 0 drifts, 0 failures). No oracle moved. PR #264, stacked on #254 to #263.

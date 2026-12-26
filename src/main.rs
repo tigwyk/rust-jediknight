@@ -28876,7 +28876,7 @@ fn listener_frame(player: &Player) -> [[f32; 3]; 3] {
 /// (`0x4dcc00`) attenuates it over its radii and pans it by the listener's right, unless `0x4` says
 /// not to: the pan is then `None`. `water` is whether the sound's side and the listener's are under
 /// water (`under_water`): inside its box a sound with exactly one side under water is measured 1.5
-/// times as far (`sithSoundMixer_UpdatePlayingSoundPosition` `0x4dd190:63-78`).
+/// times as far (`sithSoundMixer_UpdatePlayingSoundPosition` `0x4dd190:72-84`).
 fn channel_gain(
     pos: Option<[f32; 3]>,
     flags: u32,
@@ -28901,9 +28901,9 @@ fn channel_gain(
 
 /// Whether the sound's side and the listener's are under water. The channel's `0x2000` word is
 /// written each frame a channel is placed by its thing (`sithSoundMixer_UpdatePlayingSoundPosition`
-/// `0x4dd190:34-41`): the thing's sector's `+0x34` bit 2, `collide::SECTOR_UNDERWATER`; a channel
+/// `0x4dd190:36-42`): the thing's sector's `+0x34` bit 2, `collide::SECTOR_UNDERWATER`; a channel
 /// flagged `0x40` keeps what it had, which for a channel never placed by a thing is clear. The
-/// listener's is the camera's sector's own bit (`:63-78`), taken here from the player's sector, the
+/// listener's is the camera's sector's own bit (`:72-84`), taken here from the player's sector, the
 /// port's listener.
 fn under_water(rt: &runtime::Runtime, thing: Option<usize>, listener_sector: usize) -> (bool, bool) {
     let wet = |sector: usize| rt.sector_flags.get(sector).is_some_and(|f| f & collide::SECTOR_UNDERWATER != 0);
@@ -28918,7 +28918,7 @@ fn under_water(rt: &runtime::Runtime, thing: Option<usize>, listener_sector: usi
 mod under_water_tests {
     use super::{channel_gain, snd};
 
-    /// `sithSoundMixer_UpdatePlayingSoundPosition` (`0x4dd190:63-78`): inside its box a sound two
+    /// `sithSoundMixer_UpdatePlayingSoundPosition` (`0x4dd190:72-84`): inside its box a sound two
     /// units away is measured at 3 when exactly one side is under water and at 2 when both or neither
     /// are, and the ramp takes its share of the longer distance; outside the box it stays `max + 1`.
     #[test]
