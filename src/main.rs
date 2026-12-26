@@ -27361,7 +27361,7 @@ fn draw_player_body(
     // parked closer than the body is big, where `cull_mode: None` shows its inside.
     let Some(sim) = sim else { return };
     let player = sim.world.borrow().player_thing();
-    let (pos, placed, pov, external) = {
+    let (pos, placed, pov, external, orbiting) = {
         let rt = sim.world.borrow();
         let Some(thing) = rt.things.get(player) else { return };
         (
@@ -27369,6 +27369,7 @@ fn draw_player_body(
             !thing.destroyed && rt.created_thing_serial(player).is_none(),
             rt.pov_camera(),
             rt.external_camera(),
+            rt.current_camera == runtime::IDLE_CAMERA,
         )
     };
     // The external camera draws him at any distance. It sits 0.2 behind and 0.06 above the eye,
@@ -27376,8 +27377,9 @@ fn draw_player_body(
     // the near plane between it and every face of it. A script's camera within 0.6 of him would be
     // inside him, where `cull_mode: None` shows his insides, so that view keeps the old rule. The
     // rig's toggle counts before the runtime's index moves, so the frame of the key press draws him.
+    // The orbit camera sits 0.2 from the look point, a little above the eye, outside the head too.
     let shown = placed
-        && if external || chase.third_person() {
+        && if external || orbiting || chase.third_person() {
             true
         } else {
             !pov
@@ -32287,6 +32289,7 @@ struct ControlFrame {
 #[allow(clippy::too_many_arguments)]
 fn read_controls(capture: Option<Res<CaptureDt>>,
     keys: Res<ButtonInput<KeyCode>>,
+    buttons: Res<ButtonInput<MouseButton>>,
     time: Res<Time>,
     world: Option<Res<World>>,
     solids: Option<Res<Collision>>,
@@ -32434,6 +32437,30 @@ fn read_controls(capture: Option<Res<CaptureDt>>,
         walker.control.poll(control::KEY_SLIDE_RIGHT, route.strafe != 0.0);
     } else {
         walker.control.poll(control::KEY_FORWARD, walk_hold);
+    }
+    // `sithControl_Update`'s idle arm (`0x4d6c70:13-29`) runs on the word `stdControl_ReadControls`
+    // raises at the top of the read (`0x42e560:39`) and the first key or axis lowers
+    // (`stdControl_ReadKey` `0x42eba0:13`, `stdControl_ReadAxis` `0x42e9b0:43`). Live play lowers it
+    // for any mouse motion, held key or held button; a replay lowers it for a row with input, and a
+    // capture never idles. The orbit camera is seeded from the player thing's orientation, so its yaw
+    // is the body's first.
+    // shortcut: an unbound key counts as input, where the engine reads only its bound keys.
+    let any_input = if let Some(route) = replay_input {
+        route.forward != 0.0 || route.strafe != 0.0 || route.fire
+    } else {
+        !live
+            || walk_hold
+            || mouse.delta.x != 0.0
+            || mouse.delta.y != 0.0
+            || keys.get_pressed().next().is_some()
+            || buttons.get_pressed().next().is_some()
+    };
+    if let Some(sim) = sim.as_deref() {
+        let mut rt = sim.world.borrow_mut();
+        if let Some(index) = rt.templates.iter().position(|t| t.eq_ignore_ascii_case("walkplayer")) {
+            rt.things[index].yaw = player.body.yaw.to_degrees();
+        }
+        rt.sith_control_idle((dt * 1000.0) as u32, any_input);
     }
     // The bindings. Live play binds full-scale keys; a counter-direction key is the engine's
     // negated binding (the config's negative scale on the same axis: S backs up, A slides
@@ -32701,8 +32728,10 @@ fn place_camera(
             rt.current_camera == 4,
             // `sithPlayer_Update`'s pit arm leaves camera 1, the external one, current on the player.
             rt.external_camera(),
+            // `sithControl_Update`'s idle clock left camera 3, the orbit one, current.
+            rt.current_camera == runtime::IDLE_CAMERA,
         )
-    }).unwrap_or((None, ([0.0; 3], [0.0; 3]), false, false));
+    }).unwrap_or((None, ([0.0; 3], [0.0; 3]), false, false, false));
     let focus_camera = camera_read.0;
     let focus = focus_camera.map(|(pos, yaw, pitch)| CameraFocus {
         pos: Vec3::from(pos),
@@ -32720,9 +32749,7 @@ fn place_camera(
     });
     // A capture's shot wins over everything, the death camera included.
     let death = camera_read.2 && shot.is_none();
-    let mut pose = if death {
-        death_camera_pose(player.body.pos)
-    } else {
+    let placed = |chase: &Chase| {
         camera_placement(
             player.body.pos,
             player.body.eye,
@@ -32734,6 +32761,24 @@ fn place_camera(
             shake,
             shot,
         )
+    };
+    let mut pose = if death {
+        death_camera_pose(player.body.pos)
+    } else if camera_read.4 && shot.is_none() {
+        // `sithCamera_Update`'s `0x20` case (`0x4c56b0:154-172`): the orbit camera wants its eye at
+        // the look point plus its frame's offset, looks back from there, and the pull-in below runs
+        // from the body's position. The look stays the one from the wanted eye when the pull moves
+        // it: the engine builds the orientation before its search.
+        match sim.as_deref().and_then(|s| s.world.borrow_mut().idle_camera_frame(dt)) {
+            Some((eye, at)) => {
+                let eye = Vec3::from(eye);
+                let at = Vec3::from(at);
+                CameraPose { eye, look: (at - eye).normalize_or_zero(), pull_focus: Some(Vec3::from(player.body.pos)) }
+            }
+            None => placed(&chase),
+        }
+    } else {
+        placed(&chase)
     };
     // `SetPOVShake` and the scripted focus are already applied. The boom is the last player-owned
     // placement, and `sithCamera_SearchSectorInRadius` — the engine's own pull-in — shortens it to
