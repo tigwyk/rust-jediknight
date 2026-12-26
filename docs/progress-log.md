@@ -15927,7 +15927,16 @@ from 0.525 to 0.744 to 0.750, by the live position of `sithSoundMixer_UpdatePlay
 (`0x4dd190:23-29`); the `0x4000` one-shots off the player (`trprsht1.wav`, `reeyee02.wav`,
 `shothit02.wav`, `i00gr11z.wav`, `walkmetaldry01.wav`) take their behind-attenuation from the view's
 direction (`sithSoundMixer_UpdateSoundPos` `0x4dcc00:40-46`). In `level1-audio-schedule.tsv`, the
-`gain`, `distance` and `forward` of the same rows.
+`gain`, `distance` and `forward` of the same rows. In `level2-route-port.tsv`, the same `sounds`
+column for the same two readings: its footsteps to 0.750, and nothing else; its gate reads 0
+failures after.
+
+The chain gates of levels 2 to 6 (`route-gate.ps1 -Manifest tools/parity/routes/level<N>-chain-manifest.tsv`)
+were run with this tree and do not pass on their committed oracles, in columns the listener does not
+write: level 2's last row reads `gotdisk` 0 where the manifest wants 1, and the body is 0.05 lower
+at tick 36 than its oracle; levels 3, 4 and 6 differ in 72, 80 and 28 of their non-sound lines. Their
+oracles were last refreshed at `cdcdd04`, before this pass, and none of this pass touched physics or
+an item; they are left as they are, and named here.
 
 **Not heard.** No windowed run was started, so the third-person and death-camera listener was not
 listened to.
