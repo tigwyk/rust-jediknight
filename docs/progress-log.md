@@ -15340,3 +15340,70 @@ clamp is 1.5 (`0x4dcc00:57-59`); the port's 1.0 had hidden it.
 variable set (`route-gate.ps1`, which runs the audio and encounter gates as prerequisites): route
 gate 0 failures (oracle PASS, retail prefix 2 mismatches of 342); audio gate 1 drift, 0 failures,
 each perturbed copy rejected; encounter gate 0 drifts, 0 failures.
+
+## The item slot shows for five seconds after a change (backlog, tier 1 second pass)
+
+**The engine.** `jkHudInv_Draw` (`0x4094a0:76-265`) reads the current item
+(`sithInventory_GetCurrentItem` `0x4d1730`, `playerInfo + 0x1348`), the current power
+(`sithInventory_GetCurPower` `0x4d1770`) and the time in milliseconds. Two words written by the
+player's inventory controls drive it (`0x4d2920`-`0x4d3013`, one function Ghidra left unnamed,
+registered as a control callback by `jkControl_Startup` `0x402860`): `DAT_008339f0` after the item
+walks, controls `0x19` and `0x1a` (the writes at `0x4d2e93` and `0x4d2f58`), and `DAT_008339f4`
+after the power walks (`0x4d2fa8`, `0x4d2ff4`). Each write clears the other word, whether or not
+the walk moved the item. The slot reads the item's word first and the power's the next frame,
+stores `now + 5000` and which change it shows (`:76-93`). A third word, `DAT_008339ec`, hides the
+slot; it is written only by the per-bin key loop (`0x4d2cfa`), whose keys have no default bind
+(backlog item 11), and by the network sync. Past its time the slot clears both changes
+(`:109-114`). Otherwise the class is 2 unless the change was the power's or there is no current
+item, when it is 8 and needs a current power (`:115-127`). A new class resets the bracket's frame
+and its clock (`:128-133`), and the bracket steps one frame per draw once 100 ms have passed, if
+it has more than one cell. `jkHudInv_LoadItemRes` (`0x409cb0`) loads `ui\bm\icBrack8.bm` (one
+40x26 cell) for the item class, `ui\bm\forceBrack8.bm` (four 30x30 cells) for the power class,
+`ui\bm\IcDefau8.bm`, and `ui\bm\ic%.5s%d.bm` for every type whose word carries `0x2` or `0x8`. The
+slot is a 24-pixel box centred on the screen 36 pixels up from the bottom; the bracket is centred
+on the box and the icon's first frame sits at the box's corner (`:146-151`, `:134-148`). A type
+with word `0x2` draws its count: `%d` cut to three characters, from two rounds, one digit at
+`x + 0x12` and more at `x + 0xe`, two down (`:149-166`). Then the walk back and the walk on
+(`sithInventory_FindPreviousTypeID` `0x4d1220`, `sithInventory_FindNextTypeID` `0x4d1180`, the
+mask the class) list what they find `0x20`, `0x40` and `0x60` to either side until they meet
+(`:170-265`). A listed bin whose `ftol` count is under 1 ends the show.
+
+The shipped `misc\items.dat` settles what the class is. Its word `0x2` is on the items
+(`bactatank 0x102`, `irgoggles 0x102`, the keys `0x042`, `fieldlight 0x122`) and on no weapon
+(`0x0a4`): the slot never shows a weapon, which is why `ui\bm\` ships an icon for every item and
+power and none for a weapon, and why the strip's second loop is the items. The backlog row called
+bit `0x2` the weapon flag. That was wrong, and the row for the strip now says items.
+
+**The port.** `draw_item` drew `icbrack8.bm` with the first carried entry's icon and its count from
+1 on every frame, for any item, and the bracket sat 13 pixels low: `bracket_y` subtracted
+`((h - 48) >> 1)` from a height scaled for a 24-pixel box. `Hud::slot` (`ItemSlot`) now holds the
+engine's statics and `ItemSlot::update` is one frame of the function over `hud::SlotBins`, which
+asks for a type's word, a bin's count, the two walks and the two words; `Runtime` implements it.
+`Hud::slot_draw` is the frame's list (`SlotDraw`: the class, the bracket's frame and the bins with
+their offsets), and `draw_item` copies it. `Runtime::hud_item_changed` and `hud_power_changed` are
+the two words: `power_keys` writes them after the walks in the engine's order, so a power walk in
+the same frame has the last word, the feed clears them as it reads them, and the inventory reset
+clears both (`0x4d2560:86-87`). `sithInventory_FindPreviousTypeID` is new beside the walk on. Two
+things are the port's own: the clock is the runtime's game time in milliseconds, where the engine
+asks the platform, so a pause does not run the port's five seconds down; and the hide word is not
+ported, since nothing with a default bind writes it. The `--hud` render shows the slot as the item
+walk leaves it with the bacta tank in hand.
+
+**Teeth.** `the_item_slot_shows_for_five_seconds_after_an_item_change`: hidden with no change,
+shown at 1000 ms in class 2 with `[(3, 0), (2, -0x20), (7, 0x20), (7, -0x40), (2, 0x40)]`, shown
+at `hide_at` and hidden a millisecond past it.
+`the_power_word_waits_a_frame_and_no_power_shows_nothing`: the item's word is read first, the
+power's the next frame, and a change to no current power ends the show.
+`the_power_change_shows_the_power_class_and_steps_its_bracket`: class 8, a frame at 10 ms past each
+100 ms, one step however late the draw, round four frames, hidden 5001 ms after the change.
+`a_bin_without_rounds_ends_the_show` and `an_item_count_starts_at_two_rounds` hold the count
+rules, and in the runtime `the_item_slot_reads_the_runtime` holds `__ftol` of 2.9 at 2 and the
+walks over the runtime's inventory, `[(40, 0), (46, -0x20), (41, 0x20), (43, -0x40)]`.
+
+**Not seen.** No windowed run was started; the `--hud` render is headless.
+
+**Checks.** Tests: 718 pass (712 and the six new ones). Headless, in a shell with no `BK_*`
+variable set (`route-gate.ps1`, which runs the audio and encounter gates as prerequisites): route
+gate 0 failures (oracle PASS, retail prefix 2 mismatches of 342); audio gate 1 drift, 0 failures,
+run alone too; encounter gate 0 drifts, 0 failures. No oracle moved: neither replay reads the
+slot. PR #260, stacked on #254 to #259.
