@@ -31118,6 +31118,8 @@ struct CameraPose {
     look: Vec3,
     /// `Some` only for an unscripted third-person boom: the point the collision sweep starts at.
     pull_focus: Option<Vec3>,
+    /// The view's up axis: the world's, tilted by a first-person shake's roll (`0x4c56b0:93-96`).
+    up: Vec3,
 }
 
 /// A scripted camera or a capture's shot: a position and angles in radians.
@@ -31588,18 +31590,25 @@ fn camera_placement(
 ) -> CameraPose {
     let mut look = camera_aim(yaw, pitch);
     let mut eye = body + Vec3::Z * eye_height;
+    let mut up = Vec3::Z;
+    let (mut pitch, mut yaw) = (pitch.to_degrees(), yaw.to_degrees());
     if let Some(focus) = focus {
         eye = focus.pos;
+        pitch = focus.pitch.to_degrees();
+        yaw = focus.yaw.to_degrees();
         look = camera_aim(focus.yaw, focus.pitch);
     }
     let aim = look;
-    eye += shake.offset;
-    if shake.angles != Vec3::ZERO {
-        let turn = Quat::from_rotation_z(-shake.angles.z.to_radians());
-        let right = look.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
-        let nod = Quat::from_axis_angle(right, shake.angles.x.to_radians());
-        look = (turn * nod * look).try_normalize().unwrap_or(look);
+    // `sithCamera_Update`'s case 1 (`0x4c56b0:93-103`): the local player's shake is a triple of
+    // degrees, (pitch, yaw, roll), added to the head's angles before the frame is built
+    // (`rdMatrix_PreRotate34`), and its offset goes through that frame (`rdMatrix_PreTranslate34`),
+    // so the roll turns the horizon and the offset moves with the view.
+    let frame = |v: Vec3| Vec3::from(runtime::rotate_by_angles(v.to_array(), pitch + shake.angles.x, yaw + shake.angles.y, shake.angles.z));
+    if shake.angles != Vec3::ZERO || shake.offset != Vec3::ZERO {
+        look = frame(Vec3::Y);
+        up = frame(Vec3::Z);
     }
+    eye += frame(shake.offset);
     let mut pull_focus = None;
     if mode == CameraMode::ThirdPerson && shot.is_none() {
         // `sithCamera_Update`'s type-4 case (`0x4c56b0:111-153`): the camera takes the focus's
@@ -31607,21 +31616,24 @@ fn camera_placement(
         // turned to look back at the focus (`rdMatrix_LookAt`). The frame is the aim without the
         // shake's angles: case 4 reads the thing's head angles alone.
         let right = aim.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
-        let up = right.cross(aim);
+        let frame_up = right.cross(aim);
         let target = eye;
-        eye += up * EXTERNAL_RISE - aim * boom;
+        eye += frame_up * EXTERNAL_RISE - aim * boom;
         look = (target - eye).normalize_or_zero();
         pull_focus = Some(target);
+        up = Vec3::Z;
     }
     if let Some(shot) = shot {
         eye = shot.pos;
         look = camera_aim(shot.yaw, shot.pitch);
         pull_focus = None;
+        up = Vec3::Z;
     }
     CameraPose {
         eye,
         look,
         pull_focus,
+        up,
     }
 }
 
@@ -31636,6 +31648,7 @@ fn death_camera_pose(body: Vec3) -> CameraPose {
         eye: body + along * 0.2,
         look: -along,
         pull_focus: Some(body),
+        up: Vec3::Z,
     }
 }
 
@@ -33044,7 +33057,7 @@ fn place_camera(
             Some((eye, at)) => {
                 let eye = Vec3::from(eye);
                 let at = Vec3::from(at);
-                CameraPose { eye, look: (at - eye).normalize_or_zero(), pull_focus: Some(Vec3::from(player.body.pos)) }
+                CameraPose { eye, look: (at - eye).normalize_or_zero(), pull_focus: Some(Vec3::from(player.body.pos)), up: Vec3::Z }
             }
             None => placed(&chase),
         }
@@ -33087,8 +33100,9 @@ fn place_camera(
             state
         );
     }
+    let up = pose.up;
     if let Some(dir) = look.try_normalize() {
-        *tf = tf.looking_to(dir, Vec3::Z);
+        *tf = tf.looking_to(dir, up);
         // A capture's shot is an authored pose; movement lean would rotate the frame between two
         // supposedly identical captures. The death camera and the external camera have no lean
         // either: the engine adds the velocity roll to camera mode 1 alone (`0x4c56b0:82-92`).
@@ -33492,24 +33506,37 @@ mod camera_tests {
         assert_eq!(pose.pull_focus, Some(body));
     }
 
+    /// `sithCamera_Update`'s case 1 (`0x4c56b0:93-103`): the shake's triple is (pitch, yaw, roll)
+    /// in degrees, added to the head's angles, and its offset goes through the frame so built. A
+    /// yaw of 90 turns the view to -X and carries the offset (0.1, 0.2, 0.3) to (-0.2, 0.1, 0.3); a
+    /// roll of 90 keeps the view on +Y, lays the horizon along +X and carries the offset to
+    /// (0.3, 0.2, -0.1); a pitch of 30 lifts the view to (0, cos 30, sin 30).
     #[test]
     fn shake_moves_the_eye_and_turns_the_aim() {
-        let pose = camera_placement(
-            Vec3::ZERO,
-            0.5,
-            0.0,
-            0.0,
-            CameraMode::FirstPerson,
-            3.0,
-            None,
-            CameraShake {
-                offset: Vec3::new(0.1, 0.2, 0.3),
-                angles: Vec3::new(0.0, 0.0, 90.0),
-            },
-            None,
-        );
-        assert!((pose.eye - Vec3::new(0.1, 0.2, 0.8)).length() < 1e-6);
-        assert!((pose.look - Vec3::X).length() < 1e-6);
+        let place = |angles| {
+            camera_placement(
+                Vec3::ZERO,
+                0.5,
+                0.0,
+                0.0,
+                CameraMode::FirstPerson,
+                3.0,
+                None,
+                CameraShake { offset: Vec3::new(0.1, 0.2, 0.3), angles },
+                None,
+            )
+        };
+        let yawed = place(Vec3::new(0.0, 90.0, 0.0));
+        assert!((yawed.look - Vec3::NEG_X).length() < 1e-5, "{:?}", yawed.look);
+        assert!((yawed.eye - Vec3::new(-0.2, 0.1, 0.8)).length() < 1e-5, "{:?}", yawed.eye);
+        assert!((yawed.up - Vec3::Z).length() < 1e-6);
+        let rolled = place(Vec3::new(0.0, 0.0, 90.0));
+        assert!((rolled.look - Vec3::Y).length() < 1e-6, "{:?}", rolled.look);
+        assert!((rolled.up - Vec3::X).length() < 1e-6, "{:?}", rolled.up);
+        assert!((rolled.eye - Vec3::new(0.3, 0.2, 0.4)).length() < 1e-5, "{:?}", rolled.eye);
+        let pitched = place(Vec3::new(30.0, 0.0, 0.0));
+        let want = Vec3::new(0.0, 30f32.to_radians().cos(), 0.5);
+        assert!((pitched.look - want).length() < 1e-5, "{:?}", pitched.look);
     }
 
     #[test]
