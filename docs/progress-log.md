@@ -15982,7 +15982,9 @@ it for `IID_IA3d` `{D8F1EEE1-F634-11CF-8700-00A0245D918B}` (`0x522918`, `0x436ef
 is set, it calls slot 5 (`0x436f12`, `+0x14`) with 2. `stdSound_IA3D_idk` (`0x437540`) calls slot 7
 of the same interface (`+0x1c`) with its float, and `sithSoundMixer_Update` (`0x4dc2f0:35-44`)
 passes 2.0 when the camera's sector takes the under-water bit (`0x2` at sector `+0x34`) and 1.0 when
-it loses it.
+it loses it. The same pass showed where the cap of #270 comes from: `jkGuiSound_Startup`
+(`0x410d70:16`) reads the registry's `numChannels` into `DAT_0054a680`, 16 by default and 8 at the
+least on the sound setup's slider (`jkGuiSound_Show` `0x410e70:20`, `:33`); that is a backlog row.
 
 **The reading.** Ghidra 12.1.4, headless, read the three GUIDs and the calls above. Aureal's SDK
 header `Ia3d.h` (versions 1.0 and 1.2) declares `IA3d` as `SetOutputMode`, `GetOutputMode`,
