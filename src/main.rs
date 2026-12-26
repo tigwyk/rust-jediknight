@@ -28874,7 +28874,9 @@ fn listener_frame(player: &Player) -> [[f32; 3]; 3] {
 /// never placed: it plays at its own volume, clamped to 1.5 and scaled by 0.75
 /// (`sithSoundMixer_PlaySound` `0x4db4f0:58-64`). Otherwise `sithSoundMixer_UpdateSoundPos`
 /// (`0x4dcc00`) attenuates it over its radii and pans it by the listener's right, unless `0x4` says
-/// not to: the pan is then `None`.
+/// not to: the pan is then `None`. `water` is whether the sound's side and the listener's are under
+/// water (`under_water`): inside its box a sound with exactly one side under water is measured 1.5
+/// times as far (`sithSoundMixer_UpdatePlayingSoundPosition` `0x4dd190:63-78`).
 fn channel_gain(
     pos: Option<[f32; 3]>,
     flags: u32,
@@ -28882,15 +28884,59 @@ fn channel_gain(
     min: f32,
     max: f32,
     listener: [[f32; 3]; 3],
+    water: (bool, bool),
 ) -> (f32, f32, f32, Option<f32>) {
     let Some(pos) = pos.filter(|_| flags & snd::POSITIONAL != 0) else {
         return (0.0, 1.0, base.clamp(0.0, 1.5) * snd::FINAL_SCALE, None);
     };
     let [ear, aim, right] = listener;
-    let (distance, dir) = snd::measure([pos[0] - ear[0], pos[1] - ear[1], pos[2] - ear[2]], max);
+    let (mut distance, dir) = snd::measure([pos[0] - ear[0], pos[1] - ear[1], pos[2] - ear[2]], max);
+    if distance < max && water.0 != water.1 {
+        distance *= 1.5;
+    }
     let forward = if dir == [0.0; 3] { 1.0 } else { aim[0] * dir[0] + aim[1] * dir[1] + aim[2] * dir[2] };
     let pan = (flags & snd::NO_PAN == 0 && dir != [0.0; 3]).then(|| right[0] * dir[0] + right[1] * dir[1] + right[2] * dir[2]);
     (distance, forward, snd::volume(base, distance, min, max, forward, flags), pan)
+}
+
+/// Whether the sound's side and the listener's are under water. The channel's `0x2000` word is
+/// written each frame a channel is placed by its thing (`sithSoundMixer_UpdatePlayingSoundPosition`
+/// `0x4dd190:34-41`): the thing's sector's `+0x34` bit 2, `collide::SECTOR_UNDERWATER`; a channel
+/// flagged `0x40` keeps what it had, which for a channel never placed by a thing is clear. The
+/// listener's is the camera's sector's own bit (`:63-78`), taken here from the player's sector, the
+/// port's listener.
+fn under_water(rt: &runtime::Runtime, thing: Option<usize>, listener_sector: usize) -> (bool, bool) {
+    let wet = |sector: usize| rt.sector_flags.get(sector).is_some_and(|f| f & collide::SECTOR_UNDERWATER != 0);
+    let source = thing
+        .and_then(|t| rt.things.get(t))
+        .and_then(|s| usize::try_from(s.sector).ok())
+        .is_some_and(wet);
+    (source, wet(listener_sector))
+}
+
+#[cfg(test)]
+mod under_water_tests {
+    use super::{channel_gain, snd};
+
+    /// `sithSoundMixer_UpdatePlayingSoundPosition` (`0x4dd190:63-78`): inside its box a sound two
+    /// units away is measured at 3 when exactly one side is under water and at 2 when both or neither
+    /// are, and the ramp takes its share of the longer distance; outside the box it stays `max + 1`.
+    #[test]
+    fn a_sound_with_one_side_under_water_is_meant_to_be_farther() {
+        let listener = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let pos = Some([2.0, 0.0, 0.0]);
+        let flags = snd::POSITIONAL | snd::NO_PAN;
+        let gain = |water| channel_gain(pos, flags, 1.0, 0.0, 10.0, listener, water);
+        let (dry, _, dry_gain, _) = gain((false, false));
+        let (wet, _, wet_gain, _) = gain((true, false));
+        assert_eq!(dry, 2.0);
+        assert!((wet - 3.0).abs() < 1e-6, "{wet}");
+        assert!(wet_gain < dry_gain, "{wet_gain} {dry_gain}");
+        assert_eq!(gain((true, true)).0, 2.0);
+        assert!((gain((false, true)).0 - 3.0).abs() < 1e-6);
+        let far = Some([20.0, 0.0, 0.0]);
+        assert_eq!(channel_gain(far, flags, 1.0, 0.0, 10.0, listener, (true, false)).0, 11.0);
+    }
 }
 
 /// A player's asset: the wav behind `clip`, panned through a new [`pan::Pan`], when the asset
@@ -28974,7 +29020,12 @@ fn play_requested_sounds(
             request.radii.map(|(min, max)| (min, max, 1.0)).unwrap_or((*min, *max, *volume))
         };
         let channel_volume = channel_volume.get(request.channel).copied().unwrap_or(request.volume).max(0.0);
-        let (distance, forward, gain, _) = channel_gain(request.pos, request.flags, volume * channel_volume, min, max, listener);
+        let water = under_water(
+            &sim.world.borrow(),
+            request.thing.filter(|_| request.flags & snd::FIXED == 0),
+            player.body.sector,
+        );
+        let (distance, forward, gain, _) = channel_gain(request.pos, request.flags, volume * channel_volume, min, max, listener, water);
         if gain <= 0.002 {
             continue;
         }
@@ -29103,6 +29154,7 @@ fn sound_channels_follow_their_fades(
             channel.min,
             channel.max,
             listener,
+            under_water(&rt, channel.thing.filter(|_| channel.flags & snd::FIXED == 0), player.body.sector),
         );
         if distance > channel.max {
             commands.entity(entity).despawn();
@@ -29654,7 +29706,8 @@ fn play_script_loops(
                 continue;
             }
         }
-        let (distance, _, gain, pan_value) = channel_gain(pos, l.flags as u32, *live, l.min_radius, l.max_radius, listener);
+        let water = under_water(&rt, l.thing.filter(|_| l.flags as u32 & snd::FIXED == 0), player.body.sector);
+        let (distance, _, gain, pan_value) = channel_gain(pos, l.flags as u32, *live, l.min_radius, l.max_radius, listener, water);
         // Out of range the loop is silent and its player ends. At volume 0 it stays: the shipped
         // force powers start theirs at 0 and fade it up.
         if pos.is_some() && distance > l.max_radius { continue; }
