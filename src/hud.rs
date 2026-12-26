@@ -56,8 +56,8 @@ pub struct Hud {
     /// What the item slot draws this frame; `None` hides it, as it is hidden until the player's
     /// item or power walk changes the current one.
     pub slot_draw: Option<SlotDraw>,
-    /// The items listed down the right-hand scroll strip, in inventory order.
-    pub carried: Vec<(String, i32)>,
+    /// The bins the strip down the right edge lists, in its order ([`carried`]).
+    pub carried: Vec<i32>,
 }
 
 impl Default for Hud {
@@ -298,17 +298,26 @@ impl ItemDef {
     }
 }
 
-/// The items a player carries, from the inventory bins in `misc\items.dat`'s own order.
-///
-/// The list down the right of the status bar is this: every bin with a count, named the way the
-/// table names it. Nothing filled it before, so the panel was blank however much the player held.
-pub fn carried(inv: &std::collections::BTreeMap<i32, f32>, defs: &[ItemDef]) -> Vec<(String, i32)> {
+/// The strip down the right of the status bar (`jkHudInv_Draw` `0x4094a0:27-66`): the bins it
+/// lists, in its order. First the activated force powers in `misc\items.dat`'s own order, the list
+/// `jkHudInv_InitItems` (`0x409c10:19-44`) collects from the word's `0x8` into `DAT_00553f9c`;
+/// then the activated items (the word's `0x2`: the keys, the goggles, the field light; never a
+/// weapon, `0x0a4`) by bin number. "Activated" is `sithInventory_IsInventoryActivated` (`0x4d2110`):
+/// a registered bin whose activated bit is set, by `SetInvActivated` or `ActivateBin`. A count is
+/// no part of it, and neither is a bin the player merely holds. The draw skips a type without its
+/// own icon, as the engine tests `type + 0x98` there.
+pub fn carried(defs: &[ItemDef], word: impl Fn(i32) -> u32, activated: impl Fn(i32) -> bool) -> Vec<i32> {
     defs.iter()
-        .filter_map(|def| {
-            let count = inv.get(&def.id).copied().unwrap_or(0.0).round() as i32;
-            (count > 0).then(|| (def.name.clone(), count))
-        })
+        .filter(|def| word(def.id) & 0x8 != 0 && activated(def.id))
+        .map(|def| def.id)
+        .chain((0..200).filter(|bin| word(*bin) & 0x2 != 0 && activated(*bin)))
         .collect()
+}
+
+/// How many icons the strip holds (`jkHudInv_LoadItemRes` `0x409cb0:167-168`:
+/// `DAT_00553f6c = (height - 0x4c) / 0x1c`), on a canvas of `height` pixels at `scale`.
+fn strip_cap(height: i32, scale: i32) -> usize {
+    ((height - 0x4c * scale) / (0x1c * scale)).max(0) as usize
 }
 
 /// Parse `misc\items.dat`: `name id min max flags [args]` per line, `#` comments.
@@ -680,7 +689,9 @@ fn draw_carried(
         .read("misc\\items.dat")
         .map(|d| items(&String::from_utf8_lossy(&d)))
         .unwrap_or_default();
-    let x = canvas.width as i32 - 32 * HUD_SCALE;
+    // `jkHudInv_LoadItemRes` `0x409cb0:167-168`: the icons hang `0x20` in from the right edge.
+    let x = canvas.width as i32 - 0x20 * HUD_SCALE;
+    let cap = strip_cap(canvas.height as i32, HUD_SCALE);
     // The brightest palette entry is the box's colour: the palette carries no fixed white, and a
     // hard index would draw black on some `.cmp` ramps.
     let lit = (0..256u16)
@@ -689,19 +700,23 @@ fn draw_carried(
             r as u32 + g as u32 + b as u32
         })
         .unwrap_or(0) as u8;
-    // `jkHudInv_Draw`'s carried loop needs the type's own inventory art (`type + 0x98 != 0`) and draws
-    // nothing for a type without it — unlike the selected item's row, which falls back to a default
-    // art. A bin with no icon is therefore *absent* from the strip, not a placeholder, and the strip's
-    // step follows the entries that actually drew.
+    // `jkHudInv_Draw` `0x4094a0:36-66`: each listed bin draws only while its type has its own art
+    // (`type + 0x98 != 0`); a type without it is skipped without a step, and the loop stops at the
+    // cap.
     let mut shown = 0i32;
-    for (index, (item, _count)) in hud.carried.iter().enumerate() {
-        let Some(cell) = load(gobs, &icon_for(&defs, item)).and_then(|f| f.cells.first().cloned())
+    for (index, bin) in hud.carried.iter().enumerate() {
+        if shown as usize >= cap {
+            break;
+        }
+        let Some(item) = defs.iter().find(|def| def.id == *bin) else { continue };
+        let Some(cell) = load(gobs, &icon_for(&defs, &item.name)).and_then(|f| f.cells.first().cloned())
         else {
             continue;
         };
         let n = shown;
         shown += 1;
-        let y = 8 + n * 28 * HUD_SCALE;
+        // `0x4094a0:31-32`: the first icon `8` down, the rest `0x1c` apart.
+        let y = (8 + n * 0x1c) * HUD_SCALE;
         if open && selected == Some(index) {
             // The box sits one scaled pixel outside the icon, so a highlight never covers the art.
             let (w, h) = (
@@ -724,8 +739,8 @@ fn draw_carried(
     }
 }
 
-/// An item's icon: the `items.dat` record's own name when the item is known, the
-/// name-based rule otherwise.
+/// An item's icon: `jkHudInv_LoadItemRes`'s `ui\bm\ic%.5s%d.bm` on the `items.dat` record's
+/// own name (`0x409cb0:94-107`); a name the table does not carry takes the same rule.
 fn icon_for(defs: &[ItemDef], name: &str) -> String {
     match defs.iter().find(|d| d.name == name) {
         Some(def) => def.icon(8),
@@ -745,31 +760,48 @@ fn load(gobs: &gob::GobSet, name: &str) -> Option<bm::Bm> {
 mod carried_tests {
     use super::*;
 
-    /// The status bar's strip: only bins with a count, in the table's own order.
+    /// The status bar's strip (`jkHudInv_Draw` `0x4094a0:27-66`): the activated powers in the
+    /// table's own order, then the activated items by bin; a held but not activated bin is not in
+    /// it, and neither is a weapon.
     #[test]
-    fn the_carried_list_is_the_bins_that_are_held() {
+    fn the_strip_lists_the_activated_powers_then_the_items() {
+        // Rows as the shipped table spells them: name, bin, min, max, word, then `cog=`.
         let defs = items(
-            "bryar_pistol 11 min 0 max 1 flags 0x5\n\
-             bactatank 40 min 0 max 5 flags 0x102 cog=item_bacta.cog\n\
-             keyred 29 min 0 max 1 flags 0x0\n",
+            "f_speed 22 0 4.0 0x108 cog=force_speed.cog\n\
+             f_jump 21 0 4.0 0x108 cog=force_jump.cog\n\
+             bactatank 40 0 5 0x102 cog=item_bacta.cog\n\
+             keyred 46 0 1 0x042 cog=item_keyred.cog\n\
+             irgoggles 41 0 1 0x102 cog=item_irgoggles.cog\n\
+             bryar_pistol 2 0 1 0x0a4 cog=weap_bryar.cog\n",
         );
-        let mut inv = std::collections::BTreeMap::new();
-        inv.insert(40, 2.0);
-        inv.insert(29, 1.0);
-        inv.insert(11, 0.0);
-        // The table's order, not the bins' numeric order: 40 comes before 29 there.
-        assert_eq!(
-            carried(&inv, &defs),
-            vec![("bactatank".to_string(), 2), ("keyred".to_string(), 1)]
-        );
-        // An empty inventory carries nothing, and a fractional count rounds.
-        assert!(carried(&std::collections::BTreeMap::new(), &defs).is_empty());
-        inv.insert(11, 0.6);
-        let bryar = carried(&inv, &defs)
-            .into_iter()
-            .find(|(name, _)| name == "bryar_pistol")
-            .expect("a held bryar is missing from the strip");
-        assert_eq!(bryar.1, 1, "0.6 did not round to 1");
+        let word = |bin: i32| {
+            defs.iter()
+                .find(|def| def.id == bin)
+                .and_then(|def| u32::from_str_radix(def.flags.trim_start_matches("0x"), 16).ok())
+                .unwrap_or(0)
+        };
+        // The table's order, not the bins': jump (21) is listed after speed (22) because the
+        // file lists it after.
+        let activated = |bin: i32| [22, 21, 46].contains(&bin);
+        assert_eq!(carried(&defs, word, activated), [22, 21, 46]);
+        // A bacta tank the player holds is not activated: it is the item walk's, not the strip's.
+        assert!(word(40) & 0x2 != 0 && !activated(40));
+        // With every bin activated the items follow by bin number, and a weapon's word has no item
+        // bit: an activated bryar never joins.
+        let all = |_: i32| true;
+        assert_eq!(carried(&defs, word, all), [22, 21, 40, 41, 46]);
+        assert!(carried(&defs, word, |_: i32| false).is_empty());
+    }
+
+    /// `DAT_00553f6c = (height - 0x4c) / 0x1c`: fourteen icons on the engine's 480 lines, and the
+    /// same share of a canvas drawn at the status bar's scale.
+    #[test]
+    fn the_strip_holds_one_icon_per_28_lines() {
+        assert_eq!(strip_cap(480, 1), 14);
+        assert_eq!(strip_cap(480, 2), 5);
+        assert_eq!(strip_cap(600, 2), 8);
+        assert_eq!(strip_cap(240, 2), 1);
+        assert_eq!(strip_cap(48, 2), 0);
     }
 }
 
