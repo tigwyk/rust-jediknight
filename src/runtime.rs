@@ -510,6 +510,15 @@ pub(crate) struct SavedLoop {
     pub pitch: f32,
 }
 
+/// What a mixer channel is bound to, as the engine's channel keeps it: the thing (`channel + 0x48`,
+/// with the `0x80` word) and the sound (`channel + 8`). `sithSoundClass_StopSound` reads both,
+/// after the app has taken the request that started the channel.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SoundBinding {
+    pub thing: Option<usize>,
+    pub name: String,
+}
+
 /// `RotatePivot(thing, frame, seconds)`: spin a thing about the pivot its own `frame=` entry names.
 ///
 /// The engine keeps this on the track parameters (`curOrient.scale` is the pivot, `moveFrameDeltaAngles`
@@ -3193,6 +3202,8 @@ pub struct Runtime {
     /// and a refused play answers 0.
     pub sound_volume: Vec<f32>,
     pub sound_pitch: Vec<f32>,
+    /// Per channel, what it is bound to, `None` once released ([`SoundBinding`]).
+    pub(crate) sound_bound: Vec<Option<SoundBinding>>,
     pub sound_fade: BTreeMap<usize, (f32, f32)>,
     /// The channels fading to 0 whose arrival releases the sound: the flag `StopSound` with a fade
     /// time sets (`FUN_004ff7d0`, `piVar3[3] | 2`). The next `ChangeSoundVol` that moves the volume
@@ -3512,9 +3523,6 @@ pub struct Runtime {
     /// Counted by every `sithSoundMixer_Reset` (`0x4dbf90`), which frees every channel and the
     /// sector loop's with it: the app's sector loop watches it to start again.
     pub sound_resets: u32,
-    /// `(thing, sound-class mode)` pairs whose playing channels `sithSoundClass_StopMode` released
-    /// this frame; the mixer drops the one-shots it started for them.
-    pub sound_stops: Vec<(usize, String)>,
     /// The mixer's channels as the runtime times them ([`SoundChannel`]): what
     /// `sithSoundMixer_GetThingSoundIdx` reads for `sithSoundClass_PlayModeEntry`'s `0x400`/`0x800`
     /// rows.
@@ -4843,7 +4851,6 @@ impl Runtime {
             sounds: Vec::new(),
             sound_loops: Vec::new(),
             sound_resets: 0,
-            sound_stops: Vec::new(),
             sound_channels: Vec::new(),
             timers: 0.0,
             inv: BTreeMap::new(),
@@ -4901,6 +4908,7 @@ impl Runtime {
             thing_geomode: BTreeMap::new(),
             sound_volume: vec![0.0],
             sound_pitch: vec![1.0],
+            sound_bound: vec![None],
             sound_fade: BTreeMap::new(),
             sound_stopping: BTreeSet::new(),
             sound_released: Vec::new(),
@@ -5780,12 +5788,26 @@ impl Runtime {
         }
     }
 
-    /// `sithSoundMixer_StopSound` (`0x4dce80`): the channel's loop and its request not yet played
-    /// are dropped, and the app is told to end the one-shot it started for the channel.
+    /// A new channel: its volume and rate, and what it is bound to. `sithSoundMixer_PlayingSoundFromSound`
+    /// (`0x4db460`) takes a slot from the free stack; the port's handle is the next index.
+    fn push_sound_channel(&mut self, thing: Option<usize>, name: &str, volume: f32) -> usize {
+        let channel = self.sound_volume.len();
+        self.sound_volume.push(volume);
+        self.sound_pitch.push(1.0);
+        self.sound_bound.push(Some(SoundBinding { thing, name: name.to_string() }));
+        channel
+    }
+
+    /// `sithSoundMixer_StopSound` (`0x4dce80`): the channel's loop is dropped and the app is told
+    /// to end the one-shot it started for the channel, and to skip its request if none was read.
     fn release_sound(&mut self, channel: usize) {
         self.sound_loops.retain(|l| l.handle != channel);
-        self.sounds.retain(|r| r.channel != channel);
         self.sound_fade.remove(&channel);
+        if let Some(bound) = self.sound_bound.get_mut(channel) {
+            *bound = None;
+        }
+        // The queued row stays and names the channel: the app skips a released channel's row
+        // instead of playing it, and what asked for it stays on record.
         self.sound_released.push(channel);
     }
 
@@ -6527,6 +6549,11 @@ impl Runtime {
         for channel in &mut self.sound_channels {
             if channel.thing == Some(i) {
                 channel.thing = None;
+            }
+        }
+        for bound in self.sound_bound.iter_mut().flatten() {
+            if bound.thing == Some(i) {
+                bound.thing = None;
             }
         }
     }
@@ -8852,9 +8879,7 @@ impl Runtime {
             row: Some(row.clone()),
             until,
         });
-        let channel = self.sound_volume.len();
-        self.sound_volume.push(volume);
-        self.sound_pitch.push(1.0);
+        let channel = self.push_sound_channel(on_thing.then_some(index), &row.wav, volume);
         self.sounds.push(SoundRequest {
             name: row.wav.clone(),
             volume,
@@ -8922,32 +8947,42 @@ impl Runtime {
         true
     }
 
-    /// `sithSoundClass_StopSound(thing, mode)`'s gate clear (`004dd080:51-54`): the all-modes
-    /// call (`0`) clears the replay gate of an actor (type 2) and any call clears the player's
-    /// (type 10). The channel release is the app's sound stop.
-    fn sith_sound_class_stop_sound(&mut self, thing: usize, all_modes: bool) {
-        let Some(kind) = self.types.get(thing).copied() else { return };
-        if all_modes {
-            self.sound_channels.retain(|c| c.thing != Some(thing));
+    /// `sithSoundClass_StopSound(thing, sound)` (`0x4dd080`): every channel bound to the thing
+    /// (`0x80`) whose sound is `sound`, or every channel on it when `sound` is 0, is freed, the
+    /// rows not yet played with them (`:19-50`). Then the gate clear (`:52-54`): the all-modes
+    /// call clears the replay gate of an actor (type 2), and any call clears the player's (type 10).
+    pub(crate) fn sith_sound_class_stop_sound(&mut self, thing: usize, sound: Option<&str>) {
+        let matches = |name: &str| sound.is_none_or(|sound| name.eq_ignore_ascii_case(sound));
+        let channels: Vec<usize> = self
+            .sound_bound
+            .iter()
+            .enumerate()
+            .filter(|(_, bound)| bound.as_ref().is_some_and(|b| b.thing == Some(thing) && matches(&b.name)))
+            .map(|(channel, _)| channel)
+            .collect();
+        for channel in channels {
+            self.release_sound(channel);
         }
-        if (all_modes && kind == 2) || kind == 10 {
+        self.sound_channels.retain(|c| !(c.thing == Some(thing) && matches(&c.wav)));
+        let Some(kind) = self.types.get(thing).copied() else { return };
+        if (sound.is_none() && kind == 2) || kind == 10 {
             self.things[thing].sound_replay_until = 0;
         }
     }
 
-    /// `sithSoundClass_StopMode` (`0x4e6ca0`): a thing whose sound class carries the mode releases
-    /// every channel that mode's entry plays on it (`sithSoundClass_StopSound`, `0x4dd080`). Mode 5
-    /// is `moving`, the sixth name of the engine's sound-mode table.
+    /// `sithSoundClass_StopMode` (`0x4e6ca0`): a thing whose sound class carries the mode calls
+    /// `sithSoundClass_StopSound` with the mode's **first** sound, so only channels of that wav on
+    /// the thing end; a row the mode drew instead plays on. Mode 5 is `moving`, the sixth name of
+    /// the engine's sound-mode table.
     fn sith_sound_class_stop_mode(&mut self, thing: usize, mode: &str) {
-        let has_mode = self.templates.get(thing)
+        let first = self.templates.get(thing)
             .and_then(|name| self.template_soundclass.get(&name.to_ascii_lowercase()))
             .and_then(|class| self.sound_classes.get(class))
-            .is_some_and(|modes| modes.contains_key(mode));
-        if has_mode {
-            self.sound_stops.push((thing, mode.to_string()));
-            self.sound_channels
-                .retain(|c| !(c.thing == Some(thing) && c.row.as_ref().is_some_and(|r| r.event == mode)));
-            self.sith_sound_class_stop_sound(thing, false);
+            .and_then(|modes| modes.get(mode))
+            .and_then(|rows| rows.first())
+            .map(|row| row.wav.clone());
+        if let Some(first) = first {
+            self.sith_sound_class_stop_sound(thing, Some(&first));
         }
     }
     /// `dodge`'s damage path (`0x50b360`, event 1): an actor whose class carries the instinct and is
@@ -14202,7 +14237,7 @@ impl Runtime {
             }
         }
         // `sithSoundClass_StopSound(player, 0)` (`004c91e0:21`) clears the player's replay gate.
-        self.sith_sound_class_stop_sound(i, true);
+        self.sith_sound_class_stop_sound(i, None);
         while let Some(child) = self.things[i].first_child {
             self.sith_thing_detach_thing(child);
         }
@@ -15023,9 +15058,7 @@ impl Runtime {
     /// `sithWeapon_WeaponFireProjectile` plays it with flags `0x180` (`0x4d45a0:81`): bound to the
     /// shooter, and following it.
     fn push_shot_sound(&mut self, wav: String, at: [f32; 3], source: &'static str, thing: Option<usize>) {
-        let channel = self.sound_volume.len();
-        self.sound_volume.push(1.0);
-        self.sound_pitch.push(1.0);
+        let channel = self.push_sound_channel(thing, &wav, 1.0);
         self.sounds.push(SoundRequest {
             name: wav,
             volume: 1.0,
@@ -17416,7 +17449,7 @@ impl Runtime {
             }
         }
         if !was_dead {
-            self.sith_sound_class_stop_sound(index, true);
+            self.sith_sound_class_stop_sound(index, None);
             if self.templates.get(index).is_some_and(|n| self.template_puppet.contains(n)) {
                 if let Some(idle) = self.puppet_idle.get_mut(&index) {
                     idle.entry = (0, 0);
@@ -17993,21 +18026,27 @@ impl Runtime {
         // them. The saved loops come back as the receiver of `sithDSSThing_PlaySound`'s message
         // (`0x4f3870`) replays them: played again as the `PlaySound*` that started them, at the
         // volume and rate they were played at, with the handle they had (`channel + 0x58`).
-        self.sound_released.extend(0..self.sound_volume.len());
+        self.sound_released.extend(1..self.sound_volume.len());
         self.sound_volume.clear();
         self.sound_pitch.clear();
         self.sound_fade.clear();
         self.sound_stopping.clear();
         self.sounds.clear();
-        self.sound_stops.clear();
         self.sound_loops.clear();
+        self.sound_bound.clear();
+        // Handle 0 stays the null channel, which no `PlaySound*` answers with.
+        self.sound_volume.push(0.0);
+        self.sound_pitch.push(1.0);
+        self.sound_bound.push(None);
         self.sound_resets = self.sound_resets.wrapping_add(1);
         for saved in save.sound_loops.iter().flatten() {
             let handle = saved.sound.handle;
             self.sound_volume.resize(self.sound_volume.len().max(handle + 1), 0.0);
             self.sound_pitch.resize(self.sound_pitch.len().max(handle + 1), 1.0);
+            self.sound_bound.resize(self.sound_bound.len().max(handle + 1), None);
             self.sound_volume[handle] = saved.sound.volume;
             self.sound_pitch[handle] = saved.pitch;
+            self.sound_bound[handle] = Some(SoundBinding { thing: saved.sound.thing, name: saved.sound.name.clone() });
             self.sound_loops.push(saved.sound.clone());
         }
         if let Some(blade) = &save.saber {
@@ -21415,10 +21454,9 @@ impl Runtime {
                     // `PlaySound*` answers the **channel**, which is what `ChangeSoundVol` and
                     // `ChangeSoundPitch` take — `sithSoundMixer_PlaySound` returns one and the shipped
                     // scripts store it (`02_crowstart.cog`).
-                    let channel = self.sound_volume.len();
-                    self.sound_volume.push(volume);
-                    self.sound_pitch.push(1.0);
-                    let source = match lower.as_str() {
+        let bound_thing = lower.contains("thing").then(|| idx(1) as usize);
+        let channel = self.push_sound_channel(bound_thing, &name, volume);
+        let source = match lower.as_str() {
                         "playsoundlocal" => "cog PlaySoundLocal -> sithSoundMixer_PlaySound (0x4db4f0)",
                         "playsoundpos" => "cog PlaySoundPos -> sithSoundMixer_PlaySoundPos (0x4db880)",
                         "playsound" => "cog PlaySound -> sithSoundMixer_PlaySound (0x4db4f0)",
@@ -21445,7 +21483,7 @@ impl Runtime {
                                 min_radius,
                                 max_radius,
                                 flags,
-                                thing: lower.contains("thing").then(|| idx(1) as usize),
+                                thing: bound_thing,
                                 handle: channel,
                             });
                         }
@@ -21459,7 +21497,7 @@ impl Runtime {
                             "playsoundpos" => (flags as u32) | 0x40,
                             _ => flags as u32 & !0x40,
                         };
-                        self.sounds.push(SoundRequest { name, volume, pos, radii, flags, class_row: None, thing: lower.contains("thing").then(|| idx(1) as usize), channel, pitch: 1.0, source });
+                        self.sounds.push(SoundRequest { name, volume, pos, radii, flags, class_row: None, thing: bound_thing, channel, pitch: 1.0, source });
                     }
                     Value::Num(channel as f64)
                 } else {
@@ -22104,9 +22142,11 @@ mod tests {
         // The level's own channels go, so the handles below are the test's.
         rt.sound_volume.clear();
         rt.sound_pitch.clear();
+        rt.sound_bound.clear();
         rt.sound_released.clear();
         rt.sound_volume.extend([0.0, 0.9, 0.0, 0.4]);
         rt.sound_pitch.extend([1.0, 1.0, 1.0, 1.25]);
+        rt.sound_bound.resize(4, None);
         rt.sound_loops.push(r#loop("00rumbleamb01.wav", 3));
         let save = Snapshot::from_bytes(&rt.snapshot().to_bytes()).unwrap();
         rt.sound_loops.clear();
@@ -22116,12 +22156,13 @@ mod tests {
         assert_eq!(rt.sound_loops, vec![r#loop("00rumbleamb01.wav", 3)]);
         assert_eq!(rt.sound_volume, vec![0.0, 0.0, 0.0, 0.4]);
         assert_eq!(rt.sound_pitch, vec![1.0, 1.0, 1.0, 1.25]);
-        assert_eq!(rt.sound_released, (0..5).collect::<Vec<usize>>());
+        assert_eq!(rt.sound_released, (1..5).collect::<Vec<usize>>());
+        assert_eq!(rt.sound_bound[3].as_ref().map(|b| b.thing), Some(Some(0)), "the loop is bound to its thing again");
         assert_eq!(rt.sound_resets, 1);
         // A save taken before the block, or with no loop playing: the reset alone.
         let silent = Snapshot { sound_loops: None, ..save };
         rt.restore(&silent);
-        assert!(rt.sound_loops.is_empty() && rt.sound_volume.is_empty());
+        assert!(rt.sound_loops.is_empty() && rt.sound_volume == [0.0] && rt.sound_bound == [None], "{:?} {:?} {:?}", rt.sound_loops, rt.sound_volume, rt.sound_bound);
         assert_eq!(rt.sound_resets, 2);
     }
 
@@ -22191,6 +22232,15 @@ mod tests {
         std::sync::Arc::new(SoundClassRow {
             wav: wav.into(), class: String::new(), event: String::new(), min: 0.0, max: 0.0, volume, flags: 0,
         })
+    }
+
+    /// The wavs still on a thing's channels: the rows not yet played, the loops and the timed class
+    /// channels, which is what `sithSoundClass_StopSound` frees.
+    fn wavs_on(rt: &Runtime, thing: usize) -> Vec<String> {
+        rt.sounds.iter().filter(|s| s.thing == Some(thing) && !rt.sound_released.contains(&s.channel)).map(|s| s.name.clone())
+            .chain(rt.sound_loops.iter().filter(|l| l.thing == Some(thing)).map(|l| l.name.clone()))
+            .chain(rt.sound_channels.iter().filter(|c| c.thing == Some(thing)).map(|c| c.wav.clone()))
+            .collect()
     }
 
     /// The newest awareness record, as the tests read it: its sector, position, kind, strength and
@@ -28172,7 +28222,7 @@ mod tests {
         row(&mut rt, "activate", 0x800);
         rt.queue_mode_sound(2, "activate", [0.0; 3]);
         assert!(rt.sith_sound_mixer_get_thing_sound_idx(Some(2), "act1.wav") >= 0, "the row did not play on thing 2");
-        rt.sith_sound_class_stop_sound(2, true);
+        rt.sith_sound_class_stop_sound(2, None);
         assert_eq!(rt.sith_sound_mixer_get_thing_sound_idx(Some(2), "act1.wav"), -1, "StopSound left the thing's channel");
     }
 
@@ -28211,6 +28261,74 @@ mod tests {
         rt.queue_mode_sound(1, "hurt", [1.0, 0.0, 0.0]);
         assert_eq!(rt.sounds.len(), 1, "a stamp from before the restore refused the row");
         assert_eq!(rt.things[1].sound_replay_until, 610_000, "stamped on the rewound clock");
+    }
+
+    /// `sithSoundClass_StopSound` (`0x4dd080:19-50`) frees every channel bound to the thing whose
+    /// sound is the one named, a cog's loop and one-shots with the class rows, and every channel on
+    /// it for sound 0; another thing's channel stays. `sithSoundClass_StopMode` (`0x4e6ca0:14`)
+    /// names the mode's first sound, so a row the mode drew instead plays on. The gate (`:52-54`):
+    /// a named sound keeps an actor's, the all-modes call clears it.
+    #[test]
+    fn a_class_stop_frees_the_thing_channels_of_that_sound() {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        rt.things = vec![base.clone(), base];
+        rt.templates = vec!["actor".into(), "actor".into()];
+        rt.types = vec![2, 2];
+        rt.template_soundclass.insert("actor".into(), "gr.snd".into());
+        rt.sound_classes.insert(
+            "gr.snd".into(),
+            std::collections::BTreeMap::from([(
+                "hurt".to_string(),
+                vec![sound_row("hurt1.wav", 1.0), sound_row("hurt2.wav", 1.0)],
+            )]),
+        );
+        let channel = |rt: &mut Runtime, thing: usize, name: &str| rt.push_sound_channel(Some(thing), name, 1.0);
+        let request = |name: &str, thing: usize, channel: usize| SoundRequest {
+            name: name.into(),
+            volume: 1.0,
+            pos: None,
+            radii: None,
+            flags: 0x80,
+            class_row: None,
+            thing: Some(thing),
+            channel,
+            pitch: 1.0,
+            source: "test",
+        };
+        let r#loop = channel(&mut rt, 0, "hurt2.wav");
+        rt.sound_loops.push(SoundLoop {
+            name: "hurt2.wav".into(),
+            volume: 1.0,
+            pos: None,
+            min_radius: 0.0,
+            max_radius: 0.0,
+            flags: 1,
+            thing: Some(0),
+            handle: r#loop,
+        });
+        let drawn = channel(&mut rt, 0, "hurt2.wav");
+        rt.sounds.push(request("hurt2.wav", 0, drawn));
+        let first = channel(&mut rt, 0, "hurt1.wav");
+        rt.sounds.push(request("hurt1.wav", 0, first));
+        let other = channel(&mut rt, 1, "hurt2.wav");
+        rt.sounds.push(request("hurt2.wav", 1, other));
+        rt.sith_sound_class_stop_mode(0, "hurt");
+        assert_eq!(rt.sound_released, [first], "StopMode named the mode's first sound alone");
+        assert!(rt.sounds.iter().any(|r| r.channel == drawn), "the row the mode drew instead plays on");
+        rt.sith_sound_class_stop_sound(0, Some("hurt2.wav"));
+        let mut freed = [r#loop, drawn, first];
+        freed.sort();
+        let mut released = rt.sound_released.clone();
+        released.sort();
+        assert_eq!(released, freed, "the loop and the one-shots of that sound on the thing");
+        assert!(rt.sound_loops.is_empty());
+        assert!(rt.sounds.iter().any(|r| r.channel == other), "another thing's channel stayed");
+        rt.things[0].sound_replay_until = 660_000;
+        rt.sith_sound_class_stop_sound(0, Some("hurt1.wav"));
+        assert_eq!(rt.things[0].sound_replay_until, 660_000, "a named sound kept the actor's gate");
+        rt.sith_sound_class_stop_sound(0, None);
+        assert_eq!(rt.things[0].sound_replay_until, 0, "the all-modes call cleared it");
     }
 
     /// `FUN_0050aa80`'s find is a **broadcast**: the branch clears the actor's awake bit, sets the
@@ -33826,7 +33944,7 @@ mod tests {
         assert_eq!(played, [(Some(0), "falling".to_string())], "falling did not play its sound first");
         assert_eq!(rt.things[0].type_flags & 0x10000, 0x10000);
         assert_eq!(stride(&mut rt, [0.0, 0.0, -1.0]), (0x11, -1.0), "a slow drop");
-        assert_eq!(rt.sound_stops, [(0, "falling".to_string())], "leaving fall did not release the mode");
+        assert!(!wavs_on(&rt, 0).iter().any(|wav| wav == "fall.wav"), "leaving fall did not release the mode");
         assert_eq!(rt.things[0].type_flags & 0x10000, 0, "leaving fall did not clear the flag");
         assert_eq!(stride(&mut rt, [0.0, 0.0, 1.0]), (0xe, 1.0), "rising without forward speed");
         // Falling again replays the sound: the flag went with the first landing.
@@ -34636,7 +34754,7 @@ mod tests {
             "arrival did not send `arrived` to the thing's cog"
         );
         assert_eq!(rt.ai_look_dir.get(&1), Some(&[0.0, 1.0]), "event 0x800 did not reach `returnhome`");
-        assert!(rt.sound_stops.is_empty(), "a class without `moving` released something");
+        assert!(rt.sound_released.is_empty(), "a class without `moving` released something");
     }
 
     /// Arrival (`0x4ea890:107`) also runs `sithSoundClass_StopMode(thing, 5)`: the `moving` sound
@@ -34676,18 +34794,18 @@ mod tests {
         let played: Vec<_> = rt.sounds.iter().filter(|s| s.class_row.is_some())
             .map(|s| (s.thing, s.class_row.as_ref().unwrap().event.clone())).collect();
         assert_eq!(played, [(Some(1), "moving".to_string())], "the move did not play mode 5 on the mover");
-        assert!(rt.sound_stops.is_empty(), "the sound was released before arrival");
+        assert!(wavs_on(&rt, 1).iter().any(|wav| wav == "step.wav"), "the sound was released before arrival");
         for _ in 0..120 {
             if rt.ai_flags[&1] & 0x1 == 0 {
                 break;
             }
             rt.step(Some(&solids), 1.0 / 30.0);
         }
-        assert_eq!(rt.sound_stops, [(1, "moving".to_string())], "arrival did not release mode 5");
+        assert!(!wavs_on(&rt, 1).iter().any(|wav| wav == "step.wav"), "arrival did not release mode 5");
         // A mover whose class has no `moving` row releases nothing.
         let (mut rt, solids) = ai_walker_runtime(-1.0, "alignment=-1.0, rank=0.5\n\nReturnHome\n");
         arrive(&mut rt, &solids);
-        assert!(rt.sound_stops.is_empty());
+        assert!(rt.sound_released.is_empty());
     }
 
     /// The path movers' sound modes: `sithTrackThing_MoveToFrame` (`004fa840:13-14`) plays `startmove`
@@ -34727,7 +34845,11 @@ mod tests {
         rt.call("MoveToFrame", &[Value::Num(0.0), Value::Num(1.0), Value::Num(10.0)]);
         assert_eq!(played(&rt), ["startmove", "moving"], "MoveToFrame plays modes 3 then 5");
         assert_eq!(rt.call("PathMovePause", &[Value::Num(0.0)]), Value::Num(0.0));
-        assert_eq!(rt.sound_stops, [(0, "moving".to_string())], "a pause releases mode 5");
+        assert!(
+            !wavs_on(&rt, 0).iter().any(|wav| wav == "move.wav") && wavs_on(&rt, 0).iter().any(|wav| wav == "start.wav"),
+            "a pause releases mode 5 alone: {:?}",
+            wavs_on(&rt, 0)
+        );
         assert_eq!(rt.call("PathMoveResume", &[Value::Num(0.0)]), Value::Num(0.0));
         assert_eq!(played(&rt), ["startmove", "moving", "moving"], "a resume plays mode 5 again");
         // A goal already reached stops at once: `StopThing`'s `stop_path` is read by the next step.
@@ -34735,7 +34857,7 @@ mod tests {
         for _ in 0..3 {
             rt.step(None, 0.1);
         }
-        assert_eq!(rt.sound_stops, [(0, "moving".to_string()), (0, "moving".to_string())], "a stop releases mode 5");
+        assert!(!wavs_on(&rt, 0).iter().any(|wav| wav == "move.wav"), "a stop releases mode 5");
         assert_eq!(played(&rt).last().map(String::as_str), Some("stopmove"), "a stop plays mode 4");
         // So does the arrival at a frame the door travels to.
         rt.call("MoveToFrame", &[Value::Num(0.0), Value::Num(0.0), Value::Num(10.0)]);
@@ -34743,7 +34865,7 @@ mod tests {
             rt.step(None, 0.1);
         }
         assert_eq!(rt.things[0].frame, 0.0, "the door never arrived");
-        assert_eq!(rt.sound_stops.len(), 3, "the arrival did not release mode 5: {:?}", rt.sound_stops);
+        assert!(!wavs_on(&rt, 0).iter().any(|wav| wav == "move.wav"), "the arrival did not release mode 5: {:?}", wavs_on(&rt, 0));
         assert_eq!(played(&rt).last().map(String::as_str), Some("stopmove"), "the arrival did not play mode 4");
         // A mover whose class has no such rows releases and plays nothing.
         let mut rt = door_runtime();
@@ -34751,7 +34873,7 @@ mod tests {
         rt.template_move.insert("door1".into(), "path".into());
         rt.call("StopThing", &[Value::Num(0.0)]);
         rt.step(None, 0.1);
-        assert!(rt.sound_stops.is_empty());
+        assert!(rt.sound_released.is_empty());
     }
 
     /// `sithAI_CanWalk` (`0x4eb4b0`): `FindSectorInRadius` to the step's point, then a
@@ -35547,8 +35669,8 @@ mod tests {
         rt.call("StopSound", &[super::Value::Num(-1.0), super::Value::Num(0.0)]);
         assert_eq!(rt.sounds.len(), 1, "a handle of -1 stopped something");
         rt.call("StopSound", &[super::Value::Num(one as f64), super::Value::Num(0.0)]);
-        assert!(rt.sounds.is_empty(), "the pending one-shot outlived StopSound");
-        assert_eq!(rt.sound_released, vec![one]);
+        assert_eq!(rt.sound_released, vec![one], "the pending one-shot outlived StopSound");
+        assert_eq!(rt.sound_bound[one], None);
         // A refused play (a thing 10000 units off, past the 2.5 of `-1`) answers 0, and 0 is no channel.
         let far = rt.things.len();
         let base = rt.things[player].clone();

@@ -28981,32 +28981,19 @@ fn play_requested_sounds(
     schedule: Option<Res<AudioScheduleOut>>,
     mut schedule_started: Local<bool>,
     mut log: Option<ResMut<AudioLog>>,
-    entities: &bevy::ecs::entity::Entities,
-    mut mode_players: Local<Vec<((usize, String), Entity)>>,
 ) {
     let (Some(sim), Some(player), Some(bank)) = (sim, player, bank) else { return };
-    let (requests, stops, channel_volume, channel_pitch_of) = {
+    let (requests, released, channel_volume, channel_pitch_of) = {
         let mut rt = sim.world.borrow_mut();
         (
             std::mem::take(&mut rt.sounds),
-            std::mem::take(&mut rt.sound_stops),
+            rt.sound_released.clone(),
             rt.sound_volume.clone(),
             rt.sound_pitch.clone(),
         )
     };
-    if requests.is_empty() && stops.is_empty() {
+    if requests.is_empty() {
         return;
-    }
-    // `sithSoundClass_StopMode`: the one-shots a mode started on a thing end when it releases them.
-    for (thing, mode) in stops {
-        mode_players.retain(|((at, name), entity)| {
-            if *at == thing && *name == mode {
-                commands.entity(*entity).despawn();
-                false
-            } else {
-                entities.contains(*entity)
-            }
-        });
     }
     let listener = listener_frame(&player);
     let mut played = 0;
@@ -29022,6 +29009,10 @@ fn play_requested_sounds(
         } else {
             request.radii.map(|(min, max)| (min, max, 1.0)).unwrap_or((*min, *max, *volume))
         };
+        // `sithSoundClass_StopSound` (`0x4dd080`) freed this channel before its row was read.
+        if released.contains(&request.channel) {
+            continue;
+        }
         let channel_volume = channel_volume.get(request.channel).copied().unwrap_or(request.volume).max(0.0);
         let water = under_water(
             &sim.world.borrow(),
@@ -29057,9 +29048,6 @@ fn play_requested_sounds(
             Some((pan, source)) => commands.spawn(sound_player(source, settings, PlayingChannel { pan: Some(pan), ..channel })).id(),
             None => commands.spawn(sound_player(clip.clone(), settings, channel)).id(),
         };
-        if let (Some(thing), Some(row)) = (request.thing, request.class_row.as_ref()) {
-            mode_players.push(((thing, row.event.clone()), entity));
-        }
         played += 1;
         // The replay's tick, not wall time: a trace is a function of the script. `route_replay`
         // has already advanced the cursor for this frame, so the frame's own tick is one back.
@@ -34963,20 +34951,28 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
         app.world_mut().run_system(play).unwrap();
         app.world_mut().flush();
         let before = app.world_mut().query::<&PlaybackSettings>().iter(app.world()).count();
+        let follow = app.world_mut().register_system(sound_channels_follow_their_fades);
+        // `sithSoundClass_StopSound(thing, sound)` (`0x4dd080`) frees the channel, and the follower
+        // ends its player; a stop for another wav or another thing leaves it alone.
         app.world_mut().resource_scope(|_, mut sim: Mut<Sim>| {
             let mut rt = sim.world.borrow_mut();
-            rt.sound_stops.push((0, "moving".into()));
-            rt.sound_stops.push((0, "idle".into()));
-            rt.sound_stops.push((1, "moving".into()));
+            rt.sith_sound_class_stop_sound(0, Some("other.wav"));
+            rt.sith_sound_class_stop_sound(1, Some("static.wav"));
         });
-        app.world_mut().run_system(play).unwrap();
+        app.world_mut().run_system(follow).unwrap();
+        app.world_mut().flush();
+        let after = app.world_mut().query::<&PlaybackSettings>().iter(app.world()).count();
+        assert_eq!(after, before, "a stop for another sound ended the one-shot");
+        app.world_mut().resource_scope(|_, mut sim: Mut<Sim>| {
+            sim.world.borrow_mut().sith_sound_class_stop_sound(0, Some("static.wav"));
+        });
+        app.world_mut().run_system(follow).unwrap();
         app.world_mut().flush();
         let after = app.world_mut().query::<&PlaybackSettings>().iter(app.world()).count();
         assert_eq!(after, before - 1, "the released mode one-shot kept playing");
         // `sound_channels_follow_their_fades`: `ChangeSoundVol` moves a one-shot that is already
         // playing, and a `StopSound` with no fade ends it (`sithSoundMixer_TickPlayingSound`
         // `0x4dc790:25-72`, `sithSoundMixer_StopSound` `0x4dce80`).
-        let follow = app.world_mut().register_system(sound_channels_follow_their_fades);
         let faded = app.world_mut().resource_scope(|_, mut sim: Mut<Sim>| {
             let mut rt = sim.world.borrow_mut();
             let channel = rt.sound_volume.len();
