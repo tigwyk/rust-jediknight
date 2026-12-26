@@ -3469,6 +3469,14 @@ pub struct Runtime {
     /// `DAT_008339e8`: the "item" key (`0x1b`) is held and its `activated` went to the current
     /// item's Cog, so the Cog has had the press and awaits the release.
     pub item_active: bool,
+    /// `DAT_008339f0`: the player's item walk (`0x19`/`0x1a`, `0x4d2920` unnamed in `decomp/`,
+    /// the writes at `0x4d2e93` and `0x4d2f58`) changed the current item. `jkHudInv_Draw`
+    /// (`0x4094a0:76-93`) reads and clears it to show the item slot. The walk's class is the
+    /// `items.dat` word's bit `0x2` (the items with a count and the keys), not the weapons.
+    pub hud_item_changed: bool,
+    /// `DAT_008339f4`: the power walk (`0x4d2fa8`, `0x4d2ff4`) changed the current power; read
+    /// and cleared by the same lines.
+    pub hud_power_changed: bool,
     /// Hits that wait for the Cog host: a cog-linked thing's `damaged` handlers run inside the hit
     /// and the player's item Cogs broadcast from inside theirs ([`Self::flush_damage`]); what is
     /// left when the update ends lands without a host.
@@ -3799,6 +3807,34 @@ pub fn registered_item_flags(flags: u32) -> u32 {
 /// (`0x80`); fists (`0x024`) are not.
 fn backpack_bin(flags: Option<u32>) -> bool {
     flags.is_some_and(|flags| flags & 0x81 == 0x81)
+}
+
+/// The item slot's reads (`jkHudInv_Draw` `0x4094a0:76-265`) against the runtime's inventory.
+impl crate::hud::SlotBins for Runtime {
+    fn type_flags(&self, bin: i32) -> u32 {
+        self.item_flags.get(&bin).copied().unwrap_or(0)
+    }
+
+    /// `sithInventory_GetInventory` returns the bin's float; `__ftol` truncates it.
+    fn count(&self, bin: i32) -> i32 {
+        self.inventory_amount(bin).trunc() as i32
+    }
+
+    fn find_previous_type_id(&self, from: i32, mask: u32) -> i32 {
+        self.sith_inventory_find_previous_type_id(from, mask)
+    }
+
+    fn find_next_type_id(&self, from: i32, mask: u32) -> i32 {
+        self.sith_inventory_find_next_type_id(from, mask)
+    }
+
+    fn item_changed(&mut self) -> &mut bool {
+        &mut self.hud_item_changed
+    }
+
+    fn power_changed(&mut self) -> &mut bool {
+        &mut self.hud_power_changed
+    }
 }
 
 impl Runtime {
@@ -4695,6 +4731,8 @@ impl Runtime {
             power_active: false,
             cur_item: 0,
             item_active: false,
+            hud_item_changed: false,
+            hud_power_changed: false,
             pending_damage: Vec::new(),
             in_thing_update: false,
             flush_at_hand: false,
@@ -15370,6 +15408,21 @@ impl Runtime {
             .unwrap_or(-1)
     }
 
+    /// `sithInventory_FindPreviousTypeID` (`0x4d1220`): the first bin below `current`, wrapping
+    /// from 199, whose `items.dat` flags carry `mask` and `1` and that is available. -1 when there
+    /// is none.
+    pub(crate) fn sith_inventory_find_previous_type_id(&self, current: i32, mask: u32) -> i32 {
+        let fits = |bin: i32| {
+            self.item_flags.get(&bin).is_some_and(|flags| flags & mask != 0 && flags & 1 != 0)
+                && self.inventory_available(bin)
+        };
+        (0..current.max(0))
+            .rev()
+            .find(|bin| fits(*bin))
+            .or_else(|| ((current + 1)..200).rev().find(|bin| fits(*bin)))
+            .unwrap_or(-1)
+    }
+
     /// The item walk on control `0x1a` (`004d2ecd`-`004d2f40`): the previous bin with flag `2`
     /// that is available, searching the bins below the current item and then from 199 down to the
     /// one above it. With none, `sithInventory_SelectItem(player, -1)` leaves the item as it is.
@@ -18115,6 +18168,9 @@ impl Runtime {
         self.cur_item = 0;
         self.power_active = false;
         self.item_active = false;
+        // The item slot's two words too (`0x4d2560:86-87`).
+        self.hud_item_changed = false;
+        self.hud_power_changed = false;
         if let Some(blade) = &carry.saber {
             let player = self.player_thing();
             self.saber.insert(player, blade.clone());
@@ -25657,6 +25713,38 @@ mod tests {
         assert!(!rt.power_key(player, false));
         assert_eq!(sent(&mut rt), [("deactivated", Some((40, 0)))]);
         assert!(!rt.item_active);
+    }
+
+    /// The item slot over the runtime's inventory (`jkHudInv_Draw` `0x4094a0:76-265`): the item
+    /// walk's word shows it in the item class for 5000 ms, the current item between the walk back
+    /// and the walk on over the available items (word `0x2`), `0x20` out then `0x40`, until the
+    /// walks meet; and an item without a round ends the show.
+    #[test]
+    fn the_item_slot_reads_the_runtime() {
+        use crate::hud::{ItemSlot, SLOT_SHOW_MS, SlotBins, ITEM_CLASS};
+        let (mut rt, player) = selection_runtime();
+        for bin in [40, 41, 43, 46] {
+            rt.item_flags.insert(bin, registered_item_flags(0x2));
+            rt.inv_available.insert(bin, true);
+            rt.inv.insert(bin, 1.0);
+        }
+        rt.inv.insert(40, 2.9);
+        rt.sith_inventory_select_item(player, 40);
+        rt.hud_item_changed = true;
+        let mut slot = ItemSlot::default();
+        let draw = slot.update(7, rt.cur_item, rt.cur_power, &|_| 1, &mut rt).expect("shown after the walk");
+        assert_eq!(draw.class, ITEM_CLASS);
+        assert_eq!(slot.hide_at_ms, 7 + SLOT_SHOW_MS);
+        assert!(!rt.hud_item_changed, "the word is cleared as it is read");
+        let list =
+            draw.entries.iter().map(|entry| (entry.bin, entry.x_offset, entry.flags, entry.count)).collect::<Vec<_>>();
+        assert_eq!(list, [(40, 0, 3, 2), (46, -0x20, 3, 1), (41, 0x20, 3, 1), (43, -0x40, 3, 1)], "`__ftol` of 2.9 is 2");
+        // The item runs out: the next walk shows the bracket alone, and the show ends.
+        rt.inv.insert(40, 0.9);
+        rt.hud_item_changed = true;
+        let draw = slot.update(8, rt.cur_item, rt.cur_power, &|_| 1, &mut rt).expect("the bracket still draws");
+        assert!(draw.entries.is_empty());
+        assert_eq!(slot.update(9, rt.cur_item, rt.cur_power, &|_| 1, &mut rt), None);
     }
 
     /// `sithInventory_SelectPower` (`0x4d3330`), `SelectPowerPrior` (`0x4d1a30`),

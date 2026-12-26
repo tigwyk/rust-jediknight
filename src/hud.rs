@@ -50,10 +50,12 @@ pub struct Hud {
     pub super_ammo: bool,
     /// The force target's marker (`jkHud_Draw` `00407c10:246`): `None` while no Cog holds a target.
     pub target: Option<TargetMarker>,
-    /// The item in hand, by its `misc\items.dat` name (`bryar_pistol`), and how many of
-    /// it the player carries. `None` hides the item panel, as an empty inventory does.
-    pub item: Option<String>,
-    pub item_count: i32,
+    /// The item slot's state (`jkHudInv_Draw` `0x4094a0:76-140`): what change it last answered,
+    /// when it hides, and its bracket's frame. [`ItemSlot::update`] steps it.
+    pub slot: ItemSlot,
+    /// What the item slot draws this frame; `None` hides it, as it is hidden until the player's
+    /// item or power walk changes the current one.
+    pub slot_draw: Option<SlotDraw>,
     /// The items listed down the right-hand scroll strip, in inventory order.
     pub carried: Vec<(String, i32)>,
 }
@@ -73,12 +75,188 @@ impl Default for Hud {
             force_surge: false,
             super_ammo: false,
             target: None,
-            // Weapons have no icon in `ui\bm\` (their readout is the ammo counter); the
-            // bottom panel is for inventory items like keys and bacta tanks.
-            item: None,
-            item_count: 0,
+            slot: ItemSlot::default(),
+            slot_draw: None,
             carried: Vec::new(),
         }
+    }
+}
+
+/// The item slot's class for an item change, `DAT_00553f60 = 2`: the neighbours are the types whose
+/// `items.dat` word carries the item bit (`0x2`: `bactatank`, `irgoggles`, the keys; the weapons
+/// are `0x0a4` and never enter the slot).
+pub const ITEM_CLASS: i32 = 2;
+/// The class for a power change, `DAT_00553f60 = 8`: the force bit.
+pub const POWER_CLASS: i32 = 8;
+/// `DAT_00553f08 = now + 5000`: how long a change shows the slot.
+pub const SLOT_SHOW_MS: u64 = 5000;
+/// `DAT_00553f04 = now + 100`: how long a bracket frame holds.
+pub const SLOT_FRAME_MS: u64 = 100;
+
+/// The item slot's state, `jkHudInv_Draw` (`0x4094a0:76-140`): the change it last answered, the
+/// millisecond it hides at, and its bracket's frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ItemSlot {
+    /// `DAT_00553f90`: the change was the current item's.
+    pub item_change: bool,
+    /// `DAT_00553f94`: the change was the current power's.
+    pub power_change: bool,
+    /// `DAT_00553f08`: the millisecond the slot hides at.
+    pub hide_at_ms: u64,
+    /// `DAT_00553f64`: the class last drawn, [`ITEM_CLASS`] or [`POWER_CLASS`].
+    pub last_class: i32,
+    /// `DAT_00553f00`: the bracket's frame; `DAT_00553f04` the millisecond it next advances.
+    pub frame: usize,
+    pub frame_at_ms: u64,
+}
+
+impl Default for ItemSlot {
+    fn default() -> Self {
+        Self {
+            item_change: false,
+            power_change: false,
+            hide_at_ms: 0,
+            last_class: 0,
+            frame: 0,
+            frame_at_ms: 0,
+        }
+    }
+}
+
+/// What the item slot asks of the inventory: the type words and counts of `items.dat`, the two
+/// type walks of `sithInventory`, and the two change words the player's controls set.
+pub trait SlotBins {
+    /// The type's flag word: `2` an item, `8` a power.
+    fn type_flags(&self, bin: i32) -> u32;
+    /// `__ftol` of the bin's value.
+    fn count(&self, bin: i32) -> i32;
+    /// `sithInventory_FindPreviousTypeID` (`0x4d1220`): the nearest type below `from`, wrapping
+    /// from 199, whose word carries `mask` and `1` and that is available; -1 when there is none.
+    fn find_previous_type_id(&self, from: i32, mask: u32) -> i32;
+    /// `sithInventory_FindNextTypeID` (`0x4d1180`): the same walk upwards.
+    fn find_next_type_id(&self, from: i32, mask: u32) -> i32;
+    /// `DAT_008339f0`: the item walk (control `0x19`/`0x1a`) changed the current item.
+    fn item_changed(&mut self) -> &mut bool;
+    /// `DAT_008339f4`: the power walk changed the current power.
+    fn power_changed(&mut self) -> &mut bool;
+}
+
+/// One icon of the slot: the bin, its offset from the slot in engine pixels (the current one at 0,
+/// the neighbours at `0x20`, `0x40` and `0x60` either side), its type word, and its count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotEntry {
+    pub bin: i32,
+    pub x_offset: i32,
+    pub flags: u32,
+    pub count: i32,
+}
+
+/// What the item slot draws in one frame: its class, the bracket's frame, and the bins in the
+/// order `jkHudInv_Draw` copies them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotDraw {
+    pub class: i32,
+    pub bracket_frame: usize,
+    pub entries: Vec<SlotEntry>,
+}
+
+impl ItemSlot {
+    /// One frame of the slot (`0x4094a0:76-265`). The change words are read and cleared as the
+    /// engine clears them, a change shows the slot for [`SLOT_SHOW_MS`], the class is the item's
+    /// unless the change was the power's or there is no current item, the bracket's frame steps
+    /// once per frame after [`SLOT_FRAME_MS`] (`bracket_cells` is that bracket's cell count), and
+    /// the bin is listed with its neighbours of the class until the walks meet. A bin without a
+    /// round ends the list and the show. `None` hides the slot.
+    pub fn update(
+        &mut self,
+        now_ms: u64,
+        cur_item: i32,
+        cur_power: i32,
+        bracket_cells: &dyn Fn(i32) -> usize,
+        bins: &mut impl SlotBins,
+    ) -> Option<SlotDraw> {
+        if !*bins.item_changed() {
+            if *bins.power_changed() {
+                self.hide_at_ms = now_ms + SLOT_SHOW_MS;
+                *bins.power_changed() = false;
+                self.power_change = true;
+                self.item_change = false;
+            }
+        } else {
+            self.hide_at_ms = now_ms + SLOT_SHOW_MS;
+            *bins.item_changed() = false;
+            self.item_change = true;
+            self.power_change = false;
+        }
+        if self.hide_at_ms < now_ms {
+            self.item_change = false;
+            self.power_change = false;
+            return None;
+        }
+        let class = if !self.item_change || cur_item == 0 {
+            if !self.power_change || cur_power == 0 {
+                return None;
+            }
+            POWER_CLASS
+        } else {
+            ITEM_CLASS
+        };
+        if class != self.last_class {
+            self.frame_at_ms = now_ms + SLOT_FRAME_MS;
+            self.frame = 0;
+            self.last_class = class;
+        }
+        let cells = bracket_cells(class);
+        if 1 < cells && self.frame_at_ms < now_ms {
+            self.frame = (self.frame + 1) % cells;
+            self.frame_at_ms = now_ms + SLOT_FRAME_MS;
+        }
+        let bin = if class == POWER_CLASS { cur_power } else { cur_item };
+        let mut draw = SlotDraw { class, bracket_frame: self.frame, entries: Vec::new() };
+        // The current bin, then the walk back on the left and the walk on on the right, each a
+        // further `0x20` out, until the two walks reach each other or the current bin.
+        if !self.list(&mut draw, bins, bin, 0) {
+            return Some(draw);
+        }
+        let (mut prev, mut next, mut offset) = (bin, bin, 0x20);
+        loop {
+            if prev >= 0 {
+                prev = bins.find_previous_type_id(prev, class as u32);
+            }
+            if prev == bin {
+                break;
+            }
+            if prev >= 0 && !self.list(&mut draw, bins, prev, -offset) {
+                return Some(draw);
+            }
+            if next >= 0 {
+                next = bins.find_next_type_id(next, class as u32);
+            }
+            if prev == next {
+                return Some(draw);
+            }
+            if next >= 0 && !self.list(&mut draw, bins, next, offset) {
+                return Some(draw);
+            }
+            offset += 0x20;
+            if offset > 0x5f {
+                return Some(draw);
+            }
+        }
+        Some(draw)
+    }
+
+    /// `0x4094a0:141-148` for one bin: a count under one ends the show; otherwise the bin joins
+    /// the list.
+    fn list(&mut self, draw: &mut SlotDraw, bins: &impl SlotBins, bin: i32, x_offset: i32) -> bool {
+        let count = bins.count(bin);
+        if count < 1 {
+            self.item_change = false;
+            self.power_change = false;
+            return false;
+        }
+        draw.entries.push(SlotEntry { bin, x_offset, flags: bins.type_flags(bin), count });
+        true
     }
 }
 
@@ -367,7 +545,7 @@ pub fn draw_selected(
         .read("misc\\items.dat")
         .map(|d| items(&String::from_utf8_lossy(&d)))
         .unwrap_or_default();
-    draw_item(canvas, gobs, palette, hud, &defs);
+    draw_item(canvas, gobs, palette, hud.slot_draw.as_ref(), &defs);
 }
 
 /// The aiming reticle: four bars in colormap entry 0x30, from 6 to 18 units out, which is
@@ -411,36 +589,77 @@ fn draw_target(canvas: &mut Canvas, palette: &[[u8; 3]; 256], marker: &TargetMar
     }
 }
 
-/// The item in hand: the bracketed icon at the bottom of the screen and its count.
-fn draw_item(canvas: &mut Canvas, gobs: &gob::GobSet, palette: &[[u8; 3]; 256], hud: &Hud, defs: &[ItemDef]) {
-    let Some(item) = hud.item.as_deref() else { return };
+/// The slot's bracket bitmap: `DAT_00553f80` (`icBrack8.bm`) for an item, `DAT_00553f84`
+/// (`forceBrack8.bm`) for a power (`jkHudInv_LoadItemRes` `0x409cb0:49-60`).
+fn bracket_name(class: i32) -> &'static str {
+    if class == POWER_CLASS { "ui\\bm\\forcebrack8.bm" } else { "ui\\bm\\icbrack8.bm" }
+}
+
+/// The bracket's cell count, which `jkHudInv_Draw` reads at `bitmap + 0x64` to step its frame.
+pub fn bracket_cells(gobs: &gob::GobSet, class: i32) -> usize {
+    load(gobs, bracket_name(class)).map_or(0, |bm| bm.cells.len())
+}
+
+/// The count an item's icon draws (`0x4094a0:149-166`, for the types with bit `0x2`): `None` under
+/// two rounds; otherwise the first three characters of `%d`, at `0x12` for one digit and at `0xe`
+/// from two.
+fn count_text(count: i32) -> Option<(String, i32)> {
+    let text: String = format!("{count}").chars().take(3).collect();
+    match count.min(99) {
+        i32::MIN..=1 => None,
+        2..=9 => Some((text, 0x12)),
+        _ => Some((text, 0xe)),
+    }
+}
+
+/// The item slot, `jkHudInv_Draw` (`0x4094a0:134-265`): the bracket of the class with its frame,
+/// then each listed bin's icon and, for an item, its count.
+fn draw_item(
+    canvas: &mut Canvas,
+    gobs: &gob::GobSet,
+    palette: &[[u8; 3]; 256],
+    draw: Option<&SlotDraw>,
+    defs: &[ItemDef],
+) {
+    let Some(draw) = draw else { return };
     let width = canvas.width as i32;
     let height = canvas.height as i32;
-    // The engine's own anchors (`jkHudInv_Setup`): a 24px slot centred on the screen,
-    // 36px up from the bottom, with a 184x24 clearing behind it.
-    let slot_x = (width - 24 * HUD_SCALE) >> 1;
-    let slot_y = height - 36 * HUD_SCALE;
-    let Some(brackets) = load(gobs, "ui\\bm\\icbrack8.bm") else { return };
-    let Some(cell) = brackets.cells.first() else { return };
-    let bracket_x = (width - cell.width as i32 * HUD_SCALE) >> 1;
-    let bracket_y = height - ((cell.height as i32 - 24 * HUD_SCALE) >> 1) - 36 * HUD_SCALE;
-    // The bracket frame first, then the icon inside it: the frame's interior is opaque
-    // black, so drawing the icon after it is what makes the item visible.
-    canvas.blit_indexed([bracket_x, bracket_y], cell.width, cell.height, &cell.pixels, palette, HUD_SCALE);
-    if let Some(cell) = load(gobs, &icon_for(defs, item))
-        .or_else(|| load(gobs, "ui\\bm\\icdefau8.bm"))
-        .and_then(|icon| icon.cells.first().cloned())
+    let scale = HUD_SCALE;
+    // `jkHudInv_LoadItemRes` `0x409cb0:146-147`: a 24px box centred on the screen, 36px up from
+    // the bottom.
+    let slot_x = (width - 24 * scale) >> 1;
+    let slot_y = height - 36 * scale;
+    if let Some(cell) =
+        load(gobs, bracket_name(draw.class)).and_then(|bm| bm.cells.into_iter().nth(draw.bracket_frame))
     {
-        let x = slot_x - (cell.width as i32 - 24 * HUD_SCALE) / 2;
-        let y = slot_y - (cell.height as i32 - 24 * HUD_SCALE) / 2;
-        canvas.blit_indexed([x, y], cell.width, cell.height, &cell.pixels, palette, HUD_SCALE);
+        // `:150-151`: the bracket centred on the box. Its interior is opaque black, so the icons
+        // go over it.
+        let x = (width - cell.width as i32 * scale) >> 1;
+        let y = height - ((cell.height as i32 - 24) >> 1) * scale - 36 * scale;
+        canvas.blit_indexed([x, y], cell.width, cell.height, &cell.pixels, palette, scale);
     }
-    let Some(font) = load_font(gobs, "ui\\sft\\helthnum.sft") else { return };
-    // Left of the brackets, right-aligned count then the item name, as `jkHudInv_Draw`
-    // lays them out at `field_0 + 14`.
-    let text = format!("{}", hud.item_count.max(0));
-    let count_x = slot_x + 14 * HUD_SCALE - font.text_width(&text) as i32;
-    canvas.draw_text_palette(&font, count_x, slot_y + 2, &text, palette, HUD_SCALE);
+    let font = load_font(gobs, "ui\\sft\\helthnum.sft");
+    for entry in &draw.entries {
+        let x = slot_x + entry.x_offset * scale;
+        // `:137-148`: the type's icon, `ui\bm\ic%.5s8.bm` for the types `jkHudInv_LoadItemRes`
+        // loads one for (word `0x2` or `0x8`: the items and the powers; a weapon has none and
+        // takes the default), else `IcDefau8.bm`; frame 0 at the box's corner.
+        let icon = (entry.flags & 0xa != 0)
+            .then(|| defs.iter().find(|def| def.id == entry.bin).map(|def| def.icon(8)))
+            .flatten()
+            .and_then(|name| load(gobs, &name))
+            .or_else(|| load(gobs, "ui\\bm\\icdefau8.bm"))
+            .and_then(|bm| bm.cells.into_iter().next());
+        if let Some(cell) = icon {
+            canvas.blit_indexed([x, slot_y], cell.width, cell.height, &cell.pixels, palette, scale);
+        }
+        if entry.flags & 2 != 0
+            && let Some((text, dx)) = count_text(entry.count)
+            && let Some(font) = font.as_ref()
+        {
+            canvas.draw_text_palette(font, x + dx * scale, slot_y + 2 * scale, &text, palette, scale);
+        }
+    }
 }
 
 /// The scroll strip down the right edge: one icon per carried item, 28px apart.
@@ -679,5 +898,181 @@ mod tests {
         assert!(h.health <= h.max_health);
         assert!((0..=200).contains(&h.shields));
         assert!((0..=400).contains(&h.force));
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    /// An inventory whose types are the slot's three reads: the word, the count, and whether the
+    /// bin is available to the two walks. The words are the shipped table's (`bactatank` `0x102`
+    /// with bit 0, which `sithInventory_RegisterType` adds to every registered type and both
+    /// walks require).
+    #[derive(Default)]
+    struct FakeBins {
+        types: BTreeMap<i32, (u32, i32)>,
+        available: BTreeSet<i32>,
+        item_changed: bool,
+        power_changed: bool,
+    }
+
+    impl FakeBins {
+        fn add(&mut self, bin: i32, word: u32, count: i32) {
+            self.types.insert(bin, (word, count));
+            self.available.insert(bin);
+        }
+
+        fn fits(&self, bin: i32, mask: u32) -> bool {
+            self.types.get(&bin).is_some_and(|(word, _)| word & mask != 0 && word & 1 != 0)
+                && self.available.contains(&bin)
+        }
+    }
+
+    impl SlotBins for FakeBins {
+        fn type_flags(&self, bin: i32) -> u32 {
+            self.types.get(&bin).map_or(0, |t| t.0)
+        }
+
+        fn count(&self, bin: i32) -> i32 {
+            self.types.get(&bin).map_or(0, |t| t.1)
+        }
+
+        fn find_previous_type_id(&self, from: i32, mask: u32) -> i32 {
+            (0..from.max(0)).rev().chain(((from + 1)..200).rev()).find(|bin| self.fits(*bin, mask)).unwrap_or(-1)
+        }
+
+        fn find_next_type_id(&self, from: i32, mask: u32) -> i32 {
+            ((from + 1)..200).chain(0..from.max(0)).find(|bin| self.fits(*bin, mask)).unwrap_or(-1)
+        }
+
+        fn item_changed(&mut self) -> &mut bool {
+            &mut self.item_changed
+        }
+
+        fn power_changed(&mut self) -> &mut bool {
+            &mut self.power_changed
+        }
+    }
+
+    fn entries(draw: &SlotDraw) -> Vec<(i32, i32)> {
+        draw.entries.iter().map(|entry| (entry.bin, entry.x_offset)).collect()
+    }
+
+    /// `jkHudInv_Draw` `0x4094a0:76-133`: hidden until the item walk changes the current item,
+    /// shown for 5000 ms in the item class, the current bin between the walk back and the walk on,
+    /// each `0x20` further out until they meet at the current bin (`:170-265`).
+    #[test]
+    fn the_item_slot_shows_for_five_seconds_after_an_item_change() {
+        let mut slot = ItemSlot::default();
+        let mut bins = FakeBins::default();
+        for (bin, count) in [(2, 50), (3, 120), (7, 5)] {
+            bins.add(bin, 0x103, count);
+        }
+        let one = |_: i32| 1;
+        assert_eq!(slot.update(500, 3, 0, &one, &mut bins), None, "hidden with no change");
+
+        bins.item_changed = true;
+        let draw = slot.update(1000, 3, 0, &one, &mut bins).expect("shown after the walk");
+        assert_eq!(draw.class, ITEM_CLASS);
+        assert_eq!(draw.bracket_frame, 0);
+        assert_eq!(entries(&draw), [(3, 0), (2, -0x20), (7, 0x20), (7, -0x40), (2, 0x40)]);
+        assert!(!bins.item_changed, "the item's word is cleared as it is read");
+        slot.update(6000, 3, 0, &one, &mut bins).expect("shown at hide_at");
+        assert_eq!(slot.update(6001, 3, 0, &one, &mut bins), None, "hidden past hide_at");
+        assert!(!slot.item_change && !slot.power_change);
+    }
+
+    /// Both words in one frame (`:76-93`): the item's is read first and the power's waits for the
+    /// next frame; read then, a change to no current power shows nothing (`:115-121`), and the
+    /// show it started still runs its 5000 ms.
+    #[test]
+    fn the_power_word_waits_a_frame_and_no_power_shows_nothing() {
+        let mut slot = ItemSlot::default();
+        let mut bins = FakeBins::default();
+        bins.add(3, 0x103, 9);
+        let one = |_: i32| 1;
+        bins.item_changed = true;
+        bins.power_changed = true;
+        assert!(slot.update(1000, 3, 0, &one, &mut bins).is_some(), "the item's change shows the slot");
+        assert!(!bins.item_changed && bins.power_changed, "the power's word waits for the next frame");
+        assert_eq!(slot.update(1016, 3, 0, &one, &mut bins), None, "no current power");
+        assert!(!bins.power_changed);
+        assert!(slot.power_change && !slot.item_change);
+        assert_eq!(slot.hide_at_ms, 1016 + SLOT_SHOW_MS);
+        assert_eq!(slot.update(1016 + SLOT_SHOW_MS, 3, 0, &one, &mut bins), None);
+        assert!(slot.power_change, "the word is only cleared by the hide");
+        assert_eq!(slot.update(1017 + SLOT_SHOW_MS, 3, 0, &one, &mut bins), None);
+        assert!(!slot.power_change);
+    }
+
+    /// The power walk's change shows the power class, whose four-frame bracket steps once per
+    /// draw once 100 ms have passed, however late the draw is (`:128-133`); with one power the
+    /// two walks both answer -1 and meet at once.
+    #[test]
+    fn the_power_change_shows_the_power_class_and_steps_its_bracket() {
+        let mut slot = ItemSlot::default();
+        let mut bins = FakeBins::default();
+        bins.add(22, 0x109, 1);
+        let four = |_: i32| 4;
+        bins.power_changed = true;
+        let draw = slot.update(10_000, 0, 22, &four, &mut bins).expect("shown");
+        assert_eq!((draw.class, draw.bracket_frame), (POWER_CLASS, 0));
+        assert_eq!(entries(&draw), [(22, 0)]);
+        assert_eq!(slot.frame_at_ms, 10_100);
+        assert_eq!(slot.update(10_100, 0, 22, &four, &mut bins).unwrap().bracket_frame, 0, "not at frame_at");
+        assert_eq!(slot.update(10_101, 0, 22, &four, &mut bins).unwrap().bracket_frame, 1);
+        assert_eq!(slot.update(10_500, 0, 22, &four, &mut bins).unwrap().bracket_frame, 2, "one step per draw");
+        assert_eq!(slot.frame_at_ms, 10_600);
+        assert_eq!(slot.update(10_601, 0, 22, &four, &mut bins).unwrap().bracket_frame, 3);
+        assert_eq!(slot.update(10_701, 0, 22, &four, &mut bins).unwrap().bracket_frame, 3, "not at frame_at");
+        assert_eq!(slot.update(10_702, 0, 22, &four, &mut bins).unwrap().bracket_frame, 0, "round four frames");
+        assert_eq!(slot.update(15_000, 0, 22, &four, &mut bins).is_some(), true, "shown at hide_at");
+        assert_eq!(slot.update(15_001, 0, 22, &four, &mut bins), None, "hidden 5000 ms after the change");
+        // A change back to the item class starts the bracket at its first frame again.
+        bins.add(3, 0x103, 9);
+        bins.item_changed = true;
+        let draw = slot.update(20_000, 3, 22, &four, &mut bins).expect("shown");
+        assert_eq!((draw.class, draw.bracket_frame), (ITEM_CLASS, 0));
+        assert_eq!(entries(&draw), [(3, 0)]);
+    }
+
+    /// A bin without a round ends the show and the list, from the current bin or from a
+    /// neighbour (`:141-148`, `184-189`).
+    #[test]
+    fn a_bin_without_rounds_ends_the_show() {
+        let mut slot = ItemSlot::default();
+        let mut bins = FakeBins::default();
+        for (bin, count) in [(2, 50), (3, 0), (7, 5)] {
+            bins.add(bin, 0x103, count);
+        }
+        let one = |_: i32| 1;
+        bins.item_changed = true;
+        let draw = slot.update(0, 3, 0, &one, &mut bins).expect("the bracket still draws");
+        assert!(draw.entries.is_empty(), "the current bin has no round: no icon");
+        assert!(!slot.item_change && !slot.power_change);
+        assert_eq!(slot.update(1, 3, 0, &one, &mut bins), None);
+
+        bins.types.get_mut(&2).unwrap().1 = 0;
+        bins.types.get_mut(&3).unwrap().1 = 9;
+        bins.item_changed = true;
+        let draw = slot.update(2, 3, 0, &one, &mut bins).expect("the bracket still draws");
+        assert_eq!(entries(&draw), [(3, 0)], "the walk back meets the empty bin and stops");
+        assert!(!slot.item_change);
+        assert_eq!(slot.update(3, 3, 0, &one, &mut bins), None);
+    }
+
+    /// `0x4094a0:149-166`: an item's count from two rounds, `%d` cut to three characters, one
+    /// digit at `x + 0x12` and more at `x + 0xe`.
+    #[test]
+    fn an_item_count_starts_at_two_rounds() {
+        assert_eq!(count_text(1), None);
+        assert_eq!(count_text(0), None);
+        assert_eq!(count_text(2), Some(("2".to_string(), 0x12)));
+        assert_eq!(count_text(9), Some(("9".to_string(), 0x12)));
+        assert_eq!(count_text(10), Some(("10".to_string(), 0xe)));
+        assert_eq!(count_text(100), Some(("100".to_string(), 0xe)));
+        assert_eq!(count_text(1234), Some(("123".to_string(), 0xe)), "cut to three characters");
     }
 }
