@@ -13172,6 +13172,7 @@ fn main() {
         .insert_resource(TriggerCount::default())
         .init_resource::<ControlFrame>()
         .init_resource::<CommandLine>()
+        .init_resource::<ListenerFrame>()
         // A hard frame budget runs whatever else is happening, menu open or not: a gate that forgets to
         // quit must not be able to sit on a window (and hang a whole `--gates` sweep).
         .add_systems(Update, (exit_after_frames, engine_fov))
@@ -13238,8 +13239,10 @@ fn main() {
                     // made the class-sound bookkeeping hear modes that had already left (#209).
                     // and before the Cog systems, which are `sithUpdate`'s last slot
                     // (`0x4c4c00:38`), after the mixer: a sound a Cog plays is heard next frame.
+                    // After the camera too: the mixer listens from the camera this frame placed.
                     play_requested_sounds
                         .after(sith_update)
+                        .after(place_camera)
                         .before(run_pulses_and_timers)
                         .before(resume_sleeping_labels)
                         .before(deliver_thing_messages)
@@ -29032,11 +29035,33 @@ fn music_follows_scripts(
     state.playing = Some((start, entity, volume));
 }
 
-/// Where the mixer listens from: the player's camera. `sithCamera_RenderScene` hands the `rdCamera`
-/// to the mixer (`DAT_0082f104`), whose matrix rows are the listener's right and look and whose
-/// position is the eye. The look is the body's aim in three axes.
+/// Where the mixer listens from: the current `sithCamera` (`DAT_0082f104`, which
+/// `sithCamera_SetCurrentCamera` `0x4c5420:19` and `CycleCamera` `0x4c54d0:24` write), whose
+/// `rdCamera` at `+0x34` carries the listener's right and look in its matrix rows and its position
+/// at `+0x64` (`sithSoundMixer_UpdateSoundPos` `0x4dcc00:33-42`,
+/// `sithSoundMixer_UpdatePlayingSoundPosition` `0x4dd190:25-44`). It is camera 1, the external
+/// camera, when that is current, and a scripted or the death camera when one of those is. The
+/// port's is the camera `place_camera` placed: its position, forward and right. `None` until one
+/// is placed, and then [`listener_frame`], the player's eye and aim, stands in.
+#[derive(Resource, Default, Clone, Copy)]
+struct ListenerFrame(Option<[[f32; 3]; 3]>);
+
+impl ListenerFrame {
+    /// The frame to listen from: the placed camera's, else the player's eye and aim.
+    fn or_eye(&self, player: &Player) -> [[f32; 3]; 3] {
+        self.0.unwrap_or_else(|| listener_frame(player))
+    }
+}
+
+/// The player's own eye and aim: the first-person camera's pose, and the listener's stand-in for a
+/// frame that placed no camera. `sithCamera_RenderScene` hands the `rdCamera` to the mixer
+/// (`DAT_0082f104`), whose matrix rows are the listener's right and look and whose position is the
+/// eye. The look is the body's aim in three axes.
 fn listener_frame(player: &Player) -> [[f32; 3]; 3] {
-    let aim = camera_aim(player.body.yaw.to_radians(), player.body.pitch.to_radians());
+    // The body's angles are degrees, which is what `camera_aim` takes; converting them to radians
+    // once turned the aim to near `+Y` whatever the view, and every 0x4000 one-shot behind it
+    // read quieter than the engine plays it.
+    let aim = camera_aim(player.body.yaw, player.body.pitch);
     let right = aim.cross(Vec3::Z).normalize_or_zero();
     (
         [player.body.pos.x, player.body.pos.y, player.body.pos.z + player.body.eye],
@@ -29155,6 +29180,7 @@ fn play_requested_sounds(
     schedule: Option<Res<AudioScheduleOut>>,
     mut schedule_started: Local<bool>,
     mut log: Option<ResMut<AudioLog>>,
+    placed: Option<Res<ListenerFrame>>,
 ) {
     let (Some(sim), Some(player), Some(bank)) = (sim, player, bank) else { return };
     let (requests, released, channel_volume, channel_pitch_of) = {
@@ -29169,7 +29195,7 @@ fn play_requested_sounds(
     if requests.is_empty() {
         return;
     }
-    let listener = listener_frame(&player);
+    let listener = placed.as_deref().map_or_else(|| listener_frame(&player), |placed| placed.or_eye(&player));
     let mut played = 0;
     for request in requests {
         let wav = request.name.to_ascii_lowercase();
@@ -29193,7 +29219,15 @@ fn play_requested_sounds(
             request.thing.filter(|_| request.flags & snd::FIXED == 0),
             player.body.sector,
         );
-        let (distance, forward, gain, _) = channel_gain(request.pos, request.flags, volume * channel_volume, min, max, listener, water);
+        // A channel bound to a thing is at the thing's **live** position, as
+        // `sithSoundMixer_UpdatePlayingSoundPosition` reads it every tick (`0x4dd190:22-29`) unless
+        // `0x40` fixes it; the request carries the thing's position of a frame ago, which put the
+        // player's own footsteps behind the listener and read them quiet.
+        let pos = match request.thing.filter(|_| request.flags & snd::FIXED == 0) {
+            Some(thing) => sim.world.borrow().things.get(thing).map_or(request.pos, |t| Some(t.pos)),
+            None => request.pos,
+        };
+        let (distance, forward, gain, _) = channel_gain(pos, request.flags, volume * channel_volume, min, max, listener, water);
         if gain <= 0.002 {
             continue;
         }
@@ -29214,7 +29248,7 @@ fn play_requested_sounds(
             max,
             flags: request.flags,
             thing: request.thing,
-            pos: request.pos,
+            pos,
             gain,
             pan: None,
         };
@@ -29293,11 +29327,12 @@ fn sound_channels_follow_their_fades(
     player: Option<Res<Player>>,
     // The sink exists only where an audio output runs; the gain is kept either way.
     mut channels: Query<(Entity, &mut PlayingChannel, Option<&mut AudioSink>)>,
+    placed: Option<Res<ListenerFrame>>,
 ) {
     let (Some(sim), Some(player)) = (sim, player) else { return };
     let released: Vec<usize> = std::mem::take(&mut sim.world.borrow_mut().sound_released);
     let rt = sim.world.borrow();
-    let listener = listener_frame(&player);
+    let listener = placed.as_deref().map_or_else(|| listener_frame(&player), |placed| placed.or_eye(&player));
     for (entity, mut channel, sink) in &mut channels {
         if released.contains(&channel.handle) {
             commands.entity(entity).despawn();
@@ -29857,6 +29892,7 @@ fn play_script_loops(
     cams: Query<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>,
     mut state: ResMut<LoopPlayers>,
     mut sinks: Query<&mut AudioSink>,
+    placed: Option<Res<ListenerFrame>>,
 ) {
     let (Some(sim), Some(player)) = (sim, player) else { return };
     let resets = sim.world.borrow().sound_resets;
@@ -29879,7 +29915,7 @@ fn play_script_loops(
         let rt = sim.world.borrow();
         drawn_sectors(&c.0, rt.gates(), player.body.sector, &cams)
     });
-    let listener = listener_frame(&player);
+    let listener = placed.as_deref().map_or_else(|| listener_frame(&player), |placed| placed.or_eye(&player));
     let rt = sim.world.borrow();
     let mut still: Vec<(String, Option<[f32; 3]>)> = Vec::new();
     for (l, live) in &loops {
@@ -33045,6 +33081,8 @@ fn place_camera(
     frame: Res<ControlFrame>,
     // `--trace-out`'s frame counter.
     mut trace_tick: Local<u32>,
+    // The mixer listens from the camera this placed, as the engine's mixer reads the current one.
+    mut listener: ResMut<ListenerFrame>,
 ) {
     if !frame.read {
         return;
@@ -33242,6 +33280,7 @@ fn place_camera(
             }
         }
     }
+    listener.0 = Some([tf.translation.to_array(), tf.forward().to_array(), tf.right().to_array()]);
 }
 
 // ---------------------------------------------------------------------------
