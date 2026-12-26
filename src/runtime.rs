@@ -469,6 +469,10 @@ pub struct SoundRequest {
     /// The channel `PlaySound*` answered with: what `ChangeSoundVol`/`ChangeSoundPitch` name
     /// (`sithSoundMixer_GetChannelHandle`).
     pub channel: usize,
+    /// The playing sound's flags word (`channel + 0xc`): what decides whether it is placed each
+    /// frame, whether it follows its thing, and whether it pans (`snd::POSITIONAL`, `snd::FIXED`,
+    /// `snd::NO_PAN`).
+    pub flags: u32,
     /// `ChangeSoundPitch`'s multiplier for this channel (`sithSoundMixer_SetPitch`).
     pub pitch: f32,
     /// The engine call that queued it, with its address: the one-shot schedule's `source` column.
@@ -8691,6 +8695,9 @@ impl Runtime {
             volume,
             pos: Some(at),
             radii: None,
+            // The channel's flags as the play path stores them: `PlaySoundThing` adds its `0x80`
+            // and `PlaySoundPos` its `0x40` (`sithSoundClass_PlayModeEntry` `004e6cd0:33-42`).
+            flags: row.flags | if on_thing { 0x80 } else { 0x40 },
             class_row: Some(row),
             channel,
             pitch: 1.0,
@@ -14848,6 +14855,8 @@ impl Runtime {
     }
 
     /// A named shot's request on a new channel: volume 1.0, at the shot's position, on the shooter.
+    /// `sithWeapon_WeaponFireProjectile` plays it with flags `0x180` (`0x4d45a0:81`): bound to the
+    /// shooter, and following it.
     fn push_shot_sound(&mut self, wav: String, at: [f32; 3], source: &'static str, thing: Option<usize>) {
         let channel = self.sound_volume.len();
         self.sound_volume.push(1.0);
@@ -14857,6 +14866,8 @@ impl Runtime {
             volume: 1.0,
             pos: Some(at),
             radii: None,
+            // `0x180`: the mixer's own `0x80` for a thing sound, with `0x100`.
+            flags: 0x180,
             class_row: None,
             channel,
             pitch: 1.0,
@@ -21148,7 +21159,15 @@ impl Runtime {
                         }
                     } else {
                         let radii = pos.map(|_| (min_radius, max_radius));
-                        self.sounds.push(SoundRequest { name, volume, pos, radii, class_row: None, thing: lower.contains("thing").then(|| idx(1) as usize), channel, pitch: 1.0, source });
+                        // The channel's flags as `PlaySound*` stores them: `PlaySoundThing` adds
+                        // its `0x80`, `PlaySoundPos` its `0x40`, and `PlaySound`/`PlaySoundLocal`
+                        // clear `0x40` (`0x4dba60:81`, `0x4db880:33`, `0x4db4f0:41`).
+                        let flags = match lower.as_str() {
+                            "playsoundthing" => (flags as u32) | 0x80,
+                            "playsoundpos" => (flags as u32) | 0x40,
+                            _ => flags as u32 & !0x40,
+                        };
+                        self.sounds.push(SoundRequest { name, volume, pos, radii, flags, class_row: None, thing: lower.contains("thing").then(|| idx(1) as usize), channel, pitch: 1.0, source });
                     }
                     Value::Num(channel as f64)
                 } else {
