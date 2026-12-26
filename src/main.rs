@@ -1857,12 +1857,9 @@ fn main() {
                 })
                 .collect(),
         });
-        hud.carried = vec![
-            ("bactatank".to_string(), 2),
-            ("keyred".to_string(), 1),
-            ("irgoggles".to_string(), 1),
-            ("fieldlight".to_string(), 1),
-        ];
+        // The strip as the engine lists it: the activated force jump, then the goggles and the red
+        // key by bin (`jkHudInv_Draw` `0x4094a0:27-66`).
+        hud.carried = vec![21, 41, 46];
         let mut canvas = ui::Canvas::new(640, 480);
         hud::draw(&mut canvas, &gobs, &palette, &hud);
         // The message area: `jkStringOutput`/`jkPrintUNIString` compose a line and this draws it where
@@ -5673,7 +5670,7 @@ fn main() {
         {
             let mut canvas = ui::Canvas::new(ui::CANVAS[0] as u32, ui::CANVAS[1] as u32);
             let mut shown = hud::Hud::default();
-            shown.carried = vec![("bactatank".to_string(), 2)];
+            shown.carried = vec![40];
             shown.slot_draw = Some(hud::SlotDraw {
                 class: hud::ITEM_CLASS,
                 bracket_frame: 0,
@@ -5737,15 +5734,32 @@ fn main() {
             let sim_world = runtime::Runtime::handle(&world.level);
             let mut rt = sim_world.borrow_mut();
             let player = rt.player_thing();
+            // The bins as level setup registers them (`runtime::registered_item_flags`).
+            rt.item_flags = defs
+                .iter()
+                .filter_map(|def| {
+                    u32::from_str_radix(def.flags.trim_start_matches("0x"), 16)
+                        .ok()
+                        .map(|flags| (def.id, runtime::registered_item_flags(flags)))
+                })
+                .collect();
             rt.call(
                 "SetInv",
                 &[cog::Value::Num(player as f64), cog::Value::Num(2.0), cog::Value::Num(1.0)],
             );
-            // The status bar draws what the player holds: `hud::carried` is that list, and the
-            // panel stayed blank before because nothing fed it.
-            let shown = hud::carried(&rt.inv, &defs);
-            println!("items: the status bar lists {shown:?}");
-            assert!(!shown.is_empty(), "the status bar has nothing to draw though bins are held");
+            // The status bar's strip lists what is activated (`jkHudInv_Draw` `0x4094a0:27-66`):
+            // the held bryar is a weapon and never joins it; the goggles do once activated.
+            rt.call(
+                "SetInvActivated",
+                &[cog::Value::Num(player as f64), cog::Value::Num(41.0), cog::Value::Num(1.0)],
+            );
+            let shown = hud::carried(
+                &defs,
+                |bin| rt.item_flags.get(&bin).copied().unwrap_or(0),
+                |bin| rt.is_inventory_activated(bin),
+            );
+            println!("items: the status bar's strip lists {shown:?}");
+            assert_eq!(shown, [41], "the strip does not list the activated goggles alone");
         }
         println!("--- items check passed ---");
         return;
@@ -14797,11 +14811,8 @@ struct Overlay {
     /// Whether the inventory strip is open for selection. `I` toggles it; while it is open the
     /// arrows move `inv_selected` and Enter uses that item (`UseBin`, the engine's own path).
     inventory: bool,
-    /// Index into `hud.carried` and `carried_bins`.
+    /// Index into `hud.carried`, the strip's bins.
     inv_selected: usize,
-    /// The bin id behind each entry of `hud.carried`, in the same order: `hud::carried` names items
-    /// the way the table does, and using one needs the bin number.
-    carried_bins: Vec<i32>,
     /// The element the mouse is over, if any: the engine lights it with its hover font.
     hover: Option<usize>,
     hud: hud::Hud,
@@ -14850,7 +14861,6 @@ impl Overlay {
             debug_episode: 0,
             inventory: false,
             inv_selected: 0,
-            carried_bins: Vec::new(),
             hover: None,
             hud: hud::Hud::default(),
             canvas: ui::Canvas::new(ui::CANVAS[0] as u32, ui::CANVAS[1] as u32),
@@ -15431,7 +15441,7 @@ fn ui_input(
                     overlay.dirty = true;
                 }
                 if keys.just_pressed(KeyCode::Enter)
-                    && let Some(bin) = overlay.carried_bins.get(overlay.inv_selected).copied()
+                    && let Some(bin) = overlay.hud.carried.get(overlay.inv_selected).copied()
                 {
                     if let Some(sim) = sim.as_deref() {
                         sim.world.borrow_mut().use_bin(bin);
@@ -26417,16 +26427,15 @@ fn health_follows_damage(
             overlay.dirty = true;
         }
     }
-    // The status bar's inventory strip: every bin the player holds, named by `misc\items.dat`. The
+    // The status bar's strip (`jkHudInv_Draw` `0x4094a0:27-66`): the activated powers in the
+    // table's order, then the activated items by bin. The inventory's selection walks this list,
+    // and using an entry needs its bin.
     if let Some(overlay) = overlay.as_mut() {
-        let carried = hud::carried(&rt.inv, &world.item_defs);
-        // The bin behind each carried entry, in the same order: using one needs its number.
-        overlay.carried_bins = world
-            .item_defs
-            .iter()
-            .filter(|def| rt.inv.get(&def.id).copied().unwrap_or(0.0).round() as i32 > 0)
-            .map(|def| def.id)
-            .collect();
+        let carried = hud::carried(
+            &world.item_defs,
+            |bin| rt.item_flags.get(&bin).copied().unwrap_or(0),
+            |bin| rt.is_inventory_activated(bin),
+        );
         if overlay.inv_selected >= carried.len() {
             overlay.inv_selected = carried.len().saturating_sub(1);
         }

@@ -15407,3 +15407,45 @@ variable set (`route-gate.ps1`, which runs the audio and encounter gates as prer
 gate 0 failures (oracle PASS, retail prefix 2 mismatches of 342); audio gate 1 drift, 0 failures,
 run alone too; encounter gate 0 drifts, 0 failures. No oracle moved: neither replay reads the
 slot. PR #260, stacked on #254 to #259.
+
+## The inventory strip lists the activated powers and items (backlog, tier 1 second pass)
+
+**The engine.** `jkHudInv_Draw` (`0x4094a0:27-66`) draws the strip in two loops, each stopping at
+`DAT_00553f6c = (height - 0x4c) / 0x1c` icons (`jkHudInv_LoadItemRes` `0x409cb0:167-168`) and
+stepping `0x1c` down from `y = 8` at `x = DAT_00553f68 = width - 0x20`. The first walks
+`DAT_00553f9c`, the list `jkHudInv_InitItems` (`0x409c10:19-44`) collects of every type whose word
+carries `0x8`, in the table's order: the force powers. The second walks the bins 0 to 199 for the
+word's `0x2`. In both a bin draws only while `sithInventory_IsInventoryActivated` (`0x4d2110`) is
+set (a registered bin whose activated bit is set, by `SetInvActivated` or `ActivateBin`) and the
+type has its icon at `+0x98`, which `jkHudInv_LoadItemRes` loads for a word with `0x2` or `0x8`
+and which is left at 0 when the file is missing. A count is no part of the strip.
+
+The shipped table settles what the two loops reach. The word `0x2` is on the items (`bactatank`,
+`irgoggles`, the keys, the field light, the wrenches, the CTF flags and keys) and on no weapon
+(`0x0a4`), so the second loop is the items, and the first row of this section called it the
+weapons. `item_bacta.cog` never activates its bin: a held bacta tank is the item walk's (PR #260)
+and not the strip's; `00_doorkey.cog`, `item_irgoggles.cog`, `item_fieldlight.cog` and the force
+powers do.
+
+**The port.** `carried` listed every bin with a count, in the table's order, as name and count,
+and `draw_carried` drew each with its icon at `width - 0x20` and `8 + n * 0x1c` without the cap and
+with the `8` unscaled; the inventory's `I` screen selected over the same list through a second
+copy, `Overlay::carried_bins`. `hud::carried` is now the list of bins over the runtime's words and
+`Runtime::is_inventory_activated`: the powers in the table's order, then the items by bin.
+`draw_carried` takes the first `strip_cap(height, scale)` of them that have an icon, skipping one
+without a step, and puts the first `scale * 8` down. `Hud::carried` is the bins, the inventory's
+selection walks it and `Enter` uses the bin it names; `carried_bins` is gone. The `--items` check
+registers the table's words, hands the player the bryar and activates the goggles: the strip lists
+`[41]`.
+
+**Teeth.** `the_strip_lists_the_activated_powers_then_the_items` holds the order (the table's
+before the bins', the items by bin), the activated gate and the weapon's absence;
+`the_strip_holds_one_icon_per_28_lines` holds `(height - 0x4c) / 0x1c` at both scales.
+
+**Not seen.** No windowed run was started; the `--hud` render is headless.
+
+**Checks.** Tests: 719 pass (718 and the two new ones, one replaced). `--items` passes. Headless,
+in a shell with no `BK_*` variable set (`route-gate.ps1`, which runs the audio and encounter gates
+as prerequisites): route gate 0 failures (oracle PASS, retail prefix 2 mismatches of 342); the
+audio gate passed as its prerequisite with 0 failures (1 drift run alone before this change);
+encounter gate 0 drifts, 0 failures. No oracle moved. PR #261, stacked on #254 to #260.
