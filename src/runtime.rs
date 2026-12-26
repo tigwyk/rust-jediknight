@@ -15134,6 +15134,149 @@ impl Runtime {
         self.queue_sound_class_entry(index, row, at, 1.0, SOURCE);
     }
 
+    /// `sithThing_SetPositionAndOrient` with the exit and entry either side of it, as
+    /// `sithCogFunctionThing_TeleportThing` and `sithCommand_Warp` (`0x4eea40:62-65`) both do: detach,
+    /// leave the old sector (its Cogs' `left`), take the pose and the new sector, enter it (`entered`).
+    fn place_thing(&mut self, thing: usize, pos: [f32; 3], pyr: [f32; 3], sector: i32) {
+        let previous = self.things.get(thing).and_then(|t| usize::try_from(t.sector).ok());
+        self.sith_thing_detach_thing(thing);
+        if let Some(t) = self.things.get_mut(thing) {
+            t.pos = pos;
+            t.pitch = pyr[0];
+            t.yaw = pyr[1];
+            t.roll = pyr[2];
+            t.sector = sector;
+            t.target = None;
+            t.path = PathState::default();
+            t.vel = [0.0; 3];
+        }
+        self.sync_script_collider(thing);
+        if let Ok(sector) = usize::try_from(sector) {
+            if previous != Some(sector) {
+                let messages = self.sector_messages(previous, None, Some(thing));
+                for (instance, label, link) in messages {
+                    let old = previous.unwrap_or(sector);
+                    self.pending_messages.push((instance, label, [0.0; 2], Some(link as i64),
+                        Some(SourceSender::new(SECTOR_SOURCE, old as i32, Some(thing)))));
+                }
+                self.queue_player_sector_entry(thing, sector);
+            }
+        }
+    }
+
+    /// The console commands `sithCommand_Startup` (`0x4edc10`) registers that the port has, in the
+    /// engine's order. The rest are the multiplayer tables (`players`, `ping`, `kick`, `tick`,
+    /// `session`), `trackshots`, and the debug toggles, whose words the port does not carry.
+    pub const CONSOLE_COMMANDS: [&'static str; 5] = ["coords", "help", "invul", "warp", "activate"];
+
+    /// `sithConsole_ExeCommand` (`0x4da000`): the line is lower-cased (`:14`), its first word names
+    /// the command (`:15-17`) and the rest, past the blanks, is its argument (`:19`); a known name
+    /// runs (`:20-22`) and an unknown one prints `Console command %s not recognized.` (`:23`). The
+    /// lines the engine prints come back, for the caller to show. `warp` finds its sector through
+    /// `sector_of`, the port's geometry living outside the runtime: the engine takes the first
+    /// sector in the world's order that holds the point (`0x4eea40:47-58`), the port the smallest.
+    pub fn sith_console_exe_command(
+        &mut self,
+        player: usize,
+        line: &str,
+        sector_of: &dyn Fn([f32; 3]) -> Option<usize>,
+    ) -> (bool, Vec<String>) {
+        let lower = line.to_ascii_lowercase();
+        let mut words = lower.split(' ').skip_while(|w| w.is_empty());
+        let name = words.next().unwrap_or("");
+        let rest = words.skip_while(|w| w.is_empty()).collect::<Vec<_>>().join(" ");
+        let pose = self.things.get(player).map(|t| (t.pos, [t.pitch, t.yaw, t.roll], t.sector));
+        let out = match name {
+            // `LAB_004ee960`: no world prints `No world.`, a thing outside every sector
+            // `Thing is not in world`, and otherwise the pose once: the position at `+0xb8`, the
+            // angles `rdMatrix_ExtractAngles34` reads from the orient at `+0x88`, and the sector.
+            "coords" => {
+                let Some(pose) = pose else {
+                    return (false, vec!["No world.".to_string()]);
+                };
+                if pose.2 < 0 {
+                    return (true, vec!["Thing is not in world".to_string()]);
+                }
+                vec![format!(
+                    "Pos: ({:.2}, {:.2}, {:.2}) PYR: ({:.2}, {:.2}, {:.2}) Sector: {}.",
+                    pose.0[0], pose.0[1], pose.0[2], pose.1[0], pose.1[1], pose.1[2], pose.2
+                )]
+            }
+            // `LAB_004da1d0`: a heading, then the registered names four to a line, `%-15s` each.
+            "help" => {
+                let mut lines = vec!["The following commands are available:".to_string()];
+                for row in Self::CONSOLE_COMMANDS.chunks(4) {
+                    lines.push(row.iter().map(|c| format!("{c:<15}")).collect());
+                }
+                lines
+            }
+            // `sithCommand_DebugMode` (`0x4edfc0`) case 5: the player's `AF_INVULNERABLE` (`+0x130`),
+            // set by `on` or `1`, cleared by `off` or `0`, left by any other word and toggled by
+            // none (`:64-76`); then `<name> is ON|OFF` (`:77-88`).
+            "invul" => {
+                if pose.is_none() {
+                    return (false, Vec::new());
+                }
+                let Some(t) = self.things.get_mut(player) else { unreachable!("a pose needs a thing") };
+                match rest.as_str() {
+                    "on" | "1" => t.type_flags |= AF_INVULNERABLE,
+                    "off" | "0" => t.type_flags &= !AF_INVULNERABLE,
+                    "" => t.type_flags ^= AF_INVULNERABLE,
+                    _ => {}
+                }
+                vec![format!("invul is {}", if t.type_flags & AF_INVULNERABLE != 0 { "ON" } else { "OFF" })]
+            }
+            // `sithCommand_Warp` (`0x4eea40`): no argument prints the format (`:29-32`); `sscanf` of
+            // six floats needs three (`:33-35`), the sixth brings the angles (`:36-46`); a point no
+            // sector holds prints `Position not in world` (`:59-61`), and otherwise the move.
+            "warp" => {
+                if pose.is_none() {
+                    return (false, vec!["No world.".to_string()]);
+                }
+                if rest.is_empty() {
+                    return (false, vec!["Format: WARP x y z".to_string()]);
+                }
+                let nums: Vec<f32> = rest
+                    .split_whitespace()
+                    .map(|w| w.parse::<f32>())
+                    .take_while(Result::is_ok)
+                    .map(Result::unwrap)
+                    .collect();
+                if nums.len() < 3 {
+                    return (false, Vec::new());
+                }
+                let pos = [nums[0], nums[1], nums[2]];
+                let pyr = if nums.len() == 6 { [nums[3], nums[4], nums[5]] } else { [0.0; 3] };
+                match sector_of(pos) {
+                    None => return (false, vec!["Position not in world".to_string()]),
+                    Some(sector) => self.place_thing(player, pos, pyr, sector as i32),
+                }
+                Vec::new()
+            }
+            // `sithCommand_Activate` (`0x4eeb90`): the bin's Cog gets `activated`, slot 0, when the
+            // bin is not negative, has a Cog and is available.
+            "activate" => {
+                if pose.is_none() {
+                    return (false, vec!["No world".to_string()]);
+                }
+                let bin: Option<i32> = rest.split_whitespace().next().and_then(|w| w.parse().ok());
+                let sent = bin
+                    .filter(|bin| *bin >= 0)
+                    .and_then(|bin| self.bin_cog(bin).map(|cog| (bin, cog)))
+                    .is_some_and(|(bin, cog)| {
+                        if !self.inventory_available(bin) {
+                            return false;
+                        }
+                        self.send_slot(cog, "activated", bin, player, 0);
+                        true
+                    });
+                return (sent, Vec::new());
+            }
+            other => return (false, vec![format!("Console command {other} not recognized.")]),
+        };
+        (true, out)
+    }
+
     /// A named shot's request on a new channel: volume 1.0, at the shot's position, on the shooter.
     /// `sithWeapon_WeaponFireProjectile` plays it with flags `0x180` (`0x4d45a0:81`): bound to the
     /// shooter, and following it.
@@ -19105,30 +19248,7 @@ impl Runtime {
                 else {
                     return Value::Nil;
                 };
-                let previous = self.things.get(thing).and_then(|t| usize::try_from(t.sector).ok());
-                self.sith_thing_detach_thing(thing);
-                if let Some(t) = self.things.get_mut(thing) {
-                    t.pos = from.0;
-                    t.pitch = from.1;
-                    t.yaw = from.2;
-                    t.roll = from.3;
-                    t.sector = from.4;
-                    t.target = None;
-                    t.path = PathState::default();
-                    t.vel = [0.0; 3];
-                }
-                self.sync_script_collider(thing);
-                if let Ok(sector) = usize::try_from(from.4) {
-                    if previous != Some(sector) {
-                        let messages = self.sector_messages(previous, None, Some(thing));
-                        for (instance, label, link) in messages {
-                            let old = previous.unwrap_or(sector);
-                            self.pending_messages.push((instance, label, [0.0; 2], Some(link as i64),
-                                Some(SourceSender::new(SECTOR_SOURCE, old as i32, Some(thing)))));
-                        }
-                        self.queue_player_sector_entry(thing, sector);
-                    }
-                }
+                self.place_thing(thing, from.0, [from.1, from.2, from.3], from.4);
                 Value::Nil
             }
             // `SetRespawnMask(player, mask)`: `sithCogFunctionPlayer_SetRespawnMask` writes the *player's*
@@ -28428,6 +28548,86 @@ mod tests {
         assert_eq!(rt.things[0].sound_replay_until, 660_000, "a named sound kept the actor's gate");
         rt.sith_sound_class_stop_sound(0, None);
         assert_eq!(rt.things[0].sound_replay_until, 0, "the all-modes call cleared it");
+    }
+
+    /// `sithConsole_ExeCommand` (`0x4da000`): the line is lower-cased, its first word names the
+    /// command and the rest is its argument; a known name runs and an unknown one prints
+    /// `Console command %s not recognized.` `coords` prints the pose (`LAB_004ee960`), `help` lists
+    /// the names (`LAB_004da1d0`), `invul` turns `AF_INVULNERABLE` (`0x4edfc0:64-88`), `warp` places
+    /// the player in the sector that holds the point (`0x4eea40:29-66`), and `activate` sends the
+    /// bin's Cog `activated` when the bin is available (`0x4eeb90`).
+    #[test]
+    fn the_console_runs_a_known_word_and_names_an_unknown_one() {
+        let mut rt = door_runtime();
+        let anywhere = |_: [f32; 3]| Some(9usize);
+        let nowhere = |_: [f32; 3]| None;
+        assert_eq!(
+            rt.sith_console_exe_command(0, "  COORDS  ", &anywhere),
+            (true, vec!["Pos: (0.00, 0.00, 0.00) PYR: (0.00, 0.00, 0.00) Sector: 7.".to_string()])
+        );
+        assert_eq!(
+            rt.sith_console_exe_command(0, "Foo Bar", &anywhere),
+            (false, vec!["Console command foo not recognized.".to_string()])
+        );
+        // A known word with a bad argument is the command's own silence.
+        assert_eq!(rt.sith_console_exe_command(0, "Warp Me", &anywhere), (false, vec![]));
+        // `help`: the heading, then the names four to a line, each 15 wide.
+        let (ran, lines) = rt.sith_console_exe_command(0, "HELP", &anywhere);
+        assert!(ran);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "The following commands are available:");
+        assert_eq!(lines[1].len(), 60);
+        assert_eq!(lines[1].split_whitespace().collect::<Vec<_>>(), ["coords", "help", "invul", "warp"]);
+        assert_eq!(lines[2].trim(), "activate");
+        // `invul`: toggled, set and cleared by name, left by another word.
+        let (_, said) = rt.sith_console_exe_command(0, "invul", &anywhere);
+        assert_eq!((rt.things[0].type_flags & AF_INVULNERABLE != 0, said), (true, vec!["invul is ON".to_string()]));
+        rt.sith_console_exe_command(0, "invul off", &anywhere);
+        assert_eq!(rt.things[0].type_flags & AF_INVULNERABLE, 0);
+        let (_, said) = rt.sith_console_exe_command(0, "invul 1", &anywhere);
+        assert_eq!((rt.things[0].type_flags & AF_INVULNERABLE, said), (AF_INVULNERABLE, vec!["invul is ON".to_string()]));
+        let (_, said) = rt.sith_console_exe_command(0, "invul maybe", &anywhere);
+        assert_eq!((rt.things[0].type_flags & AF_INVULNERABLE, said), (AF_INVULNERABLE, vec!["invul is ON".to_string()]));
+        let (_, said) = rt.sith_console_exe_command(0, "invul 0", &anywhere);
+        assert_eq!((rt.things[0].type_flags & AF_INVULNERABLE, said), (0, vec!["invul is OFF".to_string()]));
+        // `warp`: the format with no argument, silence under three numbers, and the sector's refusal.
+        assert_eq!(rt.sith_console_exe_command(0, "warp", &nowhere), (false, vec!["Format: WARP x y z".to_string()]));
+        assert_eq!(rt.sith_console_exe_command(0, "warp 1 2", &nowhere), (false, vec![]));
+        assert_eq!(rt.sith_console_exe_command(0, "warp 1 2 x 3 4 5", &nowhere), (false, vec![]));
+        assert_eq!(rt.sith_console_exe_command(0, "warp 1 2 3", &nowhere), (false, vec!["Position not in world".to_string()]));
+        assert_eq!((rt.things[0].pos, rt.things[0].sector), ([0.0; 3], 7), "a refused warp moved the player");
+        // Three numbers place with no angles, six bring them, and a fourth or fifth is ignored.
+        let pose = |rt: &Runtime| (rt.things[0].pos, [rt.things[0].pitch, rt.things[0].yaw, rt.things[0].roll], rt.things[0].sector);
+        assert_eq!(rt.sith_console_exe_command(0, "warp 1.5 -2 3", &anywhere), (true, vec![]));
+        assert_eq!(pose(&rt), ([1.5, -2.0, 3.0], [0.0; 3], 9));
+        assert_eq!(rt.sith_console_exe_command(0, "warp 0 0 0 10 20 30", &anywhere), (true, vec![]));
+        assert_eq!(pose(&rt), ([0.0; 3], [10.0, 20.0, 30.0], 9));
+        assert_eq!(rt.sith_console_exe_command(0, "warp 4 5 6 70", &anywhere), (true, vec![]));
+        assert_eq!(pose(&rt), ([4.0, 5.0, 6.0], [0.0; 3], 9));
+        // `activate`: a bin with no Cog, a negative bin and an unavailable one send nothing.
+        rt.pending_messages.clear();
+        assert_eq!(rt.sith_console_exe_command(0, "activate 5", &anywhere), (false, vec![]));
+        assert_eq!(rt.sith_console_exe_command(0, "activate -1", &anywhere), (false, vec![]));
+        rt.bin_cog_index.insert(5, 0);
+        assert_eq!(rt.sith_console_exe_command(0, "activate 5", &anywhere), (false, vec![]));
+        assert!(rt.pending_messages.is_empty());
+        rt.inv_available.insert(5, true);
+        assert_eq!(rt.sith_console_exe_command(0, "activate 5", &anywhere), (true, vec![]));
+        let sent: Vec<_> = rt
+            .pending_messages
+            .iter()
+            .map(|(instance, label, _, _, who)| (*instance, *label, who.map(|w| (w.source_type, w.source, w.sender))))
+            .collect();
+        assert_eq!(sent, [(0, "activated", Some((0, 5, 0)))], "slot 0, the bin, the player");
+        // No world: `coords` and `warp` say so their own way, `invul` is silent, and a player
+        // outside every sector is `coords`' own message.
+        rt.things[0].sector = -1;
+        assert_eq!(rt.sith_console_exe_command(0, "coords", &anywhere), (true, vec!["Thing is not in world".to_string()]));
+        rt.things.clear();
+        assert_eq!(rt.sith_console_exe_command(0, "coords", &anywhere), (false, vec!["No world.".to_string()]));
+        assert_eq!(rt.sith_console_exe_command(0, "warp 1 2 3", &anywhere), (false, vec!["No world.".to_string()]));
+        assert_eq!(rt.sith_console_exe_command(0, "activate 5", &anywhere), (false, vec!["No world".to_string()]));
+        assert_eq!(rt.sith_console_exe_command(0, "invul", &anywhere), (false, vec![]));
     }
 
     /// `sithSoundMixer_sub_4DD3F0` (`0x4dd3f0`): sixteen buffers in play, and the seventeenth sound
