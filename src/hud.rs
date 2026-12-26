@@ -36,12 +36,18 @@ pub struct Hud {
     pub ammo: i32,
     /// The field light is a two-frame toggle, not a meter.
     pub field_light: bool,
-    /// Super shields / force surge swap in the alternate fonts and the force frame.
+    /// `jkSetSuperFlags(2)`: the shield and health numbers draw in `ArmorNumsSuper.sft` instead of
+    /// their own fonts (`jkHud_Draw` `0x407c10:164-168`, `188-192`). No shipped script sets it.
     pub super_shields: bool,
     /// The reticle draws only from the POV camera on a living player (`jkHud_Draw` `00407c10:222`:
     /// camera type 1, the player's thing without `0x200`).
     pub crosshair: bool,
+    /// `jkSetSuperFlags(4)`, the crossbow's charge (`cog_pow_crossbow.cog`): the force meter gives
+    /// way to `stFrcSuper.bm`'s one frame (`jkHud_Draw` `0x407c10:140-155`).
     pub force_surge: bool,
+    /// `jkSetSuperFlags(1)`, the `power` pickup (`cog_pow_power.cog`): the ammo number draws in
+    /// `AmoNumsSuper.sft` (`jkHud_Draw` `0x407c10:204-210`).
+    pub super_ammo: bool,
     /// The force target's marker (`jkHud_Draw` `00407c10:246`): `None` while no Cog holds a target.
     pub target: Option<TargetMarker>,
     /// The item in hand, by its `misc\items.dat` name (`bryar_pistol`), and how many of
@@ -65,6 +71,7 @@ impl Default for Hud {
             super_shields: false,
             crosshair: true,
             force_surge: false,
+            super_ammo: false,
             target: None,
             // Weapons have no icon in `ui\bm\` (their readout is the ammo counter); the
             // bottom panel is for inventory items like keys and bacta tanks.
@@ -199,6 +206,16 @@ const NUMBERS: &[(&str, Panel, i32, i32)] = &[
     ("ui\\sft\\amonums.sft", Panel::Right, 13, 19),
 ];
 
+/// The font one of the three numbers draws in: its own, unless a super word swaps it, as
+/// `jkHud_Draw` does. `index` is `NUMBERS`' order.
+fn number_font(index: usize, hud: &Hud) -> &'static str {
+    match (index, hud.super_shields, hud.super_ammo) {
+        (0 | 1, true, _) => "ui\\sft\\armornumsuper.sft",
+        (2, _, true) => "ui\\sft\\amonumssuper.sft",
+        _ => NUMBERS[index].0,
+    }
+}
+
 /// Draw a script's message line across the top of the canvas, centred.
 ///
 /// `jkStringOutput` puts a line in the message area for a few seconds; the engine draws it with the
@@ -316,7 +333,8 @@ pub fn draw_selected(
     // Numbers: three digits, as `stdString_snprintf("%03d")` does in the engine.
     let fonts: Vec<Option<sft::Font>> = NUMBERS
         .iter()
-        .map(|(path, ..)| gobs.read(path).and_then(|d| sft::parse(&d)))
+        .enumerate()
+        .map(|(i, _)| gobs.read(number_font(i, hud)).and_then(|d| sft::parse(&d)))
         .collect();
     let values = [hud.health, hud.shields, hud.ammo];
     for (i, ((_, panel, x, y), font)) in NUMBERS.iter().zip(fonts.iter()).enumerate() {
@@ -632,6 +650,27 @@ mod tests {
         assert_eq!(items[0].max, 5);
         assert_eq!(items[1].id, 11);
         assert_eq!(ItemDef::icon(&items[1], 8), "ui\\bm\\icenerg8.bm");
+    }
+
+    /// `jkHud_Draw`'s three number fonts: each number's own, until a super word swaps it. Bit 2
+    /// (`jkSetSuperFlags(2)`) puts the shield and health numbers in `ArmorNumsSuper.sft`
+    /// (`0x407c10:164-168`, `188-192`), and bit 1 the ammo number in `AmoNumsSuper.sft`
+    /// (`0x407c10:204-210`). Bit 4 moves no number: it swaps the force meter's frame.
+    #[test]
+    fn a_super_word_swaps_its_number_font() {
+        let mut hud = Hud::default();
+        assert_eq!(number_font(0, &hud), "ui\\sft\\helthnum.sft");
+        assert_eq!(number_font(1, &hud), "ui\\sft\\armornum.sft");
+        assert_eq!(number_font(2, &hud), "ui\\sft\\amonums.sft");
+        hud.super_shields = true;
+        assert_eq!(number_font(0, &hud), "ui\\sft\\armornumsuper.sft");
+        assert_eq!(number_font(1, &hud), "ui\\sft\\armornumsuper.sft");
+        assert_eq!(number_font(2, &hud), "ui\\sft\\amonums.sft", "bit 2 leaves the ammo number alone");
+        hud.super_ammo = true;
+        assert_eq!(number_font(2, &hud), "ui\\sft\\amonumssuper.sft");
+        hud.super_shields = false;
+        assert_eq!(number_font(0, &hud), "ui\\sft\\helthnum.sft");
+        assert_eq!(number_font(2, &hud), "ui\\sft\\amonumssuper.sft", "bit 1 leaves the left panel alone");
     }
 
     #[test]

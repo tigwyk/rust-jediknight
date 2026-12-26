@@ -428,6 +428,20 @@ pub struct SoundClassRow {
     pub flags: u32,
 }
 
+/// What the status bar shows of the player, field for field as `Hud` draws it ([`Runtime::hud_readings`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HudReadings {
+    pub health: i32,
+    pub max_health: i32,
+    pub shields: i32,
+    pub battery: i32,
+    pub force: i32,
+    pub field_light: bool,
+    pub super_shields: bool,
+    pub force_surge: bool,
+    pub super_ammo: bool,
+}
+
 /// A mixer channel as the runtime can know it (`DAT_00836030`, stride 0x5c): the sound, the thing
 /// it is bound to (`0x80`; `None` for `sithSoundMixer_PlaySoundPos`), the class row that started it
 /// and the engine clock it ends at (`u32::MAX` for a loop). The app plays the request; the runtime
@@ -15032,11 +15046,16 @@ impl Runtime {
     }
 
     /// `sithInventory_GetInventory` (`0x4d1fc0`): a registered bin's amount, else 0.
-    fn inventory_amount(&self, bin: i32) -> f32 {
+    pub fn inventory_amount(&self, bin: i32) -> f32 {
         if !self.item_flags.contains_key(&bin) {
             return 0.0;
         }
         self.inv.get(&bin).copied().unwrap_or(0.0)
+    }
+
+    /// `sithInventory_IsInventoryActivated` (`0x4d2110`): a registered bin's activated bit.
+    pub fn is_inventory_activated(&self, bin: i32) -> bool {
+        self.bin_flag(bin, 1) && self.inv_activated.get(&bin) == Some(&true)
     }
 
     /// Point the player's current weapon at `bin` (`sithInventory_SetCurrentWeapon`, `0x4d1710`), and
@@ -18019,6 +18038,32 @@ impl Runtime {
     /// `SetInv(player, 60, value)`, with the bin's `items.dat` clamp.
     pub fn set_player_shields(&mut self, value: f32) {
         self.set_bin(SHIELDS_BIN, value);
+    }
+
+    /// The status bar's readings, as `jkHud_Draw` (`0x407c10:104-210`) takes them from the player:
+    /// the health, `ftol` of the thing's and held under `ftol` of its ceiling (`:176-186`); the
+    /// shields (bin `0x3c`, `:156-160`), the battery (bin `0xd`, `:105-111`) and the force pool (bin
+    /// `0xe`, `:130-135`), each `ftol` of the bin and held to 0..200, 0..200 and 0..400; the field
+    /// light, bin `0x2a` activated (`:122-128`); and the three super words of `jkGetSuperFlags`: bit
+    /// 2 swaps the shield and health numbers' font (`:164-168`, `188-192`), bit 4 the force meter's
+    /// frame (`:140`) and bit 1 the ammo number's (`:204-210`).
+    pub fn hud_readings(&self, player: usize) -> HudReadings {
+        let bin = |bin: i32, max: i32| self.inventory_amount(bin).trunc().clamp(0.0, max as f32) as i32;
+        let max_health = self.max_health(player, 100.0).trunc().max(0.0) as i32;
+        HudReadings {
+            health: self
+                .things
+                .get(player)
+                .map_or(0, |thing| thing.health.trunc().clamp(0.0, max_health as f32) as i32),
+            max_health,
+            shields: bin(0x3c, 200),
+            battery: bin(0xd, 200),
+            force: bin(0xe, 400),
+            field_light: self.is_inventory_activated(0x2a),
+            super_shields: self.super_flags & 2 != 0,
+            force_surge: self.super_flags & 4 != 0,
+            super_ammo: self.super_flags & 1 != 0,
+        }
     }
 
     pub fn carry(&self) -> CarryOver {
@@ -21370,9 +21415,7 @@ impl Runtime {
             "getlocalplayerthing" => Value::Num(self.player_thing() as f64),
             "getdifficulty" => Value::Num(f64::from(DIFFICULTY.load(std::sync::atomic::Ordering::Relaxed))),
             // `sithInventory_IsInventoryActivated` (`0x4d2110`): a registered bin's activated bit.
-            "isinvactivated" => Value::Num(
-                f64::from(u8::from(self.bin_flag(idx(1) as i32, 1) && self.inv_activated.get(&(idx(1) as i32)) == Some(&true))),
-            ),
+            "isinvactivated" => Value::Num(f64::from(u8::from(self.is_inventory_activated(idx(1) as i32)))),
             _ => Value::Num(0.0),
         }
     }
@@ -35088,6 +35131,54 @@ mod tests {
         rt.step(None, 0.1);
         assert!(rt.sound_loops.is_empty(), "a zero change cancelled the stop fade");
         assert_eq!(rt.sound_released, vec![one, kept]);
+    }
+
+    /// `jkHud_Draw`'s readings (`0x407c10:104-210`): the battery (bin `0xd`) and the force pool (bin
+    /// `0xe`) are `ftol` of the bin, held to 0..200 and 0..400, and an unregistered bin reads 0; the
+    /// field light is bin `0x2a` activated; and the three super words are `jkGetSuperFlags`' bits 2, 4
+    /// and 1.
+    #[test]
+    fn the_status_bar_reads_the_bins_and_the_super_words() {
+        let mut rt = door_runtime();
+        let player = rt.player_thing();
+        assert_eq!(
+            rt.hud_readings(player),
+            HudReadings {
+                health: 100,
+                max_health: 100,
+                shields: 0,
+                battery: 0,
+                force: 0,
+                field_light: false,
+                super_shields: false,
+                force_surge: false,
+                super_ammo: false,
+            },
+            "an unregistered bin reads 0"
+        );
+        for bin in [0xd, 0xe, 0x3c, 0x2a] {
+            rt.item_flags.insert(bin, 0);
+        }
+        rt.inv.insert(0xd, 250.0);
+        rt.inv.insert(0xe, 123.9);
+        rt.inv.insert(0x3c, 22.7);
+        assert_eq!((rt.hud_readings(player).battery, rt.hud_readings(player).force, rt.hud_readings(player).shields), (200, 123, 22), "ftol, then the clamp");
+        rt.inv.insert(0xd, -5.0);
+        rt.item_flags.insert(0x2a, 1);
+        rt.inv_activated.insert(0x2a, true);
+        rt.call("jkSetSuperFlags", &[super::Value::Num(7.0)]);
+        let readings = rt.hud_readings(player);
+        assert_eq!(
+            (readings.battery, readings.field_light, readings.super_shields, readings.force_surge, readings.super_ammo),
+            (0, true, true, true, true)
+        );
+        rt.call("jkClearSuperFlags", &[super::Value::Num(5.0)]);
+        let readings = rt.hud_readings(player);
+        assert_eq!((readings.super_shields, readings.force_surge, readings.super_ammo), (true, false, false), "bit 2 stays");
+        // The health is held under its ceiling: a thing at 150 under a ceiling of 120 reads 120.
+        rt.things[player].health = 150.0;
+        rt.things[player].max_health = 120.0;
+        assert_eq!((rt.hud_readings(player).health, rt.hud_readings(player).max_health), (120, 120));
     }
 
     /// `opendoors` (handler 0x50abc0) runs the **player's activate action** on the actor's own body:
