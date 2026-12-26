@@ -16133,3 +16133,59 @@ is not touched: `--audio-compare` of the new trace against `level1-audio-retail.
 three known `ambient_vol` rows and nothing else, and the encounter gate reads 0 drifts and 0
 failures, settled health 22.0 to retail's 22.3. Headless, in a shell with no `BK_*` variable set,
 `route-gate.ps1` 0 failures over the regenerated oracles.
+
+## The chain oracles of levels 2, 3, 4 and 6 are refreshed (15 November to now)
+
+**What they were.** `tools/parity/routetrace/level{2,3,4,6}-chain-port.tsv` are the port's own
+replays through each level's exit chain, a sample every 36 ticks, recorded on 15 November
+(`1e3e155`, #39) and never refreshed, while the route oracles were refreshed on 1 December
+(`cdcdd04`). Retail grades none of them: each is a regression oracle for the mechanics its
+provenance file names, and a difference says that two runs of the port differ, not which is right.
+
+**What moved each field.** A bisect of the port's own commits, one worktree per commit and the same
+replay, and the engine function each found change ports:
+
+- The body's rest and first steps in all four levels: level 2's `z` at rest, `-0.2063` to
+  `-0.2548` at ticks 36 to 108, and the first moves of levels 3, 4 and 6, date from #56 (16
+  November), one 3D `sithCollision_MoveThing` (`0x4e7950`) with `sithPhysics_UpdateAttachedThingPhysics`
+  (`0x4f7430`) steps 5 to 7 and the `sithPhysics_FindFloor` (`0x4f5550`) tail. The rest of level 3
+  (`y` 3.9619 to 4.0067) and of level 6 (`y` 38.2473 to 38.1427, `z` 1.0649 to 1.0933) dates from
+  #166 (4 December), the attached body's static drag (`0x4f7430:180-208` into `sithPhysics_ApplyDrag`
+  `0x4f5d50`), which stops a body the walk has released.
+- `landbasic01.wav@0.750` at tick 36 in all four: #105 (20 November), the world tick in the
+  engine's order (`sithUpdate` `0x4c4c00`: `sithThing_Update` `0x4cc1e0`, `sithThing_UpdateMove`
+  `0x4cc4c0`), after which the walker lands where it stands and the `landhard` row plays
+  (`sithSoundClass_PlayModeRandom` `0x4e6b70`).
+- Level 6's `played` at tick 72: #88 (19 November), the surface's `entered` at attach time
+  (`sithThing_AttachThingToSurface` `0x4cde80`, `sithCog_LinkCog` `0x4df610`).
+- Level 4's saber hum (`ambient`, `ambient_vol`) from tick 36, where the oracle had it from 144:
+  #157 (29 November), the world tick's remainders in weapons and bins (`sithUpdate` `0x4c4c00`)
+  `[inference: the arm inside the tick is named by that merge's list, not read again]`.
+- The footsteps `kwalk01`, `kylerun01` and `kylerun02`: #242 (24 December), the stride keys'
+  markers through `sithPuppet`'s callback (`LAB_004e4b10`) to the `lwalkhard`, `lrunhard` and
+  `rrunhard` rows (`sithSoundClass_PlayModeRandom` `0x4e6b70`).
+- The other one-shots' presence and gains: the listener is the placed camera (#273,
+  `sithSoundMixer_UpdatePlayingSoundPosition` `0x4dd190:23-29`, `sithSoundMixer_UpdateSoundPos`
+  `0x4dcc00:40-46`), a sound across the water line (#264, `0x4dd190:54-89`), the cap on buffers
+  (#270, #274, #276: `sithSoundMixer_sub_4DD3F0` `0x4dd3f0:17-78`, `sithSoundMixer_TickPlayingSound`
+  `0x4dc790:96-107`), the sector cross-fade (#263, `sithSoundMixer_Update` `0x4dc2f0:22-207`) and a
+  volume fade in play (#255, `0x4dc790:25-72`: level 4's `crowenginewhine02.wav`, the crow's
+  take-off that `04_endlevel.cog` raises over 8.7 s). Level 4's door foley (`df_door3-*.wav`)
+  dates from the foley ports before 1 December, by its column `[not bisected]`.
+- Level 2's `gotdisk` and `disk`: #277, `sithCogExec_ExecuteMessage` (`0x4e2350:12-14`). Its
+  `deadyees` timing, `level_end` and the fight's sounds: #278, `sithWeapon_WeaponFireProjectile`
+  (`0x4d45a0:49-53`) into `sithCollision_MoveThing` (`0x4e7950:251-260`).
+
+**Regenerated**, from this tree's replays: level 2, 40 of 1785 fields (`z` 3 rows, `vel_z` 1,
+`deadyees` 17, `level_end` 1, `sounds` 18); level 3, 36 rows of `x` and `y`, 3 of `z`, 19 of
+velocity and 4 of `sounds`; level 4, 39 rows of `y`, 35 each of `z`, `vel_z`, `ambient` and
+`ambient_vol`, 37 of `vel_y`, 3 of `x`, 1 of `vel_x` and 6 of `sounds`; level 6, 14 each of `x`,
+`y`, `z`, `vel_y` and `vel_z`, 5 of `vel_x`, `played` 1 and `sounds` 4.
+
+**Not heard.** No windowed run was started.
+
+**Checks.** Headless, in a shell with no `BK_*` variable set, `route-gate.ps1 -Manifest` on the four
+chains: 0 failures and 11 checks passed each, the events reading level 2 `gotdisk` 1.000,
+`deadyees` 4.000, `level_end` 1; level 3 `goal_done2` 1.000; level 4 `endthelevel` 1.000,
+`playonce` 1.000; level 6 `played` 1.000. Level 1's gate is this tree's, 0 failures (#278). No
+retail fixture was touched.
