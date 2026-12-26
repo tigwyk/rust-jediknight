@@ -115,8 +115,10 @@ each conversion: `fldcw [0x860802]` (round down), `[0x860804]` (truncate), `[0x8
 
 - `tools/parity/walk-preflight.ps1` captures the child's stderr. To see the `contain:` counts, run
   `bevi-knight.exe --walk <frames> --warp x,y,z,yaw 2>&1` directly.
-- `--walk all` asserts each `WALK_OFF_THE_EDGE` row in `src/main.rs`. The rows are port measurements
-  with no retail trace. A changed row needs the engine reason in its comment.
+- `--walk all` holds every level to three bounds: no body left in the void, a drop that leaves its
+  sector must be on the recorded `WALK_STRAY` list in `src/main.rs`, and the body must rest on the
+  level's floor in its walk's last second. There is no per-level drop table to re-record. A level
+  that trips a bound needs the engine reason in its comment.
 - The retail fixture for `walk9_spawn` covers only 0 to 3 s and stops before the level's walk-off. The
   port's trace continues into the fall. The z 20.7 on that leg is not a new regression.
 - `--faces-at` prints the containment result (`inside true/false`) for a point. Use it before you
