@@ -3539,6 +3539,10 @@ pub struct Runtime {
     pub ambient_playing: bool,
     /// `DAT_00836c04`: where `sithSoundMixer_sub_4DD3F0`'s next search for a channel to free starts.
     sound_victim_mark: usize,
+    /// The loops whose source is out of their box this frame. `sithSoundMixer_TickPlayingSound`
+    /// releases a channel's buffer when its distance passes its `maxRadius` (`0x4dc790:96-107`),
+    /// and a loop keeps its channel without one until it is back, so the cap does not count it.
+    pub sound_loops_out_of_box: Vec<usize>,
     /// Pending timers, summed — enough to show scripts driving a clock.
     pub timers: f32,
     pub inv: BTreeMap<i32, f32>,
@@ -4923,6 +4927,7 @@ impl Runtime {
             sound_bound: vec![None],
             ambient_playing: false,
             sound_victim_mark: 0,
+            sound_loops_out_of_box: Vec::new(),
             sound_fade: BTreeMap::new(),
             sound_stopping: BTreeSet::new(),
             sound_released: Vec::new(),
@@ -5814,7 +5819,8 @@ impl Runtime {
     fn take_sound_buffer(&mut self) -> bool {
         let now_ms = self.game_clock.as_millis() as u32;
         self.sound_channels.retain(|c| c.until == u32::MAX || now_ms < c.until);
-        if self.sound_channels.len() + usize::from(self.ambient_playing) < Self::MAX_SOUND_BUFFERS {
+        let buffers = self.sound_channels.iter().filter(|c| !self.sound_loops_out_of_box.contains(&c.channel)).count();
+        if buffers + usize::from(self.ambient_playing) < Self::MAX_SOUND_BUFFERS {
             return true;
         }
         let count = self.sound_channels.len();
@@ -18274,6 +18280,7 @@ impl Runtime {
         self.sound_bound.push(None);
         self.ambient_playing = false;
         self.sound_victim_mark = 0;
+        self.sound_loops_out_of_box.clear();
         self.sound_resets = self.sound_resets.wrapping_add(1);
         for saved in save.sound_loops.iter().flatten() {
             let handle = saved.sound.handle;
@@ -28688,6 +28695,16 @@ mod tests {
         let lone = play(&mut rt, 0);
         assert_ne!(play(&mut rt, 0), 0);
         assert_eq!(rt.sound_released, [lone]);
+        // A loop out of its box holds no buffer: fifteen one-shots and such a loop leave a slot,
+        // and the sixteenth one-shot plays without freeing anything.
+        let mut rt = fresh();
+        for _ in 0..Runtime::MAX_SOUND_BUFFERS - 1 {
+            assert_ne!(play(&mut rt, 0), 0);
+        }
+        let far = play(&mut rt, 1);
+        rt.sound_loops_out_of_box.push(far);
+        assert_ne!(play(&mut rt, 0), 0);
+        assert!(rt.sound_released.is_empty(), "a channel was freed under the cap");
     }
 
     /// `FUN_0050aa80`'s find is a **broadcast**: the branch clears the actor's awake bit, sets the
