@@ -16013,3 +16013,45 @@ under-water absorption to match; and the port has no A3D. A low-pass of the port
 feature, not a port.
 
 **Checks.** None: a reading and docs only. PR #275.
+
+## The cap on sounds is the player's `numChannels` (backlog, tier 1 second pass)
+
+**The engine.** `DAT_0054a680`, the count `sithSoundMixer_sub_4DD3F0` (`0x4dd3f0:17`),
+`sithSoundMixer_PlaySound` (`0x4db4f0:75`) and `sithSoundMixer_PlaySoundThing` (`0x4dba60:136`)
+hold a new sound to, is 16 in the image. `Main_Startup` (`0x401000:103`) calls `jkGuiSound_Startup`
+(`0x410d70`), which reads the registry's `numChannels` (`0x528420`) over it (`:16`) through
+`wuRegistry_GetInt` (`0x50f100`): the key `wuRegistry_Startup` (`0x50eeb0`) opened at `0x401000:83`,
+`Software\LucasArts Entertainment Company\JediKnight\v1.0` (`0x5250d4`) under `HKEY_LOCAL_MACHINE`,
+and the value's four bytes whatever its type, the default when it is not there. The sound setup
+shows it on a slider as the count less 8 (`jkGuiSound_Show` `0x410e70:20`) and stores it back plus 8
+(`:33`); the slider's record (`0x527f28`, its value at `+0x10`) holds 0 and 16 beside the value, so
+the count runs from 8 to 24 `[inference: the two bounds are read from the record, not from the
+draw code]`. `Main_Shutdown` (`0x401370:32`) calls `jkGuiSound_Shutdown` (`0x410e30`), which saves
+it (`:11`) as four bytes of type 3 (`wuRegistry_SaveInt` `0x50f040`).
+
+**The port.** `Runtime::sound_buffers` replaces `Runtime::MAX_SOUND_BUFFERS`: `Runtime::new` gives
+the static 16 (`DEFAULT_SOUND_BUFFERS`), and the live game reads the player's value into it where
+it builds the level's `Sim`, once a run (`sound_buffers` in `main.rs`). `gamepath::num_channels`
+runs `reg query` on that key with `/reg:32`, since the engine is a 32-bit program and its `Software`
+is the 64-bit view's `WOW6432Node`, and `registry_line_int` reads the value's line as
+`wuRegistry_GetInt` reads the value: `REG_BINARY` as four bytes little-endian, which is what the
+engine's save leaves (`17000000` on this machine), and `REG_DWORD` as its `0x` figure, which is
+what a value made by hand in the registry editor is. A negative value is none, as in the engine.
+Nothing is written: the port has no sound setup, so the value never changes under it, and the
+shutdown's save has nothing to save. The `--run` and `--walk all` sweeps keep the default.
+
+**Teeth.** `the_cap_is_the_player_s_num_channels`: with two buffers the third sound frees the
+first, and with none no sound plays, since `DAT_0054a680 <= DAT_00836be8` then holds for an empty
+mixer that has nothing to free. `registry_integer_lines_are_read_as_four_bytes`: `17000000` and
+`0x17` both read 23; a `REG_SZ` line and the key's own line read nothing. The first draft split
+`reg`'s packed hex on spaces and read nothing from the real line; that test caught it.
+
+**Not heard.** No windowed run was started.
+
+**Checks.** Tests: 729 pass. A throwaway test, deleted, read this machine's registry through
+`sound_buffers`: 23, where the port had held 16; the retail captures were taken on this machine by
+an engine that reads the same value. `--quicksave` passes headless. Headless, in a shell with no
+`BK_*` variable set, and so replaying with 23: `route-gate.ps1` 0 failures (oracle PASS; its
+difference from the retail trace reported, not failed); its prerequisites pass, audio gate door
+oracle PASS and encounter 0 drifts, 0 failures. No oracle moved: no committed scene reaches
+seventeen sounds. PR #276.
