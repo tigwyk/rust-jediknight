@@ -235,10 +235,11 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
 The three subsystems `sithCamera`, `jkHud` and `sithSound` were read whole on 2026-12-25 (98 functions
 in `decomp/`: 18 camera, 23 HUD and 57 sound; 61 of the 98 were cited by nothing in `src/`, and the
 sixteen `rdCamera_*` files and `rdThing_SetCamera` were sorted with the camera) and compared with the
-port, as tier 1 was. Nothing here is ported. Each row names the engine function and lines that own the
-behaviour, what the port does instead, and a size (S an afternoon, M a few days). Ordered by what a
-player notices. The constants were read from the image, not from a capture. Nothing in `src/` changed
-with this section.
+port, as tier 1 was. Each row names the engine function and lines that own the behaviour, what the
+port did instead, and a size (S an afternoon, M a few days). Ordered by what a player notices. The
+constants were read from the image, not from a capture. Every row is ported since (PRs #255 to #274,
+each with a progress-log section), none of it heard or seen in a windowed run; the one row left open
+is a question for the user, the A3D listener property `stdSound_IA3D_idk` sets.
 
 | Item | Engine | Size |
 |---|---|---|
