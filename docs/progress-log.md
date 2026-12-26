@@ -16055,3 +16055,33 @@ an engine that reads the same value. `--quicksave` passes headless. Headless, in
 difference from the retail trace reported, not failed); its prerequisites pass, audio gate door
 oracle PASS and encounter 0 drifts, 0 failures. No oracle moved: no committed scene reaches
 seventeen sounds. PR #276.
+
+## A message the script does not handle runs nothing (level 2's chain oracle)
+
+**The engine.** `sithCogExec_ExecuteMessage` (`0x4e2350:12-14`) reads the script's message table
+at `script + 0x38 + id * 0xc` and runs nothing unless the entry is above `-1`. The table holds an
+event's id for each message the script declares and `-1` for every other id, so a message the
+script does not declare is never run.
+
+**The port.** `Cog::label_for_message_id` matched the `message:` list by engine id and then fell
+back to the list's position (`self.messages().nth(id)`), which is how the port delivered messages
+before the ids existed. The fallback is gone. It ran the wrong message whenever a script declares
+fewer messages than the ids it receives: `pow_datadisk.cog` declares `touched`, `taken`,
+`shutdown` and `skill`, and the `removed` (`sithThing_DestroyThing`, `0x4cc7a0`) that follows the
+take matched no id of its own, so it ran the third message declared, `shutdown`, whose
+`SetInv(player, bin, 0)` emptied the data disk the `taken:` line had just filled. Level 2's chain
+oracle read `gotdisk` 0 and `disk` 0. `pickedup`, a shipped script's own name that no retail table
+lists, resolves by id no more; `00_backpack.cog` reaches it with `call`, by name.
+
+**Teeth.** `a_message_the_script_does_not_handle_runs_nothing` in `src/cog.rs`: with `touched`,
+`taken`, `shutdown` and `skill` declared in that order, `removed` and `killed` name nothing, and
+the four declared names still resolve.
+
+**Not heard.** No windowed run was started.
+
+**Checks.** Tests: 730 pass. Headless, in a shell with no `BK_*` variable set: `route-gate.ps1` on
+level 1, 0 failures (oracle PASS; audio gate door oracle PASS, encounter 0 drifts, 0 failures).
+Level 2's chain gate (`-Manifest tools/parity/routes/level2-chain-manifest.tsv`): determinism and
+required fields PASS, and its last row records `gotdisk` 1.000 and `disk` 1, where the port recorded
+0. It still fails on `deadyees` 0.000 against the oracle's 4.000, which the next change closes: a
+shot born outside its own sector. No oracle moved in this change.

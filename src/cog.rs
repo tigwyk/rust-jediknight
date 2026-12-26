@@ -86,8 +86,8 @@ impl SymKind {
 /// `blocked` 5, `entered` 6 … `taken` 26, `user0` 27 … `user7` 34, `newplayer` 35, `fire` 36,
 /// `join` 37, `leave` 38, `splash` 39, `trigger` 40. So `SendMessage(GetMasterCOG(), user0)` is
 /// `SendMessage(cog, 27)` on the stack, and a receiver matches its `message:` list by id rather than by
-/// position. `pickedup` is a shipped script's own name and appears in no retail table, so it — and
-/// anything else unlisted — stays on the positional fallback in [`Cog::label_for_message_id`].
+/// position. `pickedup` is a shipped script's own name and appears in no retail table, so it never
+/// resolves by id: `00_backpack.cog` reaches it with `call`, by name.
 pub fn message_id(name: &str) -> Option<i32> {
     MESSAGE_IDS
         .iter()
@@ -306,12 +306,13 @@ impl Cog {
     }
 
     /// The label a numeric message id names, for the pumps: the receiver's `message:` list is matched
-    /// by engine id, and a name the enum does not cover still falls back to the old positional reading
-    /// (`message: list index == id`), which is how this port delivered messages before the ids existed.
+    /// by engine id. `sithCogExec_ExecuteMessage` (`0x4e2350`) indexes the script's message table by
+    /// the id, and an id the script does not handle is `-1` there, so nothing runs. The port used to
+    /// fall back to the list's position instead: the `removed` that destroys a taken item reached the
+    /// third message `pow_datadisk.cog` declares, `shutdown`, which emptied the data disk's bin.
     pub fn label_for_message_id(&self, id: usize) -> Option<String> {
         self.messages()
             .find(|m| message_id(&m.name) == Some(id as i32))
-            .or_else(|| self.messages().nth(id))
             .map(|m| m.name.clone())
     }
 
@@ -2322,8 +2323,29 @@ end
         // By id: `user0` is declared second, so a positional reading would answer `timer`.
         assert_eq!(cog.label_for_message_id(27).as_deref(), Some("user0"));
         assert_eq!(cog.label_for_message_id(4).as_deref(), Some("timer"));
-        // A name with no engine id still falls back to the positional reading.
-        assert_eq!(cog.label_for_message_id(0).as_deref(), Some("timer"));
+        // An id the script does not handle names nothing: the engine's table holds `-1` there
+        // (`sithCogExec_ExecuteMessage`, `0x4e2350`).
+        assert_eq!(cog.label_for_message_id(2), None, "`removed` is not declared");
+    }
+
+    /// `sithCogExec_ExecuteMessage` (`0x4e2350`) runs a message only through the script's table, by
+    /// id. `pow_datadisk.cog` declares `touched`, `taken`, `shutdown` and `skill`, in that order; the
+    /// `removed` (`sithThing_DestroyThing`, `0x4cc7a0`) that follows the take matched no id of its
+    /// own, and the positional reading sent it to the third message declared, `shutdown`, whose
+    /// `SetInv(player, bin, 0)` emptied the data disk the `taken:` line above had just filled.
+    #[test]
+    fn a_message_the_script_does_not_handle_runs_nothing() {
+        let cog = parse(
+            "symbols\nint bin=45\nmessage touched\nmessage taken\nmessage shutdown\nmessage skill\nend\n\
+             code\nshutdown:\n\treturn;\ntouched:\n\treturn;\ntaken:\n\treturn;\nskill:\n\treturn;\nend\n",
+        )
+        .expect("parses");
+        assert_eq!(cog.label_for_name("touched").as_deref(), Some("touched"));
+        assert_eq!(cog.label_for_name("taken").as_deref(), Some("taken"));
+        assert_eq!(cog.label_for_name("shutdown").as_deref(), Some("shutdown"));
+        assert_eq!(cog.label_for_name("skill").as_deref(), Some("skill"));
+        assert_eq!(cog.label_for_name("removed"), None, "`removed` ran the third message declared");
+        assert_eq!(cog.label_for_name("killed"), None);
     }
 
     /// `sithCog_Startup` registers the message names globally, so a script that never declares
