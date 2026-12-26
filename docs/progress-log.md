@@ -15230,3 +15230,52 @@ window, and no windowed run was started.
 variable set (`route-gate.ps1`, which runs the audio and encounter gates as prerequisites): route
 gate 0 failures (oracle PASS, retail prefix 2 mismatches of 342); audio gate 1 drift, 0 failures;
 encounter gate 0 drifts, 0 failures.
+
+## The external camera is the engine's camera 1 (backlog, tier 1 second pass)
+
+**The engine.** `sithCamera_Startup` (`0x4c4de0:13-15`) gives camera 1, type 4, the offset
+`(0, -0.2, 0.06)`. `sithCamera_Update`'s type-4 case (`0x4c56b0:111-153`) builds the focus's matrix
+from the thing's own and its head angles (`rdMatrix_PreRotate34`), puts its translation at the
+thing's position and, for an actor or the player, the eye offset at `thing + 0x168`
+(`rdMatrix_PostTranslate34`). A first `sithCamera_SearchSectorInRadius` from the thing's position to
+that point gives the camera its sector. The camera matrix is a copy of the focus's, moved by the
+entry's offset in its own frame (`rdMatrix_PreTranslate34`: 0.2 back along the look and 0.06 up),
+then turned by `rdMatrix_LookAt` to look from its position back at the focus. A second
+`sithCamera_SearchSectorInRadius`, from the focus to the camera (radius 0.02, flags `0x2200`),
+pulls the camera in to the first surface between them. The decompiler shows the first search's
+target as an uninitialised local. In the image it is the translation column of the focus matrix,
+which the three matrix calls have just written (`0x4c58e3`, `0x4c58f7`, `0x4c5918`); the decompiler
+types that 12-float block as 9 dwords, so the column falls outside what it calls the matrix.
+
+**The port.** The third person was the port's own: `camera_placement` set the eye 3 units behind
+the focus along the aim, at eye height, looking along the aim; `draw_player_body` hid the body
+within 0.6 of the camera; and `place_camera` added the velocity lean to every player view. Now
+`camera_placement` keeps the aim before the shake's angles turns it, since case 4 reads the head
+angles alone, and puts the eye at the focus plus 0.06 of the frame's up minus `Chase::length` of
+the aim, with the look back at the focus. `Chase::length` defaults to the engine's 0.2
+(`EXTERNAL_BACK`; `BK_CHASE_DIST` still overrides it) and the rise is `EXTERNAL_RISE`. The lean is
+applied to no view with a `pull_focus`, so neither the external camera nor the death camera has it:
+`0x4c56b0:82-92` gives the roll to camera mode 1 alone. `draw_player_body` draws the body at any
+distance when camera 1 is current or the rig is toggled, and keeps the 0.6 rule for a script's
+camera.
+
+**Why the body can draw.** `ky.3do`'s `k_head` mesh has 29 vertices within about 0.01 of its
+centre, which the hierarchy puts 0.007 above the eye offset; the camera sits 0.2 behind the eye and
+0.06 above it, outside the head. Pulled into the head, the camera is within the engine's near plane
+(1/64, 0.0156) of every face of it.
+
+**Teeth.** `the_external_camera_backs_off_and_looks_back`: looking along +Y with a boom of 3, the
+eye is `(0, -3, 0.06)` from the focus and the look is that negated and normalised; pitched 45
+degrees up, the frame's up is `(0, -s, s)`; the shake's angles leave the pose unchanged.
+`scripted_focus_is_boomed_in_third_person` holds a scripted focus's case. `--controls` and
+`--camera-pull` call the same placement and pass headlessly.
+
+**Seen.** Not on screen: `--shot` needs a window, and no windowed run was started. A headless
+`BK_CHASE=1 BK_CAMERA_TRACE=1` run of level 1's start asked for a point 0.21 from the eye, look z
+-0.287 (`0.06 / 0.209`), and the booth's wall behind the spawn pulled the camera in to 0.063
+(surface 3304).
+
+**Checks.** Tests: 709 pass. Headless, in a shell with no `BK_*` variable set (`route-gate.ps1`,
+which runs the audio and encounter gates as prerequisites): route gate 0 failures (oracle PASS,
+retail prefix 2 mismatches of 342); audio gate 1 drift, 0 failures; encounter gate 0 drifts, 0
+failures. No trace reads the camera pose.

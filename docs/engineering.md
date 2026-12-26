@@ -912,10 +912,12 @@ The camera is no longer a design choice: every number below came out of `JK.EXE`
   applies the same eye offset and then `sithCamera_SearchSectorInRadius` (`0x4c6050`): normalise
   focus→camera, cast with radius `0x3ca3d70a` (0.02), and **rewrite the camera position to the
   first hit**. `collide::camera_pull` is that routine — the sector walk follows the adjoins, and
-  the returned contact point *is* the camera, not a radius short of it. The port's boom is 3.0
-  units (`BK_CHASE_DIST`), toggled with `V` and started on with `BK_CHASE=1`; `--camera-pull`
+  the returned contact point *is* the camera, not a radius short of it. The port's boom is the
+  engine's, 0.2 behind the eye and 0.06 above it, looking back at the eye (`BK_CHASE_DIST`
+  overrides the 0.2), toggled with `V` and started on with `BK_CHASE=1`; `--camera-pull`
   casts sixteen directions from level 1's largest sector and asserts every pulled camera is
-  nearer than the boom, and that a `1e-4` boom is returned exactly where it was asked.
+  nearer than the boom and the rise together, and that a `1e-4` boom is returned exactly where it
+  was asked.
   (`C` is now only an alias for the same `CameraMode`; both keys use
   `camera_placement`, and the chase's pull-in and the drawn body belong to that one state.)
 - **The body in that view is an actor, not a special case.** `spawn_models` spawns the local
