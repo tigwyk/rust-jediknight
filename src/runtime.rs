@@ -15076,11 +15076,21 @@ impl Runtime {
         self.things[index].pos = spawn;
         // `sithCollision_MoveThing` enters each sector the way to the muzzle crosses
         // (`0x4e7950:156-185`): a muzzle across a doorway is born in the far sector, where the
-        // shot's own sweep then starts instead of freezing outside its shooter's.
-        if let Some(solids) = self.solids.as_ref()
-            && let Some(sector) = solids.sector_at(spawn, 0.0)
-        {
-            self.things[index].sector = sector as i32;
+        // shot's own sweep then starts instead of freezing outside its shooter's. It ends the move
+        // in a sector that holds the muzzle, and undoes it when none does (`:251-260`): the shot
+        // stays at the start, in the shooter's sector. The holding test is `sithIntersect_IsSphereInSector`,
+        // whose hull is bounded by the sector's open portals; `sector_at` tests the solid planes
+        // alone, so it read a muzzle beside a doorway as the room behind it, where the shot's
+        // every move was then undone.
+        if let Some(solids) = self.solids.as_ref() {
+            let holds = |at: usize| at < solids.sectors.len() && solids.inside_sector_with_gates(at, spawn, 0.0, self.gates());
+            match usize::try_from(sector).ok().filter(|&at| holds(at))
+                .or_else(|| solids.sector_for_body(spawn).filter(|&at| holds(at)))
+            {
+                Some(born) => self.things[index].sector = born as i32,
+                None => spawn = start,
+            }
+            self.things[index].pos = spawn;
         }
         self.register_collision_thing(index);
         // `sithWeapon_WeaponFireProjectile`'s **player-only pre-sweep**: when the shooter is the local
@@ -22169,6 +22179,69 @@ mod tests {
         assert!((vel[0] - 4.0 / length).abs() < 1e-3 && (vel[1] - 16.0 / length).abs() < 1e-3, "vel {vel:?}");
         let shot = rt.fire_toward(0, &bolt, 0.0, None, None, None, None, None, None).expect("projectile");
         assert_eq!(rt.things[shot].vel, [0.0, 4.0, 0.0], "a shot without the flag keeps its aim");
+    }
+
+    /// `sithCollision_MoveThing` (`0x4e7950:251-260`) ends a shot's move to its muzzle in the
+    /// sector that holds the muzzle, judged by `sithIntersect_IsSphereInSector` (`0x507f30`) at
+    /// radius 0, and undoes the move when no sector does. A sector's hull is bounded by its open
+    /// portals; its solid planes alone are not. 02narshadda's corridor `624` lies behind a portal
+    /// beside the player's own room, so a muzzle there read as inside `624`: born outside its own
+    /// sector, the shot's every move was undone.
+    #[test]
+    fn a_shot_is_born_in_the_sector_that_holds_its_muzzle() {
+        let mut rt = door_runtime();
+        add_spawn_slots(&mut rt, 3);
+        let plane = |normal: [f32; 3], point: [f32; 3]| crate::collide::Plane { normal, point, surface: usize::MAX };
+        // Room 0 is `x -1..1` and corridor 1 `x 1..1.2`, both `y -1..1` and `z 0..2`, joined by the
+        // portal at `x = 1`: adjoin row 0 on the room's side, row 1 on the corridor's, both open.
+        let (floor, ceiling) = (plane([0.0, 0.0, -1.0], [0.0, 0.0, 0.0]), plane([0.0, 0.0, 1.0], [0.0, 0.0, 2.0]));
+        let (south, north) = (plane([0.0, -1.0, 0.0], [0.0, -1.0, 0.0]), plane([0.0, 1.0, 0.0], [0.0, 1.0, 0.0]));
+        let room = vec![floor, ceiling, south, north, plane([-1.0, 0.0, 0.0], [-1.0, 0.0, 0.0])];
+        let corridor = vec![floor, ceiling, south, north, plane([1.0, 0.0, 0.0], [1.2, 0.0, 0.0])];
+        let (west, east) = (plane([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]), plane([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]));
+        let solid = |p: &crate::collide::Plane| crate::collide::ContainPlane { normal: p.normal, point: p.point, surfflags: 0x4, adjoin: -1 };
+        let open = |p: &crate::collide::Plane, adjoin: i32| crate::collide::ContainPlane { normal: p.normal, point: p.point, surfflags: 0, adjoin };
+        let mouth = vec![[1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 2.0], [1.0, -1.0, 2.0]];
+        let portal = |adjoin: usize, link: usize, normal: [f32; 3]| crate::collide::Portal { adjoin, link, verts: mouth.clone(), normal, point: [1.0, 0.0, 0.0] };
+        rt.solids = Some(std::sync::Arc::new(crate::collide::Solids {
+            sectors: vec![room.clone(), corridor.clone()],
+            hull: vec![room.iter().cloned().chain([east]).collect(), corridor.iter().cloned().chain([west]).collect()],
+            containment: vec![
+                room.iter().map(&solid).chain([open(&east, 0)]).collect(),
+                corridor.iter().map(&solid).chain([open(&west, 1)]).collect(),
+            ],
+            boxes: vec![None, None],
+            adjoin_flags: vec![2, 2],
+            portals: vec![vec![portal(1, 0, [1.0, 0.0, 0.0])], vec![portal(0, 1, [-1.0, 0.0, 0.0])]],
+            // The corridor's sphere is the smaller, so a point beside the doorway is nearest it.
+            spheres: vec![([0.0, 0.0, 1.0], 1.8), ([1.1, 0.0, 1.0], 1.5)],
+            ..Default::default()
+        }));
+        rt.things[0].pos = [0.5, 0.0, 1.0];
+        rt.things[0].sector = 0;
+        rt.things[0].yaw = 0.0;
+        rt.things[0].pitch = 0.0;
+        rt.things[0].head_pitch = 0.0;
+        let bolt = "+bryarbolt".to_string();
+        rt.template_vel.insert(bolt.clone(), [0.0, 4.0, 0.0]);
+        rt.template_damage.insert(bolt.clone(), 12.0);
+        let born = |rt: &mut Runtime, offset: f32| {
+            let shot = rt.fire_toward(0, &bolt, 0.0, None, None, None, Some([offset, 0.0, 0.0]), None, None).expect("projectile");
+            (rt.things[shot].sector, rt.things[shot].pos)
+        };
+        // 0.4 to the right of a shooter at `x 0.5`: the muzzle at `x 0.9` is the room's, 0.1 short
+        // of the portal, though the corridor's walls go on to contain it.
+        let (sector, pos) = born(&mut rt, 0.4);
+        assert_eq!(sector, 0, "a muzzle beside the doorway was born in the corridor behind it");
+        assert!((pos[0] - 0.9).abs() < 1e-5 && pos[1] == 0.0 && pos[2] == 1.0, "muzzle {pos:?}");
+        // 0.6: across the portal, at `x 1.1` inside the corridor, which alone holds it.
+        let (sector, pos) = born(&mut rt, 0.6);
+        assert_eq!(sector, 1, "a muzzle across the doorway was not born in the corridor");
+        assert!((pos[0] - 1.1).abs() < 1e-5, "muzzle {pos:?}");
+        // 2.0 to the left: `x -1.5`, behind the room's west wall, where no sector holds it. The
+        // move is undone: the shot stays where it was created, in the shooter's sector.
+        let (sector, pos) = born(&mut rt, -2.0);
+        assert_eq!((sector, pos), (0, [0.5, 0.0, 1.0]), "a muzzle no sector holds was not undone");
     }
 
     /// `sithControl_PlayerLook`'s recentre (`0x4d8f40`): walking forward levels the look once.
