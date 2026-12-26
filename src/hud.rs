@@ -397,9 +397,79 @@ const NUMBERS: &[(&str, Panel, i32, i32)] = &[
 /// `jkHud_Draw` does. `index` is `NUMBERS`' order.
 fn number_font(index: usize, hud: &Hud) -> &'static str {
     match (index, hud.super_shields, hud.super_ammo) {
-        (0 | 1, true, _) => "ui\\sft\\armornumsuper.sft",
-        (2, _, true) => "ui\\sft\\amonumssuper.sft",
+        (0 | 1, true, _) => SUPER_SHIELDS_FONT,
+        (2, _, true) => SUPER_AMMO_FONT,
         _ => NUMBERS[index].0,
+    }
+}
+
+const SUPER_SHIELDS_FONT: &str = "ui\\sft\\armornumsuper.sft";
+const SUPER_AMMO_FONT: &str = "ui\\sft\\amonumssuper.sft";
+
+/// The HUD's art and fonts, read from the install once: `jkHud_Open` (`0x407560`) loads the status
+/// bar's bitmaps and its number fonts when the HUD opens, and `jkHudInv_LoadItemRes` (`0x409cb0`)
+/// the item art and `misc\items.dat` once a level. None of it changes while the game runs, so the
+/// draws read this and not the GOB. The 8-bit pair, for the port's indexed canvas.
+pub struct Art {
+    /// [`PIECES`], in its order; a bitmap the install lacks is `None`, and its draw is skipped.
+    pieces: Vec<Option<bm::Bm>>,
+    /// The slot's brackets: `icbrack8.bm` for an item, `forcebrack8.bm` for a power.
+    brackets: [Option<bm::Bm>; 2],
+    /// `IcDefau8.bm`, the icon of a type with none of its own.
+    default_icon: Option<bm::Bm>,
+    /// The number fonts by name: [`NUMBERS`]' three, then the two a super word swaps in.
+    number_fonts: Vec<(&'static str, Option<sft::Font>)>,
+    /// `helthnum.sft`, which draws an item's count.
+    count_font: Option<sft::Font>,
+    /// `misc\items.dat`.
+    defs: Vec<ItemDef>,
+    /// Each definition's own icon, `ui\bm\ic%.5s8.bm`.
+    icons: Vec<Option<bm::Bm>>,
+}
+
+impl Art {
+    pub fn load(gobs: &gob::GobSet) -> Art {
+        let defs = gobs
+            .read("misc\\items.dat")
+            .map(|d| items(&String::from_utf8_lossy(&d)))
+            .unwrap_or_default();
+        let number_fonts = NUMBERS
+            .iter()
+            .map(|(name, _, _, _)| (*name, load_font(gobs, name)))
+            .chain([(SUPER_SHIELDS_FONT, load_font(gobs, SUPER_SHIELDS_FONT)), (SUPER_AMMO_FONT, load_font(gobs, SUPER_AMMO_FONT))])
+            .collect();
+        Art {
+            pieces: PIECES.iter().map(|piece| load(gobs, piece.name)).collect(),
+            brackets: [load(gobs, bracket_name(ITEM_CLASS)), load(gobs, bracket_name(POWER_CLASS))],
+            default_icon: load(gobs, "ui\\bm\\icdefau8.bm"),
+            number_fonts,
+            count_font: load_font(gobs, "ui\\sft\\helthnum.sft"),
+            icons: defs.iter().map(|def| load(gobs, &def.icon(8))).collect(),
+            defs,
+        }
+    }
+
+    /// The bracket's cell count, which `jkHudInv_Draw` reads at `bitmap + 0x64` to step its frame.
+    pub fn bracket_cells(&self, class: i32) -> usize {
+        self.brackets[usize::from(class == POWER_CLASS)].as_ref().map_or(0, |bm| bm.cells.len())
+    }
+
+    /// The font one of the three numbers draws in: [`number_font`]'s choice, loaded.
+    fn number_font(&self, index: usize, hud: &Hud) -> Option<&sft::Font> {
+        let name = number_font(index, hud);
+        self.number_fonts.iter().find(|(n, _)| *n == name).and_then(|(_, font)| font.as_ref())
+    }
+
+    /// A bin's icon: its type's own for the types `jkHudInv_LoadItemRes` loads one for (word `0x2`
+    /// or `0x8`; a weapon has none), else the default's first cell.
+    fn icon(&self, bin: i32, flags: u32) -> Option<&bm::Cell> {
+        let own = (flags & 0xa != 0)
+            .then(|| self.defs.iter().position(|def| def.id == bin))
+            .flatten()
+            .and_then(|at| self.icons.get(at))
+            .and_then(Option::as_ref)
+            .or(self.default_icon.as_ref())?;
+        own.cells.first()
     }
 }
 
@@ -426,8 +496,8 @@ const MESSAGE_SCALE: i32 = 2;
 
 /// Draw the status bar onto a canvas `width` wide: the two panels at the screen's corners
 /// with the meters and numbers inside them.
-pub fn draw(canvas: &mut Canvas, gobs: &gob::GobSet, palette: &[[u8; 3]; 256], hud: &Hud) {
-    draw_selected(canvas, gobs, palette, hud, None, false);
+pub fn draw(canvas: &mut Canvas, art: &Art, palette: &[[u8; 3]; 256], hud: &Hud) {
+    draw_selected(canvas, art, palette, hud, None, false);
 }
 
 /// The status bar, with the carried strip's selection lit: `selected` indexes `hud.carried`,
@@ -437,7 +507,7 @@ pub fn draw(canvas: &mut Canvas, gobs: &gob::GobSet, palette: &[[u8; 3]; 256], h
 /// and a gate can count them.
 pub fn draw_selected(
     canvas: &mut Canvas,
-    gobs: &gob::GobSet,
+    art: &Art,
     palette: &[[u8; 3]; 256],
     hud: &Hud,
     selected: Option<usize>,
@@ -445,11 +515,11 @@ pub fn draw_selected(
 ) {
     // The scroll strip runs down the right edge underneath the status panel, so it is
     // drawn first.
-    draw_carried(canvas, gobs, palette, hud, selected, open);
+    draw_carried(canvas, art, palette, hud, selected, open);
     let (mut left_y, mut right_x, mut right_y) = (0, 0, 0);
     // Panels first: the meters are positioned relative to them.
-    for piece in PIECES.iter().filter(|p| matches!(p.kind, Kind::Panel)) {
-        let Some(file) = load(gobs, piece.name) else { continue };
+    for (piece, file) in PIECES.iter().zip(&art.pieces).filter(|(p, _)| matches!(p.kind, Kind::Panel)) {
+        let Some(file) = file else { continue };
         let Some(cell) = file.cells.first() else { continue };
         let x = match piece.panel {
             Panel::Left => 0,
@@ -476,8 +546,8 @@ pub fn draw_selected(
         }
     };
 
-    for piece in PIECES.iter().filter(|p| !matches!(p.kind, Kind::Panel)) {
-        let Some(file) = load(gobs, piece.name) else { continue };
+    for (piece, file) in PIECES.iter().zip(&art.pieces).filter(|(p, _)| !matches!(p.kind, Kind::Panel)) {
+        let Some(file) = file else { continue };
         if file.cells.is_empty() {
             continue;
         }
@@ -518,14 +588,9 @@ pub fn draw_selected(
     }
 
     // Numbers: three digits, as `stdString_snprintf("%03d")` does in the engine.
-    let fonts: Vec<Option<sft::Font>> = NUMBERS
-        .iter()
-        .enumerate()
-        .map(|(i, _)| gobs.read(number_font(i, hud)).and_then(|d| sft::parse(&d)))
-        .collect();
     let values = [hud.health, hud.shields, hud.ammo];
-    for (i, ((_, panel, x, y), font)) in NUMBERS.iter().zip(fonts.iter()).enumerate() {
-        let Some(font) = font else { continue };
+    for (i, (_, panel, x, y)) in NUMBERS.iter().enumerate() {
+        let Some(font) = art.number_font(i, hud) else { continue };
         let text = if values[i] == -999 {
             ":::".to_string()
         } else {
@@ -550,11 +615,7 @@ pub fn draw_selected(
     if let Some(marker) = &hud.target {
         draw_target(canvas, palette, marker);
     }
-    let defs = gobs
-        .read("misc\\items.dat")
-        .map(|d| items(&String::from_utf8_lossy(&d)))
-        .unwrap_or_default();
-    draw_item(canvas, gobs, palette, hud.slot_draw.as_ref(), &defs);
+    draw_item(canvas, art, palette, hud.slot_draw.as_ref());
 }
 
 /// The aiming reticle: four bars in colormap entry 0x30, from 6 to 18 units out, which is
@@ -604,10 +665,6 @@ fn bracket_name(class: i32) -> &'static str {
     if class == POWER_CLASS { "ui\\bm\\forcebrack8.bm" } else { "ui\\bm\\icbrack8.bm" }
 }
 
-/// The bracket's cell count, which `jkHudInv_Draw` reads at `bitmap + 0x64` to step its frame.
-pub fn bracket_cells(gobs: &gob::GobSet, class: i32) -> usize {
-    load(gobs, bracket_name(class)).map_or(0, |bm| bm.cells.len())
-}
 
 /// The count an item's icon draws (`0x4094a0:149-166`, for the types with bit `0x2`): `None` under
 /// two rounds; otherwise the first three characters of `%d`, at `0x12` for one digit and at `0xe`
@@ -623,13 +680,7 @@ fn count_text(count: i32) -> Option<(String, i32)> {
 
 /// The item slot, `jkHudInv_Draw` (`0x4094a0:134-265`): the bracket of the class with its frame,
 /// then each listed bin's icon and, for an item, its count.
-fn draw_item(
-    canvas: &mut Canvas,
-    gobs: &gob::GobSet,
-    palette: &[[u8; 3]; 256],
-    draw: Option<&SlotDraw>,
-    defs: &[ItemDef],
-) {
+fn draw_item(canvas: &mut Canvas, art: &Art, palette: &[[u8; 3]; 256], draw: Option<&SlotDraw>) {
     let Some(draw) = draw else { return };
     let width = canvas.width as i32;
     let height = canvas.height as i32;
@@ -638,8 +689,9 @@ fn draw_item(
     // the bottom.
     let slot_x = (width - 24 * scale) >> 1;
     let slot_y = height - 36 * scale;
-    if let Some(cell) =
-        load(gobs, bracket_name(draw.class)).and_then(|bm| bm.cells.into_iter().nth(draw.bracket_frame))
+    if let Some(cell) = art.brackets[usize::from(draw.class == POWER_CLASS)]
+        .as_ref()
+        .and_then(|bm| bm.cells.get(draw.bracket_frame))
     {
         // `:150-151`: the bracket centred on the box. Its interior is opaque black, so the icons
         // go over it.
@@ -647,19 +699,13 @@ fn draw_item(
         let y = height - ((cell.height as i32 - 24) >> 1) * scale - 36 * scale;
         canvas.blit_indexed([x, y], cell.width, cell.height, &cell.pixels, palette, scale);
     }
-    let font = load_font(gobs, "ui\\sft\\helthnum.sft");
+    let font = art.count_font.as_ref();
     for entry in &draw.entries {
         let x = slot_x + entry.x_offset * scale;
         // `:137-148`: the type's icon, `ui\bm\ic%.5s8.bm` for the types `jkHudInv_LoadItemRes`
         // loads one for (word `0x2` or `0x8`: the items and the powers; a weapon has none and
         // takes the default), else `IcDefau8.bm`; frame 0 at the box's corner.
-        let icon = (entry.flags & 0xa != 0)
-            .then(|| defs.iter().find(|def| def.id == entry.bin).map(|def| def.icon(8)))
-            .flatten()
-            .and_then(|name| load(gobs, &name))
-            .or_else(|| load(gobs, "ui\\bm\\icdefau8.bm"))
-            .and_then(|bm| bm.cells.into_iter().next());
-        if let Some(cell) = icon {
+        if let Some(cell) = art.icon(entry.bin, entry.flags) {
             canvas.blit_indexed([x, slot_y], cell.width, cell.height, &cell.pixels, palette, scale);
         }
         if entry.flags & 2 != 0
@@ -677,18 +723,7 @@ fn draw_item(
 /// drawn round it, and `open` marks the strip while the inventory is open. The engine frames the
 /// selected item the same way; the box is the port's because the inventory screen's own art is
 /// drawn by `jkHudInv` code this tree does not carry.
-fn draw_carried(
-    canvas: &mut Canvas,
-    gobs: &gob::GobSet,
-    palette: &[[u8; 3]; 256],
-    hud: &Hud,
-    selected: Option<usize>,
-    open: bool,
-) {
-    let defs = gobs
-        .read("misc\\items.dat")
-        .map(|d| items(&String::from_utf8_lossy(&d)))
-        .unwrap_or_default();
+fn draw_carried(canvas: &mut Canvas, art: &Art, palette: &[[u8; 3]; 256], hud: &Hud, selected: Option<usize>, open: bool) {
     // `jkHudInv_LoadItemRes` `0x409cb0:167-168`: the icons hang `0x20` in from the right edge.
     let x = canvas.width as i32 - 0x20 * HUD_SCALE;
     let cap = strip_cap(canvas.height as i32, HUD_SCALE);
@@ -708,8 +743,13 @@ fn draw_carried(
         if shown as usize >= cap {
             break;
         }
-        let Some(item) = defs.iter().find(|def| def.id == *bin) else { continue };
-        let Some(cell) = load(gobs, &icon_for(&defs, &item.name)).and_then(|f| f.cells.first().cloned())
+        let Some(cell) = art
+            .defs
+            .iter()
+            .position(|def| def.id == *bin)
+            .and_then(|at| art.icons.get(at))
+            .and_then(Option::as_ref)
+            .and_then(|bm| bm.cells.first())
         else {
             continue;
         };
@@ -736,15 +776,6 @@ fn draw_carried(
         canvas.blit_indexed([x, y], cell.width, cell.height, &cell.pixels, palette, HUD_SCALE);
         // `jkHudInv_Draw`'s carried-list loop copies only the icon (`stdDisplay_VBufferCopy`); the
         // count is drawn beside the *selected* item's row further down, which `draw_item` does.
-    }
-}
-
-/// An item's icon: `jkHudInv_LoadItemRes`'s `ui\bm\ic%.5s%d.bm` on the `items.dat` record's
-/// own name (`0x409cb0:94-107`); a name the table does not carry takes the same rule.
-fn icon_for(defs: &[ItemDef], name: &str) -> String {
-    match defs.iter().find(|d| d.name == name) {
-        Some(def) => def.icon(8),
-        None => format!("ui\\bm\\ic{}{}.bm", name.chars().take(5).collect::<String>(), 8),
     }
 }
 
