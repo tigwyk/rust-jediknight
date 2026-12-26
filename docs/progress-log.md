@@ -15130,3 +15130,52 @@ numbering.
 encounter gate 0 drifts, 0 failures. No oracle moved: level 1's route fades and stops no scripted
 loop, so the gates say that nothing else broke and nothing about this change. **Not heard on
 screen**: no run listened for a faded loop.
+
+## A short sound class row takes the engine's defaults (backlog, tier 1 second pass)
+
+**The engine.** `sithSoundClass_LoadEntry` (`004e67d0`) needs a mode name and a wav (`1 < argc`),
+gives the row flag `0x40`, `minRadius 0.5`, `maxRadius 2.5` and `maxVolume 1.0` (`:62-65`), and
+then lets the optional columns replace them one by one: the flags from the third token (`:66-68`,
+`sscanf` with `%x`), the minimum radius from the fourth, the maximum from the fifth and the volume
+from the sixth (`:69-78`). A token that does not parse leaves the default. The reader is
+`stdConffile_ReadArgsFromStr` (`0x431550`): a `strtok` over comma, space, tab, newline and return,
+so an empty column between two values collapses and `argc` is the count of tokens that remain. No
+shipped row has a comma. In the install's 105 `.snd` files there are 1976 rows: 75 stop at two
+tokens, 312 at three, 1342 at five, 86 at six, and the rest carry more.
+
+**The port.** `snd::parse` read a missing column as `0`, `0.0`, `0.0`. That did more than the backlog
+row said. With a maximum radius of 0, the listener's cull in `sithSoundMixer_PlaySoundThing`
+(`004dba60:36-47`) refused every non-looping class row whose thing was not on the listener, so the
+196 three-token `0x0` rows, the 75 two-token rows and the 103 rows flagged `0x10000` or `0x14000`
+were silent in the port, and the looped ones never faded. The parser now reads the engine's four
+defaults. `fade`'s count of rows that never fade falls from 475 to 88, the rows that write equal
+radii in so many words.
+
+**What moved in the port oracles, and why.** Level 1's audio route plays six one-shots it did not:
+`i00gr11z.wav` at tick 182, from `gr.snd`'s `curious` row (flags `0x010000`, three tokens), and
+`reeyee02.wav` at ticks 213, 243, 365, 395 and 579, from `rystr.snd`'s `alert` row (flags
+`0x014000`, three tokens). Each takes the default radii, so the cull passes within 2.5 and the ramp
+of `sithSoundMixer_UpdateSoundPos` (`0x4dcc00:53-62`) gives the gain at the thing's distance: 0.747
+at 0.509, 0.750 at 0.147, 0.376 and 0.179, 0.198 at 1.850 and 0.451 at 0.939. Retail's trace
+carries the same wavs in the same windows: `i00gr11z.wav@0.742` at tick 216 and `reeyee02.wav@0.127`
+at tick 360. `tools/parity/audiotrace/level1-audio-schedule.tsv` gains those six rows and
+`level1-audio-port.tsv` its four windows (216, 252, 396, 612); nothing else was written to them.
+Two schedule lines differ from the committed oracle by less than the gate's 0.02 (tick 468
+`shothit02.wav` 0.4029 against 0.4031; tick 678 `kbodyhit01.wav` 0.3648 against 0.3710, the
+listener's facing having moved). They differ the same way with the old defaults on this tree, so
+this change did not move them, and they stay as committed. No retail fixture was touched.
+
+**Teeth.** `a_short_row_takes_the_engines_defaults`: a two-token row reads `0x40`, 0.5, 2.5 and
+1.0; a three-token row keeps its own flags with the default radii; an unreadable flag is not
+replaced; at the default radii a sound is whole at 0.5, half gone at 1.5 and gone at 2.5.
+`BK_SOUND_TRACE` now also prints each sound the AI hears (`thing N is heard to R at T ms`). On
+this route only the player raises a sound event, 26 of them, and the player's class `ky.snd` has
+seven short rows, five swim strokes and two saber deflections, none of them played in the cantina;
+the actor rows that changed raise no event, because the awareness arm is the player's and a path
+mover's (`004dba60:56-59`).
+
+**Checks.** Tests: 707 pass. Headless, in a shell with no `BK_*` variable set
+(`route-gate.ps1`, which runs the audio and encounter gates as prerequisites): route gate 0 failures
+(oracle PASS, retail prefix 2 mismatches of 342); audio gate 1 drift, 0 failures, the same
+`ambient_vol` at tick 180 as before; encounter gate 0 drifts, 0 failures. **Not heard on screen.**
+The three gates cover level 1's route: the other levels' short rows are unheard by any gate.
