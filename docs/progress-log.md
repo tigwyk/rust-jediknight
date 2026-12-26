@@ -15891,3 +15891,74 @@ shell with no `BK_*` variable set (`route-gate.ps1`, which runs the audio and en
 prerequisites): route gate 0 failures (oracle PASS, retail prefix 2 mismatches of 342); the audio
 and encounter gates pass as its prerequisites (encounter 0 drifts, 0 failures). No oracle moved.
 PR #272, stacked on #254 to #271.
+
+## The mixer listens from the placed camera (backlog, tier 1 second pass)
+
+**The engine.** The mixer's listener is `DAT_0082f104`, the current `sithCamera`, which
+`sithCamera_SetCurrentCamera` (`0x4c5420:19`) and `CycleCamera` (`0x4c54d0:24`) write and
+`sithCamera_RenderScene` (`0x4c5fd0:9-11`) renders: camera 1, the external camera, when it is
+current, and a scripted or the death camera when one of those is. Its `rdCamera` at `+0x34` is
+where the reads come from: `sithSoundMixer_UpdateSoundPos` pans a channel by the first row and
+takes its forward from the second (`0x4dcc00:40-46`), and `sithSoundMixer_UpdatePlayingSoundPosition`
+measures a channel from the camera's position at `+0x64` (`0x4dd190:27-36`) and from the thing's
+live position at `+0xb8` unless the channel's flags carry `0x40` (`:23-29`; the fixed channel keeps
+its own, `:43-46`).
+
+**The port.** Two readings were wrong. The listener was the player's eye and
+`camera_aim(yaw.to_radians(), pitch.to_radians())` of a body whose angles are already degrees, which
+turned the aim to within three degrees of `+Y` whatever the view, so the behind-attenuation of every
+`0x4000` one-shot followed a direction the player was not looking. And a thing-bound one-shot was
+played at the thing's position when it was queued, a frame stale, which put the player's own steps
+0.011 to 0.02 behind the listener and read them at 0.525 to 0.744 where retail's door trace has
+0.750. Now `ListenerFrame` is the camera `place_camera` placed (its position, forward and right),
+read by `play_requested_sounds`, which runs after it, and then by `sound_channels_follow_their_fades`
+and `play_script_loops`; `listener_frame` is the stand-in for a frame that placed no camera, with
+the body's true aim. A thing's one-shot plays at the thing's live position, as the fades already
+followed it. The sector ambient still follows the player's sector.
+
+**Teeth.** No new test: the readings are the replay's. The route gate caught the first fix at once
+(10 of 1204 fields), and the trace showed why: the steps' gains, with `listener_frame`'s aim at
+`(0.018, 0.9998)` beside the camera's `(0.866, 0.500)`.
+
+**Port oracles regenerated**, in the change that moved them, never a retail fixture. In
+`level1-route-port.tsv`, `level1-audio-port.tsv` and `level1-audio-door-port.tsv`, the `sounds`
+column: the player's own `kwalk01.wav`, `kylerun01.wav`, `kylerun02.wav` and `landbasic01.wav` move
+from 0.525 to 0.744 to 0.750, by the live position of `sithSoundMixer_UpdatePlayingSoundPosition`
+(`0x4dd190:23-29`); the `0x4000` one-shots off the player (`trprsht1.wav`, `reeyee02.wav`,
+`shothit02.wav`, `i00gr11z.wav`, `walkmetaldry01.wav`) take their behind-attenuation from the view's
+direction (`sithSoundMixer_UpdateSoundPos` `0x4dcc00:40-46`). In `level1-audio-schedule.tsv`, the
+`gain`, `distance` and `forward` of the same rows.
+
+**Not heard.** No windowed run was started, so the third-person and death-camera listener was not
+listened to.
+
+**Checks.** Tests: 727 pass. `--quicksave` passes headless. Headless, in a shell with no `BK_*`
+variable set, over the regenerated oracles: `route-gate.ps1` 0 failures (oracle PASS; retail prefix
+2 mismatches of 342, as before); the audio gate: port oracle PASS, one-shot oracle PASS (41 events),
+door oracle PASS, and 1 drift from retail, the known `ambient_vol` at ticks 108 to 180, with no
+attenuated sound against retail; the encounter gate 0 drifts, 0 failures. PR #273, stacked on #254
+to #272.
+
+## A loop out of its box holds no buffer (backlog, tier 1 second pass)
+
+**The engine.** `sithSoundMixer_TickPlayingSound` (`0x4dc790`) measures a channel whose buffer is
+in play or absent, and a loop (`0x1`) among them (`:87-95`); when its distance passes its
+`maxRadius` (`:96`) it resets and releases the buffer, clears the buffer's flag and counts it down
+(`:97-104`), and a loop returns there with its channel and its volume (`:105-107`), taking another
+buffer through `sithSound_LoadData` when it is back inside (`:141`).
+
+**The port.** `play_script_loops` already ended the loop's player out of range and started it again
+in range, at the channel's volume; what #270 missed is the count: its loop was a buffer wherever its
+source was. The loops out of their box are now reported in `Runtime::sound_loops_out_of_box` each
+frame, and `take_sound_buffer` counts the others. A restore clears the list.
+
+**Teeth.** `the_mixer_plays_sixteen_sounds_at_once_and_frees_the_first_freeable`: fifteen one-shots
+and a loop marked out of its box take fifteen buffers, and the sixteenth one-shot plays without
+freeing anything.
+
+**Not heard.** No windowed run was started.
+
+**Checks.** Tests: 727 pass. `--quicksave` passes headless. Headless, in a shell with no `BK_*`
+variable set: `route-gate.ps1` 0 failures (oracle PASS, retail prefix 2 mismatches of 342); the
+audio and encounter gates pass as its prerequisites (encounter 0 drifts, 0 failures). No oracle
+moved. PR #274, stacked on #254 to #273.
