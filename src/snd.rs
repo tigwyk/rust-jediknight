@@ -31,10 +31,20 @@ pub struct Entry {
 }
 
 /// The mixer's final scale. `sithSoundMixer_UpdateSoundPos` writes
-/// `BufferSetVolume(clamp(v, 0, 1) * 0.75)`, so a sound at full volume plays at 0.75.
+/// `BufferSetVolume(clamp(v, 0, 1.5) * 0.75)`, so a sound at full volume plays at 0.75.
 pub const FINAL_SCALE: f32 = 0.75;
 /// How much a sound behind the listener is pulled down: `(1 - -dot * 0.3) * v`.
 pub const REAR_PAN: f32 = 0.3;
+/// A channel whose flags carry neither `0x40` (a fixed position) nor `0x80` (bound to a thing) is
+/// never placed or attenuated after it plays: `sithSoundMixer_TickPlayingSound` returns before
+/// `sithSoundMixer_UpdatePlayingSoundPosition` (`0x4dc790:91-99`).
+pub const POSITIONAL: u32 = 0xc0;
+/// `0x40`: the channel keeps the position it was played at; without it, a channel bound to a thing
+/// follows the thing each frame (`sithSoundMixer_UpdatePlayingSoundPosition` `0x4dd190:22-56`).
+pub const FIXED: u32 = 0x40;
+/// `0x4`: the channel neither pans nor loses volume for being behind (`sithSoundMixer_UpdateSoundPos`
+/// `0x4dcc00:33-49`).
+pub const NO_PAN: u32 = 0x4;
 
 /// How far into its fade a sound at `distance` is: 0 inside `min_radius`, 1 at
 /// `max_radius`, linear between. This is the engine's own ramp
@@ -50,21 +60,36 @@ pub fn fade(distance: f32, min_radius: f32, max_radius: f32) -> f32 {
     ((distance - min_radius) / span).clamp(0.0, 1.0)
 }
 
-/// A sound's linear volume at `distance`, `forward` being the dot of the listener's facing
-/// and the direction to the sound: negative means behind.
-pub fn volume(base: f32, distance: f32, min_radius: f32, max_radius: f32, forward: f32) -> f32 {
+/// `sithSoundMixer_UpdatePlayingSoundPosition` (`0x4dd190:47-88`): the distance and the unit
+/// direction a channel reads each frame from `delta`, its source less the listener. Inside the box
+/// of half-size `max_radius` they are the length of `delta` and its direction; outside it the
+/// distance is `max_radius + 1.0`, which the ramp takes to silence, and the direction is left
+/// where it was. A `delta` with no length gives no direction either: the zero vector.
+pub fn measure(delta: [f32; 3], max_radius: f32) -> (f32, [f32; 3]) {
+    if delta.iter().any(|v| v.abs() > max_radius) {
+        return (max_radius + 1.0, [0.0; 3]);
+    }
+    let d = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+    (d, (d > 1e-4).then(|| [delta[0] / d, delta[1] / d, delta[2] / d]).unwrap_or([0.0; 3]))
+}
+
+/// A sound's linear volume at `distance`, `forward` being the dot of the listener's look and the
+/// direction to the sound: negative means behind. `sithSoundMixer_UpdateSoundPos` (`0x4dcc00:33-59`,
+/// the mixer's 2D path): a sound behind loses `dot * 0.3` of its volume unless `flags` carry `0x4`,
+/// the ramp takes its share, and what is left is clamped to 1.5 and scaled by 0.75.
+pub fn volume(base: f32, distance: f32, min_radius: f32, max_radius: f32, forward: f32, flags: u32) -> f32 {
     let mut v = base;
-    if forward < 0.0 {
+    if flags & NO_PAN == 0 && forward < 0.0 {
         v *= 1.0 - -forward * REAR_PAN;
     }
     v *= 1.0 - fade(distance, min_radius, max_radius);
-    v.clamp(0.0, 1.0) * FINAL_SCALE
+    v.clamp(0.0, 1.5) * FINAL_SCALE
 }
 
 impl Entry {
-    /// This entry's volume at a distance, using its own shipped radii and `maxVolume`.
+    /// This entry's volume at a distance, using its own shipped radii, `maxVolume` and flags.
     pub fn volume_at(&self, distance: f32, forward: f32) -> f32 {
-        volume(self.max_volume, distance, self.min_radius, self.max_radius, forward)
+        volume(self.max_volume, distance, self.min_radius, self.max_radius, forward, self.playflags)
     }
 }
 
@@ -99,7 +124,7 @@ pub fn parse(text: &str) -> Vec<Entry> {
 
 #[cfg(test)]
 mod tests {
-    use super::{fade, parse, volume, FINAL_SCALE};
+    use super::{NO_PAN, fade, measure, parse, volume, FINAL_SCALE};
 
     #[test]
     fn the_fade_ramp_is_the_engines() {
@@ -120,15 +145,32 @@ mod tests {
     #[test]
     fn volume_falls_off_and_a_sound_behind_is_quieter() {
         // `ShotHit02.wav` ships as min 0.1 / max 1.5 / maxVolume 0.8.
-        let near = volume(0.8, 0.1, 0.1, 1.5, 1.0);
-        let far = volume(0.8, 0.8, 0.1, 1.5, 1.0);
-        let gone = volume(0.8, 1.5, 0.1, 1.5, 1.0);
+        let near = volume(0.8, 0.1, 0.1, 1.5, 1.0, 0);
+        let far = volume(0.8, 0.8, 0.1, 1.5, 1.0, 0);
+        let gone = volume(0.8, 1.5, 0.1, 1.5, 1.0, 0);
         assert!((near - 0.8 * FINAL_SCALE).abs() < 1e-6, "{near}");
         assert!(far < near && far > gone, "{far} should sit between");
         assert_eq!(gone, 0.0);
         // Behind the listener: `1 - 1 * 0.3` of the same distance.
-        let behind = volume(0.8, 0.1, 0.1, 1.5, -1.0);
+        let behind = volume(0.8, 0.1, 0.1, 1.5, -1.0, 0);
         assert!((behind - near * 0.7).abs() < 1e-6, "{behind}");
+        // `0x4`: a sound behind loses nothing (`sithSoundMixer_UpdateSoundPos` `0x4dcc00:33-49`).
+        assert!((volume(0.8, 0.1, 0.1, 1.5, -1.0, NO_PAN) - near).abs() < 1e-6);
+        // The clamp is 1.5: a volume above one keeps the extra.
+        assert!((volume(1.2, 0.1, 0.1, 1.5, 1.0, 0) - 1.2 * FINAL_SCALE).abs() < 1e-6);
+    }
+
+    /// `sithSoundMixer_UpdatePlayingSoundPosition` (`0x4dd190:47-88`): inside the box of half-size
+    /// maxRadius the distance is the length of the offset and the direction its unit vector; on
+    /// leaving the box the channel reads `maxRadius + 1.0` and keeps no direction.
+    #[test]
+    fn the_distance_is_measured_inside_a_box() {
+        let (d, dir) = measure([3.0, 4.0, 0.0], 10.0);
+        assert_eq!(d, 5.0);
+        assert!((dir[0] - 0.6).abs() < 1e-6 && (dir[1] - 0.8).abs() < 1e-6, "{dir:?}");
+        assert_eq!(measure([10.0, 0.0, 0.0], 10.0).0, 10.0, "the wall of the box is inside it");
+        assert_eq!(measure([0.0, 0.0, -10.5], 10.0), (11.0, [0.0; 3]), "one axis past the box");
+        assert_eq!(measure([0.0, 0.0, 0.0], 10.0), (0.0, [0.0; 3]), "no offset, no direction");
     }
 
     #[test]
@@ -167,8 +209,8 @@ mod tests {
         );
         assert_eq!((rows[2].playflags, rows[2].min_radius, rows[2].max_radius), (0x40, 1.0, 2.5));
         // At the default radii a sound is whole inside 0.5, half gone at 1.5 and gone at 2.5.
-        assert_eq!(volume(1.0, 0.5, 0.5, 2.5, 1.0), FINAL_SCALE);
-        assert!((volume(1.0, 1.5, 0.5, 2.5, 1.0) - 0.5 * FINAL_SCALE).abs() < 1e-6);
-        assert_eq!(volume(1.0, 2.5, 0.5, 2.5, 1.0), 0.0);
+        assert_eq!(volume(1.0, 0.5, 0.5, 2.5, 1.0, 0), FINAL_SCALE);
+        assert!((volume(1.0, 1.5, 0.5, 2.5, 1.0, 0) - 0.5 * FINAL_SCALE).abs() < 1e-6);
+        assert_eq!(volume(1.0, 2.5, 0.5, 2.5, 1.0, 0), 0.0);
     }
 }

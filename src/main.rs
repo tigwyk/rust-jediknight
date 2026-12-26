@@ -23,6 +23,7 @@ mod nav;
 mod key;
 mod level_mat;
 mod palette;
+mod pan;
 mod par;
 mod ppm;
 mod pup;
@@ -44,7 +45,7 @@ mod tex;
 
 use bevy::app::AppExit;
 use bevy::asset::RenderAssetUsages;
-use bevy::audio::{AudioPlayer, AudioSource, PlaybackMode, PlaybackSettings, Volume};
+use bevy::audio::{AudioPlayer, AudioSource, Decodable, PlaybackMode, PlaybackSettings, Volume};
 use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::mesh::{Indices, Mesh, PrimitiveTopology};
 use bevy::prelude::*;
@@ -12986,6 +12987,7 @@ fn main() {
             ..default()
         }))
         .add_plugins((level_mat::LevelMaterialPlugin, palette::PalettePlugin))
+        .init_resource::<Assets<pan::PannedWav>>()
         .insert_resource(Archives(gobs))
         .insert_resource(debug_catalog)
         .insert_resource(Screens(menus))
@@ -18179,7 +18181,7 @@ fn audio_schedule_verify_file(
         // The gain, worked out again from the shipped row and the decomp's mixer formula rather than
         // calling `snd::volume`: `sithSoundMixer_UpdateSoundPos` (`0x4dcc00`) fades the base volume
         // linearly from `minRadius` to `maxRadius` (a zero-width span never fades), pulls a sound
-        // behind the listener by `1 - |dot| * 0.3`, clamps to [0, 1] and writes `* 0.75`.
+        // behind the listener by `1 - |dot| * 0.3`, clamps to [0, 1.5] and writes `* 0.75`.
         let span = max_radius - min_radius;
         let fade = if span <= 0.0 {
             0.0
@@ -18191,7 +18193,7 @@ fn audio_schedule_verify_file(
             base *= 1.0 + row.forward * f64::from(snd::REAR_PAN);
         }
         base *= 1.0 - fade;
-        let recomputed = base.clamp(0.0, 1.0) * f64::from(snd::FINAL_SCALE);
+        let recomputed = base.clamp(0.0, 1.5) * f64::from(snd::FINAL_SCALE);
         if (recomputed - row.gain).abs() > 1e-3 {
             failures.push(format!(
                 "{} at tick {}: gain {:.4} but the shipped row and its geometry give {:.4}",
@@ -23910,6 +23912,7 @@ fn play_menu_wav(name: &str, sim: &Option<Res<Sim>>, bank: &Option<Res<SoundBank
             volume: 1.0,
             pos: None,
             radii: None,
+            flags: 0,
             class_row: None,
             thing: None,
             channel,
@@ -28687,16 +28690,78 @@ fn music_follows_scripts(
     state.playing = Some((start, entity, volume));
 }
 
-/// Play the sounds the scripts asked for, attenuated by distance and facing.
+/// Where the mixer listens from: the player's camera. `sithCamera_RenderScene` hands the `rdCamera`
+/// to the mixer (`DAT_0082f104`), whose matrix rows are the listener's right and look and whose
+/// position is the eye. The look is the body's aim in three axes.
+fn listener_frame(player: &Player) -> [[f32; 3]; 3] {
+    let aim = camera_aim(player.body.yaw.to_radians(), player.body.pitch.to_radians());
+    let right = aim.cross(Vec3::Z).normalize_or_zero();
+    (
+        [player.body.pos.x, player.body.pos.y, player.body.pos.z + player.body.eye],
+        aim.to_array(),
+        right.to_array(),
+    )
+        .into()
+}
+
+/// What a channel reads of its source this frame: the distance, the facing, the volume the mixer
+/// writes and the pan it sets. A channel with neither `0x40` nor `0x80`, or without a position, is
+/// never placed: it plays at its own volume, clamped to 1.5 and scaled by 0.75
+/// (`sithSoundMixer_PlaySound` `0x4db4f0:58-64`). Otherwise `sithSoundMixer_UpdateSoundPos`
+/// (`0x4dcc00`) attenuates it over its radii and pans it by the listener's right, unless `0x4` says
+/// not to: the pan is then `None`.
+fn channel_gain(
+    pos: Option<[f32; 3]>,
+    flags: u32,
+    base: f32,
+    min: f32,
+    max: f32,
+    listener: [[f32; 3]; 3],
+) -> (f32, f32, f32, Option<f32>) {
+    let Some(pos) = pos.filter(|_| flags & snd::POSITIONAL != 0) else {
+        return (0.0, 1.0, base.clamp(0.0, 1.5) * snd::FINAL_SCALE, None);
+    };
+    let [ear, aim, right] = listener;
+    let (distance, dir) = snd::measure([pos[0] - ear[0], pos[1] - ear[1], pos[2] - ear[2]], max);
+    let forward = if dir == [0.0; 3] { 1.0 } else { aim[0] * dir[0] + aim[1] * dir[1] + aim[2] * dir[2] };
+    let pan = (flags & snd::NO_PAN == 0 && dir != [0.0; 3]).then(|| right[0] * dir[0] + right[1] * dir[1] + right[2] * dir[2]);
+    (distance, forward, snd::volume(base, distance, min, max, forward, flags), pan)
+}
+
+/// A player's asset: the wav behind `clip`, panned through a new [`pan::Pan`], when the asset
+/// stores are there; `None` when they are not, and the clip itself is played.
+fn panned_source(
+    sources: Option<&Assets<AudioSource>>,
+    panned: Option<&mut Assets<pan::PannedWav>>,
+    clip: &Handle<AudioSource>,
+) -> Option<(pan::Pan, Handle<pan::PannedWav> )> {
+    let bytes = sources?.get(clip)?.clone();
+    let pan: pan::Pan = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let handle = panned?.add(pan::PannedWav { bytes, pan: pan.clone() });
+    Some((pan, handle))
+}
+
+/// One sound player's components.
+fn sound_player<S: Asset + Decodable>(
+    source: Handle<S>,
+    settings: PlaybackSettings,
+    extra: impl Bundle,
+) -> (AudioPlayer<S>, PlaybackSettings, impl Bundle) {
+    (AudioPlayer(source), settings, extra)
+}
+
+/// Play the sounds the scripts asked for, attenuated as the mixer places them.
 ///
-/// `PlaySoundThing` gives a thing's position and `PlaySoundPos` a vector; the gain is
-/// `snd::volume` over the selected radii, so a shot across a room is
+/// `PlaySoundThing` gives a thing's position and `PlaySoundPos` a vector; a channel that is placed
+/// ([`snd::POSITIONAL`]) gets the mixer's volume over the selected radii, so a shot across a room is
 /// quiet and one at your feet is not. `PlaySoundLocal` has no position and is not attenuated.
 fn play_requested_sounds(
     mut commands: Commands,
     sim: Option<Res<Sim>>,
     player: Option<Res<Player>>,
     bank: Option<Res<SoundBank>>,
+    sources: Option<Res<Assets<AudioSource>>>,
+    mut panned: Option<ResMut<Assets<pan::PannedWav>>>,
     world: Option<Res<World>>,
     cursor: Option<Res<RouteCursor>>,
     schedule: Option<Res<AudioScheduleOut>>,
@@ -28729,10 +28794,7 @@ fn play_requested_sounds(
             }
         });
     }
-    let eye = [player.body.pos.x, player.body.pos.y, player.body.pos.z];
-    let yaw = player.body.yaw.to_radians();
-    // `yaw_axes`' forward: `(-sin, cos)`, the same frame the walker and camera use.
-    let facing = (-yaw.sin(), yaw.cos());
+    let listener = listener_frame(&player);
     let mut played = 0;
     for request in requests {
         let wav = request.name.to_ascii_lowercase();
@@ -28746,17 +28808,8 @@ fn play_requested_sounds(
         } else {
             request.radii.map(|(min, max)| (min, max, 1.0)).unwrap_or((*min, *max, *volume))
         };
-        let (distance, forward) = match request.pos {
-            Some(pos) => {
-                let (dx, dy, dz) = (pos[0] - eye[0], pos[1] - eye[1], pos[2] - eye[2]);
-                let d = (dx * dx + dy * dy + dz * dz).sqrt();
-                let f = if d > 1e-4 { (dx * facing.0 + dy * facing.1) / d } else { 1.0 };
-                (d, f)
-            }
-            None => (0.0, 1.0),
-        };
         let channel_volume = channel_volume.get(request.channel).copied().unwrap_or(request.volume).max(0.0);
-        let gain = snd::volume(volume * channel_volume, distance, min, max, forward);
+        let (distance, forward, gain, _) = channel_gain(request.pos, request.flags, volume * channel_volume, min, max, listener);
         if gain <= 0.002 {
             continue;
         }
@@ -28764,26 +28817,27 @@ fn play_requested_sounds(
         // channel's own volume and rate as they stand, and `sound_channels_follow_their_fades` moves
         // a playing one's volume with the channel after this.
         let channel_pitch = channel_pitch_of.get(request.channel).copied().unwrap_or(1.0);
-        let entity = commands
-            .spawn((
-                AudioPlayer::new(clip.clone()),
-                PlaybackSettings {
-                    mode: PlaybackMode::Despawn,
-                    volume: Volume::Linear(gain * sound_gain()),
-                    speed: channel_pitch.clamp(0.01, 4.0),
-                    ..default()
-                },
-                PlayingChannel {
-                    handle: request.channel,
-                    base: volume,
-                    min,
-                    max,
-                    distance,
-                    forward,
-                    gain,
-                },
-            ))
-            .id();
+        let settings = PlaybackSettings {
+            mode: PlaybackMode::Despawn,
+            volume: Volume::Linear(gain * sound_gain()),
+            speed: channel_pitch.clamp(0.01, 4.0),
+            ..default()
+        };
+        let channel = PlayingChannel {
+            handle: request.channel,
+            base: volume,
+            min,
+            max,
+            flags: request.flags,
+            thing: request.thing,
+            pos: request.pos,
+            gain,
+            pan: None,
+        };
+        let entity = match panned_source(sources.as_deref(), panned.as_deref_mut(), clip) {
+            Some((pan, source)) => commands.spawn(sound_player(source, settings, PlayingChannel { pan: Some(pan), ..channel })).id(),
+            None => commands.spawn(sound_player(clip.clone(), settings, channel)).id(),
+        };
         if let (Some(thing), Some(row)) = (request.thing, request.class_row.as_ref()) {
             mode_players.push(((thing, row.event.clone()), entity));
         }
@@ -28826,9 +28880,9 @@ fn play_requested_sounds(
     }
 }
 
-/// A one-shot the mixer is playing, with what its gain was made of: `ChangeSoundVol` and a timed
+/// A one-shot the mixer is playing, with what its gain is made of: `ChangeSoundVol` and a timed
 /// `StopSound` move the channel's volume while it plays (`sithSoundMixer_TickPlayingSound`
-/// `0x4dc790:25-72`), and the gain follows the attenuation it was played at.
+/// `0x4dc790:25-72`), and each frame the mixer places it again from its source and the listener.
 #[derive(Component)]
 struct PlayingChannel {
     /// The channel `PlaySound*` answered with.
@@ -28837,41 +28891,68 @@ struct PlayingChannel {
     base: f32,
     min: f32,
     max: f32,
-    distance: f32,
-    forward: f32,
-    /// The attenuated gain last written to the sink.
+    /// The playing sound's flags word: whether it is placed, follows its thing and pans.
+    flags: u32,
+    /// The thing the channel is bound to: its position is the source while `flags` lack `0x40`.
+    thing: Option<usize>,
+    /// The source's position as it stands (`channel + 0x4c`).
+    pos: Option<[f32; 3]>,
+    /// The attenuated gain last written to the sink, and the pan its decoder reads.
     gain: f32,
+    pan: Option<pan::Pan>,
 }
 
-/// `sithSoundMixer_Update`: each playing one-shot takes its channel's volume as the fades move it,
-/// and a channel `StopSound` released without a fade ([`runtime::Runtime::sound_released`]) ends.
+/// `sithSoundMixer_Update`, for each playing one-shot: it takes its channel's volume as the fades
+/// move it, it is placed again each frame from its source and the listener, a channel `StopSound`
+/// released without a fade ([`runtime::Runtime::sound_released`]) ends, and so does a one-shot whose
+/// source leaves the box of its maxRadius (`sithSoundMixer_TickPlayingSound` `0x4dc790:96-125`).
 fn sound_channels_follow_their_fades(
     mut commands: Commands,
     sim: Option<Res<Sim>>,
+    player: Option<Res<Player>>,
     // The sink exists only where an audio output runs; the gain is kept either way.
     mut channels: Query<(Entity, &mut PlayingChannel, Option<&mut AudioSink>)>,
 ) {
-    let Some(sim) = sim else { return };
+    let (Some(sim), Some(player)) = (sim, player) else { return };
     let released: Vec<usize> = std::mem::take(&mut sim.world.borrow_mut().sound_released);
     let rt = sim.world.borrow();
+    let listener = listener_frame(&player);
     for (entity, mut channel, sink) in &mut channels {
         if released.contains(&channel.handle) {
             commands.entity(entity).despawn();
             continue;
         }
         let Some(live) = rt.sound_volume.get(channel.handle) else { continue };
-        let gain = snd::volume(
+        // A channel bound to a thing follows it unless its flags carry `0x40`
+        // (`sithSoundMixer_UpdatePlayingSoundPosition` `0x4dd190:22-29`).
+        if channel.flags & snd::FIXED == 0
+            && let Some(thing) = channel.thing
+            && let Some(state) = rt.things.get(thing)
+        {
+            channel.pos = Some(state.pos);
+        }
+        let (distance, _, gain, pan) = channel_gain(
+            channel.pos,
+            channel.flags,
             channel.base * live.max(0.0),
-            channel.distance,
             channel.min,
             channel.max,
-            channel.forward,
+            listener,
         );
+        if distance > channel.max {
+            commands.entity(entity).despawn();
+            continue;
+        }
         if (gain - channel.gain).abs() > 0.002 {
             channel.gain = gain;
             if let Some(mut sink) = sink {
                 sink.set_volume(Volume::Linear(gain * sound_gain()));
             }
+        }
+        // The pan is the dot of the listener's right with the direction (`0x4dcc00:36-40`), left
+        // where it is when the flags carry `0x4`.
+        if let (Some(shared), Some(pan)) = (&channel.pan, pan) {
+            shared.store(pan.to_bits(), std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -29312,8 +29393,8 @@ fn ambient_follows_view(
 /// `AudioPlayer` per name+place, its volume the mixer's attenuated gain.
 #[derive(Resource, Default)]
 struct LoopPlayers {
-    /// `(name, position)` -> (sink entity, the gain it was set to).
-    playing: Vec<(String, Option<[f32; 3]>, Entity, f32)>,
+    /// `(name, position)` -> (sink entity, the gain it was set to, the pan its decoder reads).
+    playing: Vec<(String, Option<[f32; 3]>, Entity, f32, Option<pan::Pan>)>,
 }
 
 fn play_script_loops(
@@ -29321,6 +29402,8 @@ fn play_script_loops(
     sim: Option<Res<Sim>>,
     player: Option<Res<Player>>,
     bank: Option<Res<SoundBank>>,
+    sources: Option<Res<Assets<AudioSource>>>,
+    mut panned: Option<ResMut<Assets<pan::PannedWav>>>,
     ambience: Option<Res<Ambience>>,
     collisions: Option<Res<Collision>>,
     cams: Query<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>,
@@ -29341,47 +29424,44 @@ fn play_script_loops(
         let rt = sim.world.borrow();
         drawn_sectors(&c.0, rt.gates(), player.body.sector, &cams)
     });
-    let listener = [
-        player.body.pos.x,
-        player.body.pos.y,
-        player.body.pos.z + PLAYER_RADIUS,
-    ];
+    let listener = listener_frame(&player);
+    let rt = sim.world.borrow();
     let mut still: Vec<(String, Option<[f32; 3]>)> = Vec::new();
     for (l, live) in &loops {
-        if let (Some(visible), Some(p)) = (visible.as_ref(), l.pos) {
+        // A loop bound to a thing follows it unless its flags carry `0x40`
+        // (`sithSoundMixer_UpdatePlayingSoundPosition` `0x4dd190:22-29`).
+        let pos = match (l.thing.filter(|_| l.flags as u32 & snd::FIXED == 0), l.pos) {
+            (Some(thing), p) => rt.things.get(thing).map_or(p, |t| Some(t.pos)),
+            (None, p) => p,
+        };
+        if let (Some(visible), Some(p)) = (visible.as_ref(), pos) {
             let source = collisions.as_ref().and_then(|c| c.0.sector_at(p, 0.2));
             if !source.is_some_and(|s| visible.contains(&s)) {
                 continue;
             }
         }
-        let fade = match l.pos {
-            Some(p) if l.max_radius > l.min_radius => {
-                let d = ((p[0] - listener[0]).powi(2)
-                    + (p[1] - listener[1]).powi(2)
-                    + (p[2] - listener[2]).powi(2))
-                .sqrt();
-                ((d - l.min_radius) / (l.max_radius - l.min_radius)).clamp(0.0, 1.0)
-            }
-            _ => 0.0,
-        };
+        let (distance, _, gain, pan_value) = channel_gain(pos, l.flags as u32, *live, l.min_radius, l.max_radius, listener);
         // Out of range the loop is silent and its player ends. At volume 0 it stays: the shipped
         // force powers start theirs at 0 and fade it up.
-        if l.pos.is_some() && fade >= 1.0 { continue; }
-        let gain = (live * (1.0 - fade)).clamp(0.0, 1.0) * sound_gain();
+        if pos.is_some() && distance > l.max_radius { continue; }
+        let gain = gain * sound_gain();
         if std::env::var_os("BK_SOUND_TRACE").is_some() {
-            eprintln!("loop: {} pos {:?} gain {gain:.3}", l.name, l.pos);
+            eprintln!("loop: {} pos {:?} gain {gain:.3}", l.name, pos);
         }
         still.push((l.name.clone(), l.pos));
         if let Some(entry) = state
             .playing
             .iter_mut()
-            .find(|(name, pos, _, _)| name.eq_ignore_ascii_case(&l.name) && *pos == l.pos)
+            .find(|(name, pos, _, _, _)| name.eq_ignore_ascii_case(&l.name) && *pos == l.pos)
         {
             if (entry.3 - gain).abs() > 0.01
                 && let Ok(mut sink) = sinks.get_mut(entry.2)
             {
                 sink.set_volume(Volume::Linear(gain));
                 entry.3 = gain;
+            }
+            if let (Some(shared), Some(pan)) = (&entry.4, pan_value) {
+                shared.store(pan.to_bits(), std::sync::atomic::Ordering::Relaxed);
             }
             continue;
         }
@@ -29392,19 +29472,18 @@ fn play_script_loops(
             .and_then(|bank| bank.clips.get(&l.name).map(|c| c.0.clone()))
             .or_else(|| ambience.as_ref().and_then(|a| a.sources.get(&l.name).cloned()));
         let Some(source) = source else { continue };
-        let entity = commands
-            .spawn((
-                AudioPlayer::new(source),
-                PlaybackSettings {
-                    mode: PlaybackMode::Loop,
-                    volume: Volume::Linear(gain),
-                    ..default()
-                },
-            ))
-            .id();
-        state.playing.push((l.name.clone(), l.pos, entity, gain));
+        let settings = PlaybackSettings {
+            mode: PlaybackMode::Loop,
+            volume: Volume::Linear(gain),
+            ..default()
+        };
+        let (pan, entity) = match panned_source(sources.as_deref(), panned.as_deref_mut(), &source) {
+            Some((pan, source)) => (Some(pan), commands.spawn(sound_player(source, settings, ())).id()),
+            None => (None, commands.spawn(sound_player(source, settings, ())).id()),
+        };
+        state.playing.push((l.name.clone(), l.pos, entity, gain, pan));
     }
-    state.playing.retain(|(name, pos, entity, _)| {
+    state.playing.retain(|(name, pos, entity, _, _)| {
         if still.iter().any(|(n, p)| n.eq_ignore_ascii_case(name) && p == pos) {
             true
         } else {
@@ -34539,6 +34618,7 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
                 volume: 1.0,
                 pos: None,
                 radii: None,
+                flags: row.flags,
                 class_row: Some(row),
                 thing: Some(0),
                 channel,
@@ -34573,6 +34653,7 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
                 volume: 1.0,
                 pos: None,
                 radii: None,
+                flags: 0,
                 class_row: None,
                 thing: None,
                 channel,
@@ -34614,6 +34695,54 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
         app.world_mut().run_system(follow).unwrap();
         app.world_mut().flush();
         assert_eq!(played(&mut app, faded), None, "the stopped one-shot kept playing");
+
+        // Each frame the mixer places a one-shot again from its thing, when the flags lack `0x40`,
+        // and from the listener (`sithSoundMixer_UpdatePlayingSoundPosition` `0x4dd190:22-56`).
+        let mover = app.world_mut().resource_scope(|_, mut sim: Mut<Sim>| {
+            let mut rt = sim.world.borrow_mut();
+            let channel = rt.sound_volume.len();
+            rt.sound_volume.push(1.0);
+            rt.sound_pitch.push(1.0);
+            rt.things[0].pos = [0.0, 0.0, 0.0];
+            rt.sounds.push(runtime::SoundRequest {
+                name: "orphan.wav".into(),
+                volume: 1.0,
+                pos: Some([0.0, 0.0, 0.0]),
+                radii: Some((0.0, 2.0)),
+                flags: 0x80,
+                class_row: None,
+                thing: Some(0),
+                channel,
+                pitch: 1.0,
+                source: "test",
+            });
+            channel
+        });
+        {
+            let mut player = app.world_mut().resource_mut::<Player>();
+            player.body.pos = Vec3::new(0.0, -1.0, 0.0);
+            player.body.yaw = 0.0;
+        }
+        app.world_mut().run_system(play).unwrap();
+        app.world_mut().flush();
+        assert!((played(&mut app, mover).unwrap() - 0.375).abs() < 1e-3, "one unit into a 0..2 ramp is half gone");
+        // The thing walks behind the listener: `1 - dot * 0.3` of the same distance
+        // (`sithSoundMixer_UpdateSoundPos` `0x4dcc00:40-45`).
+        app.world_mut().resource_scope(|_, mut sim: Mut<Sim>| {
+            sim.world.borrow_mut().things[0].pos = [0.0, -2.0, 0.0];
+        });
+        app.world_mut().run_system(follow).unwrap();
+        app.world_mut().flush();
+        let behind = 0.375 * (1.0 - 0.3);
+        assert!((played(&mut app, mover).unwrap() - behind).abs() < 0.002, "a sound behind the listener keeps 0.7 of its volume");
+        // Past the far radius on one axis the mixer frees the one-shot
+        // (`sithSoundMixer_TickPlayingSound` `0x4dc790:96-125`).
+        app.world_mut().resource_scope(|_, mut sim: Mut<Sim>| {
+            sim.world.borrow_mut().things[0].pos = [0.0, -1.0, 2.5];
+        });
+        app.world_mut().run_system(follow).unwrap();
+        app.world_mut().flush();
+        assert_eq!(played(&mut app, mover), None, "the one-shot out of its box kept playing");
         app.insert_resource(AudioLog::default());
         app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
             let index = sim.instances.iter().position(|(name, _)| name == "localvolume.cog").unwrap();
@@ -34661,7 +34790,7 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
         });
         app.world_mut().run_system(play).unwrap();
         let sound = &app.world().resource::<AudioLog>().played[0];
-        assert!((sound.gain - 0.375).abs() < 0.001, "PlaySoundPos must use the vector position");
+        assert!((sound.gain - 0.375).abs() < 0.001, "PlaySoundPos must use the vector position: gain {} distance {} forward {}", sound.gain, sound.distance, sound.forward);
         app.insert_resource(AudioLog::default());
         app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
             let index = sim.instances.iter().position(|(name, _)| name == "localvolume.cog").unwrap();

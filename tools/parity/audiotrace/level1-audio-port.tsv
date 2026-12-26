@@ -1,21 +1,21 @@
 tick	t_s	music	music_end	music_loop	music_vol	ambient	ambient_vol	sounds
 0	0.0000	12	13	1	0.000	01cantinaband02.wav	0.300	
-36	0.6000	12	13	1	0.000	01cantinaband02.wav	0.300	landbasic01.wav@0.750 kwalk01.wav@0.735 reeyee02.wav@0.750
+36	0.6000	12	13	1	0.000	01cantinaband02.wav	0.300	landbasic01.wav@0.750 kwalk01.wav@0.699 reeyee02.wav@1.125
 72	1.2000	12	13	1	0.000	01cantinaband02.wav	0.300	
 108	1.8000	12	13	1	0.000	01cantinaband02.wav	0.400	
-144	2.4000	12	13	1	0.000	01cantinaband02.wav	0.400	kwalk01.wav@0.727 kwalk01.wav@0.728
-180	3.0000	12	13	1	0.000	01cantinaband02.wav	0.600	kwalk01.wav@0.712 kwalk01.wav@0.701 kwalk01.wav@0.750
-216	3.6000	12	13	1	0.000	00techamb03.wav	0.200	landbasic01.wav@0.750 i00gr11z.wav@0.747 kwalk01.wav@0.750 reeyee02.wav@0.750
+144	2.4000	12	13	1	0.000	01cantinaband02.wav	0.400	kwalk01.wav@0.614 kwalk01.wav@0.693
+180	3.0000	12	13	1	0.000	01cantinaband02.wav	0.600	kwalk01.wav@0.662 kwalk01.wav@0.648 kwalk01.wav@0.749
+216	3.6000	12	13	1	0.000	00techamb03.wav	0.200	landbasic01.wav@0.750 i00gr11z.wav@0.746 kwalk01.wav@0.750 reeyee02.wav@0.750
 252	4.2000	12	13	1	0.000	00techamb03.wav	0.200	kwalk01.wav@0.750 reeyee02.wav@0.750
 288	4.8000	12	13	1	0.000	00techamb03.wav	0.200	trprsht1.wav@0.750 trprsht1.wav@0.750 kbodyhit01.wav@0.487
 324	5.4000	12	13	1	0.000	00techamb03.wav	0.200	trprsht1.wav@0.750 trprsht1.wav@0.750
-360	6.0000	12	13	1	0.000	-	-	landbasic01.wav@0.750 kwalk01.wav@0.748 kwalk01.wav@0.747 kwalk01.wav@0.747
-396	6.6000	12	13	1	0.000	-	-	reeyee02.wav@0.198 kylerun02.wav@0.747 kylerun01.wav@0.747 trprsht1.wav@0.498 reeyee02.wav@0.451
-432	7.2000	12	13	1	0.000	-	-	ptcldroidwalk01.wav@0.032 kylerun02.wav@0.747 kylerun01.wav@0.747
-468	7.8000	12	13	1	0.000	-	-	kylerun02.wav@0.747 kylerun01.wav@0.750 shothit02.wav@0.403
+360	6.0000	12	13	1	0.000	-	-	landbasic01.wav@0.750 kwalk01.wav@0.744 kwalk01.wav@0.744 kwalk01.wav@0.744
+396	6.6000	12	13	1	0.000	-	-	reeyee02.wav@0.197 kylerun02.wav@0.744 kylerun01.wav@0.744 trprsht1.wav@0.498 reeyee02.wav@0.450
+432	7.2000	12	13	1	0.000	-	-	ptcldroidwalk01.wav@0.030 kylerun02.wav@0.744 kylerun01.wav@0.744
+468	7.8000	12	13	1	0.000	-	-	kylerun02.wav@0.744 kylerun01.wav@0.750 shothit02.wav@0.401
 504	8.4000	12	13	1	0.000	-	-	
-540	9.0000	12	13	1	0.000	-	-	landbasic01.wav@0.750 kwalk01.wav@0.671
+540	9.0000	12	13	1	0.000	-	-	landbasic01.wav@0.750 kwalk01.wav@0.590
 576	9.6000	12	13	1	0.000	-	-	
-612	10.2000	12	13	1	0.000	-	-	reeyee02.wav@0.750 trprsht1.wav@0.750 kbodyhit01.wav@0.483
+612	10.2000	12	13	1	0.000	-	-	reeyee02.wav@0.750 trprsht1.wav@0.750 kbodyhit01.wav@0.473
 648	10.8000	12	13	1	0.000	-	-	
-684	11.4000	12	13	1	0.000	-	-	trprsht1.wav@0.528 kbodyhit01.wav@0.365
+684	11.4000	12	13	1	0.000	-	-	trprsht1.wav@0.531 kbodyhit01.wav@0.347
