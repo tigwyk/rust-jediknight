@@ -127,6 +127,40 @@ fn registry_candidates() -> Vec<(PathBuf, String)> {
     out
 }
 
+/// One integer value's line from `reg query ... /v <name>` output, read as the engine's
+/// `wuRegistry_GetInt` (`0x50f100`) reads the value: its four bytes, whatever the type. The
+/// engine's own `wuRegistry_SaveInt` (`0x50f040`) writes it as `REG_BINARY`; a value made by hand
+/// in the registry editor is a `REG_DWORD`, shown as `0x17`.
+fn registry_line_int(line: &str) -> Option<i32> {
+    let word = if let Some((_, rest)) = line.split_once("REG_BINARY") {
+        // `reg` prints the bytes as packed pairs: `17000000`.
+        let hex: String = rest.split_whitespace().collect();
+        let mut bytes = [0u8; 4];
+        for (slot, pair) in bytes.iter_mut().zip(hex.as_bytes().chunks(2)) {
+            *slot = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+        }
+        u32::from_le_bytes(bytes)
+    } else {
+        let hex = line.split_once("REG_DWORD")?.1.trim().strip_prefix("0x")?;
+        u32::from_str_radix(hex, 16).ok()?
+    };
+    Some(word as i32)
+}
+
+/// The retail game's `numChannels`: the mixer's buffer cap, which its `jkGuiSound_Startup`
+/// (`0x410d70:16`) reads over the static 16. The key is the one its engine opens
+/// (`wuRegistry_Startup` `0x50eeb0`, from `Main_Startup` `0x401000:83`) under `HKEY_LOCAL_MACHINE`;
+/// that engine is a 32-bit program, so on a 64-bit Windows its `Software` is the `WOW6432Node` of
+/// the 64-bit view, which `/reg:32` reads from either. `None` when the key or the value is not
+/// there, which leaves the engine its default. Read only: the port has no sound setup to save.
+pub fn num_channels() -> Option<i32> {
+    let output = std::process::Command::new("reg")
+        .args(["query", r"HKLM\SOFTWARE\LucasArts Entertainment Company\JediKnight\v1.0", "/reg:32", "/v", "numChannels"])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&output.stdout).lines().find_map(registry_line_int)
+}
+
 /// The folders GOG's games normally live in: `C:\GOG Games\<title>` for the offline installer and
 /// `...\GOG Galaxy\Games\<title>` for Galaxy, on whichever fixed drive has them. Each root's direct
 /// children are checked, which is one level deep by construction.
@@ -233,5 +267,15 @@ mod tests {
         // Header and unrelated values are skipped, not mistaken for a path.
         assert_eq!(registry_line_path("HKEY_LOCAL_MACHINE\\SOFTWARE\\GOG.com\\Games\\1234"), None);
         assert_eq!(registry_line_path(r"    gameName    REG_SZ    STAR WARS"), None);
+    }
+
+    #[test]
+    fn registry_integer_lines_are_read_as_four_bytes() {
+        // What the engine's own save writes, then a value made by hand.
+        assert_eq!(registry_line_int("    numChannels    REG_BINARY    17000000"), Some(23));
+        assert_eq!(registry_line_int("    numChannels    REG_DWORD    0x17"), Some(23));
+        // The key's line and a value of another kind are not a number.
+        assert_eq!(registry_line_int(r"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\LucasArts Entertainment Company"), None);
+        assert_eq!(registry_line_int(r"    path    REG_SZ    17000000"), None);
     }
 }
