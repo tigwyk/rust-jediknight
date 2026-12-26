@@ -15722,3 +15722,37 @@ in a shell with no `BK_*` variable set (`route-gate.ps1`, which runs the audio a
 as prerequisites): route gate 0 failures (oracle PASS, retail prefix 2 mismatches of 342); the
 audio and encounter gates pass as its prerequisites (encounter 0 drifts, 0 failures). No oracle
 moved. PR #268, stacked on #254 to #267.
+
+## The POV shake turns on the engine's three axes (backlog, tier 1 second pass)
+
+**The engine.** `sithCamera_Update`'s case 1, the POV camera (`0x4c56b0:54-105`), takes the head's
+angles for a thing of type 2 or 10, pitch, yaw and roll (`thing + 0x15c`, `+0x160`, `+0x164`;
+`:72-78`), and for the local player (`DAT_008319a4`) adds the shake's triple to them component by
+component (`:93-96`): `DAT_008ee5b8`, `DAT_008ee5bc` and `DAT_008ee5c0`, the words `SetPOVShake`
+writes, are pitch, yaw and roll. `rdMatrix_PreRotate34` builds the frame from the sum (`:98`),
+`rdMatrix_PostTranslate34` moves it to the thing (`:100`), `rdMatrix_PreTranslate34` moves it by
+the eye offset (`thing + 0x168`, `:101-102`) and then, for the local player, by the shake's offset
+`DAT_008ee5ac` (`:103`), in the frame so built. Case 4, the boom, reads the head angles alone
+(`:111-117`) and never the shake.
+
+**The port.** `camera_placement` adds the shake's degrees to the view's angles and builds the
+frame with `runtime::rotate_by_angles`, the ported `rdMatrix_Build34`: the look is the frame's
+second column and `CameraPose::up` its third, so a shake's roll tilts the horizon where the port
+had used the roll as a yaw and dropped the yaw; the offset goes through the same frame instead of
+the world's axes. `place_camera` aims the camera with the pose's up axis. The boom, the death
+camera, the orbit camera and a capture's shot keep the world's up, and the lean stays a local roll
+after the aim.
+
+**Teeth.** `shake_moves_the_eye_and_turns_the_aim`: a yaw of 90 turns the view to -X and carries
+the offset (0.1, 0.2, 0.3) to (-0.2, 0.1, 0.3); a roll of 90 keeps the view on +Y, lays the
+horizon along +X and carries the offset to (0.3, 0.2, -0.1); a pitch of 30 lifts the view to
+(0, cos 30, sin 30). `the_external_camera_backs_off_and_looks_back` still holds that the shake's
+angles do not turn the boom.
+
+**Not seen.** No windowed run was started, and no shake was watched.
+
+**Checks.** Tests: 725 pass (724 and the rewritten one). `--camera-pull` passes headless. Headless,
+in a shell with no `BK_*` variable set (`route-gate.ps1`, which runs the audio and encounter gates
+as prerequisites): route gate 0 failures (oracle PASS, retail prefix 2 mismatches of 342); the
+audio and encounter gates pass as its prerequisites (encounter 0 drifts, 0 failures). No oracle
+moved. PR #269, stacked on #254 to #268.
