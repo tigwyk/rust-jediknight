@@ -15660,3 +15660,37 @@ shell with no `BK_*` variable set (`route-gate.ps1`, which runs the audio and en
 prerequisites): route gate 0 failures (oracle PASS, retail prefix 2 mismatches of 342); the audio
 and encounter gates pass as its prerequisites (encounter 0 drifts, 0 failures). No oracle moved.
 PR #266, stacked on #254 to #265.
+
+## The hurt sound is drawn by the blow's severity (backlog, tier 1 second pass)
+
+**The engine.** `sithSoundClass_PlayMode(thing, mode, severity)` (`0x4e6c10`) reads the mode's
+list and its count (`entry + 0x14`); for a count above one it takes `idx = (int)(severity *
+count)`, which the decomp shows only as `__ftol()` and the image as `fild` of the count and `fmul`
+with the third argument (`0x4e6c62-0x4e6c6a`), clamps it to `count - 1` (`0x4e6c6f-76`), and steps
+the list `idx - 1` times for an `idx` above 1 (`0x4e6c7d-82`): the first row serves 0 and 1, the
+last is never played. `sithSoundClass_PlayModeEntry(thing, entry, 1.0)` plays the row
+(`0x4e6c84-8b`). The one caller is `sithActor_PlayDamageSoundFx(thing, damage, kind)`
+(`0x4ece90`): for a body whose `+0x134` is above 0 and a blow of at least 3.0 (`_DAT_005230c4`),
+`severity = damage / +0x134 * 1.5` (`_DAT_005230c8`), silent under 0.01 (`_DAT_005230cc`), then
+clamped to 0..1 and passed with the kind's mode: `0x39` for 2, `0x3a` for 4, `0x3b` for 8,
+`0x3c` for `0x10`, `0x3d` for `0x20`, and `0x38` for the rest. The backlog row called the argument
+`rand`; it is the blow's share of the health.
+
+**The port.** `Runtime::play_mode_row(count, severity)` is the draw and
+`queue_mode_sound_by_severity` plays the row at 1.0, recording it as the mode's last sound. The
+hurt arm of `sithActor_DamageActor` uses them: the ratio it had made the volume now picks the row.
+The `DAMAGE_SOUND_*` constants keep their values; their doc says what the ratio is for.
+
+**Teeth.** `a_hit_that_leaves_the_body_alive_plays_its_hurt_sound` holds the draw: with four rows
+the severities 0, 0.25, 0.5, 0.75 and 1 play rows 0, 0, 1, 2 and 2, one row plays itself, a
+severity past 1 is clamped before the step; a 6-point hit on 92 health plays the first row at
+volume 1.0, and a fall that clamps the severity to 1 plays the third of four rows, never the
+fourth.
+
+**Not heard.** No windowed run was started, and no hurt sound was listened to.
+
+**Checks.** Tests: 724 pass (723 and the rewritten one). Headless, in a shell with no `BK_*`
+variable set (`route-gate.ps1`, which runs the audio and encounter gates as prerequisites): route
+gate 0 failures (oracle PASS, retail prefix 2 mismatches of 342); the audio and encounter gates
+pass as its prerequisites (encounter 0 drifts, 0 failures). No oracle moved. PR #267, stacked on
+#254 to #266.
