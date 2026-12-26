@@ -219,6 +219,7 @@ const GATES: &[&str] = &[
     "--live-play --start 01narshadda",
     "--mana",
     "--ammo",
+    "--console \"coords\"",
     "--campaign",
     "--tally",
     // The mission objective completing in play: the body stands in the goal's sector and
@@ -812,6 +813,7 @@ fn main() {
     let mut mana_check = false;
     let mut pull_check = false;
     let mut ammo_check = false;
+    let mut console_check: Option<String> = None;
     let mut triggers_check = false;
     let mut secret_check = false;
     let mut load_percent: f32 = 50.0;
@@ -1346,6 +1348,8 @@ fn main() {
             "--pull" => pull_check = true,
             // `--ammo`: which bin a weapon spends, and that firing runs it down.
             "--ammo" => ammo_check = true,
+            // `--console "<line>"`: one line of the in-game command line, run as Enter runs it.
+            "--console" => console_check = arg_value(&args, &mut i).cloned(),
             // `--triggers`: the sector links a level declares, and which of them can hear a message.
             "--triggers" => triggers_check = true,
             "--secret" => secret_check = true,
@@ -7082,6 +7086,27 @@ fn main() {
             assert!((got_health - health).abs() < 0.3, "bolt {}: health {got_health:.2}, fixture {health}", index + 1);
         }
         println!("--- die check passed ---");
+        return;
+    }
+
+    if let Some(text) = console_check {
+        // The command line's runner on one line, as `Enter` runs it (`jkHud_SendChat`'s
+        // `sithConsole_ExeCommand`): the typing itself is a window's, so it is not driven here.
+        let geometry = collide::build(&world.level);
+        let handle = runtime::Runtime::handle(&world.level);
+        let mut rt = handle.borrow_mut();
+        let player = rt.local_player().expect("the level has a player");
+        let (pos, sector) = (rt.things[player].pos, rt.things[player].sector);
+        let (ran, printed) = rt.sith_console_exe_command(player, &text, &|pos| geometry.sector_at(pos, 0.0));
+        for out in &printed {
+            println!("console: {out}");
+        }
+        println!(
+            "console: `{text}` {}; player {pos:?} sector {sector} -> {:?} sector {}",
+            if ran { "ran" } else { "was not run" },
+            rt.things[player].pos,
+            rt.things[player].sector
+        );
         return;
     }
 
@@ -13145,6 +13170,7 @@ fn main() {
         )
         .insert_resource(TriggerCount::default())
         .init_resource::<ControlFrame>()
+        .init_resource::<CommandLine>()
         // A hard frame budget runs whatever else is happening, menu open or not: a gate that forgets to
         // quit must not be able to sit on a window (and hang a whole `--gates` sweep).
         .add_systems(Update, (exit_after_frames, engine_fov))
@@ -13165,6 +13191,8 @@ fn main() {
                     // `sithUpdate`. Without the edge the two had no order, and the order is the
                     // scheduler's to move whenever a system is added or removed.
                     use_key.before(sith_update),
+                    // The command line opens on a key the controls would read, so it reads first.
+                    command_line.before(read_controls).before(use_key).before(power_keys),
                     (live_play_drive.before(read_controls), read_controls.before(sith_update), place_camera.after(sith_update)),
                     // `sithControl_Update`'s weapon callback runs before `sithUpdate` (`0x4d5830`).
                     fire_player.after(demo_aim).after(read_controls).before(sith_update),
@@ -24238,6 +24266,88 @@ fn ammo_bin_for(world: &World) -> Option<i32> {
 #[derive(Resource, Default)]
 struct AmmoBin(Option<i32>);
 
+/// The in-game command line: `jkHud_Chat` (`0x408d80`) opens it and `jkHud_SendChat` (`0x408e50`)
+/// takes its characters. `open` is `DAT_00553e94` and `text` the buffer `DAT_00552bd8`.
+#[derive(Resource, Default)]
+struct CommandLine {
+    open: bool,
+    text: String,
+}
+
+/// `jkHud_Chat` and `jkHud_SendChat`, on the window's own key path.
+///
+/// The line opens on control `0x26`'s key (`LAB_004028e0`, `0x4028fe`-`0x40291e`: a live player who
+/// is not already typing), which `sithControl_RegisterKeyboardBindings` binds to DIK `0x14` (T). The
+/// opener sets `DAT_0055d5d0` to 1, and `stdControl_ReadKey` (`0x42eba0:9`) reads nothing while it is
+/// set, so the other controls are dead until the line closes; `read_controls`, `use_key` and
+/// `power_keys` read `open` for it. A character appends, up to 127 (`0x408e50:48-52`), Backspace
+/// removes the last (`:36-42`), and Enter runs the line (`:15-35`): `jkDev_TryCommand`, which the
+/// port does not have, then `sithConsole_ExeCommand`; the line closes and the controls flush. The
+/// prompt is `HUD_COMMAND`, `Command: ` in `ui\jkstrings.uni`, shown with the text on the HUD's
+/// message line, where the engine's dev print `0x67` shows it.
+#[allow(clippy::too_many_arguments)]
+fn command_line(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut chars: MessageReader<bevy::input::keyboard::KeyboardInput>,
+    sim: Option<ResMut<Sim>>,
+    solids: Option<Res<Collision>>,
+    overlay: Option<Res<Overlay>>,
+    mut line: ResMut<CommandLine>,
+) {
+    let Some(sim) = sim else { return };
+    let handle = sim.world.clone();
+    // `jkHud_Close` (`0x407980:11-17`) closes an open line with the HUD.
+    if line.open && overlay.as_deref().is_some_and(|o| o.menu.is_some()) {
+        line.open = false;
+        handle.borrow_mut().hud_message = None;
+    }
+    let opened = !line.open && keys.just_pressed(KeyCode::KeyT) && !handle.borrow().player_dead;
+    if opened {
+        line.open = true;
+        line.text.clear();
+    }
+    if !line.open {
+        return;
+    }
+    for event in chars.read() {
+        // The opener's own character arrives with the press that opened the line.
+        if event.state != bevy::input::ButtonState::Pressed || (opened && event.key_code == KeyCode::KeyT) {
+            continue;
+        }
+        match event.key_code {
+            KeyCode::Enter => {
+                let text = std::mem::take(&mut line.text);
+                line.open = false;
+                let mut rt = handle.borrow_mut();
+                let Some(player) = rt.local_player() else { return };
+                let (ran, printed) = rt.sith_console_exe_command(player, &text, &|pos| {
+                    solids.as_deref().and_then(|s| s.0.sector_at(pos, 0.0))
+                });
+                for out in &printed {
+                    println!("console: {out}");
+                }
+                println!("console: `{text}` {}", if ran { "ran" } else { "was not run" });
+                rt.hud_message = printed
+                    .last()
+                    .map(|out| (out.clone(), rt.time + runtime::Runtime::HUD_MESSAGE_TIME));
+            }
+            KeyCode::Backspace => {
+                line.text.pop();
+            }
+            _ => {
+                for ch in event.text.as_deref().and_then(|t| t.chars().next()).into_iter() {
+                    if line.text.len() < 0x7f {
+                        line.text.push(ch);
+                    }
+                }
+            }
+        }
+    }
+    if line.open {
+        handle.borrow_mut().hud_message = Some((format!("Command: {}", line.text), f32::INFINITY));
+    }
+}
+
 /// The use key: the engine's activate action, `sithPlayerActions_Activate` (`0x4fc0a0`).
 ///
 /// The function itself lives in the runtime (`Runtime::sith_player_actions_activate`), because it
@@ -24246,6 +24356,7 @@ struct AmmoBin(Option<i32>);
 /// with nothing wired stays silent.
 fn use_key(
     keys: Res<ButtonInput<KeyCode>>,
+    line: Res<CommandLine>,
     sim: Option<Res<Sim>>,
     mut player: Option<ResMut<Player>>,
     route_now: Option<Res<RouteNow>>,
@@ -24258,7 +24369,8 @@ fn use_key(
     let routed = route_now.as_deref().and_then(|now| now.0).is_some_and(|i| i.use_action);
     let pressed = routed && !*prev_use;
     *prev_use = routed;
-    if !keys.just_pressed(KeyCode::KeyE) && !pressed {
+    // An open command line leaves `stdControl_ReadKey` reading nothing.
+    if (!keys.just_pressed(KeyCode::KeyE) || line.open) && !pressed {
         // `BK_USE=1` presses it once, so a door can be exercised without a keyboard: the use action is
         // the only input a level's own door scripts need (`sithPlayer`'s use).
         let forced = std::env::var_os("BK_USE").is_some() && *said == 0;
@@ -26906,13 +27018,18 @@ fn demo_aim(
 /// `0x10` (Q), and control `0x20` ("force") on DIK `0x21` (F). Each walk runs once per press
 /// (`sithControl_GetKey` counts the presses; a frame sees one), and `0x20` is an edge: `activated`
 /// on the press, `deactivated` on the release, to the current power's Cog.
-fn power_keys(keys: Res<ButtonInput<KeyCode>>, sim: Option<ResMut<Sim>>, world: Option<Res<World>>) {
+fn power_keys(
+    keys: Res<ButtonInput<KeyCode>>,
+    line: Res<CommandLine>,
+    sim: Option<ResMut<Sim>>,
+    world: Option<Res<World>>,
+) {
     let (Some(mut sim), Some(world)) = (sim, world) else { return };
     let handle = sim.world.clone();
     let Some(player) = handle.borrow().local_player() else { return };
     // The function is the type-10 (player) thing's and returns at once for a dead one (thing
-    // flags `0x200`).
-    if handle.borrow().player_dead {
+    // flags `0x200`). An open command line leaves `stdControl_ReadKey` reading nothing.
+    if handle.borrow().player_dead || line.open {
         return;
     }
     let before = handle.borrow().pending_messages.len();
@@ -32592,6 +32709,7 @@ fn read_controls(capture: Option<Res<CaptureDt>>,
     mut walker: Local<WalkerState>,
     // `--replay`: this tick's scripted input, published by `route_replay` before this system.
     route_now: Option<Res<RouteNow>>,
+    line: Res<CommandLine>,
     mut frame: ResMut<ControlFrame>,
 ) {
     *frame = ControlFrame::default();
@@ -32657,7 +32775,8 @@ fn read_controls(capture: Option<Res<CaptureDt>>,
     // A capture may not read the machine's keyboard or mouse: the same command has to reach the same
     // pose every run (§16.13). The env hooks (BK_WALK_FORWARD) still drive the walker.
     let live = !overview.capture;
-    let held = |key: KeyCode| live && keys.pressed(key);
+    // An open command line leaves `stdControl_ReadKey` reading nothing (`DAT_0055d5d0`).
+    let held = |key: KeyCode| live && !line.open && keys.pressed(key);
     if held(KeyCode::ArrowLeft) {
         player.body.yaw += 1.5 * dt;
     }
@@ -32713,9 +32832,9 @@ fn read_controls(capture: Option<Res<CaptureDt>>,
         walker.control.poll(control::KEY_FORWARD_BACK, held(KeyCode::KeyS));
         walker.control.poll(control::KEY_SLIDE_RIGHT, held(KeyCode::KeyD));
         walker.control.poll(control::KEY_SLIDE_LEFT, held(KeyCode::KeyA));
-        walker.control.poll(control::KEY_JUMP, keys.pressed(KeyCode::Space));
-        walker.control.poll(control::KEY_DUCK, keys.pressed(KeyCode::ControlLeft));
-        walker.control.poll(control::KEY_SLOW, keys.pressed(KeyCode::ShiftLeft));
+        walker.control.poll(control::KEY_JUMP, held(KeyCode::Space));
+        walker.control.poll(control::KEY_DUCK, held(KeyCode::ControlLeft));
+        walker.control.poll(control::KEY_SLOW, held(KeyCode::ShiftLeft));
     } else if let Some(route) = replay_input {
         // The engine's control read runs every frame: an unheld key reports 0 and the ramp
         // releases. A row of 0 must therefore poll the key *up* — skipping the poll left the
@@ -34066,6 +34185,7 @@ mod registration_tests {
                 elapsed: 0.0, reported: 0.0, escaped: Default::default(),
             })
             .insert_resource(ButtonInput::<KeyCode>::default())
+            .init_resource::<CommandLine>()
             .add_systems(Update, power_keys);
         // F ("force") and `` ` `` (control `0x1f`, DIK `0x28`) in one frame.
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyF);

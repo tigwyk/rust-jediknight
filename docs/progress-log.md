@@ -15790,3 +15790,70 @@ shell with no `BK_*` variable set (`route-gate.ps1`, which runs the audio and en
 prerequisites): route gate 0 failures (oracle PASS, retail prefix 2 mismatches of 342); the audio
 and encounter gates pass as its prerequisites (encounter 0 drifts, 0 failures). No oracle moved.
 PR #270, stacked on #254 to #269.
+
+## The in-game command line (backlog, tier 1 second pass)
+
+**The engine.** `jkHud_Chat` (`0x408d80`) is called from the player's control callback
+(`LAB_004028e0`, `0x4028fe`-`0x40291e`): a live player (thing flags without `0x200`) who is not
+already in the chat mode (`DAT_00553e94`) and whose control `0x26` reads down opens the line;
+`sithControl_RegisterKeyboardBindings` (`0x4d7d40:130`) binds control `0x26` to DIK `0x14`, T.
+`jkHud_Chat` sets the mode, clears the buffer `DAT_00552bd8` and its length, sets `DAT_0055d5d0`
+to 1 (`:15-18`), and prints the prompt, `HUD_COMMAND` from `ui\jkstrings.uni` (`Command: `) in
+single player, where `DAT_00552d10` is -2 (`:14`), as the dev print `0x67` (`:31`). While
+`DAT_0055d5d0` is set, `stdControl_ReadKey` (`0x42eba0:9`) and `ReadKeyAsAxis` read nothing, so the
+other controls are dead. The window sends each character (`WM_CHAR`) to `jkHud_SendChat`
+(`0x408e50`) only while the mode is set (`0x41ee22`-`0x41ee30`): Enter runs a non-empty line
+through `jkDev_TryCommand` and then `sithConsole_ExeCommand` (`:15-27`), closes the mode, removes
+the print, flushes the controls and clears `DAT_0055d5d0` (`:28-34`); Backspace removes the last
+character (`:36-42`), Tab toggles the team/all prompt in multiplayer only (`:43-47`), and any other
+character appends up to 127 (`:48-52`).
+
+`sithConsole_ExeCommand` (`0x4da000`) lower-cases the line (`:14`, `FUN_005137c0`), takes its first
+word (`:15`) and the rest past the blanks as the argument (`:19`), and runs the registered handler
+(`:20-22`); an unknown word prints `Console command %s not recognized.` (`:23`). `sithCommand_Startup`
+(`0x4edc10`) registers `players`, `coords`, `trackshots`, `ping`, `kick`, `tick` and `session` for
+every build, and under `DAT_008ee66c & 0x100` the debug commands, `warp`, `activate` and `jump`
+among them (`:19-43`). `sithCommand_Warp` (`0x4eea40`) prints `Format: WARP x y z` with no argument
+(`:29-32`), scans six floats and needs three (`:33-35`), builds the angles from the sixth three
+(`:36-46`), takes the first sector in the world's order that holds the point
+(`sithIntersect_IsSphereInSector`, `:47-58`), prints `Position not in world` for none (`:59-61`),
+and otherwise detaches, exits, places and enters (`:62-66`). `LAB_004ee960` (`coords`) prints
+`Pos: (%.2f, %.2f, %.2f) PYR: (%.2f, %.2f, %.2f) Sector: %d.` from the position at `+0xb8`, the
+angles `rdMatrix_ExtractAngles34` reads from the orient at `+0x88`, and the sector at `+0x5c`.
+`sithCommand_DebugMode` (`0x4edfc0`) case 5 is the player's `AF_INVULNERABLE` at `+0x130`: `on` or
+`1` sets it, `off` or `0` clears it, another word leaves it, no word toggles it (`:64-76`), and it
+prints `<name> is ON|OFF` (`:77-88`). `sithCommand_Activate` (`0x4eeb90`) sends the bin's Cog
+`activated` with slot 0 when the bin is not negative, has a Cog and is available.
+
+**The port.** `command_line` is the line: `T` opens it for a live player, Bevy's `KeyboardInput`
+text appends up to 127 characters, Backspace removes, and Enter runs
+`Runtime::sith_console_exe_command`, closes the line and shows the last printed line on the HUD's
+message line for the message time; while open the line shows `Command: ` and the text there, where
+the engine's dev print `0x67` shows it. `read_controls`, `use_key` and `power_keys` read
+`CommandLine::open` for the engine's gate. The runner lower-cases the line, takes the first word
+and the rest past the blanks, and has `coords`, `help`, `invul`, `warp` and `activate` on the
+engine's branches; `warp` finds its sector through a closure over the app's geometry, taking the
+smallest hull that holds the point (`sector_at`) where the engine takes the first in the world's
+order, and places through `place_thing`, which `TeleportThing` shares. `--console "<line>"` runs
+one line headless. Not ported: `jkDev_TryCommand`'s commands (`version`, `team`, `framerate`,
+`dispstats`, `kill`, `endlevel`), the multiplayer tables, Tab's toggle, `trackshots` and the debug
+toggles whose words the port does not carry; an unported name answers `not recognized`.
+
+**Teeth.** `the_console_runs_a_known_word_and_names_an_unknown_one`: `coords` prints the pose and
+the line is lower-cased; an unknown word is named and a known one with a bad argument is silent;
+`help` lists the names four to a line, 15 wide; `invul` toggles, sets, clears and leaves the flag
+by its word and reports it; `warp` prints its format with no argument, is silent under three
+numbers and on a bad one, refuses a point no sector holds without moving the player, and places
+with no angles at three numbers and with them at six; `activate` sends `activated` in slot 0 from
+the player only for an available bin with a Cog; the no-world answers.
+
+**Not seen.** No windowed run was started, so the typed line, its prompt and the dead controls
+while it is open were not watched.
+
+**Checks.** Tests: 727 pass (726 and the new one). `--console` headless: `coords` prints
+`Pos: (-10.44, -5.46, -1.13) PYR: (0.00, -59.99, 0.00) Sector: 339.`; `warp -10.0 -5.46 -1.13`
+moves the player to sector 340; `warp 0 0 0` prints `Position not in world`. `--quicksave` passes
+headless. Headless, in a shell with no `BK_*` variable set (`route-gate.ps1`, which runs the audio
+and encounter gates as prerequisites): route gate 0 failures (oracle PASS, retail prefix 2
+mismatches of 342); the audio and encounter gates pass as its prerequisites (encounter 0 drifts, 0
+failures). No oracle moved. PR #271, stacked on #254 to #270.
