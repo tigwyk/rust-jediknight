@@ -8593,8 +8593,9 @@ fn main() {
         );
         assert!((pitch - limits.1).abs() < 1e-3, "the pitch clamp is not the template limit");
 
-        // Third person is one placement: a boom behind the look axis from the body's eye, and the
-        // focus the caller sweeps for the pull-in.
+        // Third person is one placement: the engine's camera 1, `boom` behind the look axis and
+        // 0.06 above the body's eye, turned to look back at it (`sithCamera_Update`
+        // `0x4c56b0:111-153`), and the focus the caller sweeps for the pull-in.
         let body = Vec3::new(1.0, 2.0, 3.0);
         let boom = 3.0;
         let pose = camera_placement(
@@ -8611,12 +8612,13 @@ fn main() {
         let focus = body + Vec3::Z * PLAYER_EYE;
         let behind = focus - pose.eye;
         println!(
-            "controls: third person puts the eye {:.2} u behind the eye, boom {boom:.2}",
+            "controls: third person puts the eye {:.2} u from the eye, boom {boom:.2} and the rise",
             behind.length()
         );
-        assert!((pose.eye.z - focus.z).abs() < 1e-5, "third person is not at the eye height ({})", pose.eye.z);
-        assert!((behind.length() - boom).abs() < 1e-4, "the boom is not the boom");
+        assert!((pose.eye.z - focus.z - EXTERNAL_RISE).abs() < 1e-5, "third person does not rise above the eye ({})", pose.eye.z);
+        assert!((behind.length() - (boom * boom + EXTERNAL_RISE * EXTERNAL_RISE).sqrt()).abs() < 1e-4, "the boom is not the boom");
         assert!(behind.dot(Vec3::Y) > 0.0, "the third-person eye is in front of the body");
+        assert!((pose.look - behind.normalize()).length() < 1e-6, "the external camera does not look at the eye: {:?}", pose.look);
         assert_eq!(pose.pull_focus, Some(focus));
         let side = camera_placement(
             Vec3::ZERO,
@@ -8652,8 +8654,9 @@ fn main() {
             None,
         );
         let focus = Vec3::new(4.0, 5.0, 6.1);
-        assert!((scripted.eye - (focus - Vec3::Y * boom)).length() < 1e-6);
-        assert!((scripted.look - Vec3::Y).length() < 1e-6);
+        let behind = Vec3::new(0.0, boom, -EXTERNAL_RISE);
+        assert!((scripted.eye - (focus - behind)).length() < 1e-6);
+        assert!((scripted.look - behind.normalize()).length() < 1e-6);
         assert_eq!(scripted.pull_focus, Some(focus));
         println!("controls: scripted focus and shake feed the same third-person boom");
         // Vertical look is **modern**: a screen-signed delta with y down looks down. The env override
@@ -19660,6 +19663,8 @@ fn camera_pull_check(gobs: &gob::GobSet) {
     };
     let eye = [room.center[0], room.center[1], room.center[2] + PLAYER_EYE];
     let boom = 3.0f32;
+    // The camera's reach from the eye: the boom and the engine's 0.06 rise.
+    let full = (boom * boom + EXTERNAL_RISE * EXTERNAL_RISE).sqrt();
     let radius = 0.02f32;
     let (mut pulled, mut free) = (0usize, 0usize);
     for step in 0..16 {
@@ -19685,16 +19690,16 @@ fn camera_pull_check(gobs: &gob::GobSet) {
             Some(surface) => {
                 pulled += 1;
                 println!("camera-pull: {angle:5.2} rad -> {reach:.3} (surface {surface})");
-                assert!(reach < boom, "a pulled camera reached {reach:.3}, past the {boom} boom");
+                assert!(reach < full, "a pulled camera reached {reach:.3}, past the {full} boom");
                 assert!(reach >= radius * 0.5, "a pulled camera ended {reach:.3} from the eye");
             }
             None => {
                 free += 1;
-                assert!((reach - boom).abs() < 1e-3, "an unpulled camera sat {reach:.3}, not {boom}");
+                assert!((reach - full).abs() < 1e-3, "an unpulled camera sat {reach:.3}, not {full}");
             }
         }
     }
-    println!("camera-pull: {pulled} direction(s) pulled in, {free} left at the full {boom}");
+    println!("camera-pull: {pulled} direction(s) pulled in, {free} left at the full {full}");
     // The pull must also be *silent* when there is nothing in the way: a boom short enough that no
     // surface can be reached has to come back exactly where it was asked to be. That is the branch
     // a long boom in an enclosed room never exercises.
@@ -27294,18 +27299,31 @@ fn draw_player_body(
     // parked closer than the body is big, where `cull_mode: None` shows its inside.
     let Some(sim) = sim else { return };
     let player = sim.world.borrow().player_thing();
-    let (pos, placed, pov) = {
+    let (pos, placed, pov, external) = {
         let rt = sim.world.borrow();
         let Some(thing) = rt.things.get(player) else { return };
-        (thing.pos, !thing.destroyed && rt.created_thing_serial(player).is_none(), rt.pov_camera())
+        (
+            thing.pos,
+            !thing.destroyed && rt.created_thing_serial(player).is_none(),
+            rt.pov_camera(),
+            rt.external_camera(),
+        )
     };
-    // Under 0.6 the camera is inside him, where `cull_mode: None` shows his insides. Retail has no
-    // boom, and from the POV it leaves the thing out, so it never meets this.
-    let shown = placed && (chase.third_person() || !pov)
-        && cam
-            .iter()
-            .next()
-            .is_some_and(|camera| (camera.translation() - Vec3::from(pos)).length() >= 0.6);
+    // The external camera draws him at any distance. It sits 0.2 behind and 0.06 above the eye,
+    // outside the head (`sithCamera_Update` `0x4c56b0:111-153`), and pulled into the head it has
+    // the near plane between it and every face of it. A script's camera within 0.6 of him would be
+    // inside him, where `cull_mode: None` shows his insides, so that view keeps the old rule. The
+    // rig's toggle counts before the runtime's index moves, so the frame of the key press draws him.
+    let shown = placed
+        && if external || chase.third_person() {
+            true
+        } else {
+            !pov
+                && cam
+                    .iter()
+                    .next()
+                    .is_some_and(|camera| (camera.translation() - Vec3::from(pos)).length() >= 0.6)
+        };
     // `BK_NEAR_TRACE=1`: which actors are nearest the camera's forward, in degrees and distance — the
     // capture triage that names the body filling a frame (the spawn pair's filler was found this way).
     if std::env::var_os("BK_NEAR_TRACE").is_some()
@@ -30706,12 +30724,17 @@ struct CameraShake {
     angles: Vec3,
 }
 
+/// How far the engine's external camera backs off from its focus, and how far it rises: camera 1's
+/// offset is `(0, -0.2, 0.06)` in the focus's own frame (`sithCamera_Startup` `0x4c4de0:13-15`).
+const EXTERNAL_BACK: f32 = 0.2;
+const EXTERNAL_RISE: f32 = 0.06;
+
 /// The camera rig: the one first/third-person mode and the third-person boom length.
 ///
 /// Off by default (retail boots into first person), `V` or `C` toggles it.
-/// The length is the distance the camera wants to sit behind the eye; `collide::camera_pull` — the
-/// port of `sithCamera_SearchSectorInRadius` — shortens it to whatever is in the way. `BK_CHASE_DIST`
-/// overrides the length so a capture can frame a room or a corridor.
+/// The length is how far the camera sits behind the eye, the engine's 0.2 unless `BK_CHASE_DIST`
+/// names another so a capture can frame a room or a corridor; `collide::camera_pull` — the port of
+/// `sithCamera_SearchSectorInRadius` — shortens it to whatever is in the way.
 #[derive(Resource)]
 struct Chase {
     mode: CameraMode,
@@ -30744,7 +30767,7 @@ impl Default for Chase {
             length: std::env::var("BK_CHASE_DIST")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(3.0),
+                .unwrap_or(EXTERNAL_BACK),
         }
     }
 }
@@ -31137,9 +31160,10 @@ fn camera_aim(yaw: f32, pitch: f32) -> Vec3 {
 /// The one camera placement: body eye, one mode, one boom, scripted focus, shake, and shot override.
 ///
 /// Precedence is fixed. A scripted focus replaces the player's body eye and angles, shake is applied
-/// to that view, and a third-person boom starts from the shaken eye; a capture's shot wins over
-/// everything and is never boomed or pulled. First person returns no `pull_focus`; third person
-/// returns the focus the caller must sweep to its returned eye with `collide::camera_pull`.
+/// to that view, and the third-person camera starts from the shaken eye: it backs off by `boom`
+/// along the aim, rises 0.06, and looks back at the eye. A capture's shot wins over everything and
+/// is never boomed or pulled. First person returns no `pull_focus`; third person returns the focus
+/// the caller must sweep to its returned eye with `collide::camera_pull`.
 fn camera_placement(
     body: Vec3,
     eye_height: f32,
@@ -31157,6 +31181,7 @@ fn camera_placement(
         eye = focus.pos;
         look = camera_aim(focus.yaw, focus.pitch);
     }
+    let aim = look;
     eye += shake.offset;
     if shake.angles != Vec3::ZERO {
         let turn = Quat::from_rotation_z(-shake.angles.z.to_radians());
@@ -31166,8 +31191,16 @@ fn camera_placement(
     }
     let mut pull_focus = None;
     if mode == CameraMode::ThirdPerson && shot.is_none() {
-        pull_focus = Some(eye);
-        eye -= look * boom;
+        // `sithCamera_Update`'s type-4 case (`0x4c56b0:111-153`): the camera takes the focus's
+        // orientation, moves by its entry's offset in that frame (`rdMatrix_PreTranslate34`), and is
+        // turned to look back at the focus (`rdMatrix_LookAt`). The frame is the aim without the
+        // shake's angles: case 4 reads the thing's head angles alone.
+        let right = aim.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
+        let up = right.cross(aim);
+        let target = eye;
+        eye += up * EXTERNAL_RISE - aim * boom;
+        look = (target - eye).normalize_or_zero();
+        pull_focus = Some(target);
     }
     if let Some(shot) = shot {
         eye = shot.pos;
@@ -32603,9 +32636,9 @@ fn place_camera(
     if let Some(dir) = look.try_normalize() {
         *tf = tf.looking_to(dir, Vec3::Z);
         // A capture's shot is an authored pose; movement lean would rotate the frame between two
-        // supposedly identical captures.
-        // The death camera has no lean either: the engine adds it in camera mode 1 alone.
-        if SHOT_AT.get().is_none() && !death {
+        // supposedly identical captures. The death camera and the external camera have no lean
+        // either: the engine adds the velocity roll to camera mode 1 alone (`0x4c56b0:82-92`).
+        if SHOT_AT.get().is_none() && !death && pose.pull_focus.is_none() {
             // The engine's own strafe lean (see camera_lean): the up axis tilts toward the right column.
             let lean = camera_lean(player.body.vel, player.body.yaw);
             if lean != 0.0 {
@@ -32885,7 +32918,7 @@ mod transition_tests {
 
 #[cfg(test)]
 mod camera_tests {
-    use super::{CameraFocus, CameraMode, CameraShake, Chase, camera_aim, camera_placement, death_camera_pose};
+    use super::{CameraFocus, CameraMode, CameraShake, Chase, EXTERNAL_RISE, camera_aim, camera_placement, death_camera_pose};
     use bevy::prelude::Vec3;
 
     #[test]
@@ -32907,8 +32940,14 @@ mod camera_tests {
         assert_eq!(pose.pull_focus, None);
     }
 
+    /// The engine's camera 1 (`sithCamera_Update` `0x4c56b0:111-153`): from the focus it backs off by
+    /// its entry's offset `(0, -0.2, 0.06)` in the focus's own frame (`sithCamera_Startup`
+    /// `0x4c4de0:13-15`) and looks back at the focus. Here the boom is 3 instead of the engine's 0.2:
+    /// looking along +Y, the eye is `(0, -3, 0.06)` from the focus and the look is that negated and
+    /// normalised. Pitched 45 degrees up, the aim is `(0, s, s)` and the frame's up is `(0, -s, s)`.
+    /// The shake's angles do not turn the boom: case 4 reads the head angles alone.
     #[test]
-    fn third_person_puts_the_eye_behind_the_aim_and_keeps_the_boom_aim() {
+    fn the_external_camera_backs_off_and_looks_back() {
         let body = Vec3::new(1.0, 2.0, 3.0);
         let pose = camera_placement(
             body,
@@ -32922,9 +32961,42 @@ mod camera_tests {
             None,
         );
         let focus = body + Vec3::Z * 0.5;
-        assert!((pose.eye - (focus - Vec3::Y * 3.0)).length() < 1e-6);
-        assert!((pose.look - Vec3::Y).length() < 1e-6);
+        assert!((pose.eye - (focus + Vec3::new(0.0, -3.0, EXTERNAL_RISE))).length() < 1e-6, "{:?}", pose.eye);
+        let want = Vec3::new(0.0, 3.0, -EXTERNAL_RISE).normalize();
+        assert!((pose.look - want).length() < 1e-5, "{:?}", pose.look);
         assert_eq!(pose.pull_focus, Some(focus));
+
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let pitched = camera_placement(
+            body,
+            0.5,
+            0.0,
+            std::f32::consts::FRAC_PI_4,
+            CameraMode::ThirdPerson,
+            3.0,
+            None,
+            CameraShake::default(),
+            None,
+        );
+        let eye = focus + Vec3::new(0.0, -s, s) * EXTERNAL_RISE - Vec3::new(0.0, s, s) * 3.0;
+        assert!((pitched.eye - eye).length() < 1e-5, "{:?}", pitched.eye);
+        assert!((pitched.look - (focus - eye).normalize()).length() < 1e-5, "{:?}", pitched.look);
+
+        let shaken = camera_placement(
+            body,
+            0.5,
+            0.0,
+            0.0,
+            CameraMode::ThirdPerson,
+            3.0,
+            None,
+            CameraShake {
+                offset: Vec3::ZERO,
+                angles: Vec3::new(10.0, 0.0, 0.0),
+            },
+            None,
+        );
+        assert_eq!(shaken, pose, "the shake's angles turned the boom");
     }
 
     #[test]
@@ -32945,8 +33017,10 @@ mod camera_tests {
             CameraShake::default(),
             None,
         );
-        assert!((pose.eye - (focus.pos + Vec3::X * 3.0)).length() < 1e-6);
-        assert!((pose.look - Vec3::new(-1.0, 0.0, 0.0)).length() < 1e-6);
+        // Yaw 90 looks along -X, so the camera sits at +X of the focus, 0.06 above it, looking back.
+        assert!((pose.eye - (focus.pos + Vec3::X * 3.0 + Vec3::Z * EXTERNAL_RISE)).length() < 1e-6, "{:?}", pose.eye);
+        let want = Vec3::new(-3.0, 0.0, -EXTERNAL_RISE).normalize();
+        assert!((pose.look - want).length() < 1e-5, "{:?}", pose.look);
         assert_eq!(pose.pull_focus, Some(focus.pos));
     }
 
