@@ -15579,3 +15579,47 @@ to; the captured route shows nothing of the factor, and no trace moved.
 (`route-gate.ps1`, which runs the audio and encounter gates as prerequisites): route gate 0 failures
 (oracle PASS, retail prefix 2 mismatches of 342); the audio and encounter gates pass as its
 prerequisites (encounter 0 drifts, 0 failures). No oracle moved. PR #264, stacked on #254 to #263.
+
+## A save carries the looping sounds, and a restore resets the mixer (backlog, tier 1 second pass)
+
+**The engine.** `sithGamesave_SaveCurrentWorld` (`0x4da770:105`) ends its records with
+`sithSoundMixer_SyncSounds` (`0x4dd360:12-21`): for every mixer channel that is not the sector
+loop's (`DAT_00836bf8`), has a sound, and carries the loop word (`flags & 1`), it calls
+`sithDSSThing_PlaySound` (`0x4f37b0`) with the channel's thing and position, its sound, the two
+words the channel was played at, its flags, and the word at `channel + 0x58`, its handle. That
+builds the message (`:13-35`): the volume and rate, the sound's index, the handle, the thing's index
+for a channel flagged `0x80` or the position for one flagged `0x40`, and the flags; `sithComm_SendMsgToPlayer`
+(`:36`) sends it, which for a save is the record stream `sithGamesave_RestoreFile` reads back (the
+comm layer's save sink itself was not read). `sithGamesave_RestoreFile` (`0x4dab70`) runs
+`sithSoundMixer_Reset` (`:62`) before it reads the records back: every channel with a sound has its
+buffers released (`0x4dbf90:18-51`), and the sector loop's channel, the last sector and the loop
+word are cleared (`:52-54`). Then each saved message goes through `sithMessage_Process`
+(`0x4dab70:75-112`), whose handler for the sound message (`0x4f3870`, read from the image: the
+table `sithComm_Startup` fills at `DAT_00847d90`) looks the sound up, and plays it again as the
+`PlaySound*` its flags name, `sithSoundMixer_PlaySoundThing` (`0x4dba60`) for `0x80`,
+`PlaySoundPos` (`0x4db880`) for `0x40` and `PlaySoundLocal` (`0x4db4f0`) otherwise, at the saved
+volume and rate, and gives the new channel the saved handle (`channel + 0x58`).
+
+**The port.** `Snapshot::sound_loops` is a `BKSL` block, written when there is a loop to carry:
+each `Runtime::sound_loops` entry with its `sound_pitch`, the rate. `Runtime::restore` runs the
+reset: every handle goes to `sound_released` so the one-shot players end, the volumes, pitches,
+fades, stops and queued rows are dropped, and `sound_resets` counts it; then the saved loops are
+pushed back on their own handles, the volume and pitch vectors padded to them. `Ambience` and
+`LoopPlayers` watch the counter in `ambient_follows_view` and `play_script_loops`: the sector loop's
+players are despawned and its last sector forgotten, so the next frame fades it in again, and the
+loop players end so the restored loops start from their beginning. A save with no block, one taken
+before it or with no loop playing, restores to silence.
+
+**Teeth.** `a_save_carries_the_looping_channels_and_the_restore_frees_the_rest`: a loop started
+after the save is gone, the saved one is back on its own handle at volume 0.4 and rate 1.25, every
+channel that was playing is released, the reset is counted, and a save with no block restores to
+silence. `a_restore_clears_the_replay_gate` now also holds that the queued rows are dropped, and
+the snapshot's round trip covers the block.
+
+**Not heard.** No windowed run was started, and no restore was listened to.
+
+**Checks.** Tests: 723 pass (722 and the new one). `--quicksave` passes headless (68500 bytes,
+restored in place). Headless, in a shell with no `BK_*` variable set (`route-gate.ps1`, which runs
+the audio and encounter gates as prerequisites): route gate 0 failures (oracle PASS, retail prefix 2
+mismatches of 342); the audio and encounter gates pass as its prerequisites (encounter 0 drifts, 0
+failures). No oracle moved. PR #265, stacked on #254 to #264.
