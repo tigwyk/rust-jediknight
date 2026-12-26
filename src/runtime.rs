@@ -452,6 +452,11 @@ pub struct SoundChannel {
     pub wav: String,
     pub row: Option<std::sync::Arc<SoundClassRow>>,
     pub until: u32,
+    /// The channel's handle, which `sithSoundMixer_sub_4DD3F0` frees at the cap.
+    pub channel: usize,
+    /// The channel's flags word as it was played: the loop bit `0x1` and the `0x100` and `0x200`
+    /// a victim must not carry.
+    pub flags: u32,
 }
 
 /// One sound a script asked for.
@@ -3527,8 +3532,13 @@ pub struct Runtime {
     pub sound_resets: u32,
     /// The mixer's channels as the runtime times them ([`SoundChannel`]): what
     /// `sithSoundMixer_GetThingSoundIdx` reads for `sithSoundClass_PlayModeEntry`'s `0x400`/`0x800`
-    /// rows.
+    /// rows, and the play the buffer cap counts.
     pub sound_channels: Vec<SoundChannel>,
+    /// Whether the app's sector loop is playing: it holds a mixer buffer like any channel, and the
+    /// cap counts it.
+    pub ambient_playing: bool,
+    /// `DAT_00836c04`: where `sithSoundMixer_sub_4DD3F0`'s next search for a channel to free starts.
+    sound_victim_mark: usize,
     /// Pending timers, summed — enough to show scripts driving a clock.
     pub timers: f32,
     pub inv: BTreeMap<i32, f32>,
@@ -4911,6 +4921,8 @@ impl Runtime {
             sound_volume: vec![0.0],
             sound_pitch: vec![1.0],
             sound_bound: vec![None],
+            ambient_playing: false,
+            sound_victim_mark: 0,
             sound_fade: BTreeMap::new(),
             sound_stopping: BTreeSet::new(),
             sound_released: Vec::new(),
@@ -5790,20 +5802,54 @@ impl Runtime {
         }
     }
 
-    /// A new channel: its volume and rate, and what it is bound to. `sithSoundMixer_PlayingSoundFromSound`
-    /// (`0x4db460`) takes a slot from the free stack; the port's handle is the next index.
-    fn push_sound_channel(&mut self, thing: Option<usize>, name: &str, volume: f32) -> usize {
+    /// The mixer's buffers in play: `DAT_0054a680` is 16, and `sithSoundMixer_sub_4DD3F0` refuses
+    /// the new sound when it can free none.
+    pub const MAX_SOUND_BUFFERS: usize = 16;
+
+    /// `sithSoundMixer_sub_4DD3F0` (`0x4dd3f0`): a new sound takes a buffer while fewer than
+    /// [`Self::MAX_SOUND_BUFFERS`] are in play. At the cap it frees, from the mark `DAT_00836c04`
+    /// on and wrapping to the table's start (`:19-73`), the first channel that is neither looping
+    /// nor flagged `0x100` or `0x200` (`:25`, the buffer's `0x20000` standing for a channel in
+    /// play), the mark moving past it (`:63`); with none to free the sound is refused (`:76-78`).
+    fn take_sound_buffer(&mut self) -> bool {
+        let now_ms = self.game_clock.as_millis() as u32;
+        self.sound_channels.retain(|c| c.until == u32::MAX || now_ms < c.until);
+        if self.sound_channels.len() + usize::from(self.ambient_playing) < Self::MAX_SOUND_BUFFERS {
+            return true;
+        }
+        let count = self.sound_channels.len();
+        let victim = (0..count).find(|step| {
+            let channel = &self.sound_channels[(self.sound_victim_mark + step) % count.max(1)];
+            channel.flags & 0x301 == 0
+        });
+        let Some(step) = victim else { return false };
+        let at = (self.sound_victim_mark + step) % count;
+        let channel = self.sound_channels.remove(at).channel;
+        self.sound_victim_mark = at;
+        self.release_sound(channel);
+        true
+    }
+
+    /// A new channel: a buffer first, then its volume and rate, and what it is bound to.
+    /// `sithSoundMixer_PlayingSoundFromSound` (`0x4db460`) takes a slot from the free stack, which
+    /// is the port's next index; `None` when the mixer refused it for want of a buffer. The caller
+    /// times it, its [`SoundChannel`] carrying `channel` and `flags` for the cap.
+    fn push_sound_channel(&mut self, thing: Option<usize>, name: &str, volume: f32) -> Option<usize> {
+        if !self.take_sound_buffer() {
+            return None;
+        }
         let channel = self.sound_volume.len();
         self.sound_volume.push(volume);
         self.sound_pitch.push(1.0);
         self.sound_bound.push(Some(SoundBinding { thing, name: name.to_string() }));
-        channel
+        Some(channel)
     }
 
     /// `sithSoundMixer_StopSound` (`0x4dce80`): the channel's loop is dropped and the app is told
     /// to end the one-shot it started for the channel, and to skip its request if none was read.
     fn release_sound(&mut self, channel: usize) {
         self.sound_loops.retain(|l| l.handle != channel);
+        self.sound_channels.retain(|c| c.channel != channel);
         self.sound_fade.remove(&channel);
         if let Some(bound) = self.sound_bound.get_mut(channel) {
             *bound = None;
@@ -8901,13 +8947,19 @@ impl Runtime {
         } else {
             (self.game_clock.as_millis() as u32).wrapping_add(length_ms)
         };
+        // `sithSoundMixer_sub_4DD3F0` runs before the buffer is played: at the cap, with nothing to
+        // free, the row is not played.
+        let Some(channel) = self.push_sound_channel(on_thing.then_some(index), &row.wav, volume) else {
+            return;
+        };
         self.sound_channels.push(SoundChannel {
             thing: on_thing.then_some(index),
             wav,
             row: Some(row.clone()),
             until,
+            channel,
+            flags: row.flags,
         });
-        let channel = self.push_sound_channel(on_thing.then_some(index), &row.wav, volume);
         self.sounds.push(SoundRequest {
             name: row.wav.clone(),
             volume,
@@ -15086,7 +15138,17 @@ impl Runtime {
     /// `sithWeapon_WeaponFireProjectile` plays it with flags `0x180` (`0x4d45a0:81`): bound to the
     /// shooter, and following it.
     fn push_shot_sound(&mut self, wav: String, at: [f32; 3], source: &'static str, thing: Option<usize>) {
-        let channel = self.push_sound_channel(thing, &wav, 1.0);
+        let Some(channel) = self.push_sound_channel(thing, &wav, 1.0) else { return };
+        let length_ms = self.wav_length_ms.get(&wav.to_ascii_lowercase()).copied().unwrap_or(0);
+        self.sound_channels.push(SoundChannel {
+            thing,
+            wav: wav.to_ascii_lowercase(),
+            row: None,
+            until: (self.game_clock.as_millis() as u32).wrapping_add(length_ms),
+            channel,
+            // `0x100` is in the word, so the cap never frees a shot.
+            flags: 0x180,
+        });
         self.sounds.push(SoundRequest {
             name: wav,
             volume: 1.0,
@@ -18067,6 +18129,8 @@ impl Runtime {
         self.sound_volume.push(0.0);
         self.sound_pitch.push(1.0);
         self.sound_bound.push(None);
+        self.ambient_playing = false;
+        self.sound_victim_mark = 0;
         self.sound_resets = self.sound_resets.wrapping_add(1);
         for saved in save.sound_loops.iter().flatten() {
             let handle = saved.sound.handle;
@@ -21474,17 +21538,23 @@ impl Runtime {
                     } else {
                         (self.game_clock.as_millis() as u32).wrapping_add(length_ms)
                     };
+                    // `PlaySound*` answers the **channel**, which is what `ChangeSoundVol` and
+                    // `ChangeSoundPitch` take — `sithSoundMixer_PlaySound` returns one and the shipped
+                    // scripts store it (`02_crowstart.cog`). `sithSoundMixer_sub_4DD3F0` runs first:
+                    // at the buffer cap, with nothing to free, the mixer opens no channel and the
+                    // verb answers 0.
+                    let bound_thing = lower.contains("thing").then(|| idx(1) as usize);
+                    let Some(channel) = self.push_sound_channel(bound_thing, &name, volume) else {
+                        return Value::Num(0.0);
+                    };
                     self.sound_channels.push(SoundChannel {
                         thing: on_thing.then_some(bound).flatten(),
                         wav: name.to_ascii_lowercase(),
                         row: None,
                         until,
+                        channel,
+                        flags: flags as u32,
                     });
-                    // `PlaySound*` answers the **channel**, which is what `ChangeSoundVol` and
-                    // `ChangeSoundPitch` take — `sithSoundMixer_PlaySound` returns one and the shipped
-                    // scripts store it (`02_crowstart.cog`).
-        let bound_thing = lower.contains("thing").then(|| idx(1) as usize);
-        let channel = self.push_sound_channel(bound_thing, &name, volume);
         let source = match lower.as_str() {
                         "playsoundlocal" => "cog PlaySoundLocal -> sithSoundMixer_PlaySound (0x4db4f0)",
                         "playsoundpos" => "cog PlaySoundPos -> sithSoundMixer_PlaySoundPos (0x4db880)",
@@ -28312,7 +28382,7 @@ mod tests {
                 vec![sound_row("hurt1.wav", 1.0), sound_row("hurt2.wav", 1.0)],
             )]),
         );
-        let channel = |rt: &mut Runtime, thing: usize, name: &str| rt.push_sound_channel(Some(thing), name, 1.0);
+        let channel = |rt: &mut Runtime, thing: usize, name: &str| rt.push_sound_channel(Some(thing), name, 1.0).unwrap();
         let request = |name: &str, thing: usize, channel: usize| SoundRequest {
             name: name.into(),
             volume: 1.0,
@@ -28358,6 +28428,66 @@ mod tests {
         assert_eq!(rt.things[0].sound_replay_until, 660_000, "a named sound kept the actor's gate");
         rt.sith_sound_class_stop_sound(0, None);
         assert_eq!(rt.things[0].sound_replay_until, 0, "the all-modes call cleared it");
+    }
+
+    /// `sithSoundMixer_sub_4DD3F0` (`0x4dd3f0`): sixteen buffers in play, and the seventeenth sound
+    /// frees the first freeable channel from the mark on, the mark moving past it; a loop and a
+    /// `0x100` row are passed over, and when every channel is one of those the sound is refused and
+    /// the verb answers 0. The sector loop holds a buffer too.
+    #[test]
+    fn the_mixer_plays_sixteen_sounds_at_once_and_frees_the_first_freeable() {
+        let play = |rt: &mut Runtime, flags: i32| {
+            rt.call(
+                "PlaySoundLocal",
+                &[super::Value::Str("a.wav".into()), super::Value::Num(1.0), super::Value::Num(0.0), super::Value::Num(flags as f64)],
+            )
+            .num() as usize
+        };
+        let fresh = || {
+            let mut rt = door_runtime();
+            rt.game_clock = std::time::Duration::from_secs(10);
+            rt.wav_length_ms.insert("a.wav".into(), 60_000);
+            rt
+        };
+        let mut rt = fresh();
+        let channels: Vec<usize> = (0..Runtime::MAX_SOUND_BUFFERS).map(|_| play(&mut rt, 0)).collect();
+        assert!(channels.iter().all(|c| *c != 0), "one of sixteen was refused");
+        let seventeenth = play(&mut rt, 0);
+        assert_ne!(seventeenth, 0, "the cap refused a sound with a freeable channel in play");
+        assert_eq!(rt.sound_released, [channels[0]], "the first channel was not freed");
+        assert_eq!(rt.sound_channels.len(), Runtime::MAX_SOUND_BUFFERS);
+        let eighteenth = play(&mut rt, 0);
+        assert_ne!(eighteenth, 0);
+        assert_eq!(rt.sound_released, [channels[0], channels[1]], "the mark did not move on");
+        // A sector loop in play takes the last buffer.
+        let mut rt = fresh();
+        for _ in 0..Runtime::MAX_SOUND_BUFFERS - 1 {
+            assert_ne!(play(&mut rt, 0), 0);
+        }
+        rt.ambient_playing = true;
+        assert_ne!(play(&mut rt, 0), 0, "the seventeenth sound freed a channel for itself");
+        assert_eq!(rt.sound_released.len(), 1);
+        // Loops are never freed, so with sixteen of them the new sound is refused.
+        let mut rt = fresh();
+        for _ in 0..Runtime::MAX_SOUND_BUFFERS {
+            assert_ne!(play(&mut rt, 1), 0);
+        }
+        assert_eq!(play(&mut rt, 0), 0, "a sound was played over sixteen loops");
+        assert!(rt.sound_released.is_empty(), "a loop was freed for it");
+        // Nor is a row flagged `0x100`.
+        let mut rt = fresh();
+        for _ in 0..Runtime::MAX_SOUND_BUFFERS {
+            assert_ne!(play(&mut rt, 0x100), 0);
+        }
+        assert_eq!(play(&mut rt, 0), 0, "a sound was played over sixteen `0x100` rows");
+        // Fifteen loops and one freeable one-shot: the one-shot goes.
+        let mut rt = fresh();
+        for _ in 0..Runtime::MAX_SOUND_BUFFERS - 1 {
+            assert_ne!(play(&mut rt, 1), 0);
+        }
+        let lone = play(&mut rt, 0);
+        assert_ne!(play(&mut rt, 0), 0);
+        assert_eq!(rt.sound_released, [lone]);
     }
 
     /// `FUN_0050aa80`'s find is a **broadcast**: the branch clears the actor's awake bit, sets the
