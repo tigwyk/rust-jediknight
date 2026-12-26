@@ -26304,11 +26304,12 @@ fn force_target_follows_camera(
     }
 }
 
-/// The player's health, from the runtime's own thing, into the HUD.
+/// The player's status bar, from the runtime's own state into the HUD.
 ///
-/// Nothing carried this before: actors could not hit the player at all (§16.5), so the status bar
-/// always drew its default 100. Now that bolts land on the walkplayer, the number the player sees
-/// is the runtime's.
+/// Nothing carried the health before: actors could not hit the player at all (§16.5), so the status
+/// bar always drew its default 100. Now that bolts land on the walkplayer, the number the player
+/// sees is the runtime's, and so are the shields, the battery, the force pool, the field light and
+/// the three super words, each as `jkHud_Draw` reads it ([`runtime::Runtime::hud_readings`]).
 fn health_follows_damage(
     sim: Option<Res<Sim>>,
     world: Option<Res<World>>,
@@ -26326,16 +26327,52 @@ fn health_follows_damage(
     // The status bar's ammo readout is the weapon's own bin (`--ammo` resolves which), so it runs out
     // when the weapon does. `-999` is the engine's "no ammo" marker, drawn as `:::`.
     // The readout follows the bin the player has armed; `AmmoBin` is only the level's default.
+    // `jkHud_GetWeaponAmmo` (`0x408cc0:26-37`) prints `ftol` of the bin, not below 0, and an
+    // unregistered bin is the marker too.
     let ammo = ammo_bin_for_bin(&world, rt.cur_bin)
         .or_else(|| ammo_bin.as_ref().and_then(|a| a.0))
-        .map(|bin| rt.inv.get(&bin).copied().unwrap_or(0.0).round() as i32)
+        .and_then(|bin| rt.item_flags.contains_key(&bin).then(|| rt.inventory_amount(bin).trunc().max(0.0) as i32))
         .unwrap_or(-999);
     if (player.health - health).abs() > 0.01 || (player.shields - shields).abs() > 0.01 {
         player.health = health;
         player.shields = shields;
-        if let Some(overlay) = overlay.as_mut() {
-            overlay.hud.health = health.round() as i32;
-            overlay.hud.shields = shields.round() as i32;
+    }
+    if let Some(overlay) = overlay.as_mut() {
+        let readings = rt.hud_readings(index);
+        let shown = (
+            overlay.hud.health,
+            overlay.hud.max_health,
+            overlay.hud.shields,
+            overlay.hud.battery,
+            overlay.hud.force,
+            overlay.hud.field_light,
+            overlay.hud.super_shields,
+            overlay.hud.force_surge,
+            overlay.hud.super_ammo,
+        );
+        let now = (
+            readings.health,
+            readings.max_health,
+            readings.shields,
+            readings.battery,
+            readings.force,
+            readings.field_light,
+            readings.super_shields,
+            readings.force_surge,
+            readings.super_ammo,
+        );
+        if shown != now {
+            (
+                overlay.hud.health,
+                overlay.hud.max_health,
+                overlay.hud.shields,
+                overlay.hud.battery,
+                overlay.hud.force,
+                overlay.hud.field_light,
+                overlay.hud.super_shields,
+                overlay.hud.force_surge,
+                overlay.hud.super_ammo,
+            ) = now;
             overlay.dirty = true;
         }
     }
