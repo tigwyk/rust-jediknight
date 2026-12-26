@@ -1841,8 +1841,22 @@ fn main() {
             .unwrap_or_else(|| vec![[0u8; 3]; 256]);
         let palette: [[u8; 3]; 256] = palette.try_into().unwrap_or([[0u8; 3]; 256]);
         let mut hud = hud::Hud::default();
-        hud.item = Some("bactatank".into());
-        hud.item_count = 2;
+        // The item slot as the item walk leaves it with the bacta tank in hand: the keyred to its
+        // left, the IR goggles to its right, and the tank's rounds (`jkHudInv_Draw`
+        // `0x4094a0:134-265`).
+        hud.slot_draw = Some(hud::SlotDraw {
+            class: hud::ITEM_CLASS,
+            bracket_frame: 0,
+            entries: [(46, -0x20, 0x43, 1), (40, 0, 0x103, 2), (41, 0x20, 0x103, 1)]
+                .iter()
+                .map(|(bin, x_offset, flags, count)| hud::SlotEntry {
+                    bin: *bin,
+                    x_offset: *x_offset,
+                    flags: *flags,
+                    count: *count,
+                })
+                .collect(),
+        });
         hud.carried = vec![
             ("bactatank".to_string(), 2),
             ("keyred".to_string(), 1),
@@ -5660,8 +5674,11 @@ fn main() {
             let mut canvas = ui::Canvas::new(ui::CANVAS[0] as u32, ui::CANVAS[1] as u32);
             let mut shown = hud::Hud::default();
             shown.carried = vec![("bactatank".to_string(), 2)];
-            shown.item = Some("bactatank".to_string());
-            shown.item_count = 2;
+            shown.slot_draw = Some(hud::SlotDraw {
+                class: hud::ITEM_CLASS,
+                bracket_frame: 0,
+                entries: vec![hud::SlotEntry { bin: 40, x_offset: 0, flags: 0x102 | 1, count: 2 }],
+            });
             // A white palette: the canvas stores palette *indices*, so a zeroed palette would read as
             // black whatever was drawn.
             let palette = [[255u8, 255, 255]; 256];
@@ -26323,6 +26340,7 @@ fn health_follows_damage(
     world: Option<Res<World>>,
     player: Option<ResMut<Player>>,
     ammo_bin: Option<Res<AmmoBin>>,
+    archives: Option<Res<Archives>>,
     mut overlay: Option<ResMut<Overlay>>,
 ) {
     let (Some(sim), Some(mut player), Some(world)) = (sim, player, world) else { return };
@@ -26413,9 +26431,24 @@ fn health_follows_damage(
             overlay.inv_selected = carried.len().saturating_sub(1);
         }
         if overlay.hud.carried != carried {
-            overlay.hud.item = carried.first().map(|(name, _)| name.clone());
-            overlay.hud.item_count = carried.first().map(|(_, count)| *count).unwrap_or(0);
             overlay.hud.carried = carried;
+            overlay.dirty = true;
+        }
+    }
+    // The item slot (`jkHudInv_Draw` `0x4094a0:76-265`), on the runtime's clock in milliseconds:
+    // the engine asks the platform for the time.
+    drop(rt);
+    let mut rt = sim.world.borrow_mut();
+    if let Some(overlay) = overlay.as_mut() {
+        let draw = overlay.hud.slot.update(
+            (rt.time * 1000.0) as u64,
+            rt.cur_item,
+            rt.cur_power,
+            &|class| archives.as_deref().map_or(0, |gobs| hud::bracket_cells(&gobs.0, class)),
+            &mut *rt,
+        );
+        if draw != overlay.hud.slot_draw {
+            overlay.hud.slot_draw = draw;
             overlay.dirty = true;
         }
     }
@@ -26719,6 +26752,12 @@ fn power_keys(keys: Res<ButtonInput<KeyCode>>, sim: Option<ResMut<Sim>>, world: 
         // The engine reads the "force" key first (`0x4d2b8f`), then the two walks (`0x4d2f71`): a
         // walk the same frame deselects the power the key just activated and clears its word.
         // A forced player (`004d294d`) reads no walk either.
+        let power_walk = keys.just_pressed(KeyCode::Quote)
+            || keys.just_pressed(KeyCode::KeyE)
+            || keys.just_pressed(KeyCode::Backquote)
+            || keys.just_pressed(KeyCode::KeyQ);
+        let item_walk =
+            keys.just_pressed(KeyCode::KeyR) || keys.just_pressed(KeyCode::BracketRight) || keys.just_pressed(KeyCode::BracketLeft);
         if rt.power_key(player, keys.pressed(KeyCode::KeyF)) {
             for key in [KeyCode::Quote, KeyCode::KeyE] {
                 if keys.just_pressed(key) {
@@ -26741,6 +26780,17 @@ fn power_keys(keys: Res<ButtonInput<KeyCode>>, sim: Option<ResMut<Sim>>, world: 
                 rt.sith_inventory_select_item_prior(player);
             }
             rt.item_key(player, keys.pressed(KeyCode::Enter));
+            // The item slot's words (`0x4d2920`, unnamed in `decomp/`): each item walk's end writes
+            // the item's (`0x4d2e93`, `0x4d2f58`) and each power walk's the power's (`0x4d2fa8`,
+            // `0x4d2ff4`), the other way round each time, whether or not the walk moved the item.
+            // The engine runs the power walks last, so a power walk the same frame has the last word.
+            if power_walk {
+                rt.hud_item_changed = false;
+                rt.hud_power_changed = true;
+            } else if item_walk {
+                rt.hud_item_changed = true;
+                rt.hud_power_changed = false;
+            }
         }
     }
     let level = &*world;
