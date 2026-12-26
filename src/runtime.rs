@@ -910,10 +910,12 @@ pub const DAMAGE_SABER: u32 = 0x10;
 /// `sithActor_Update`'s drowning hit (`0x4ecbe0`, `DamageThing(..., 0x20)`).
 pub const DAMAGE_DROWN: u32 = 0x20;
 pub const DAMAGE_FALL: u32 = 0x40;
-/// `sithActor_PlayDamageSoundFx` (`0x4ece90`) only cries out for a blow of at least **3** points
-/// (`_DAT_005230c4`), at a volume of `damage / health * 1.5` (`_DAT_005230c8`) clamped to 1.0, and
-/// stays silent under `0.01` (`_DAT_005230cc`). The health in that ratio is `thing + 0x134`, read
-/// *after* the subtraction, so a bigger share of what is left is a louder cry.
+    /// `sithActor_PlayDamageSoundFx` (`0x4ece90`) only cries out for a blow of at least **3** points
+    /// (`_DAT_005230c4`), and stays silent under `0.01` (`_DAT_005230cc`). Between them the blow is
+    /// `damage / health * 1.5` (`_DAT_005230c8`) clamped to 0..1, which is not a volume but the
+    /// severity `sithSoundClass_PlayMode` (`0x4e6c10`) draws the mode's row by; the row plays at 1.0.
+    /// The health in that ratio is `thing + 0x134`, read *after* the subtraction, so a bigger share
+    /// of what is left is a harder cry.
 pub const DAMAGE_SOUND_MIN: f32 = 3.0;
 pub const DAMAGE_SOUND_SCALE: f32 = 1.5;
 pub const DAMAGE_SOUND_FLOOR: f32 = 0.01;
@@ -8802,11 +8804,37 @@ impl Runtime {
         self.queue_mode_sound_at(index, mode, at, 1.0);
     }
 
-    /// The same, with the volume `sithSoundClass_PlayMode(thing, mode, volume)` takes: the caller's
-    /// volume is the sound's base, and `play_requested_sounds` still owns the fade and the rear pan.
+    /// The same, at a caller's volume: it is the sound's base, and `play_requested_sounds` still
+    /// owns the fade and the rear pan.
     fn queue_mode_sound_at(&mut self, index: usize, mode: &str, at: [f32; 3], volume: f32) {
         let Some(wav) = self.chatter_wav(index, mode) else { return };
         self.queue_sound_class_entry(index, wav, at, volume, "sithSoundClass_PlayModeRandom (0x4e6b70)");
+    }
+
+    /// The row `sithSoundClass_PlayMode(thing, mode, severity)` (`0x4e6c10`) draws for a severity,
+    /// which is a place in the mode's list, not a chance: `idx = (int)(severity * count)` (the
+    /// `fmul` and `__ftol` at `0x4e6c66-0x4e6c6a`), clamped to `count - 1` (`0x4e6c6f-76`), and the
+    /// list is stepped `idx - 1` times for an `idx` above 1 (`0x4e6c7d-82`). The first row serves 0
+    /// and 1, and the last row is never played.
+    fn play_mode_row(count: usize, severity: f32) -> usize {
+        ((severity.max(0.0) * count as f32) as usize).min(count - 1).saturating_sub(1)
+    }
+
+    /// `sithSoundClass_PlayMode(thing, mode, severity)`: the mode's row by severity at volume 1.0
+    /// (`PlayModeEntry(thing, entry, 1.0)`, `0x4e6c84-8b`). Its one caller is
+    /// `sithActor_PlayDamageSoundFx`, whose severity is the blow's share of the body's health.
+    fn queue_mode_sound_by_severity(&mut self, index: usize, mode: &str, severity: f32, at: [f32; 3]) {
+        let Some(rows) = self.templates.get(index)
+            .and_then(|name| self.template_soundclass.get(&name.to_ascii_lowercase()))
+            .and_then(|class| self.sound_classes.get(class))
+            .and_then(|modes| modes.get(mode))
+        else { return };
+        if rows.is_empty() {
+            return;
+        }
+        let row = rows[Self::play_mode_row(rows.len(), severity)].clone();
+        self.last_sound.insert((index, mode.to_string()), row.wav.clone());
+        self.queue_sound_class_entry(index, row, at, 1.0, "sithSoundClass_PlayMode (0x4e6c10)");
     }
 
     /// `sithSoundClass_PlayModeFirstEx` (`0x4e6af0`), and `sithSoundClass_PlayModeFirst`
@@ -17410,15 +17438,16 @@ impl Runtime {
         // `sithActor_PlayDamageSoundFx` (`0x4ece90`), the same function's tail: a body that survived the
         // blow plays its own class's row for the damage kind. A lethal blow returns from
         // `sithActor_DamageActor` through `sithActor_KillActor` before this, so no hurt sound.
+        // The ratio is the row `PlayMode` draws, not the volume: the row plays at 1.0.
         if left > 0.0
             && !died
             && amount >= DAMAGE_SOUND_MIN
             && let Some(t) = self.things.get(index)
         {
-            let volume = (amount / left * DAMAGE_SOUND_SCALE).clamp(0.0, 1.0);
-            if volume >= DAMAGE_SOUND_FLOOR {
+            let severity = amount / left * DAMAGE_SOUND_SCALE;
+            if severity >= DAMAGE_SOUND_FLOOR {
                 let at = t.pos;
-                self.queue_mode_sound_at(index, Self::hurt_mode(kind), at, volume);
+                self.queue_mode_sound_by_severity(index, Self::hurt_mode(kind), severity.clamp(0.0, 1.0), at);
             }
         }
         left
@@ -31239,10 +31268,13 @@ mod tests {
         }
     }
 
-    /// `sithActor_PlayDamageSoundFx` (`0x4ece90`): the hurt row for the damage kind, at
-    /// `clamp(damage / health_after * 1.5, 0, 1)`, only for a blow of 3 or more that leaves the body
-    /// alive. The mode names come from the engine's own mode table (`0x38` impact, `0x39` energy,
-    /// `0x3a` fire, `0x3b` force, `0x3c` saber, `0x3d` drown).
+    /// `sithActor_PlayDamageSoundFx` (`0x4ece90`): the hurt row for the damage kind, drawn by a
+    /// severity `clamp(damage / health_after * 1.5, 0, 1)`, only for a blow of 3 or more that
+    /// leaves the body alive, draws the row of the mode the engine's own table names for the kind
+    /// (`0x38` impact, `0x39` energy, `0x3a` fire, `0x3b` force, `0x3c` saber, `0x3d` drown), and
+    /// the row plays at volume 1.0: `sithSoundClass_PlayMode` (`0x4e6c10`) steps `idx - 1` rows
+    /// into the list, so of four rows a severity under 0.5 plays the first and the last is never
+    /// played.
     #[test]
     fn a_hit_that_leaves_the_body_alive_plays_its_hurt_sound() {
         let mut rt = door_runtime();
@@ -31258,35 +31290,45 @@ mod tests {
             "grunt.snd".into(),
             std::collections::BTreeMap::from([
                 ("hurtenergy".to_string(), vec![sound_row("hurtenergy1.wav", 1.0)]),
-                ("hurtimpact".to_string(), vec![sound_row("hurtimpact1.wav", 1.0)]),
+                (
+                    "hurtimpact".to_string(),
+                    (1..=4).map(|n| sound_row(&format!("hurtimpact{n}.wav"), 1.0)).collect(),
+                ),
             ]),
         );
         // The actor is a unit off the player: the mixer plays a thing sound only within the row's
         // maximum radius (`004dba60:36-47`).
         for mode in ["hurtenergy", "hurtimpact"] {
-            std::sync::Arc::make_mut(&mut rt.sound_classes.get_mut("grunt.snd").unwrap().get_mut(mode).unwrap()[0]).max = 4.0;
+            for row in rt.sound_classes.get_mut("grunt.snd").unwrap().get_mut(mode).unwrap() {
+                std::sync::Arc::make_mut(row).max = 4.0;
+            }
         }
+        assert_eq!(
+            (0..=4).map(|n| Runtime::play_mode_row(4, n as f32 * 0.25)).collect::<Vec<_>>(),
+            [0, 0, 1, 2, 2],
+            "the first row serves 0 and 1, and the last is never drawn"
+        );
+        assert_eq!(Runtime::play_mode_row(1, 1.0), 0);
+        assert_eq!(Runtime::play_mode_row(4, 2.0), 2, "clamped before the step");
+        assert_eq!(Runtime::play_mode_row(4, -1.0), 0);
 
         // Under the engine's 3-point threshold: silent.
         rt.damage_typed(1, 2.0, DAMAGE_ENERGY);
         assert!(rt.sounds.is_empty(), "a 2-point hit played a hurt sound");
 
-        // The 2-point hit still lands (health 98), so 6 energy leaves 92 and the volume is 6 / 92 * 1.5.
+        // The 2-point hit still lands (health 98), so 6 energy leaves 92: the severity is 6 / 92 * 1.5,
+        // under a quarter, which draws the mode's first row, at volume 1.0.
         rt.damage_typed(1, 6.0, DAMAGE_ENERGY);
         assert_eq!(rt.sounds.len(), 1, "the energy hit played no sound");
         assert_eq!(rt.sounds[0].name, "hurtenergy1.wav");
-        let want = 6.0 / 92.0 * 1.5;
-        assert!(
-            (rt.sounds[0].volume - want).abs() < 1e-4,
-            "volume {} is not {want}",
-            rt.sounds[0].volume
-        );
+        assert_eq!(rt.sounds[0].volume, 1.0, "the severity was made the volume");
 
-        // A fall is the default arm; 86 on the 92 left leaves 6, and 86 / 6 * 1.5 clamps to 1.0.
+        // A fall is the default arm; 86 on the 92 left leaves 6, so the severity clamps to 1.0, which
+        // draws the third of the four rows, never the fourth.
         rt.damage_typed(1, 86.0, DAMAGE_FALL);
         assert_eq!(rt.sounds.len(), 2, "the fall hit played no sound");
-        assert_eq!(rt.sounds[1].name, "hurtimpact1.wav");
-        assert_eq!(rt.sounds[1].volume, 1.0, "the volume was not clamped to 1.0");
+        assert_eq!(rt.sounds[1].name, "hurtimpact3.wav");
+        assert_eq!(rt.sounds[1].volume, 1.0);
 
         // The lethal blow returns through the kill path, never the hurt sound.
         rt.damage_typed(1, 6.0, DAMAGE_IMPACT);
