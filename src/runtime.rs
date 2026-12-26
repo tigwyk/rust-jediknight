@@ -605,6 +605,10 @@ pub struct ThingState {
     /// Visual head pitch in degrees: `sithActor_SetHeadPYR`'s `thing+0x15c`, clamped by the
     /// template's `minheadpitch`/`maxheadpitch`. `pitch` stays the body/aim angle.
     pub head_pitch: f32,
+    /// The head's yaw in degrees (`thing + 0x160`, the `y` of the head PYR at `0x15c`): only the
+    /// `turretfire` handler (`0x50a0f0`) walks it, and its shots leave along it. Not saved: a
+    /// turret's swing starts over from the body's facing at a load.
+    pub head_yaw: f32,
     pub sector: i32,
     pub flags: u32,
     /// Shared actor, weapon, item, explosion and particle type word (`thing + 0x130`).
@@ -2257,6 +2261,41 @@ pub fn rotate_by_angles(v: [f32; 3], pitch: f32, yaw: f32, roll: f32) -> [f32; 3
     ]
 }
 
+/// `rdMatrix_TransformVectorOrtho34` (`0x441ea0`): a direction in the frame `rotate_by_angles`
+/// orients — its components along that frame's right, look and up rows.
+fn direction_in_frame(v: [f32; 3], pitch: f32, yaw: f32, roll: f32) -> [f32; 3] {
+    let v = Vec3::from(v);
+    [
+        v.dot(Vec3::from(rotate_by_angles([1.0, 0.0, 0.0], pitch, yaw, roll))),
+        v.dot(Vec3::from(rotate_by_angles([0.0, 1.0, 0.0], pitch, yaw, roll))),
+        v.dot(Vec3::from(rotate_by_angles([0.0, 0.0, 1.0], pitch, yaw, roll))),
+    ]
+}
+
+/// `stdMath_NormalizeAngleAcute` (`0x431f10`): `stdMath_NormalizeAngle` (`0x431e5b`) into
+/// `[0, 360)`, then `x - 360` above 180, so the result is in `(-180, 180]`.
+fn normalize_angle_acute(x: f32) -> f32 {
+    let x = x.rem_euclid(360.0);
+    if x > 180.0 {
+        x - 360.0
+    } else {
+        x
+    }
+}
+
+/// One step of the `turretfire` head's walk (`0050a539-0050a571` for the yaw,
+/// `0050a5a5-0050a5c6` for the pitch): a target within `step` of the head is taken whole; the
+/// head otherwise moves one `step` toward it.
+fn head_step(head: f32, target: f32, step: f32) -> f32 {
+    if head - step <= target && target <= head + step {
+        target
+    } else if target < head - step {
+        head - step
+    } else {
+        head + step
+    }
+}
+
 /// `rdVector_Normalize3Acc` (`0x449b97`): scale by `1 / length` unless the length is 0.
 fn normalize3(v: &mut [f32; 3]) {
     let length = Vec3::from(*v).length();
@@ -3465,8 +3504,10 @@ pub struct Runtime {
     // (talk's clock lives in `ai_inst`: the handler re-arms at its own first number.)
     /// When a **damaged** turret's `turretfire` handler kills it. `FUN_0050a0f0` arms this slot to
     /// `now + arg7` (the shipped `10000` = 10 s) the first time it runs below `arg5` of full health,
-    /// and once the deadline passes it calls `sithActor_KillActor` on its own body.
+    /// and once the deadline passes it calls `sithActor_KillActor` on its own body. The same
+    /// handler block's `lastFire` (`state + 8`): the next shot waits for `now` to pass it.
     pub ai_turret_down: BTreeMap<usize, f32>,
+    pub ai_turret_last_fire: BTreeMap<usize, f32>,
     // (lobfire's clock lives in `ai_inst`; its armed-mode write runs from the 0x100 event branch.)
     // (opendoors' clock lives in `ai_inst`: the handler returns and the scheduler's now+1000 arm holds.)
     /// When each actor may run its `forcepowers` handler next (`0x40ff40`). The handler starts by
@@ -3662,6 +3703,9 @@ pub struct Runtime {
     pub saber_record: BTreeMap<usize, SaberRecord>,
     /// Each template's `[joint 3, joint 4]` nodes (`Level::saber_nodes`): the blades' hilts.
     pub saber_nodes: BTreeMap<String, [i32; 2]>,
+    /// Each template's `[joint 7, joint 8]` nodes (`Level::aim_nodes`): a turret's aim pitch and
+    /// aim yaw, which take the head PYR.
+    pub aim_nodes: BTreeMap<String, [i32; 2]>,
     /// The bodies the saber's sweep poses, by template: the model of each template's `model3d`.
     pub body_models: BTreeMap<String, std::sync::Arc<crate::tdo::Model>>,
     /// The armed inventory bin (`SITHBIN_*`), which is how the engine names a weapon or a
@@ -3704,8 +3748,8 @@ struct AiAim {
     /// `ai + 0x82`: the oriented `fireoffset=` point the bolt is born at.
     origin: [f32; 3],
     /// `sithAI_FireWeapon` plays the shooter's class row (`004eba10:84`) before its shot; the
-    /// `BlindFire` (`00509b30`) and `turretfire` (`0050a0f0`) calls reach `WeaponFire` directly and
-    /// play none.
+    /// `BlindFire` (`00509b30`) call reaches `WeaponFire` directly and plays none, and
+    /// `turretfire` (`0050a0f0`) plays its own first row before its call.
     fire_class_row: bool,
 }
 
@@ -4153,6 +4197,7 @@ impl Runtime {
                     pitch: t.pitch,
                     roll: t.roll,
                     head_pitch: 0.0,
+                    head_yaw: 0.0,
                     sector: t.sector,
                     // The **effective** word (`sithThing_ParseThingArg`): a placement's
                     // `thingflags=` replaces the template's; a placement without one inherits
@@ -4320,6 +4365,7 @@ impl Runtime {
                 .map(|t| t.name.to_ascii_lowercase()).collect(),
             puppet_tables: level.puppet_tables(),
             saber_nodes: level.saber_nodes(),
+            aim_nodes: level.aim_nodes(),
             body_models: BTreeMap::new(),
             thing_class_cog: BTreeMap::new(),
             template_class_cog: std::collections::HashMap::new(),
@@ -4696,6 +4742,7 @@ impl Runtime {
             ai_next_due: BTreeMap::new(),
             ai_disabled_global: false,
             ai_turret_down: BTreeMap::new(),
+            ai_turret_last_fire: BTreeMap::new(),
             ai_force: BTreeMap::new(),
             ai_force_cool: BTreeMap::new(),
             ai_saber: BTreeMap::new(),
@@ -6283,6 +6330,7 @@ impl Runtime {
         self.ai_inst.remove(&i);
         self.ai_next_due.remove(&i);
         self.ai_turret_down.remove(&i);
+        self.ai_turret_last_fire.remove(&i);
         self.ai_force.remove(&i);
         self.ai_force_cool.remove(&i);
         self.ai_saber.remove(&i);
@@ -8520,7 +8568,8 @@ impl Runtime {
         self.queue_sound_class_entry(index, wav, at, volume, "sithSoundClass_PlayModeRandom (0x4e6b70)");
     }
 
-    /// `sithSoundClass_PlayModeFirstEx` (`0x4e6af0`): the head entry, without drawing RNG.
+    /// `sithSoundClass_PlayModeFirstEx` (`0x4e6af0`), and `sithSoundClass_PlayModeFirst`
+    /// (`0x4e6b30`) at volume 1.0 (`turretfire`'s `fire1` row): the head entry, without drawing RNG.
     fn queue_first_mode_sound(&mut self, index: usize, mode: &str, at: [f32; 3], volume: f32) {
         let Some(wav) = self.templates.get(index)
             .and_then(|name| self.template_soundclass.get(&name.to_ascii_lowercase()))
@@ -9194,7 +9243,7 @@ impl Runtime {
     /// `0x1000` one-shot latch `sithAI_Create` seeds — are checked by the caller inside the tick's
     /// actor loop; what remains here is the pass deadline (`ai + 0x190 <= now`), which holds the
     /// whole slot until the earliest armed instinct of the modes the word accepts comes due.
-    fn ai_process(&mut self, index: usize, player: usize, ctx: &AiCtx, dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>, fired: &mut usize) {
+    fn ai_process(&mut self, index: usize, player: usize, ctx: &AiCtx, dt: f32, dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>, fired: &mut usize) {
         if self
             .ai_next_due
             .get(&index)
@@ -9202,7 +9251,7 @@ impl Runtime {
         {
             return;
         }
-        self.ai_instinct_update(index, player, ctx, dispatch, fired);
+        self.ai_instinct_update(index, player, ctx, dt, dispatch, fired);
     }
 
     /// `sithAI_InstinctUpdate` (`0x4e9e90`): one pass over the actor's instincts in class-file
@@ -9213,7 +9262,7 @@ impl Runtime {
     /// after the mode word changed raises the `0x100` mode-change cascade and **restarts the scan
     /// from the first instinct**. The pass writes the slot's next deadline (`ai + 0x190`) as the
     /// earliest armed clock of the accepted instincts, `now + 5000` at the most.
-    fn ai_instinct_update(&mut self, index: usize, player: usize, ctx: &AiCtx, dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>, fired: &mut usize) {
+    fn ai_instinct_update(&mut self, index: usize, player: usize, ctx: &AiCtx, dt: f32, dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>, fired: &mut usize) {
         let Some(count) = self.ai.get(&index).map(|class| class.instincts.len()) else {
             return;
         };
@@ -9244,7 +9293,7 @@ impl Runtime {
                     // Arm before the call, exactly as the engine does.
                     self.ai_inst.get_mut(&index).unwrap()[i] = self.time + 1.0;
                     let instinct = class.instincts[i].clone();
-                    let acted = self.ai_instinct_handler(index, i, &instinct, player, ctx, dispatch, fired);
+                    let acted = self.ai_instinct_handler(index, i, &instinct, player, ctx, dt, dispatch, fired);
                     if acted
                         && self.ai_flags.get(&index).copied().unwrap_or(0) != flags_at_scan
                     {
@@ -9273,6 +9322,7 @@ impl Runtime {
         instinct: &crate::ai::Instinct,
         player: usize,
         ctx: &AiCtx,
+        dt: f32,
         dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
         fired: &mut usize,
     ) -> bool {
@@ -9392,6 +9442,8 @@ impl Runtime {
             // `blindfire` (`0x509b30`, accept 2 reject 0xc00): see `sithAICmd_BlindFire` — the
             // scheduler branch fires at the last-seen position on its own clock.
             "blindfire" => self.sith_ai_cmd_blind_fire(index, slot, instinct, player, ctx, dispatch, fired),
+            // `turretfire` (`0x50a0f0`, accept 2 reject 0x800): see `sith_ai_cmd_turret_fire`.
+            "turretfire" => self.sith_ai_cmd_turret_fire(index, slot, instinct, dt, dispatch, fired),
             // `retreat` (`0x50bc60`, accept 2 reject 0x800): when health falls under
             // `fltArg[0] x max` and a `fltArg[1]` roll passes, set the alert bit and hand the
             // player to `withdraw`'s target slot.
@@ -10464,6 +10516,220 @@ impl Runtime {
         false
     }
 
+    /// `turretfire` (`0x50a0f0`), on its own clock: the one fire line of the four shipped turret
+    /// classes (`turdefault.ai` `750, 75, 160, 160, 5.0, 0.20, 500, 10000, 0`; the `turb*` ones
+    /// `1500, 120, 180, 180` and a 1.0 lead chance). A null fire target or no weapon clears the
+    /// target bit `2` and returns 1 (`0050a122-0050a12a`); a target flagged `0x202` swaps `0x22`
+    /// for the searching bit `4` and returns 1 (`0050a130`); then `SetArmedMode(thing, 1)`.
+    ///
+    /// **Damaged arm** (`0050a189-0050a2f2`), `arg5 != 0` and `health < maxhealth x arg5`: the
+    /// handler block's first damaged call sets `lastFire = now - 1` and arms `arg7` seconds; a
+    /// later call past that arm kills its own body (`sithActor_KillActor(thing, thing, 2)`) and
+    /// returns 0. Otherwise the head yaw (`thing + 0x160`) takes `2 x arg2 x rand / 32768 - arg2`
+    /// and the head pitch (`+0x15c`) the same around `arg3` (two draws, yaw first), a shot leaves
+    /// **from the body's position** while `lastFire < now`, `lastFire = arg6 / 1000 + now`, and the
+    /// next call is 50 ticks on.
+    ///
+    /// **Healthy arm** (`0050a2f3-0050a689`): `sithAI_sub_4EAD60` refreshes the fire line, and a
+    /// non-zero code swaps `0x22` for `4` and returns 1. One `rand` is drawn whatever follows: a
+    /// roll under `arg8`, with a physics (`moveType 1`) target that is moving, leads by
+    /// `normalize(vel + weaponspeed x aim)` (`0050a391-0050a3fd`, with no dot gate); else the aim
+    /// stands. The direction goes to the thing's frame (`rdMatrix_TransformVectorOrtho34`) and
+    /// through `rdVector_ExtractAngle` (`0x44a0ce`): yaw `stdMath_ArcTan4(y, x)`, which is
+    /// `atan2(-x, y)` in degrees with left positive, pitch `ArcSin3(z)`, clamped to `±arg2` and
+    /// `±arg3`. When either differs from the head, the head walks toward both by `arg1 x dt` a
+    /// call — with `arg2 >= 180` the target yaw first steps ±360 onto the head's side of the
+    /// seam (`0050a4fb-0050a535`) — and the walked yaw goes through `stdMath_NormalizeAngleAcute`.
+    /// A shot leaves from the fire point (`ai + 0x208`) while `lastFire < now`, along the body's
+    /// orientation pre-rotated by the head PYR, behind the class's first `fire1` row
+    /// (`sithSoundClass_PlayModeFirst(thing, 0x47)`); `lastFire = arg0 / 1000 + now`, and the next
+    /// call is the next tick.
+    ///
+    /// Both arms then run `sithActor_turretfireidk` (`0x4ed3a0`), which copies the head PYR onto
+    /// the puppet's aim joints — the pitch on joint 7's node, the yaw on joint 8's — where
+    /// `rdPuppet_BuildJointMatrices` pre-rotates each of them (`0043eeb0:295-298`); the port's
+    /// renderer builds that table from the head each frame it poses a body
+    /// (`Level::aim_nodes`, `tdo::pose_nodes_pre`). Not ported: the `noaishots` debug bit
+    /// `DAT_008ee66c & 0x80`.
+    fn sith_ai_cmd_turret_fire(
+        &mut self,
+        index: usize,
+        slot: usize,
+        instinct: &crate::ai::Instinct,
+        dt: f32,
+        dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
+        fired: &mut usize,
+    ) -> bool {
+        let arg = |k: usize| {
+            if k == 0 {
+                instinct.weight
+            } else {
+                instinct.args.get(k - 1).copied().unwrap_or(0.0)
+            }
+        };
+        let now = self.time;
+        let weapon = self
+            .templates
+            .get(index)
+            .and_then(|name| self.template_weapon.get(&name.to_ascii_lowercase()))
+            .cloned()
+            .unwrap_or_default();
+        let Some(target) = self.ai_fire_target.get(&index).copied().filter(|_| !weapon.is_empty()) else {
+            *self.ai_flags.entry(index).or_insert(0) &= !0x2;
+            return true;
+        };
+        if self.things.get(target).is_none_or(|t| t.flags & 0x202 != 0) {
+            let flags = self.ai_flags.get(&index).copied().unwrap_or(0);
+            self.ai_flags.insert(index, (flags & 0xffff_fddd) | 0x4);
+            return true;
+        }
+        // `sithPuppet_SetArmedMode(thing, 1)` (`0x4e47a0`).
+        self.armed_mode.insert(index, 1);
+        let Some((pos, pitch, yaw, roll, health)) =
+            self.things.get(index).map(|t| (t.pos, t.pitch, t.yaw, t.roll, t.health))
+        else {
+            return false;
+        };
+        let max_health = self.max_health(index, health);
+        if arg(5) != 0.0 && health < max_health * arg(5) {
+            let deadline = *self.ai_turret_down.entry(index).or_insert(0.0);
+            if deadline == 0.0 {
+                self.ai_turret_last_fire.insert(index, now - 1.0);
+                self.ai_turret_down.insert(index, arg(7) * 0.001 + now);
+            } else if deadline < now {
+                // `sithActor_KillActor(thing, thing, 2)` (`004ecfe0`): a kill of its own body, no
+                // damage behind it — `param_1[0x4d] = 0` is the health zeroed.
+                let was_dead = self.things.get(index).is_some_and(|t| t.flags & 0x200 != 0);
+                if let Some(thing) = self.things.get_mut(index) {
+                    thing.health = 0.0;
+                    thing.destroyed = true;
+                }
+                self.sith_actor_kill_actor(index, index as i64, was_dead, [0.0, 0.0]);
+                return false;
+            }
+            let head_yaw = (arg(2) + arg(2)) * crate::cog::pseudo_random() as f32 - arg(2);
+            let head_pitch = (arg(3) + arg(3)) * crate::cog::pseudo_random() as f32 - arg(3);
+            if let Some(thing) = self.things.get_mut(index) {
+                thing.head_yaw = head_yaw;
+                thing.head_pitch = head_pitch;
+            }
+            if self.ai_turret_last_fire.get(&index).copied().unwrap_or(0.0) < now {
+                self.turret_shot(index, &weapon, target, pos, dispatch, fired);
+                self.ai_turret_last_fire.insert(index, arg(6) * 0.001 + now);
+            }
+            self.ai_rearm(index, slot, now + 0.050);
+            return false;
+        }
+
+        self.sith_ai_sub_4ead60(index);
+        // The refresh has just written the record, as the engine's has (`ai + 0x1f4`, `ai + 0x79`).
+        let view = self.ai_fire_view.get(&index).copied().unwrap_or_default();
+        if view.sight != 0 {
+            let flags = self.ai_flags.get(&index).copied().unwrap_or(0);
+            self.ai_flags.insert(index, (flags & 0xffff_fddd) | 0x4);
+            return true;
+        }
+        let step = arg(1) * dt;
+        let drawn = crate::cog::pseudo_random() as f32;
+        let aim = view.dir;
+        let mut dir = aim;
+        if arg(8) > drawn
+            && self.floor_parent_move(target) == 1
+            && let Some(t) = self.things.get(target)
+            && t.vel != [0.0; 3]
+        {
+            let speed = self
+                .template_vel
+                .get(&weapon)
+                .map_or(0.0, |v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
+            let mut lead = [
+                t.vel[0] + speed * aim[0],
+                t.vel[1] + speed * aim[1],
+                t.vel[2] + speed * aim[2],
+            ];
+            normalize3(&mut lead);
+            dir = lead;
+        }
+        let local = direction_in_frame(dir, pitch, yaw, roll);
+        let (limit_yaw, limit_pitch) = (arg(2), arg(3));
+        let mut target_yaw = (-local[0]).atan2(local[1]).to_degrees().clamp(-limit_yaw, limit_yaw);
+        let target_pitch = local[2].clamp(-1.0, 1.0).asin().to_degrees().clamp(-limit_pitch, limit_pitch);
+        let (head_yaw, head_pitch) =
+            self.things.get(index).map_or((0.0, 0.0), |t| (t.head_yaw, t.head_pitch));
+        if head_yaw != target_yaw || head_pitch != target_pitch {
+            if limit_yaw >= 180.0 {
+                if head_yaw - target_yaw > 180.0 {
+                    target_yaw += 360.0;
+                } else if head_yaw - target_yaw < -180.0 {
+                    target_yaw -= 360.0;
+                }
+            }
+            let head_yaw = normalize_angle_acute(head_step(head_yaw, target_yaw, step));
+            let head_pitch = head_step(head_pitch, target_pitch, step);
+            if let Some(thing) = self.things.get_mut(index) {
+                thing.head_yaw = head_yaw;
+                thing.head_pitch = head_pitch;
+            }
+        }
+        if self.ai_turret_last_fire.get(&index).copied().unwrap_or(0.0) < now {
+            let origin = self.sith_ai_fire_point(index);
+            self.turret_shot(index, &weapon, target, origin, dispatch, fired);
+            self.ai_turret_last_fire.insert(index, arg(0) * 0.001 + now);
+        }
+        self.ai_rearm(index, slot, now + 0.001);
+        false
+    }
+
+    /// The `turretfire` shot (`0050a260-0050a2c1`, `0050a5fa-0050a65b`): the class's first `fire1`
+    /// row, then `sithWeapon_WeaponFire(thing, weapon, orient, origin, 0, 8, 1.0, 0, 0)` with the
+    /// body's orientation pre-rotated by the head PYR (`rdMatrix_PreRotate34`), and a projectile's
+    /// `fired` message (`0x24`).
+    fn turret_shot(
+        &mut self,
+        index: usize,
+        weapon: &str,
+        target: usize,
+        origin: [f32; 3],
+        dispatch: &mut Option<&mut dyn FnMut(&mut Runtime, Vec<SpawnEvent>) -> bool>,
+        fired: &mut usize,
+    ) {
+        let Some((pos, pitch, yaw, roll, head_pitch, head_yaw)) =
+            self.things.get(index).map(|t| (t.pos, t.pitch, t.yaw, t.roll, t.head_pitch, t.head_yaw))
+        else {
+            return;
+        };
+        self.queue_first_mode_sound(index, "fire1", pos, 1.0);
+        // The template's velocity in the pre-rotated frame, its lateral terms included.
+        let world = rotate_by_angles(
+            rotate_by_angles(
+                self.template_vel.get(weapon).copied().unwrap_or([0.0; 3]),
+                head_pitch,
+                head_yaw,
+                0.0,
+            ),
+            pitch,
+            yaw,
+            roll,
+        );
+        let length = (world[0] * world[0] + world[1] * world[1] + world[2] * world[2]).sqrt();
+        let aim = AiAim {
+            dir: if length > 1e-6 { [world[0] / length, world[1] / length, world[2] / length] } else { [0.0, 1.0, 0.0] },
+            speed_scale: 1.0,
+            origin,
+            fire_class_row: false,
+        };
+        let shot = match dispatch {
+            Some(dispatch) => self.fire_toward(index as i64, weapon, 0.0, None, Some(target), Some(aim), None, None, Some(&mut **dispatch)),
+            None => self.fire_toward(index as i64, weapon, 0.0, None, Some(target), Some(aim), None, None, None),
+        };
+        let Some(shot) = shot else { return };
+        if let Some(thing) = self.things.get_mut(shot) {
+            thing.vel = world;
+        }
+        *fired += 1;
+        self.send_thing_message(index, "fired", [shot as f64, 0.0]);
+    }
+
     /// The player-only pre-sweep of `sithWeapon_WeaponFireProjectile` (`0x4d45a0`). The engine
     /// searches from the projectile's own sector along its velocity for the lesser of 5.0
     /// (`_DAT_00522eb4`) and its speed times 3.0 (`_DAT_00522ee0`), with the projectile as the
@@ -11190,7 +11456,7 @@ impl Runtime {
                 template: ai_template.clone(),
             };
             if ai.is_some() {
-                self.ai_process(index, player, &ctx, &mut dispatch, &mut fired);
+                self.ai_process(index, player, &ctx, dt, &mut dispatch, &mut fired);
             }
             // The scan's acquisition raises the `0x100` cascade, whose `PrimaryFire` arm draws the
             // weapon and arms the first shot, and its refresh is the record the rest of this pass
@@ -11441,6 +11707,15 @@ impl Runtime {
             if let Some(thing) = self.things.get_mut(index) {
                 thing.ai_target = scripted;
             }
+            // A turret's class carries **no `PrimaryFire`** (the shipped `turdefault.ai` has only
+            // `TurretFire`): its one fire line is `sith_ai_cmd_turret_fire`, a handler on the
+            // instinct clock that aims the head and never turns or walks the body, so nothing of
+            // the facing and fire below is its.
+            if ai.as_ref().is_some_and(|class| {
+                class.instinct("PrimaryFire").is_none() && class.instinct("TurretFire").is_some()
+            }) {
+                continue;
+            }
             // `sithActor_UpdateAimJoints`: a registered target wins the facing; without one a
             // scripted look stands. A bare line of sight is not a target (round 307). The line is
             // the engine's test from the fire point, read for the facing alone: the fire target's
@@ -11502,36 +11777,19 @@ impl Runtime {
                 }
                 continue;
             }
-            let instinct = if ai.as_ref().and_then(|class| class.instinct("PrimaryFire")).is_none()
-                && ai.as_ref().is_some_and(|class| class.instinct("TurretFire").is_some())
-            {
-                "TurretFire"
-            } else {
-                "PrimaryFire"
-            };
-            // `turretfire` (`0x50a0f0`): a turret's class carries **no `PrimaryFire`** (the shipped
-            // `turdefault.ai` has only `TurretFire`), so a turret that falls back to this path would
-            // never fire at all. The handler aims the articulated head and fires the weapon from it;
-            // the body never moves. The port fires from the body, with the class's own `sightdist` as
-            // the reach, no facing gate and no burst — the ±160-degree head sweep the handler applies
-            // is a joint articulation the port cannot reproduce, so that is on the ledger, not hidden.
-            let turret_shot = instinct == "TurretFire";
             // The registry words gate the arm as `sithAI_InstinctUpdate` (`0x4e9e90`) gates the
-            // handler that owns it: `primaryfire` accepts `2`, `turretfire` accepts `2` and rejects
-            // `0x800`. A script that cleared the searching bit switched the shot off with it.
-            let (accept, reject, _) = Self::instinct_registry(instinct);
+            // handler that owns it: `primaryfire` accepts `2`. A script that cleared the searching
+            // bit switched the shot off with it.
+            let (accept, reject, _) = Self::instinct_registry("PrimaryFire");
             if mode & accept == 0 || mode & reject != 0 {
                 if fire_trace {
-                    eprintln!("ai: {index} `{ai_template}`: mode {mode:#x} does not accept {instinct}");
+                    eprintln!("ai: {index} `{ai_template}`: mode {mode:#x} does not accept PrimaryFire");
                 }
                 continue;
             }
-            // A damaged turret's head sweep, applied to the shot's direction below (`FUN_0050a0f0`
-            // re-rolls ±arg2/±arg3 on every handler call and fires along that offset).
-            let mut turret_sweep: Option<(f32, f32)> = None;
-            let Some(primary) = ai.as_ref().and_then(|ai| ai.instinct(instinct)).cloned() else {
+            let Some(primary) = ai.as_ref().and_then(|ai| ai.instinct("PrimaryFire")).cloned() else {
                 if fire_trace {
-                    eprintln!("ai: {index} `{ai_template}` has no {instinct} instinct");
+                    eprintln!("ai: {index} `{ai_template}` has no PrimaryFire instinct");
                 }
                 continue;
             };
@@ -11549,70 +11807,20 @@ impl Runtime {
                     primary.args.get(k - 1).copied().unwrap_or(0.0) as f32
                 }
             };
-            let (delay_ms, min_dot, max_dist, error, min_dist) = if turret_shot {
-                // `turretfire`'s shipped line is `750, 75, 160, 160, 5.0, 0.20, 500, 10000, 0`: delay,
-                // then the aim-head sweep (±arg2 yaw, ±arg3 pitch), the damaged-health fraction
-                // (arg5 = 0.20), the damaged cadence (arg6 = 500 ms) and the self-destruct delay
-                // (arg7 = 10 s). The port has no articulated head, so a healthy turret fires from the
-                // body, uses the class's `sightdist` as the reach and no facing gate (fov 360).
-                let max_health = self.max_health(index, health).max(1.0);
-                let damaged = arg(5) > 0.0 && health < max_health * arg(5);
-                if damaged {
-                    // `FUN_0050a0f0`: the first damaged call arms `now + arg7`; once that passes the
-                    // handler kills the turret (`sithActor_KillActor(thing, thing, 2)`) and aborts.
-                    let kill_s = arg(7) * 0.001;
-                    if kill_s > 0.0 {
-                        let armed = *self.ai_turret_down.entry(index).or_insert(self.time + kill_s);
-                        if self.time >= armed {
-                            self.damage_typed_from(index as i64, health.max(1.0) + 1.0, 0, index as i64);
-                            continue;
-                        }
-                        turret_sweep = Some((arg(2).max(0.0), arg(3).max(0.0)));
-                    }
-                    (arg(6).max(1.0), 0.0, ai.as_ref().map(|a| a.sightdist).unwrap_or(5.0), 0.0, 0.0)
-                } else {
-                    (arg(0), 0.0, ai.as_ref().map(|a| a.sightdist).unwrap_or(5.0), 0.0, 0.0)
-                }
-            } else {
-                (arg(0), arg(1), arg(2), arg(3), arg(4))
-            };
-            // A turret's shot has no counter of its own: it is a burst's last, at its own delay.
-            let (burst, burst_ms) = if turret_shot { (0.0, 0.0) } else { (arg(8), arg(9)) };
-            // A damaged turret's head sweep, applied to the shot's direction: `FUN_0050a0f0` re-rolls
-            // ±arg2 yaw and ±arg3 pitch on every handler call and fires along that offset.
-            if let Some((sweep_yaw, sweep_pitch)) = turret_sweep {
-                let ry = (crate::cog::pseudo_random() as f32 * 2.0 - 1.0) * sweep_yaw;
-                let rp = (crate::cog::pseudo_random() as f32 * 2.0 - 1.0) * sweep_pitch;
-                let (dx, dy, dz) = (
-                    shooting_at[0] - from[0],
-                    shooting_at[1] - from[1],
-                    shooting_at[2] - from[2],
-                );
-                let bearing = dy.atan2(dx) + ry.to_radians();
-                let pitch = dz.atan2((dx * dx + dy * dy).sqrt()) + rp.to_radians();
-                let reach = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-3);
-                shooting_at = [
-                    from[0] + bearing.cos() * pitch.cos() * reach,
-                    from[1] + bearing.sin() * pitch.cos() * reach,
-                    from[2] + pitch.sin() * reach,
-                ];
-            }
+            let (delay_ms, min_dot, max_dist, error, min_dist) = (arg(0), arg(1), arg(2), arg(3), arg(4));
+            let (burst, burst_ms) = (arg(8), arg(9));
             let (sx, sy) = (shooting_at[0] - from[0], shooting_at[1] - from[1]);
             // `sithAICmd_PrimaryFire` (`0x509e40`) rolls `fltArg[6]` for the lead flag and
             // `fltArg[7]` for the second weapon, in that order and each only when its argument is
             // non-zero, before `sithAI_FireWeapon` runs (which draws the accuracy gate next).
             // The range, facing and visibility gates themselves are `sithAI_FireWeapon`'s own.
-            // `turretfire` reaches `WeaponFire` directly and plays no class row (`FUN_0050a0f0` has
-            // no `sithSoundClass_*` call), like `BlindFire`.
-            let mut fl = if turret_shot { 0x200 } else { 0 };
+            let mut fl = 0;
             let mut mode = 0u32;
-            if !turret_shot {
-                if arg(6) != 0.0 && crate::cog::pseudo_random() <= arg(6) as f64 {
-                    fl |= 1;
-                }
-                if arg(7) != 0.0 && crate::cog::pseudo_random() <= arg(7) as f64 {
-                    mode = 1;
-                }
+            if arg(6) != 0.0 && crate::cog::pseudo_random() <= arg(6) as f64 {
+                fl |= 1;
+            }
+            if arg(7) != 0.0 && crate::cog::pseudo_random() <= arg(7) as f64 {
+                mode = 1;
             }
             let accuracy = ai.as_ref().map(|c| c.accuracy);
             // The engine's handler fires `sithAI_FireWeapon` synchronously and schedules its
@@ -11636,7 +11844,7 @@ impl Runtime {
                 // against a level's spawn (the ledger's spawn-combat row).
                 if fire_trace {
                     eprintln!(
-                        "ai: {index} fires {instinct} at ({sx:.2},{sy:.2}) fl {fl} mode {mode} (time {:.2} s)",
+                        "ai: {index} fires PrimaryFire at ({sx:.2},{sy:.2}) fl {fl} mode {mode} (time {:.2} s)",
                         self.time
                     );
                 }
@@ -11661,32 +11869,28 @@ impl Runtime {
                 // bit `0x400`. An engaged actor whose target stepped out of its cone therefore turns
                 // to face it. The burst restarts and the next call is in 250 ms (`0xfa`).
                 let sight_code = self.ai_fire_view.get(&index).map_or(0, |view| view.sight);
-                if !turret_shot {
-                    if sight_code == 2 {
-                        if let Some(at) = self.ai_aim_point.get(&index).copied() {
-                            self.ai_set_look_frame(index, at);
-                        }
-                    } else if sight_code == 0
-                        && self.floor_parent_move(target_thing) == 1
-                        && let Some(t) = self.things.get(target_thing)
-                    {
-                        self.ai_set_look_frame(
-                            index,
-                            [t.pos[0] + t.vel[0] * 0.5, t.pos[1] + t.vel[1] * 0.5, t.pos[2] + t.vel[2] * 0.5],
-                        );
+                if sight_code == 2 {
+                    if let Some(at) = self.ai_aim_point.get(&index).copied() {
+                        self.ai_set_look_frame(index, at);
                     }
-                    if sight_code == 3 {
-                        *self.ai_flags.entry(index).or_insert(0) &= !0x400;
-                    }
-                    if fire_trace {
-                        eprintln!("ai: {index} `{ai_template}`: primary fire refused, sight code {sight_code}");
-                    }
+                } else if sight_code == 0
+                    && self.floor_parent_move(target_thing) == 1
+                    && let Some(t) = self.things.get(target_thing)
+                {
+                    self.ai_set_look_frame(
+                        index,
+                        [t.pos[0] + t.vel[0] * 0.5, t.pos[1] + t.vel[1] * 0.5, t.pos[2] + t.vel[2] * 0.5],
+                    );
+                }
+                if sight_code == 3 {
+                    *self.ai_flags.entry(index).or_insert(0) &= !0x400;
+                }
+                if fire_trace {
+                    eprintln!("ai: {index} `{ai_template}`: primary fire refused, sight code {sight_code}");
                 }
                 if let Some(thing) = self.things.get_mut(index) {
                     thing.ai_wait = 0.25;
-                    if !turret_shot {
-                        thing.ai_burst = burst;
-                    }
+                    thing.ai_burst = burst;
                 }
             }
             if committed && let Some(thing) = self.things.get_mut(index) {
@@ -11719,9 +11923,8 @@ impl Runtime {
                 // non-zero spends one of it and calls again in `intArg[9]`; a shot that finds it
                 // zero is the burst's last — the counter restarts at `fltArg[8]` and the wait is
                 // the shot delay. The counter also restarts at `fltArg[8]` on a failed attempt, a
-                // dead target and the event-`0x100` arm, so a burst is `fltArg[8] + 1` shots. A
-                // turret's shot has no counter: it is a burst's last, at its own delay.
-                if !turret_shot && thing.ai_burst != 0.0 {
+                // dead target and the event-`0x100` arm, so a burst is `fltArg[8] + 1` shots.
+                if thing.ai_burst != 0.0 {
                     thing.ai_burst -= 1.0;
                     thing.ai_wait = burst_ms / 1000.0;
                 } else {
@@ -13917,9 +14120,8 @@ impl Runtime {
 /// `fl` is the engine's `param_7` word extended by port bits: bit `0x8` is the engine's own
 /// skip of the readiness, range and facing gates; bit `0x100`: the `BlindFire` call, which reaches
 /// `WeaponFire` without `sithAI_FireWeapon`'s first gates (`00509b30:49` calls it directly), so
-/// the thing-flag `0x202` and underwater-actor `0x80000` refusals do not run; bit `0x200`: the
-/// `turretfire` handler's call (`0050a0f0`), which keeps the first gates. Either bit means the
-/// caller plays no class row.
+/// the thing-flag `0x202` and underwater-actor `0x80000` refusals do not run, and the caller
+/// plays no class row.
     fn sith_ai_fire_weapon(
         &mut self,
         index: usize,
@@ -14079,7 +14281,7 @@ impl Runtime {
                 dir = Self::jitter_aim(dir, err);
             }
         }
-        let aim = AiAim { dir, speed_scale, origin: eye, fire_class_row: fl & 0x300 == 0 };
+        let aim = AiAim { dir, speed_scale, origin: eye, fire_class_row: fl & 0x100 == 0 };
         let shot = match dispatch {
             Some(dispatch) => self.fire_toward(index as i64, &weapon, 0.0, None, Some(target), Some(aim), None, None, Some(&mut **dispatch)),
             None => self.fire_toward(index as i64, &weapon, 0.0, None, Some(target), Some(aim), None, None, None),
@@ -14437,6 +14639,7 @@ impl Runtime {
             pitch: 0.0,
             roll: 0.0,
             head_pitch: 0.0,
+            head_yaw: 0.0,
             sector,
             // A shot carries its template's `thingflags=`; the pre-sweep above read the same word.
             flags: self.template_thingflags.get(&key).copied().unwrap_or(0),
@@ -14568,7 +14771,8 @@ impl Runtime {
     /// (`004e6cd0:34-35`), and its event at `row[4] × 0.6`, which a physics actor's loses at the
     /// `thing+0x10` gate and a `move=path` shooter's raises. Every other unnamed shot — the player's
     /// own weapon fire, a scripted `FireProjectile` that names no sound, `BlindFire`'s and
-    /// `turretfire`'s — plays nothing.
+    /// `turretfire`'s — plays nothing here (`turretfire` queues its row itself,
+    /// `Runtime::turret_shot`).
     fn queue_shot_sound(&mut self, shooter: i64, at: [f32; 3], sound: Option<&str>, fire_class_row: bool) {
         const SOURCE: &str = "sithWeapon_WeaponFireProjectile (0x4d45a0) -> sithSoundMixer_PlaySoundThing (0x4dba60)";
         let shooter_index = usize::try_from(shooter).ok();
@@ -14584,8 +14788,8 @@ impl Runtime {
             return;
         }
         // An unnamed shot is `sithAI_FireWeapon`'s own or plays nothing: `FireProjectile`'s call
-        // names the verb's sound or none (`004d5f20:103`, `:87`), and `BlindFire` (`00509b30`) and
-        // `turretfire` (`0050a0f0`) reach `WeaponFire` with no sound and no row.
+        // names the verb's sound or none (`004d5f20:103`, `:87`), and `BlindFire` (`00509b30`)
+        // reaches `WeaponFire` with no sound and no row.
         let Some(index) = shooter_index.filter(|index| fire_class_row && self.ai.contains_key(index)) else { return };
         let Some(row) = self.shot_fire_wav(index) else { return };
         self.queue_sound_class_entry(index, row, at, 1.0, SOURCE);
@@ -16519,6 +16723,7 @@ impl Runtime {
             pitch: 0.0,
             roll: 0.0,
             head_pitch: 0.0,
+            head_yaw: 0.0,
             sector,
             flags: self.template_thingflags.get(&explode).copied().unwrap_or(0),
             type_flags: self.template_typeflags.get(&explode).copied().unwrap_or(0),
@@ -16902,48 +17107,12 @@ impl Runtime {
         } else {
             return 0.0;
         };
-        // `sithActor_KillActor` (`0x4ecfe0`) raises the awareness event **before** it messages the
-        // scripts: kind 0, strength 5.0 (`0x40a00000`), at the victim, with the killer as the source.
+        // `sithActor_KillActor` (`0x4ecfe0`): the kill's effects and the `killed` message. The
+        // message's params are the engine's: the amount and the damage-type word, which is what a
+        // handler's `GetParam(0)`/`GetParam(1)` read. (`damaged` (10) is the hit's own round,
+        // [`Self::thing_damaged_round`], before anything landed.)
         if died {
-            if let Some(t) = self.things.get(index) {
-                let (sector, at) = (t.sector, t.pos);
-                let killer = usize::try_from(source).ok().filter(|k| *k != index);
-                self.sith_ai_awareness_create_transmitting_event(sector, at, 0, AI_AWARE_KILL, killer);
-                // `sithActor_KillActor`'s player arm; the `0x200` guard is its first test.
-                if self.types.get(index).copied() == Some(10) && !was_dead {
-                    self.sith_player_player_killed_action(index, usize::try_from(source).ok());
-                    self.sith_camera_killed_player(index);
-                }
-            }
-            // `sithActor_KillActor` (`004ecfe0:20`) then stops all the thing's class sounds
-            // (`sithSoundClass_StopSound(thing, 0)`), which clears a type 2 or 10 thing's replay
-            // gate (`004dd080:51-52`): its death sound plays right after a hurt sound stamped it.
-            if !was_dead {
-                self.sith_sound_class_stop_sound(index, true);
-                // `sithActor_KillActor` (`004ecfe0:46-55`): a thing with a puppet has its tracks
-                // reset (`sithPuppet_ResetTrack` `0x4e3da0` clears the stride entry and the three
-                // track slots, so the mode slot empties and the next stride is a change) and plays
-                // its `death` row (`7`; `death2` needs health under -10, and the kill zeroes it).
-                if self.templates.get(index).is_some_and(|n| self.template_puppet.contains(n)) {
-                    if let Some(idle) = self.puppet_idle.get_mut(&index) {
-                        idle.entry = (0, 0);
-                    }
-                    self.idle_slot_free(index);
-                    self.sith_puppet_play_mode(index, 7);
-                }
-            }
-        }
-        // `SITH_MESSAGE_KILLED` (12) goes to the Cogs linked to the thing that died; the level's
-        // scripts wait on it (level 1: `killed` x5). (`damaged` (10) is the hit's own round,
-        // [`Self::thing_damaged_round`], before anything landed.) The params are the engine's: the
-        // amount and the damage-type word, which is what a handler's `GetParam(0)`/`GetParam(1)` read.
-        let params = [amount as f64, kind as f64];
-        let identity = SourceSender::new(THING_SOURCE, index as i32, usize::try_from(source).ok());
-        if died {
-            for instance in self.thing_instances(index) {
-                self.pending_messages
-                    .push((instance, "killed", params, Some(source), Some(identity)));
-            }
+            self.sith_actor_kill_actor(index, source, was_dead, [amount as f64, kind as f64]);
         }
         // `sithActor_DamageActor` (`004ecc90:53-57`): a body with a puppet that survived the blow
         // and is not its own attacker draws `rand()` and flinches when `rand() / 32768` is under
@@ -16972,6 +17141,47 @@ impl Runtime {
             }
         }
         left
+    }
+
+    /// `sithActor_KillActor(thing, killer, flags)` (`0x4ecfe0`) for a body a lethal blow or a
+    /// handler has just brought down. The kill's awareness event — kind 0, strength 5.0
+    /// (`0x40a00000`), at the victim, with the killer as the source — goes out **before** the
+    /// scripts hear anything. `was_dead` is the function's own first test (`*thing & 0x200`): under
+    /// it the player arm (`sithPlayer_PlayerKilledAction`) runs, the class sounds stop
+    /// (`sithSoundClass_StopSound(thing, 0)`, `004ecfe0:20`, which clears a type 2 or 10 thing's
+    /// replay gate, `004dd080:51-52`, so its death sound plays right after a hurt sound stamped
+    /// it), and a puppet resets its tracks (`sithPuppet_ResetTrack` `0x4e3da0` clears the stride
+    /// entry and the three track slots, so the mode slot empties and the next stride is a change)
+    /// and plays its `death` row (`004ecfe0:46-55`; `7`, since `death2` needs health under -10 and
+    /// the kill zeroes it). `SITH_MESSAGE_KILLED` (12) then reaches the Cogs linked to the thing,
+    /// which the level's scripts wait on (level 1: `killed` x5), with `params` as its
+    /// `GetParam(0)`/`GetParam(1)`: a lethal blow's amount and damage-type word, zeros from a
+    /// handler's own three-argument call.
+    fn sith_actor_kill_actor(&mut self, index: usize, source: i64, was_dead: bool, params: [f64; 2]) {
+        if let Some(t) = self.things.get(index) {
+            let (sector, at) = (t.sector, t.pos);
+            let killer = usize::try_from(source).ok().filter(|k| *k != index);
+            self.sith_ai_awareness_create_transmitting_event(sector, at, 0, AI_AWARE_KILL, killer);
+            if self.types.get(index).copied() == Some(10) && !was_dead {
+                self.sith_player_player_killed_action(index, usize::try_from(source).ok());
+                self.sith_camera_killed_player(index);
+            }
+        }
+        if !was_dead {
+            self.sith_sound_class_stop_sound(index, true);
+            if self.templates.get(index).is_some_and(|n| self.template_puppet.contains(n)) {
+                if let Some(idle) = self.puppet_idle.get_mut(&index) {
+                    idle.entry = (0, 0);
+                }
+                self.idle_slot_free(index);
+                self.sith_puppet_play_mode(index, 7);
+            }
+        }
+        let identity = SourceSender::new(THING_SOURCE, index as i32, usize::try_from(source).ok());
+        for instance in self.thing_instances(index) {
+            self.pending_messages
+                .push((instance, "killed", params, Some(source), Some(identity)));
+        }
     }
 
     /// An actor's own frame list: `frame=(x/y/z:…)` entries the level places on the thing, indexed from
@@ -22397,6 +22607,7 @@ mod tests {
                 pitch: 0.0,
                 roll: 0.0,
                 head_pitch: 0.0,
+                head_yaw: 0.0,
                 sector: 7,
                 flags: 0,
                 type_flags: 0,
@@ -26870,8 +27081,7 @@ mod tests {
         assert_eq!(rt.sounds[0].pos, Some([3.0, 4.0, 5.0]), "the sound left the shooter");
         assert_eq!(rt.sounds[0].volume, 1.0);
         // Any other unnamed shot plays nothing: `FireProjectile`'s own call names the verb's sound
-        // or none (`004d5f20:103`, `:87`), and `BlindFire` and `turretfire` reach `WeaponFire` with
-        // no row.
+        // or none (`004d5f20:103`, `:87`), and `BlindFire` reaches `WeaponFire` with no row.
         rt.sounds.clear();
         assert!(rt.fire_spread(1, "+ebolt", 0.0).is_some(), "the scripted shot spawned");
         assert!(rt.sounds.is_empty(), "an unnamed shot outside sithAI_FireWeapon played a sound");
@@ -27895,6 +28105,25 @@ mod tests {
             std::sync::Arc::new(crate::pup::parse("stand\twalker.key\t0\t0\t0\njoints\n0=15\n3=12\nend\n")),
         );
         assert_eq!(level.saber_nodes()["tuskan"], [12, -1]);
+        // `sithActor_turretfireidk` (`0x4ed3a0`) reads `+0x105c` and `+0x1060`, joints 7 and 8:
+        // `tur1.pup` is joints only, and names them "aim pitch" and "aim yaw". A puppet without
+        // them answers -1, as the hilt pair does for the turret.
+        level.templates.push(crate::jkl::Template {
+            name: "turret".into(),
+            base: None,
+            params: vec![("puppet".into(), "tur1.pup".into())],
+            model3d: None,
+            sprite: None,
+        });
+        level.puppets.insert(
+            "tur1.pup".into(),
+            std::sync::Arc::new(crate::pup::parse(
+                "# Puppet file for turret - used to identify joints significant for AI use\njoints\n7=1\t\t# aim pitch\n8=2             # aim yaw\nend\n",
+            )),
+        );
+        assert_eq!(level.aim_nodes()["turret"], [1, 2]);
+        assert_eq!(level.saber_nodes()["turret"], [-1, -1]);
+        assert_eq!(level.aim_nodes()["tuskan"], [-1, -1]);
 
         let mut rt = door_runtime();
         let swing = |damage: f64, dist: f64, third: f64| {
@@ -31842,9 +32071,12 @@ mod tests {
         assert!(rolls >= 1, "a target coming back into view was not rolled");
     }
 
-    /// `turretfire` (`0x50a0f0`): a turret's class (`turdefault.ai`) carries **no `PrimaryFire`**, so
-    /// the port used to leave every turret silent; and the handler never calls `SetMovePos`, so a
-    /// turret must not walk either.
+    /// `turretfire` (`0x50a0f0`) on its own clock: a turret's class (`turdefault.ai`) carries **no
+    /// `PrimaryFire`**, and the handler calls neither `SetLookFrame` nor `SetMovePos`, so a turret
+    /// neither walks nor turns its body. Its head walks toward the target at `arg1` degrees a second
+    /// — `75 x 1/30 = 2.5` a call here, toward the `-90` that a target on the right is (the yaw of
+    /// `stdMath_ArcTan4(y, x)`, left positive) — and the shots leave along the head: the first at
+    /// the first call (`lastFire` starts at 0, and `0 < now`), the next `arg0` (750 ms) on.
     #[test]
     fn a_turret_fires_and_does_not_walk() {
         let turret_runtime = |path_mover: bool| {
@@ -31854,7 +32086,7 @@ mod tests {
             actor.pos = [0.0, 0.0, 0.0];
             actor.yaw = 0.0;
             let mut player = base.clone();
-            player.pos = [2.0, 0.0, 0.0];
+            player.pos = [2.0, 0.0, rt.player_eye];
             rt.things = vec![player, actor];
             rt.templates = vec!["walkplayer".into(), "turret".into()];
             rt.types = vec![10, 2];
@@ -31862,14 +32094,21 @@ mod tests {
             // Even at a walking speed a turret must not move.
             rt.template_speed.insert("turret".into(), 1.0);
             rt.template_weapon.insert("turret".into(), "blaster".into());
+            rt.template_vel.insert("blaster".into(), [0.0, 10.0, 0.0]);
             if path_mover {
-                // A path mover with a class row: a shot through the class seam would raise kind 0.
+                // A path mover with a class row and two `fire1` rows in reach of the player: a
+                // shot through the class seam raises kind 0.
                 rt.template_move.insert("turret".into(), "path".into());
                 rt.template_soundclass.insert("turret".into(), "gr.snd".into());
                 rt.sound_classes.insert(
                     "gr.snd".into(),
-                    std::collections::BTreeMap::from([("fire1".to_string(), vec![sound_row("pistol-1.wav", 1.0)])]),
+                    std::collections::BTreeMap::from([(
+                        "fire1".to_string(),
+                        vec![sound_row("pistol-1.wav", 1.0), sound_row("pistol-2.wav", 1.0)],
+                    )]),
                 );
+                let row = std::sync::Arc::make_mut(&mut rt.sound_classes.get_mut("gr.snd").unwrap().get_mut("fire1").unwrap()[0]);
+                row.max = 4.0;
             }
             rt.ai.insert(
                 1,
@@ -31894,8 +32133,17 @@ mod tests {
         let mut rt = turret_runtime(false);
         let emplaced = rt.things[1].pos;
         tick(&mut rt);
-        assert!(rt.shots_fired > 0, "the turret never fired");
+        // Calls at `k / 30` s, `k` 1 to 30: the first shot at `k = 1` arms `lastFire` at
+        // `1/30 + 0.75`, which `k = 24` (`0.8`) first passes.
+        assert_eq!(rt.shots_fired, 2, "one shot at the first call, the next 750 ms on");
         assert_eq!(rt.things[1].pos, emplaced, "the turret walked");
+        assert_eq!(rt.things[1].yaw, 0.0, "the turret turned its body");
+        assert!(
+            (rt.things[1].head_yaw + 75.0).abs() < 1e-3,
+            "the head walked to {} in 30 calls, not 30 x 2.5 = 75 degrees",
+            rt.things[1].head_yaw
+        );
+        assert_eq!(rt.things[1].head_pitch, 0.0, "the head tilted at a level target");
         // `sithWeapon_WeaponFire` (`0x4d44f0`) raises kind 1 only on a non-zero fifth argument, and
         // every AI caller passes 0 (`0x50a2a3` for the turret): the shot queues no awareness event.
         assert!(
@@ -31903,17 +32151,273 @@ mod tests {
             "a turret shot raised an awareness event: {:?}",
             rt.awareness_queue
         );
-        // The handler calls `WeaponFire` directly and plays no class row (`FUN_0050a0f0` has no
-        // `sithSoundClass_*` call), so its shot takes no class seam and raises no kind-0 event
-        // either, for a path mover with a row too.
+        // The handler plays `sithSoundClass_PlayModeFirst(thing, 0x47)` before each shot
+        // (`0050a27f`, `0050a619`): the head row, with no draw, whatever the second row is; and the
+        // row takes the class seam, so a `move=path` turret's raises the kind-0 event at
+        // `row[4] x 0.6` (`sithSoundClass_PlayModeEntry`, `004e6cd0:34-35`), as
+        // `sithAI_FireWeapon`'s own random row does.
         let mut rt = turret_runtime(true);
         tick(&mut rt);
-        assert!(rt.shots_fired > 0, "the path-mover turret never fired");
-        assert!(
-            rt.awareness_queue.is_empty(),
-            "a path-mover turret shot raised an awareness event: {:?}",
-            rt.awareness_queue
+        assert_eq!(rt.shots_fired, 2, "the path-mover turret's shots");
+        let played: Vec<&str> = rt.sounds.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(played, ["pistol-1.wav", "pistol-1.wav"], "the turret's fire rows");
+        assert_eq!(
+            last_event(&rt),
+            Some((7, [0.0, 0.0, 0.0], 0, 2.4, Some(1))),
+            "a path-mover turret's fire row: 4.0 x 0.6, kind 0"
         );
+    }
+
+    /// A turret at the origin facing `+y` (yaw 0), its player-target at `target`, the class line
+    /// `line`, and the visible fire record the scan leaves (`ai_engage`).
+    fn turret_under_fire(line: &str, target: [f32; 3]) -> Runtime {
+        let mut rt = door_runtime();
+        let base = rt.things[0].clone();
+        let mut player = base.clone();
+        // The local player's aim point is `pos - player_eye` (`ai_thing_pos`): the body stands
+        // that much under the point the turret aims at.
+        player.pos = [target[0], target[1], target[2] + rt.player_eye];
+        rt.things = vec![player, base.clone()];
+        rt.templates = vec!["walkplayer".into(), "turret".into()];
+        rt.types = vec![10, 2];
+        add_spawn_slots(&mut rt, 64);
+        rt.template_weapon.insert("turret".into(), "bolt".into());
+        rt.template_vel.insert("bolt".into(), [0.0, 10.0, 0.0]);
+        rt.ai.insert(
+            1,
+            crate::ai::parse(&format!(
+                "alignment=-1.0, rank=0.5, fov=360, sightdist=50.0, heardist=2.0\n\n{line}\n"
+            )),
+        );
+        rt.ai_engage(1, 0);
+        rt.ai_flags.insert(1, 0x232); // the word acquisition writes: engaged and searching
+        rt.sector_adjoins = vec![Vec::new(); 8];
+        // Past the zero both clocks start at, so `lastFire < now` already holds.
+        rt.time = 1.0;
+        rt
+    }
+
+    /// `sith_ai_cmd_turret_fire` called the way the instinct clock calls it, for a frame of `dt`.
+    fn turret_call(rt: &mut Runtime, dt: f32) -> bool {
+        let count = rt.ai[&1].instincts.len();
+        rt.ai_inst.entry(1).or_default().resize(count, 0.0);
+        let instinct = rt.ai[&1].instinct("TurretFire").cloned().expect("the class ships TurretFire");
+        let t = &rt.things[1];
+        let ctx = AiCtx {
+            from: t.pos,
+            yaw: t.yaw,
+            sector: t.sector,
+            target: rt.things[0].pos,
+            health: t.health,
+            template: "turret".into(),
+        };
+        let mut fired = 0;
+        rt.sith_ai_cmd_turret_fire(1, 0, &instinct, dt, &mut None, &mut fired)
+    }
+
+    /// The turret's newest bolt: where it was born and how it flies.
+    fn newest_bolt(rt: &Runtime) -> (usize, [f32; 3], [f32; 3]) {
+        let shot = rt.templates.iter().rposition(|t| t == "bolt").expect("no bolt was spawned");
+        (shot, rt.things[shot].pos, rt.things[shot].vel)
+    }
+
+    const TURDEFAULT: &str = "TurretFire 750.0, 75.0, 160.0, 160.0, 5.0, 0.20, 500.0, 10000.0, 0.0";
+    const TURBDEFAULT: &str = "TurretFire 1500.0, 120.0, 180.0, 180.0, 6.0, 0.25, 750.0, 12000.0, 1.0";
+
+    /// The healthy arm's head (`0050a30a-0050a5c6`): the step is `arg1 x dt`; a target on the
+    /// thing's right is a negative yaw and one above a positive pitch; the walk stops on the target
+    /// and never passes a clamp. The shot leaves from the fire point (`ai + 0x208`) along the head
+    /// PYR pre-rotated into the body's orientation, and only while `lastFire < now`.
+    #[test]
+    fn a_turret_head_walks_at_the_class_speed_and_its_shot_follows_the_head() {
+        let mut rt = turret_under_fire(TURDEFAULT, [2.0, 0.0, 0.0]);
+        // A `fireoffset=` a half unit ahead: the healthy shot is born there, not at the body.
+        rt.fire_offsets.insert(1, [0.0, 0.5, 0.0]);
+        let dt = 1.0 / 30.0;
+        assert!(!turret_call(&mut rt, dt), "the healthy arm answers 0 while the word stands");
+        // `ArcTan4(0, 1)`: a target straight to the right is `-90`; `75 x 1/30 = 2.5` of it.
+        assert!((rt.things[1].head_yaw + 2.5).abs() < 1e-4, "head yaw {}", rt.things[1].head_yaw);
+        assert_eq!(rt.things[1].head_pitch, 0.0);
+        assert_eq!(rt.shots_fired, 1, "the first call fires: 0 < now");
+        let (shot, pos, vel) = newest_bolt(&rt);
+        assert_eq!(pos, [0.0, 0.5, 0.0], "the healthy shot's origin, {shot}");
+        // `[0, 10, 0]` through `Build34(pitch 0, yaw -2.5)`: 10 x (sin 2.5, cos 2.5, 0).
+        let (s, c) = 2.5_f32.to_radians().sin_cos();
+        assert!((vel[0] - 10.0 * s).abs() < 1e-3 && (vel[1] - 10.0 * c).abs() < 1e-3 && vel[2] == 0.0, "{vel:?}");
+        assert_eq!(rt.ai_turret_last_fire[&1], 750.0f32 * 0.001 + 1.0, "lastFire = arg0 / 1000 + now");
+        rt.time = 1.7;
+        turret_call(&mut rt, dt);
+        assert_eq!(rt.shots_fired, 1, "a shot before arg0 passed");
+        rt.time = 1.76;
+        turret_call(&mut rt, dt);
+        assert_eq!(rt.shots_fired, 2, "the shot once now passed lastFire");
+        assert_eq!(rt.armed_mode[&1], 1, "SetArmedMode(thing, 1)");
+        // The line the head follows starts at the fire point, the half unit ahead of the body
+        // (`sithAI_sub_4EAD60`): from there the target is `ArcTan4(-0.5, 2) = atan2(-2, -0.5)`,
+        // 104 degrees to the right, and level. Sixty more calls at 2.5 reach it and stay on it.
+        let line_yaw = (-2.0f32).atan2(-0.5).to_degrees();
+        for _ in 0..60 {
+            turret_call(&mut rt, dt);
+        }
+        assert!((rt.things[1].head_yaw - line_yaw).abs() < 1e-4, "head yaw {}", rt.things[1].head_yaw);
+        assert_eq!(rt.things[1].head_pitch, 0.0, "a level line's pitch");
+
+        // The clamps: a target behind-right is `ArcTan4(-2, 2) = -135` and 8 up over 8 flat is
+        // 70.5 degrees of pitch, both past a line that allows 120 and 60.
+        let mut rt = turret_under_fire("TurretFire 750.0, 75.0, 120.0, 60.0, 5.0, 0.20, 500.0, 10000.0, 0.0", [2.0, -2.0, 8.0]);
+        for _ in 0..60 {
+            turret_call(&mut rt, dt);
+        }
+        assert!((rt.things[1].head_yaw + 120.0).abs() < 1e-4, "the yaw clamp: {}", rt.things[1].head_yaw);
+        assert!((rt.things[1].head_pitch - 60.0).abs() < 1e-4, "the pitch clamp: {}", rt.things[1].head_pitch);
+
+        // Under the clamps the pitch is `ArcSin3` of the direction's z: 2 up over 4 flat is 30 degrees.
+        let mut rt = turret_under_fire(TURDEFAULT, [0.0, 3.4641016, 2.0]);
+        for _ in 0..40 {
+            turret_call(&mut rt, dt);
+        }
+        assert!((rt.things[1].head_yaw).abs() < 1e-4, "a target straight ahead: {}", rt.things[1].head_yaw);
+        assert!((rt.things[1].head_pitch - 30.0).abs() < 1e-3, "the head pitch: {}", rt.things[1].head_pitch);
+    }
+
+    /// `arg2 >= 180` is the wrap (`0050a4fb-0050a535`): a head at the `-170` side of the seam and a
+    /// target at `+170` steps onto the head's side (`Ty -= 360`) and is reached the short way; with
+    /// `arg2 < 180` there is no wrap, and the same head takes the long way round through 0.
+    #[test]
+    fn a_turret_head_crosses_the_seam_by_the_short_way_only_at_a_full_yaw_limit() {
+        // The target 2 units out at a yaw of 170 degrees: `(-sin 170, cos 170) x 2`.
+        let target = [-2.0 * 170_f32.to_radians().sin(), 2.0 * 170_f32.to_radians().cos(), 0.0];
+        let mut rt = turret_under_fire(TURBDEFAULT, target);
+        rt.things[1].head_yaw = -170.0;
+        turret_call(&mut rt, 1.0 / 30.0);
+        // `170 - 360 = -190`; `120 / 30 = 4` toward it from `-170`, still on the seam's far side.
+        assert!((rt.things[1].head_yaw + 174.0).abs() < 1e-3, "the wrapped walk: {}", rt.things[1].head_yaw);
+
+        let mut rt = turret_under_fire(TURDEFAULT, target);
+        rt.things[1].head_yaw = -170.0;
+        turret_call(&mut rt, 1.0 / 30.0);
+        // Clamped to `+160`, 2.5 toward it from `-170`: through 0, the long way.
+        assert!((rt.things[1].head_yaw + 167.5).abs() < 1e-4, "the unwrapped walk: {}", rt.things[1].head_yaw);
+
+        // A head at 179 and a target at -179 (just right of behind): `179 - (-179) = 358 > 180`
+        // steps the target to 181, the walk takes it whole, and `stdMath_NormalizeAngleAcute` puts
+        // the head at -179, on the far side of the seam.
+        let target = [-2.0 * (-179_f32).to_radians().sin(), 2.0 * (-179_f32).to_radians().cos(), 0.0];
+        let mut rt = turret_under_fire(TURBDEFAULT, target);
+        rt.things[1].head_yaw = 179.0;
+        turret_call(&mut rt, 1.0 / 30.0);
+        assert!((rt.things[1].head_yaw + 179.0).abs() < 1e-2, "the acute wrap: {}", rt.things[1].head_yaw);
+    }
+
+    /// The lead (`0050a317-0050a3fd`): one `rand` a call whatever follows; under `arg8`, a physics
+    /// target that moves is led by `normalize(vel + weaponspeed x aim)`. `turb*` ship `1.0`.
+    #[test]
+    fn a_turret_leads_a_moving_physics_target_under_the_lead_chance() {
+        let mut rt = turret_under_fire(TURBDEFAULT, [2.0, 0.0, 0.0]);
+        rt.things[0].vel = [0.0, 5.0, 0.0];
+        rt.template_move.insert("walkplayer".into(), "physics".into());
+        // `[10, 5, 0]` normalized: the yaw is `ArcTan4(5, 10) = atan2(-10, 5) = -(90 - atan(1/2))`.
+        let expected = -63.434_95_f32;
+        for _ in 0..40 {
+            turret_call(&mut rt, 1.0 / 30.0);
+        }
+        assert!((rt.things[1].head_yaw - expected).abs() < 2e-3, "the led yaw: {}", rt.things[1].head_yaw);
+
+        // `turdefault`'s `arg8` of 0 never leads: `0 <= rand`.
+        let mut rt = turret_under_fire(TURDEFAULT, [2.0, 0.0, 0.0]);
+        rt.things[0].vel = [0.0, 5.0, 0.0];
+        rt.template_move.insert("walkplayer".into(), "physics".into());
+        for _ in 0..40 {
+            turret_call(&mut rt, 1.0 / 30.0);
+        }
+        assert!((rt.things[1].head_yaw + 90.0).abs() < 1e-4, "the unled yaw: {}", rt.things[1].head_yaw);
+
+        // A target that is not a physics mover (`moveType != 1`), or stands still, is not led either.
+        let mut rt = turret_under_fire(TURBDEFAULT, [2.0, 0.0, 0.0]);
+        rt.things[0].vel = [0.0, 5.0, 0.0];
+        for _ in 0..40 {
+            turret_call(&mut rt, 1.0 / 30.0);
+        }
+        assert!((rt.things[1].head_yaw + 90.0).abs() < 1e-4, "a non-physics target led: {}", rt.things[1].head_yaw);
+        let mut rt = turret_under_fire(TURBDEFAULT, [2.0, 0.0, 0.0]);
+        rt.template_move.insert("walkplayer".into(), "physics".into());
+        for _ in 0..40 {
+            turret_call(&mut rt, 1.0 / 30.0);
+        }
+        assert!((rt.things[1].head_yaw + 90.0).abs() < 1e-4, "a still target led: {}", rt.things[1].head_yaw);
+    }
+
+    /// The three arms that answer 1 (`0050a114-0050a151`, `0050a675`): no target or no weapon
+    /// clears the target bit; a target flagged `0x202` and a fire line the refresh does not answer
+    /// 0 for both swap `0x22` for the searching bit `4`, and fire nothing.
+    #[test]
+    fn a_turret_without_a_line_drops_or_swaps_its_mode_bits() {
+        let mut rt = turret_under_fire(TURDEFAULT, [2.0, 0.0, 0.0]);
+        rt.ai_fire_target.remove(&1);
+        assert!(turret_call(&mut rt, 1.0 / 30.0));
+        assert_eq!(rt.ai_flags[&1], 0x232 & !0x2, "no target clears 2 alone");
+        assert!(rt.ai_turret_last_fire.is_empty() && rt.shots_fired == 0);
+
+        let mut rt = turret_under_fire(TURDEFAULT, [2.0, 0.0, 0.0]);
+        rt.template_weapon.remove("turret");
+        assert!(turret_call(&mut rt, 1.0 / 30.0));
+        assert_eq!(rt.ai_flags[&1], 0x232 & !0x2, "no weapon clears 2 alone");
+        assert!(rt.shots_fired == 0);
+
+        let mut rt = turret_under_fire(TURDEFAULT, [2.0, 0.0, 0.0]);
+        rt.things[0].flags |= 0x200;
+        assert!(turret_call(&mut rt, 1.0 / 30.0));
+        assert_eq!(rt.ai_flags[&1], (0x232 & 0xffff_fddd) | 0x4, "a dead target swaps 0x22 for 4");
+        assert!(rt.shots_fired == 0);
+
+        // Out of the class's sight distance: `sithAI_CheckSightThing` answers 1.
+        let mut rt = turret_under_fire(TURDEFAULT, [60.0, 0.0, 0.0]);
+        assert!(turret_call(&mut rt, 1.0 / 30.0));
+        assert_ne!(rt.ai_fire_view[&1].sight, 0, "the refresh's code for a target 60 units out");
+        assert_eq!(rt.ai_flags[&1], (0x232 & 0xffff_fddd) | 0x4, "an unseen target swaps 0x22 for 4");
+        assert!(rt.shots_fired == 0, "a turret fired through a refused line");
+    }
+
+    /// The damaged arm (`0050a189-0050a2f2`): below `arg5` of full health the first call sets
+    /// `lastFire = now - 1` and arms the self-destruct at `arg7`; every call draws `rand` twice,
+    /// the yaw into `±arg2` and then the pitch into `±arg3`; the shot leaves from the **body's
+    /// position** on the `arg6` cadence, and the next call is 50 ticks on; a call past the arm
+    /// kills the body (`sithActor_KillActor(thing, thing, 2)`) and fires nothing.
+    #[test]
+    fn a_damaged_turret_sweeps_at_random_and_fires_from_its_body() {
+        let mut rt = turret_under_fire(TURDEFAULT, [2.0, 0.0, 0.0]);
+        rt.fire_offsets.insert(1, [0.0, 0.5, 0.0]);
+        rt.template_max_health.insert("turret".into(), 100.0);
+        rt.things[1].health = 10.0; // a tenth of full: under arg5 (0.20)
+        crate::cog::set_random_seed(0x1234_5678);
+        let draws = [crate::cog::pseudo_random() as f32, crate::cog::pseudo_random() as f32];
+        crate::cog::set_random_seed(0x1234_5678);
+        assert!(!turret_call(&mut rt, 1.0 / 30.0));
+        assert_eq!(rt.ai_turret_down[&1], 11.0, "the arm: arg7 / 1000 + now");
+        assert_eq!(rt.things[1].head_yaw, 320.0 * draws[0] - 160.0, "the yaw draw, `2 x arg2 x rand / 32768 - arg2`");
+        assert_eq!(rt.things[1].head_pitch, 320.0 * draws[1] - 160.0, "the pitch draw, second");
+        assert_eq!(rt.shots_fired, 1, "`lastFire = now - 1` fires at once");
+        let (shot, pos, _) = newest_bolt(&rt);
+        assert!(
+            pos[0].abs() < 1e-4 && pos[1].abs() < 1e-4 && pos[2].abs() < 1e-4,
+            "the damaged shot {shot} left {pos:?}: the body, not the fire point a half unit ahead"
+        );
+        assert_eq!(rt.ai_turret_last_fire[&1], 1.5, "lastFire = arg6 / 1000 + now");
+        rt.time = 1.4;
+        turret_call(&mut rt, 1.0 / 30.0);
+        assert_eq!(rt.shots_fired, 1, "a shot before arg6 passed");
+        rt.time = 1.51;
+        turret_call(&mut rt, 1.0 / 30.0);
+        assert_eq!(rt.shots_fired, 2, "the shot once now passed lastFire");
+        assert_eq!(rt.ai_inst[&1][0], 1.51 + 0.050, "the next call is 50 ticks on");
+        rt.time = 11.0;
+        turret_call(&mut rt, 1.0 / 30.0);
+        assert!(!rt.things[1].destroyed, "the arm is `deadline < now`, and 11.0 is not under 11.0");
+        let fired = rt.shots_fired;
+        rt.time = 11.01;
+        turret_call(&mut rt, 1.0 / 30.0);
+        assert!(rt.things[1].destroyed, "the turret outlived its `arg7` self-destruct arm");
+        assert_eq!(rt.shots_fired, fired, "the call that kills the body fired");
     }
 
     /// `turretfire`'s **damaged** arm (`FUN_0050a0f0`): below `arg5` (0.20) of full health the handler
@@ -31947,12 +32451,22 @@ mod tests {
         rt.ai_engage(1, 0);
         rt.ai_flags.insert(1, 0x232); // the word acquisition writes: engaged and searching
         rt.sector_adjoins = vec![Vec::new(); 8];
-        // Three seconds: the turret fires on the damaged cadence and is still alive.
+        // The arm's next call is 50 ticks on, so at 30 fps the handler runs every second frame:
+        // calls at `k / 30` s for odd `k`. The first (`k = 1`) fires and arms `lastFire` at
+        // `1/30 + 0.5`; the odd `k` that first pass each arm are 17, 33, 49, 65 and 81, and the
+        // sixth arm (`2.7 + 0.5`) outlasts the three seconds.
         for _ in 0..90 {
             rt.time += 1.0 / 30.0;
             rt.ai_tick(0, 1.0 / 30.0);
         }
-        assert!(rt.shots_fired > 0, "the damaged turret never fired");
+        assert_eq!(rt.shots_fired, 6, "the damaged turret's shots in three seconds");
+        assert!(
+            (-160.0..=160.0).contains(&rt.things[1].head_yaw) && (-160.0..=160.0).contains(&rt.things[1].head_pitch),
+            "the damaged head's draw left ±arg2/±arg3: {} {}",
+            rt.things[1].head_yaw,
+            rt.things[1].head_pitch
+        );
+        assert_eq!(rt.things[1].yaw, 0.0, "the damaged turret turned its body");
         assert!(!rt.things[1].destroyed, "the turret died before its self-destruct delay");
         // Past the ten-second deadline the handler kills its own body.
         for _ in 0..330 {
