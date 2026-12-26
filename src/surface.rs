@@ -208,22 +208,28 @@ pub(crate) fn surface_light(look: &SurfaceLook, surface: usize, owner: Option<us
     )
 }
 
+/// The key a world batch is filed under: the sector that draws it, its material, and whether its
+/// faces blend. A face shipped with `faceflags & 0x2` draws at alpha `0x5a` where an opaque face
+/// takes `0xff` (`rdCache_SendFaceListToHardware`, `0043b1c0:134-146`), so it cannot share an
+/// opaque mesh with the faces beside it.
+type BatchKey = (usize, i32, bool);
+
 /// The world's surface batches plus the count of skipped faces and the surface indices behind each
 /// key. `SurfaceBatches.0` preserves spawn order; these maps are keyed and unordered, and a rebuild
 /// patches every claimant mesh in place.
 pub(crate) struct Built {
-    pub(crate) batches: HashMap<(usize, i32), Batch>,
+    pub(crate) batches: HashMap<BatchKey, Batch>,
     pub(crate) skipped: usize,
-    pub(crate) keys: HashMap<(usize, i32), Vec<usize>>,
+    pub(crate) keys: HashMap<BatchKey, Vec<usize>>,
 }
 
-/// The world's surface batches: which mesh asset draws which `(sector, material)`. A script's
-/// `SetFaceGeoMode` has to stop drawing polygons, so the rebuild patches these meshes in place
-/// rather than respawning the sector's entities.
+/// The world's surface batches: which mesh asset draws which `(sector, material, blending)`. A
+/// script's `SetFaceGeoMode` has to stop drawing polygons, so the rebuild patches these meshes in
+/// place rather than respawning the sector's entities.
 #[derive(Resource, Default)]
 pub(crate) struct SurfaceBatches(
-    pub(crate) Vec<((usize, i32), Handle<Mesh>)>,
-    pub(crate) HashMap<(usize, i32), Vec<usize>>,
+    pub(crate) Vec<(BatchKey, Handle<Mesh>)>,
+    pub(crate) HashMap<BatchKey, Vec<usize>>,
 );
 
 impl SurfaceBatches {
@@ -264,6 +270,13 @@ impl SurfaceBatches {
 /// Batches are keyed by `(sector, material)`: one entity per room per texture is what lets the portal
 /// walk in `collide::visible_sectors` hide whole rooms with a `Visibility` flip. Keying by material
 /// alone drew the level as a handful of all-or-nothing meshes and made sector culling impossible.
+///
+/// A face with `faceflags & 0x2` gets a batch of its own. The engine gives such a face alpha `0x5a`
+/// in the blended pass (`rdCache_SendFaceListToHardware`, `0043b1c0:134-146`), and when it adjoins
+/// another sector it is not drawn with its own: `sithRender_RenderSectors` sets it aside
+/// (`004c6c40:428`) for `sithRender_RenderAlphaAdjoins` (`0x4c8220`), which draws those after
+/// everything else, sorted. The engine keeps at most 32 of them a frame; the port draws every one
+/// its sector culling shows.
 fn build_world(
     level: &jkl::Level,
     geometry: &crate::collide::LevelGeometry,
@@ -278,8 +291,8 @@ fn build_world(
     // engine has one owning sector per surface; using each claimant's ambient made the same
     // geometry change brightness with whichever list happened to draw last.
     let light_owners = &geometry.surface_sectors;
-    let mut batches: HashMap<(usize, i32), Batch> = HashMap::new();
-    let mut keys: HashMap<(usize, i32), Vec<usize>> = HashMap::new();
+    let mut batches: HashMap<BatchKey, Batch> = HashMap::new();
+    let mut keys: HashMap<BatchKey, Vec<usize>> = HashMap::new();
     let mut skipped = 0usize;
     for (index, surface) in level.surfaces.iter().enumerate() {
         if only_scrolling && !surface_scrolls(look, index, surface) {
@@ -308,17 +321,18 @@ fn build_world(
         // leaves it on screen as long as another is visible. Its light comes from the one
         // owning sector, so the duplicate draws cannot disagree about brightness.
         let owners = claims.get(index).map(Vec::as_slice).unwrap_or(&[]);
+        let key = |sector: usize| (sector, surface.material, surface.faceflags & 0x2 != 0);
         let owner = light_owners
             .get(index)
             .copied()
             .filter(|sector| *sector != usize::MAX);
         let light = surface_light(look, index, owner);
         if owners.is_empty() {
-            keys.entry((usize::MAX, surface.material))
+            keys.entry(key(usize::MAX))
                 .or_default()
                 .push(index);
             batches
-                .entry((usize::MAX, surface.material))
+                .entry(key(usize::MAX))
                 .or_default()
                 .push_polygon(
                     level,
@@ -331,11 +345,11 @@ fn build_world(
                 );
         }
         for &sector in owners {
-            keys.entry((sector, surface.material))
+            keys.entry(key(sector))
                 .or_default()
                 .push(index);
             batches
-                .entry((sector, surface.material))
+                .entry(key(sector))
                 .or_default()
                 .push_polygon(
                     level,
@@ -401,10 +415,74 @@ mod tests {
         assert_eq!(built.batches.len(), 1);
         let batch = built
             .batches
-            .get(&(0, 0))
+            .get(&(0, 0, false))
             .expect("surface batch keyed by sector and material");
         assert_eq!(batch.indices.len(), 3, "one triangle");
-        assert_eq!(built.keys.get(&(0, 0)).map(Vec::as_slice), Some(&[0][..]));
+        assert_eq!(built.keys.get(&(0, 0, false)).map(Vec::as_slice), Some(&[0][..]));
+    }
+
+    /// A face shipped translucent (`faceflags & 0x2`) draws at alpha `0x5a` in the engine's blended
+    /// pass (`rdCache_SendFaceListToHardware` `0043b1c0:134-146`), so it cannot share a mesh with
+    /// the opaque faces of its sector and material: it gets a batch of its own, keyed by that bit.
+    #[test]
+    fn a_translucent_face_batches_apart_from_the_opaque_faces() {
+        let mut level = triangle_level();
+        level.vertices.extend([[1.0, 1.0, 0.0], [2.0, 1.0, 0.0], [1.0, 2.0, 0.0]]);
+        level.texverts.extend([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]);
+        level.surfaces.push(jkl::Surface {
+            faceflags: 0x2,
+            verts: vec![(3, 3), (4, 4), (5, 5)],
+            ..level.surfaces[0].clone()
+        });
+        level.sectors[0].surfaces = (0, 2);
+        let geometry = crate::collide::build(&level);
+
+        let built = SurfaceScene::default().build(
+            &level,
+            &geometry,
+            &Default::default(),
+            &Default::default(),
+            false,
+        );
+
+        assert_eq!(built.batches.len(), 2, "one batch for the opaque face, one for the translucent");
+        let triangles = |key: &BatchKey| built.batches.get(key).map(|batch| batch.indices.len() / 3);
+        assert_eq!(
+            (triangles(&(0, 0, false)), triangles(&(0, 0, true))),
+            (Some(1), Some(1)),
+            "each batch holds its own triangle under the same sector and material"
+        );
+        assert_eq!(
+            (built.keys.get(&(0, 0, false)).map(Vec::as_slice), built.keys.get(&(0, 0, true)).map(Vec::as_slice)),
+            (Some(&[0][..]), Some(&[1][..]))
+        );
+    }
+
+    /// The engine draws a face only from the side its normal points to (`sithRender_RenderSectors`,
+    /// `004c6c40:86-99`), and the level's materials cull back faces: a polygon's triangles are wound
+    /// to the normal the level ships, whichever way its vertex order runs.
+    #[test]
+    fn a_faces_triangles_are_wound_to_its_shipped_normal() {
+        let mut level = triangle_level();
+        let geometry = crate::collide::build(&level);
+        let indices = |level: &jkl::Level| {
+            let mut built = SurfaceScene::default().build(
+                level,
+                &geometry,
+                &Default::default(),
+                &Default::default(),
+                false,
+            );
+            built
+                .batches
+                .remove(&(0, 0, false))
+                .expect("the triangle's batch")
+                .indices
+        };
+        assert_eq!(indices(&level), [0, 1, 2], "a vertex order that runs with the normal is kept");
+
+        level.surfaces[0].normal = [0.0, 0.0, -1.0];
+        assert_eq!(indices(&level), [0, 2, 1], "one that runs against it is reversed");
     }
 
     /// A face a script changed (`SetSurfaceMat`, `SetFaceType`) is hidden from the level's batches
@@ -441,11 +519,11 @@ mod tests {
             false,
         );
         assert!(
-            built.batches.contains_key(&(usize::MAX, 0)),
+            built.batches.contains_key(&(usize::MAX, 0, false)),
             "the unclaimed surface did not take the no-sector fallback"
         );
         assert!(
-            !built.batches.contains_key(&(0, 0)),
+            !built.batches.contains_key(&(0, 0, false)),
             "the surface was re-derived into sector 0 after its geometry claim was cleared"
         );
     }
@@ -466,13 +544,13 @@ mod tests {
         let mut batch = Batch::default();
         batch.indices = vec![0, 1, 2, 3, 4, 5];
         let built = Built {
-            batches: HashMap::from([((0, 0), batch)]),
+            batches: HashMap::from([((0, 0, false), batch)]),
             skipped: 0,
-            keys: HashMap::from([((0, 0), vec![0])]),
+            keys: HashMap::from([((0, 0, false), vec![0])]),
         };
         let batches = SurfaceBatches(
-            vec![((0, 0), handle.clone())],
-            HashMap::from([((0, 0), vec![0, 1])]),
+            vec![((0, 0, false), handle.clone())],
+            HashMap::from([((0, 0, false), vec![0, 1])]),
         );
         let indices = |meshes: &Assets<Mesh>| {
             meshes
@@ -511,7 +589,7 @@ mod tests {
         assert_eq!(built.batches.len(), 1);
         let alpha = built
             .batches
-            .get(&(0, 0))
+            .get(&(0, 0, false))
             .and_then(|batch| batch.colors.first())
             .map(|color| color[3]);
         assert_eq!(
@@ -530,7 +608,7 @@ mod tests {
         assert_eq!(
             default
                 .batches
-                .get(&(0, 0))
+                .get(&(0, 0, false))
                 .and_then(|batch| batch.colors.first())
                 .map(|color| color[3]),
             Some(0.0),

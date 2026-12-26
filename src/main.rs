@@ -21298,8 +21298,21 @@ impl Batch {
             self.colors.push([l, l, l, cel]);
         }
 
+        // The engine draws a face only from the side its normal points to: `sithRender_RenderSectors`
+        // takes a face unless `dot(normal, camera - vertex 0) > 0` (`004c6c40:86-99`), and the
+        // level's materials cull back faces the same way. So each triangle is wound to the normal
+        // the level ships. Every shipped level's vertex order already agrees with it; a polygon
+        // whose order runs the other way is drawn reversed.
+        let [sx, sy, sz] = surface.normal;
+        let turned = sx * sx + sy * sy + sz * sz > 1e-12
+            && normal[0] * sx + normal[1] * sy + normal[2] * sz < 0.0;
         for k in 1..n.saturating_sub(1) {
-            self.indices.extend_from_slice(&[base, base + k as u32, base + k as u32 + 1]);
+            let (a, b) = if turned {
+                (base + k as u32 + 1, base + k as u32)
+            } else {
+                (base + k as u32, base + k as u32 + 1)
+            };
+            self.indices.extend_from_slice(&[base, a, b]);
         }
     }
 }
@@ -22857,9 +22870,9 @@ fn rebuild_surfaces(
             hidden.len()
         );
     }
-    // A changed face's own entity, unlit and double-sided as the level's materials. Its mesh is
-    // laid again on every rebuild that reaches this point, with the scene's cel, scroll and light,
-    // as the level's batches are.
+    // A changed face's own entity: unlit, its back side culled, as the level's materials. Its mesh
+    // is laid again on every rebuild that reaches this point, with the scene's cel, scroll and
+    // light, as the level's batches are.
     // Under the level shader it takes the level's own material — the same texture, cel count and
     // fade as the batch it left — and a face the script flagged translucent takes it in the standard
     // renderer too: the engine draws such a face at one alpha, `0x5a` of 255, in the blended pass
@@ -22886,9 +22899,15 @@ fn rebuild_surfaces(
     });
     let level = level_shader.0;
     // Force seeing may already be on: a face's material is made after the toggle that would set it.
-    let level_params = level_mat::LevelParams {
-        infra: f32::from(sim.world.borrow().ir_mode),
-        ..level_mat::params(fade_test.0)
+    // With the level shader off only a face that blends takes the level's material, and it shows
+    // neither the distance fade nor the infrared pass: the standard materials around it show neither.
+    let level_params = if level {
+        level_mat::LevelParams {
+            infra: f32::from(sim.world.borrow().ir_mode),
+            ..level_mat::params(fade_test.0)
+        }
+    } else {
+        level_mat::unshaded()
     };
     for (surface, material, blended) in own {
         let Some(batch) = scene.single(&world.level, &collisions.0, &world.images, surface, material) else {
@@ -22907,7 +22926,12 @@ fn rebuild_surfaces(
                         },
                     }));
                 }
-                let mut plain = StandardMaterial { unlit: true, double_sided: true, cull_mode: None, ..default() };
+                let mut plain = StandardMaterial {
+                    unlit: true,
+                    double_sided: false,
+                    cull_mode: Some(bevy::render::render_resource::Face::Back),
+                    ..default()
+                };
                 if let Some(image) = world.images.get(&material) {
                     plain.base_color_texture = Some(images.add(image.clone()));
                 } else {
@@ -24606,6 +24630,7 @@ fn run_pulses_and_timers(capture: Option<Res<CaptureDt>>,
 fn infrared_follows_force(
     sim: Option<Res<Sim>>,
     start_on: Option<Res<IrFromStart>>,
+    level_shader: Res<LevelShader>,
     mut materials: ResMut<Assets<level_mat::LevelMaterial>>,
     mut shown: Local<Option<bool>>,
 ) {
@@ -24618,8 +24643,11 @@ fn infrared_follows_force(
         return;
     }
     *shown = Some(on);
-    for (_, material) in materials.iter_mut() {
-        material.params.infra = if on { 1.0 } else { 0.0 };
+    // With the level shader off no opaque face shows the pass, so a face that blends must not either.
+    if level_shader.0 {
+        for (_, material) in materials.iter_mut() {
+            material.params.infra = if on { 1.0 } else { 0.0 };
+        }
     }
     println!("force seeing: infrared pass {}", if on { "on" } else { "off" });
 }
@@ -29374,12 +29402,13 @@ fn setup(
     // One material per texture, shared by every sector batch that draws it.
     let mut handles: HashMap<i32, Handle<StandardMaterial>> = HashMap::new();
     let shader_on = level_shader.0;
-    let mut shader_handles: HashMap<i32, Handle<level_mat::LevelMaterial>> = HashMap::new();
+    let mut shader_handles: HashMap<(i32, bool), Handle<level_mat::LevelMaterial>> = HashMap::new();
     let level_params = level_mat::params(fade_test.0);
+    let plain_params = level_mat::unshaded();
     let mut by_sector: Vec<Vec<Entity>> = vec![Vec::new(); level.sectors.len()];
     let mut surface_batches = SurfaceBatches::default();
     surface_batches.1 = keys;
-    for ((sector, mat_idx), batch) in batches {
+    for ((sector, mat_idx, blended), batch) in batches {
         if batch.indices.is_empty() {
             continue;
         }
@@ -29390,11 +29419,13 @@ fn setup(
                     // JK's world pass is a lightmapped texture pass, not real-time
                     // lighting: the level bakes intensity into the vertices.
                     unlit: true,
-                    // ponytail: no back-face culling. Surface winding in the original data
-                    // is not guaranteed consistent and a wrong guess hides half the level;
-                    // derive and honour winding once the geometry is verified.
-                    double_sided: true,
-                    cull_mode: None,
+                    // Back faces are culled: the engine draws a face only from the side its
+                    // normal points to (`sithRender_RenderSectors`, `004c6c40:86-99`), every
+                    // shipped level winds its faces that way, and `Batch::push_polygon` holds
+                    // them to it. Drawn from both sides, a wall showed from the void behind it,
+                    // and a water surface drew its opaque top face over the blended one beneath.
+                    double_sided: false,
+                    cull_mode: Some(bevy::render::render_resource::Face::Back),
                     ..default()
                 };
                 if let Some(image) = world.images.get(&mat_idx) {
@@ -29408,17 +29439,22 @@ fn setup(
             })
             .clone();
         let mesh_handle = meshes.add(to_mesh(batch));
-        surface_batches.0.push(((sector, mat_idx), mesh_handle.clone()));
-        if shader_on {
+        surface_batches.0.push(((sector, mat_idx, blended), mesh_handle.clone()));
+        // A batch that blends (`faceflags & 0x2`) takes the level's own material under the standard
+        // renderer too, as a changed face flagged translucent does in `rebuild_surfaces`: the engine
+        // draws such a face at alpha `0x5a` (`rdCache_SendFaceListToHardware`, `0043b1c0:134-146`),
+        // and a standard material's vertex colour carries the cel in its alpha, not coverage.
+        if shader_on || blended {
             let shaded = shader_handles
-                .entry(mat_idx)
+                .entry((mat_idx, blended))
                 .or_insert_with(|| {
                     let texture = world.images.get(&mat_idx).map(|i| images.add(i.clone()));
                     level_materials.add(level_mat::LevelMaterial {
                         base_color_texture: texture,
                         params: level_mat::LevelParams {
                             cels: world.material_cels.get(&mat_idx).copied().unwrap_or(1) as f32,
-                            ..level_params
+                            translucent: if blended { 1.0 } else { 0.0 },
+                            ..if shader_on { level_params } else { plain_params }
                         },
                     })
                 })
@@ -33499,6 +33535,15 @@ mod registration_tests {
         let (params, cover) = level_face(&app, &next[0].2);
         assert_eq!(cover, AlphaMode::Blend, "the `0x2` face flag blends");
         assert_eq!((params.translucent, params.cels), (1.0, 8.0), "at the engine's translucent alpha, with the material's cels");
+        assert_eq!(params.fade_start, f32::MAX, "no distance fade beside standard materials, which have none");
+
+        // Force seeing turned on afterwards reaches it neither: under the standard renderer no
+        // opaque face shows the infrared pass for this one to join.
+        app.add_systems(Update, infrared_follows_force);
+        handle.borrow_mut().ir_mode = true;
+        app.update();
+        let (params, _) = level_face(&app, &next[0].2);
+        assert_eq!(params.infra, 0.0, "the infrared pass stayed off");
     }
 
     /// Under the level shader a changed face draws with the level's own material: the texture's cel

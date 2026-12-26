@@ -65,6 +65,14 @@ pub fn params(fade_test: bool) -> LevelParams {
     }
 }
 
+/// The parameters of a face that blends while the level shader is off. It has to be the level's own
+/// material to blend at one alpha, but the opaque faces around it are `StandardMaterial`s with
+/// neither the distance fade nor the infrared pass, so it takes neither: the fade starts past any
+/// distance (`level.wesl` clamps its term to 0 there), and `infrared_follows_force` leaves it alone.
+pub fn unshaded() -> LevelParams {
+    LevelParams { fade_start: f32::MAX, fade_end: f32::MAX, ..Default::default() }
+}
+
 impl Default for LevelParams {
     fn default() -> Self {
         Self {
@@ -102,20 +110,6 @@ impl Material for LevelMaterial {
         if self.params.translucent > 0.5 { AlphaMode::Blend } else { AlphaMode::Opaque }
     }
 
-    // Draw both sides, like the CPU path does (§16.13). `StandardMaterial` says `cull_mode: None`
-    // because the `.jkl` winding is not consistent; a custom material has no such field, but the
-    // pipeline descriptor does. Without this the shader path culls back faces and a wall whose front
-    // face points away reveals whatever is behind it — which is how this material first rendered a
-    // bar's hazard stripes where the other path showed panelling.
-    fn specialize(
-        _pipeline: &bevy::pbr::MaterialPipeline,
-        descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
-        _layout: &bevy::mesh::MeshVertexBufferLayoutRef,
-        _key: bevy::pbr::MaterialPipelineKey<Self>,
-    ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
-        descriptor.primitive.cull_mode = None;
-        Ok(())
-    }
 }
 
 /// The shader text and the handle it is registered under.

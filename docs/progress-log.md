@@ -14893,3 +14893,76 @@ prefix 2 mismatches of 342, 0 failures. Audio gate: 1 drift, 0 failures. Encount
 
 **Left as a row of its own.** A face shipped with the `0x2` flag draws opaque in the level's
 batches, both renderers: the batch build puts every face of a sector and material in one mesh.
+
+### A shipped translucent face blends in the level's batches, and world faces cull by the engine's rule
+
+Commit on `port/level-translucent` (backlog tier 2, the last open row with a script caller).
+
+**What the engine does.** `sithRender_RenderSectors` (`0x4c6c40`) walks each visible sector's
+surfaces and takes a face only when the eye is on its plane's positive side,
+`dot(normal, eye - vertex 0) > 0` (`004c6c40:86-99`). A face with `faceflags & 0x2` that has an
+adjoin and a material is not drawn with its own sector: the pass sets it aside (`004c6c40:428`, at
+most 32 a frame) and `sithRender_RenderAlphaAdjoins` (`0x4c8220`) draws those after the sectors and
+the things (`sithRender_Draw`, `004c63b0:92-94`), sorted. A `0x2` face without an adjoin stays in
+the sector pass. Both reach `rdCache_SendFaceListToHardware`, which gives a face with that bit
+alpha `0x5a` and the blend state where an opaque face takes `0xff` (`0043b1c0:134-146`), and draws
+it opaque again when the device cannot blend (`0043b1c0:147-150`).
+
+**Where they are.** `03katarn` has 18 faces with the bit: eight of `00fwater.mat`, nine of
+`00fsldge.mat` and one of `dflt.mat`. Each is the underside of a surface. The pond in sector 328 is
+two faces over one polygon: the top one in the room, opaque, its normal up (face 2744), and the
+bottom one in the basin below, translucent, its normal down (face 4098). The ice ledges are made
+the same way. They show from under the water and from under the ice.
+
+**The batch.** A batch is now keyed by `(sector, material, blending)`: `build_world` files a `0x2`
+face under its own key, so it no longer shares a mesh with the opaque faces beside it. `setup`
+gives a blended batch the level's own material under either renderer, as a changed face flagged
+translucent already had under the standard one: `LevelMaterial::alpha_mode` answers `Blend` and
+`level.wesl` writes `0x5a / 255`. Under the standard renderer that material takes
+`level_mat::unshaded()`: the fade starts past any distance, and the infrared pass stays off, since
+the standard materials around it show neither. `rebuild_surfaces` makes a changed face's material
+the same way, and `infrared_follows_force` leaves the materials alone when the level shader is off.
+
+**The first windowed run still showed opaque water.** From the basin the camera looked up through
+the translucent face and saw the pond's top face, opaque, drawn from its back side: every level
+material was double-sided. That shortcut is what the roadmap's *surface culling* row kept, with
+the rule it was waiting for. The engine never draws a face from behind its normal, and the data
+agrees with its normals: over the 24 shipped levels of the standard format, every drawn face's
+vertex order runs with the normal the level ships. `--winding` over all 35 levels counts 966 of
+87,377 drawn faces that wind against their own normal and 3,856 degenerate ones, and no normal
+that points away from its room.
+
+**The cull.** `Batch::push_polygon` winds each polygon's triangles to the shipped normal, which
+reverses those 966 and changes nothing else. The level's materials cull back faces
+(`Face::Back`) in `setup` and in `rebuild_surfaces`, and `LevelMaterial` keeps the pipeline's own
+cull: its `specialize` existed only to turn it off. A model's faces were already culled this way.
+
+**On screen** (windowed, `03katarn`, a detached camera at `--shot-at`). Under the water in basin
+480, and under the ice ledge in sector 513, the surface was opaque before and shows the sky
+through it after. Thirty-eight vantages were shot before and after the cull: the 14 recorded rows
+of `tools/parity/shots.tsv` and the spawn of every level. Thirty-two came out identical. The five
+gated image pairs (`spawn_pose`, `spawn_yaw30`, `route_cantina`, `route_lower`, `route_street`)
+are among them. The rest changed where a back face had been drawn: `level5_spawn` 15.29 % of its
+pixels, dark back faces of the pond gone from the water; `route_door` 3.67 %; the spawn of
+`09fuelstation` 0.98 %, of `14tower` 0.52 %, of `06abarons` 0.24 % and of `03katarn` 0.02 %.
+
+**Left as the port has it.** The engine keeps 32 alpha adjoins a frame; the port draws every one
+its sector culling shows. The basins adjoin sectors elsewhere in the level, and retail draws what
+stands behind such an adjoin through the portal; the port draws the world in place, as it does for
+every adjoin. The cull is the GPU's winding test on each triangle, where the engine tests the
+face's plane through its first vertex: the two differ only where a polygon is not planar, at a
+grazing angle.
+
+Tests: `a_translucent_face_batches_apart_from_the_opaque_faces` (one opaque and one `0x2` face of
+the same sector and material, one triangle each under their own keys) and
+`a_faces_triangles_are_wound_to_its_shipped_normal` (kept with the normal, reversed against it);
+`a_changed_face_draws_once_and_is_replaced_when_it_changes_again` now ends with no fade and no
+infrared pass under the standard renderer. Tests: 703 pass. `cargo test`'s own build ran out of
+commit on this machine (the test profile's 256 codegen units against 7.6 GB of 71.5 GB free), so
+the test binary was built with `cargo rustc --tests -- -C debuginfo=0 -C codegen-units=8` and run
+from `target/debug/build/bevi-knight/`; the release build was unaffected. Headless
+(`BK_HEADLESS=1`): `--weapons`, `--tour`, `--save`, `--boot`, `--items`, `--use-item`, `--pickup`,
+`--cog-check`, `--walk all`, `--ai`, `--saber`, `--force jump`, `--force speed`, `--force healing`,
+`--force-grant --start 03katarn` and `--carry-check` pass. Route gate: the oracle matches, retail
+prefix 2 mismatches of 342, 0 failures. Audio gate: 1 drift, 0 failures. Encounter gate: 0 drifts,
+0 failures. No oracle moved and no gate line changed.
