@@ -13187,6 +13187,7 @@ fn main() {
                     animate_actors.after(sith_update),
                     actors_follow_runtime,
                     draw_saber_blades,
+                    draw_weapon_meshes,
                     things_follow_geomode,
                     autosave,
                     restore_pending.after(swap_level).after(quick_save).before(sith_update),
@@ -22213,6 +22214,9 @@ struct Actor {
     /// were built with: where `draw_saber_blades` starts a lit blade. `None` for a body whose
     /// puppet names no hilt.
     hilt: Option<tdo::Xform>,
+    /// The second blade's node (`actor + 0x1050`'s, the puppet's joint 4), posed with the first:
+    /// where a `0x10` double blade's other end starts.
+    hilt2: Option<tdo::Xform>,
 }
 
 /// Every placed actor with a puppet (`walkplayer`, stormtroopers, droids), animated by
@@ -22445,6 +22449,7 @@ fn spawn_models(
                 drawn_mode: 0,
                 drawing: None,
                 hilt: None,
+                hilt2: None,
             });
         }
     }
@@ -23647,6 +23652,11 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
             let template = rt.templates.get(actor.thing)?.to_ascii_lowercase();
             usize::try_from(rt.saber_nodes.get(&template)?[0]).ok()
         });
+        // And joint 4 (`actor + 0x1050`), where a `0x10` double blade's other end starts.
+        let second = runtime.as_ref().and_then(|rt| {
+            let template = rt.templates.get(actor.thing)?.to_ascii_lowercase();
+            usize::try_from(rt.saber_nodes.get(&template)?[1]).ok()
+        });
         struct Played<'a> {
             slot: u8,
             pose: tdo::Track<'a>,
@@ -23697,9 +23707,11 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
                         );
                     }
                 }
-                if let Some(node) = hilt {
+                if hilt.is_some() || second.is_some() {
                     let poses: Vec<tdo::Track> = tracks.iter().map(|track| track.pose).collect();
-                    actor.hilt = tdo::build_joint_matrices(model, &poses).get(node).copied();
+                    let joints = tdo::build_joint_matrices(model, &poses);
+                    actor.hilt = hilt.and_then(|node| joints.get(node).copied());
+                    actor.hilt2 = second.and_then(|node| joints.get(node).copied());
                 }
             }
             continue;
@@ -23720,8 +23732,10 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
                 );
             }
         }
-        if let Some(node) = hilt {
-            actor.hilt = tdo::pose_nodes(model, Some(key), frame as f32).get(node).copied();
+        if hilt.is_some() || second.is_some() {
+            let nodes = tdo::pose_nodes(model, Some(key), frame as f32);
+            actor.hilt = hilt.and_then(|node| nodes.get(node).copied());
+            actor.hilt2 = second.and_then(|node| nodes.get(node).copied());
         }
     }
 }
@@ -27528,34 +27542,32 @@ fn sector_light(sim: &Sim, level: &jkl::Level) -> f32 {
     let scripted = rt.sectors.get(sector).map(|s| s.light).unwrap_or(0.0);
     (baked + scripted).clamp(0.0, 1.0)
 }
-/// One face of a body's drawn blade: 0 is the tip's square, 1 the hilt's, 2 the strip. Tagged with
-/// the runtime thing, rebuilt in world space every frame it stays lit.
+/// One face of a body's drawn blade: 0 to 2 are the tip's square, the hilt's and the strip, and 3
+/// to 5 the same three for a `0x10` double blade's second. Tagged with the runtime thing, rebuilt
+/// in world space every frame it stays lit.
 #[derive(Component)]
 struct SaberFace(usize, u8);
 
 /// The three faces `rdPolyline_Draw` (`0x448b10`) builds for one blade, in the engine's camera
-/// space (right, depth, up): the tip's square (`poly + 0x28`, its material at `+0x98`), the hilt's
-/// (`poly + 0x24`, the material at `+0x58`) and the strip between them (`+0x28` wide at the tip,
-/// `+0x24` at the hilt, the material at `+0x58`). Each square sits 0.001 farther than its end
-/// (`_DAT_00522cdc`), in the right/up plane; the strip is turned in that plane by the angle from
-/// the hilt to the tip (`stdMath_ArcSin3`, then `-180` or `180` by the two signs), and keeps each
-/// end's own depth. A corner is `(position, uv)`.
-///
-/// shortcut: `rdPolyline_DrawFace`'s texel corners are not read, so each face maps its texture
-/// 0..1 across and along; upgrade when a blade's texture is compared with retail's.
-#[allow(clippy::type_complexity)]
+/// space (right, depth, up) and in the engine's vertex order: the tip's square (`poly + 0x28`
+/// wide, drawn with the face at `+0x78`, whose material is `+0x98`, the verb's tip material), the
+/// hilt's (`poly + 0x24` wide, the same face and material) and the strip between them (drawn with
+/// the face at `+0x38`, material `+0x58`, the side's). Each square sits 0.001 farther than its end
+/// (`_DAT_00522cdc` is -0.001), in the right/up plane; the strip is turned in that plane by the
+/// angle from the hilt to the tip (`stdMath_ArcSin3`, then `-180` or `180` by the two signs), and
+/// keeps each end's own depth. A corner is its position; its texels are [`saber_texels`]'.
 fn saber_faces(
     hilt: [f32; 3],
     tip: [f32; 3],
     base_rad: f32,
     tip_rad: f32,
-) -> [[([f32; 3], [f32; 2]); 4]; 3] {
+) -> [[[f32; 3]; 4]; 3] {
     let square = |p: [f32; 3], r: f32| {
         [
-            ([p[0] - r, p[1] + 0.001, p[2] - r], [0.0, 0.0]),
-            ([p[0] + r, p[1] + 0.001, p[2] - r], [1.0, 0.0]),
-            ([p[0] - r, p[1] + 0.001, p[2] + r], [0.0, 1.0]),
-            ([p[0] + r, p[1] + 0.001, p[2] + r], [1.0, 1.0]),
+            [p[0] - r, p[1] + 0.001, p[2] - r],
+            [p[0] + r, p[1] + 0.001, p[2] - r],
+            [p[0] + r, p[1] + 0.001, p[2] + r],
+            [p[0] - r, p[1] + 0.001, p[2] + r],
         ]
     };
     let (dx, dz) = (tip[0] - hilt[0], tip[2] - hilt[2]);
@@ -27569,12 +27581,22 @@ fn saber_faces(
         square(tip, tip_rad),
         square(hilt, base_rad),
         [
-            ([tip_rad * cos - span * sin + hilt[0], tip[1], tip_rad * sin + span * cos + hilt[2]], [1.0, 1.0]),
-            ([-tip_rad * cos - span * sin + hilt[0], tip[1], -tip_rad * sin + span * cos + hilt[2]], [0.0, 1.0]),
-            ([-base_rad * cos + hilt[0], hilt[1], -base_rad * sin + hilt[2]], [0.0, 0.0]),
-            ([base_rad * cos + hilt[0], hilt[1], base_rad * sin + hilt[2]], [1.0, 0.0]),
+            [tip_rad * cos - span * sin + hilt[0], tip[1], tip_rad * sin + span * cos + hilt[2]],
+            [-tip_rad * cos - span * sin + hilt[0], tip[1], -tip_rad * sin + span * cos + hilt[2]],
+            [-base_rad * cos + hilt[0], hilt[1], -base_rad * sin + hilt[2]],
+            [base_rad * cos + hilt[0], hilt[1], base_rad * sin + hilt[2]],
         ],
     ]
+}
+
+/// The texel corners `rdPolyline_NewEntry` (`0x448770`) writes for each of a polyline's faces, in
+/// vertex order and as fractions of the face's `w x h` bitmap: `V0 (w - 0.01, 0)`, `V1 (0, 0)`,
+/// `V2 (0, h - 0.01)`, `V3 (w - 0.01, h - 0.01)`, `_DAT_00522cd4` being 0.01.
+/// `rdPrimit3_ClipFace` (`0x447a60`) adds the face's word to every v: the strip's
+/// ([`Runtime::jk_saber_polyline_rand`]) and 0 for the squares, whose word nothing writes.
+fn saber_texels(w: f32, h: f32, walk: f32) -> [[f32; 2]; 4] {
+    let (u, v, shift) = (1.0 - 0.01 / w, 1.0 - 0.01 / h, walk / h);
+    [[u, shift], [0.0, shift], [0.0, v + shift], [u, v + shift]]
 }
 
 /// `sithRender_RenderThing` (`0x4c8070`) ends by calling the extra thing callback
@@ -27589,8 +27611,11 @@ fn saber_faces(
 /// other view draws the player's thing, and the callback runs for it as for any other flagged one
 /// (`0x4c8070:35-37`).
 ///
+/// Each face's bitmap is mapped by [`saber_texels`], the strip's walking along its v.
+///
 /// shortcut: the faces are drawn unlit and additive, which is what makes the blade's materials
-/// glow; `rdPolyline_DrawFace`'s own blend is the material's and was not read.
+/// glow; the blend `rdCache_SendFaceListToHardware` (`0x43b1c0`) picks from the face's flags and
+/// the material was not read.
 fn draw_saber_blades(
     mut commands: Commands,
     actors: Option<Res<Actors>>,
@@ -27602,8 +27627,8 @@ fn draw_saber_blades(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     cam: Query<&GlobalTransform, With<WorldCamera>>,
-    mut faces: Local<HashMap<(usize, u8), Entity>>,
-    mut textures: Local<HashMap<String, Handle<StandardMaterial>>>,
+    mut faces: Local<HashMap<(usize, u8), (Entity, Handle<Mesh>)>>,
+    mut textures: Local<HashMap<String, (Handle<StandardMaterial>, [f32; 2])>>,
 ) {
     let (Some(actors), Some(sim), Some(world), Some(archives)) = (actors, sim, world, archives) else { return };
     let Some(camera) = cam.iter().next() else { return };
@@ -27614,47 +27639,64 @@ fn draw_saber_blades(
         let local = inverse.transform_point3(Vec3::from(p));
         [local.x, -local.z, local.y]
     };
-    let lit: Vec<(usize, [[([f32; 3], [f32; 2]); 4]; 3], [String; 2])> = {
-        let rt = sim.world.borrow();
+    // `jkPlayer_renderSaberWeaponMesh` (`0x405520`): the blade from the hilt node (`actor +
+    // 0x104c`) and, under bit `0x10`, the same polyline again from the second (`+0x1050`), one
+    // `jkSaber_PolylineRand` before both. It draws only while `0 < thing + 0xf8`, the body's
+    // current geometry mode (`SetThingCurGeoMode`, `0x5042c0`, writes it), so a body taken off
+    // screen takes its blade with it.
+    let lit: Vec<(usize, [[[f32; 3]; 4]; 3], u8, [String; 2])> = {
+        let mut rt = sim.world.borrow_mut();
         let (pov, player) = (rt.pov_camera(), rt.player_thing());
-        actors
-            .0
-            .iter()
-            .filter_map(|actor| {
-                let thing = rt.things.get(actor.thing)?;
-                if (actor.thing == player && pov && !third)
-                    || thing.jk_flags & 1 == 0
-                    || thing.flags & 0x200000 == 0
-                {
-                    return None;
-                }
-                let info = rt.saber.get(&actor.thing)?;
-                let length = rt.saber_length.get(&actor.thing).copied().unwrap_or(0.0);
-                let node = tdo::local_matrix(thing.pos, [thing.pitch, thing.yaw, thing.roll]).then(actor.hilt.as_ref()?);
+        let mut lit = Vec::new();
+        for actor in &actors.0 {
+            let Some(thing) = rt.things.get(actor.thing) else { continue };
+            if (actor.thing == player && pov && !third)
+                || thing.jk_flags & 1 == 0
+                || thing.flags & 0x200000 == 0
+                || rt.thing_geomode.get(&actor.thing).copied().unwrap_or(1) == 0
+            {
+                continue;
+            }
+            let Some(info) = rt.saber.get(&actor.thing).cloned() else { continue };
+            let Some(hilt) = actor.hilt.as_ref() else { continue };
+            let length = rt.saber_length.get(&actor.thing).copied().unwrap_or(0.0);
+            let body = tdo::local_matrix(thing.pos, [thing.pitch, thing.yaw, thing.roll]);
+            let blade = |node: &tdo::Xform| {
+                let node = body.then(node);
                 let tip = [
                     node.pos[0] + node.rot[0][1] * length,
                     node.pos[1] + node.rot[1][1] * length,
                     node.pos[2] + node.rot[2][1] * length,
                 ];
-                Some((actor.thing, saber_faces(to_camera(node.pos), to_camera(tip), info.base_rad, info.tip_rad), [info.side.clone(), info.tip.clone()]))
-            })
-            .collect()
+                saber_faces(to_camera(node.pos), to_camera(tip), info.base_rad, info.tip_rad)
+            };
+            let double = thing.jk_flags & 0x10 != 0 && actor.hilt2.is_some();
+            rt.jk_saber_polyline_rand(actor.thing);
+            lit.push((actor.thing, blade(hilt), 0, [info.side.clone(), info.tip.clone()]));
+            if double && let Some(second) = actor.hilt2.as_ref() {
+                lit.push((actor.thing, blade(second), 3, [info.side.clone(), info.tip.clone()]));
+            }
+        }
+        lit
     };
     if std::env::var_os("BK_BLADE_TRACE").is_some() {
-        for (thing, blade, names) in &lit {
-            eprintln!("blade: thing {thing} ({names:?}) hilt {:?} tip {:?}", blade[1][0].0, blade[0][0].0);
+        for (thing, blade, _, names) in &lit {
+            eprintln!("blade: thing {thing} ({names:?}) hilt {:?} tip {:?}", blade[1][0], blade[0][0]);
         }
     }
     let mut live = std::collections::HashSet::new();
-    for (thing, blade, names) in &lit {
+    let walk = |thing: usize| sim.world.borrow().saber_walk.get(&thing).copied().unwrap_or(0.0);
+    for (thing, blade, base, names) in &lit {
         for (index, face) in blade.iter().enumerate() {
-            let key = (*thing, index as u8);
-            // The tip's square takes the tip material, the hilt's and the strip the side's.
-            let name = &names[usize::from(index == 0)];
-            let material = match textures.get(name) {
-                Some(handle) => handle.clone(),
+            let key = (*thing, base + index as u8);
+            // Both squares take the tip material and the strip the side's.
+            let strip = index == 2;
+            let name = &names[usize::from(!strip)];
+            let (material, size) = match textures.get(name) {
+                Some(loaded) => loaded.clone(),
                 None => {
                     let bitmap = archives.0.read(name).as_deref().and_then(tex::parse_mat);
+                    let size = bitmap.as_ref().map(|bitmap| [bitmap.width as f32, bitmap.height as f32]).unwrap_or([1.0, 1.0]);
                     let texture = bitmap.map(|bitmap| images.add(to_image(&bitmap, &tex::Palette(world.palette.to_vec()))));
                     let handle = materials.add(StandardMaterial {
                         base_color_texture: texture,
@@ -27663,33 +27705,173 @@ fn draw_saber_blades(
                         cull_mode: None,
                         ..default()
                     });
-                    textures.insert(name.clone(), handle.clone());
-                    handle
+                    let loaded = (handle, size);
+                    textures.insert(name.clone(), loaded.clone());
+                    loaded
                 }
             };
+            let texels = saber_texels(size[0], size[1], if strip { walk(*thing) } else { 0.0 });
             let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
             mesh.insert_attribute(
                 Mesh::ATTRIBUTE_POSITION,
-                face.iter().map(|(p, _)| camera.transform_point(Vec3::new(p[0], p[2], -p[1])).to_array()).collect::<Vec<[f32; 3]>>(),
+                face.iter().map(|p| camera.transform_point(Vec3::new(p[0], p[2], -p[1])).to_array()).collect::<Vec<[f32; 3]>>(),
             );
-            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, face.iter().map(|(_, uv)| *uv).collect::<Vec<[f32; 2]>>());
-            // A face's four corners come in strip order.
-            mesh.insert_indices(Indices::U32(vec![0, 1, 2, 2, 1, 3]));
-            let entity = *faces.entry(key).or_insert_with(|| {
-                commands
-                    .spawn((SaberFace(*thing, index as u8), Transform::default(), bevy::camera::visibility::NoFrustumCulling))
-                    .id()
-            });
-            commands.entity(entity).insert((Mesh3d(meshes.add(mesh)), MeshMaterial3d(material)));
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, texels.to_vec());
+            // A face's four corners come in ring order.
+            mesh.insert_indices(Indices::U32(vec![0, 1, 2, 0, 2, 3]));
+            let (entity, handle) = match faces.entry(key) {
+                std::collections::hash_map::Entry::Occupied(slot) => slot.get().clone(),
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    let entity = commands
+                        .spawn((SaberFace(*thing, base + index as u8), Transform::default(), bevy::camera::visibility::NoFrustumCulling))
+                        .id();
+                    let handle = meshes.add(Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD));
+                    commands.entity(entity).insert(Mesh3d(handle.clone()));
+                    slot.insert((entity, handle.clone()));
+                    (entity, handle)
+                }
+            };
+            // The mesh goes back into its own handle: a new one each frame would leak a mesh per
+            // face per frame.
+            if let Some(mut slot) = meshes.get_mut(&handle) {
+                *slot = mesh;
+            }
+            commands.entity(entity).insert(MeshMaterial3d(material));
             live.insert(key);
         }
     }
-    for (key, entity) in faces.iter() {
+    for (key, (entity, _)) in faces.iter() {
         if !live.contains(key) {
             commands.entity(*entity).despawn();
         }
     }
     faces.retain(|key, _| live.contains(key));
+}
+
+/// The weapon's nodes under the hilt's frame: what `rdModel3_Draw` (`0x445e10`) hands
+/// `rdPuppet_BuildJointMatrices`, each node the frame it was given times the node's own.
+fn weapon_nodes(model: &tdo::Model, frame: &tdo::Xform) -> Vec<tdo::Xform> {
+    tdo::pose_nodes(model, None, 0.0).iter().map(|node| frame.then(node)).collect()
+}
+
+/// One held weapon model: its parts, one entity per material, and the frame they were last built
+/// in.
+struct Held {
+    model: tdo::Model,
+    parts: Vec<(Entity, Handle<Mesh>, i32, (f32, f32))>,
+    frame: Option<Vec<u32>>,
+}
+
+/// `jkPlayer_renderSaberWeaponMesh` (`0x405520`) draws the weapon before the blade, every frame
+/// the thing is: `rdThing_Draw(jkThing + 4, thing + 0xe4 + hilt * 0x30)`, the hilt node's world
+/// frame (`actor + 0x104c`). `jkThing + 4` is the `rdThing` of type 1 that `jkSetWeaponMesh`
+/// (`0x40a4f0`) makes with `rdThing_NewEntry` and `rdThing_SetModel3`; each weapon cog binds its
+/// own `*g.3do` on its mount (`weap_saber.cog`: `sabg.3do`) and nothing unbinds it. The body's own
+/// hand mesh stays drawn under it, as in the engine, where no node is hidden: the shipped models
+/// carry the same hand over the same frame. A part is rebuilt when the hilt's frame moves. Like
+/// the blade, it draws only while the body's geometry mode (`thing + 0xf8`) is above 0.
+fn draw_weapon_meshes(
+    mut commands: Commands,
+    actors: Option<Res<Actors>>,
+    sim: Option<Res<Sim>>,
+    world: Option<Res<World>>,
+    archives: Option<Res<Archives>>,
+    chase: Option<Res<Chase>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    mut held: Local<HashMap<(usize, String), Held>>,
+) {
+    let (Some(actors), Some(sim), Some(world), Some(archives)) = (actors, sim, world, archives) else { return };
+    // Each thing with a bound weapon, the model's name and the hilt's frame in the world.
+    let wanted: Vec<(usize, String, tdo::Xform)> = {
+        let rt = sim.world.borrow();
+        let (pov, player) = (rt.pov_camera(), rt.player_thing());
+        let third = chase.as_deref().is_some_and(|chase| chase.third_person());
+        actors
+            .0
+            .iter()
+            .filter_map(|actor| {
+                let thing = rt.things.get(actor.thing)?;
+                if (actor.thing == player && pov && !third)
+                    || thing.flags & 0x200000 == 0
+                    || rt.thing_geomode.get(&actor.thing).copied().unwrap_or(1) == 0
+                {
+                    return None;
+                }
+                let name = rt.weapon_mesh.get(&actor.thing)?;
+                let hilt = actor.hilt.as_ref()?;
+                Some((
+                    actor.thing,
+                    name.clone(),
+                    tdo::local_matrix(thing.pos, [thing.pitch, thing.yaw, thing.roll]).then(hilt),
+                ))
+            })
+            .collect()
+    };
+    let palette = tex::Palette(world.palette.to_vec());
+    let mut live = std::collections::HashSet::new();
+    for (thing, name, frame) in &wanted {
+        let key = (*thing, name.clone());
+        let signature: Vec<u32> = frame.rot.iter().flatten().chain(&frame.pos).map(|f| f.to_bits()).collect();
+        let weapon = match held.entry(key.clone()) {
+            std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let Some(raw) = archives.0.read(name) else {
+                    eprintln!("weapon mesh: `{name}` is not in the archives");
+                    continue;
+                };
+                let model = tdo::parse(&String::from_utf8_lossy(&raw));
+                // One part per material the faces use, as `rdModel3_DrawFace` draws them.
+                let geoset = model.pick_geoset();
+                let mut used: Vec<i32> = model
+                    .meshes
+                    .iter()
+                    .filter(|mesh| mesh.geoset == geoset)
+                    .flat_map(|mesh| mesh.faces.iter().filter(|face| face.verts.len() >= 3).map(|face| face.material))
+                    .collect();
+                used.sort_unstable();
+                used.dedup();
+                let mut parts = Vec::new();
+                for index in used {
+                    let mat_name = model.materials.get(index as usize).cloned().unwrap_or_default();
+                    let bitmap = archives.0.read(&mat_name).as_deref().and_then(tex::parse_mat);
+                    let size = bitmap.as_ref().map(|bitmap| (bitmap.width as f32, bitmap.height as f32)).unwrap_or((1.0, 1.0));
+                    let material = materials.add(StandardMaterial {
+                        base_color_texture: bitmap.map(|bitmap| images.add(to_image(&bitmap, &palette))),
+                        unlit: true,
+                        cull_mode: Some(bevy::render::render_resource::Face::Back),
+                        ..default()
+                    });
+                    let handle = meshes.add(Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD));
+                    let entity = commands
+                        .spawn((Mesh3d(handle.clone()), MeshMaterial3d(material), Transform::default()))
+                        .id();
+                    parts.push((entity, handle, index, size));
+                }
+                slot.insert(Held { model, parts, frame: None })
+            }
+        };
+        if weapon.frame.as_ref() != Some(&signature) {
+            let mut nodes = weapon_nodes(&weapon.model, frame);
+            for (_, handle, index, size) in &weapon.parts {
+                let mesh = posed_mesh(&weapon.model, *index, *size, &mut nodes, 0.0);
+                if let Some(mut slot) = meshes.get_mut(handle) {
+                    *slot = mesh;
+                }
+            }
+            weapon.frame = Some(signature);
+        }
+        live.insert(key);
+    }
+    for (key, weapon) in held.iter() {
+        if !live.contains(key) {
+            for (entity, _, _, _) in &weapon.parts {
+                commands.entity(*entity).despawn();
+            }
+        }
+    }
+    held.retain(|key, _| live.contains(key));
 }
 
 /// The player's lightsaber blade, drawn from the eye when `jkSetSaberInfo` armed one.
@@ -32681,7 +32863,8 @@ mod model_face_tests {
 
 #[cfg(test)]
 mod draw_row_tests {
-    use super::{draw_row, saber_faces};
+    use super::{draw_row, saber_faces, saber_texels, weapon_nodes};
+    use crate::tdo;
 
     /// The body's own draw and holster rows, and nothing for a mode that did not change.
     /// The view model has to land **inside the frame and in front of the near plane**; a scale or a
@@ -32713,27 +32896,62 @@ mod draw_row_tests {
     fn a_blades_faces_follow_the_engine_arithmetic() {
         let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-5);
         let faces = saber_faces([0.05, 2.0, -0.1], [0.05, 2.0, 0.02], 0.003, 0.001);
-        // The tip's square: half-width 0.001 about (0.05, 0.02), 0.001 farther than the tip.
-        assert!(near(faces[0][0].0, [0.049, 2.001, 0.019]), "{:?}", faces[0][0].0);
-        assert!(near(faces[0][3].0, [0.051, 2.001, 0.021]), "{:?}", faces[0][3].0);
+        // The tip's square, in the engine's vertex order: half-width 0.001 about (0.05, 0.02),
+        // 0.001 farther than the tip.
+        assert!(near(faces[0][0], [0.049, 2.001, 0.019]), "{:?}", faces[0][0]);
+        assert!(near(faces[0][2], [0.051, 2.001, 0.021]), "{:?}", faces[0][2]);
+        assert!(near(faces[0][3], [0.049, 2.001, 0.021]), "{:?}", faces[0][3]);
         // The hilt's square: half-width 0.003 about (0.05, -0.1).
-        assert!(near(faces[1][0].0, [0.047, 2.001, -0.103]), "{:?}", faces[1][0].0);
-        assert!(near(faces[1][3].0, [0.053, 2.001, -0.097]), "{:?}", faces[1][3].0);
+        assert!(near(faces[1][0], [0.047, 2.001, -0.103]), "{:?}", faces[1][0]);
+        assert!(near(faces[1][3], [0.047, 2.001, -0.097]), "{:?}", faces[1][3]);
         // The strip: angle 0, so `cos` is 1 and `sin` 0; the tip end at depth 2 with half-width
         // 0.001, the hilt end at the hilt with 0.003.
-        assert!(near(faces[2][0].0, [0.051, 2.0, 0.02]), "{:?}", faces[2][0].0);
-        assert!(near(faces[2][1].0, [0.049, 2.0, 0.02]), "{:?}", faces[2][1].0);
-        assert!(near(faces[2][2].0, [0.047, 2.0, -0.1]), "{:?}", faces[2][2].0);
-        assert!(near(faces[2][3].0, [0.053, 2.0, -0.1]), "{:?}", faces[2][3].0);
+        assert!(near(faces[2][0], [0.051, 2.0, 0.02]), "{:?}", faces[2][0]);
+        assert!(near(faces[2][1], [0.049, 2.0, 0.02]), "{:?}", faces[2][1]);
+        assert!(near(faces[2][2], [0.047, 2.0, -0.1]), "{:?}", faces[2][2]);
+        assert!(near(faces[2][3], [0.053, 2.0, -0.1]), "{:?}", faces[2][3]);
         // Tip to the right and down: `dx` 0.1, `dz` -0.2, span sqrt(0.05); the angle is
         // `180 - asin(-0.1 / sqrt(0.05))` in degrees.
         let faces = saber_faces([0.0, 1.0, 0.0], [0.1, 1.0, -0.2], 0.003, 0.001);
         let degrees = 180.0 - (-0.1f32 / 0.05f32.sqrt()).asin().to_degrees();
         let (sin, cos) = degrees.to_radians().sin_cos();
         let span = 0.05f32.sqrt();
-        assert!(near(faces[2][0].0, [0.001 * cos - span * sin, 1.0, 0.001 * sin + span * cos]), "{:?}", faces[2][0].0);
+        assert!(near(faces[2][0], [0.001 * cos - span * sin, 1.0, 0.001 * sin + span * cos]), "{:?}", faces[2][0]);
         // The far end of that strip is back on the hilt, sideways by the tip's radius.
-        assert!(near(faces[2][2].0, [-0.003 * cos, 1.0, -0.003 * sin]), "{:?}", faces[2][2].0);
+        assert!(near(faces[2][2], [-0.003 * cos, 1.0, -0.003 * sin]), "{:?}", faces[2][2]);
+    }
+
+    /// `rdPolyline_NewEntry` (`0x448770`): a face's texels are `(w - 0.01, 0)`, `(0, 0)`,
+    /// `(0, h - 0.01)` and `(w - 0.01, h - 0.01)`, and `rdPrimit3_ClipFace` (`0x447a60`) adds the
+    /// face's word to every v. The shipped side material is 32 by 256 and the tip material 32 by
+    /// 32, and the strip's first walk from seed 0 is -63.9072237 pixels.
+    #[test]
+    fn a_blades_face_maps_its_bitmap_with_the_engines_corners() {
+        let same = |a: [f32; 2], b: [f32; 2]| (0..2).all(|i| (a[i] - b[i]).abs() < 1e-5);
+        let tip = saber_texels(32.0, 32.0, 0.0);
+        assert!(same(tip[0], [1.0 - 0.01 / 32.0, 0.0]) && same(tip[1], [0.0, 0.0]), "{tip:?}");
+        assert!(same(tip[2], [0.0, 1.0 - 0.01 / 32.0]) && same(tip[3], [1.0 - 0.01 / 32.0, 1.0 - 0.01 / 32.0]), "{tip:?}");
+        let strip = saber_texels(32.0, 256.0, -63.9072237);
+        let shift = -63.9072237 / 256.0;
+        assert!(same(strip[0], [1.0 - 0.01 / 32.0, shift]) && same(strip[3], [1.0 - 0.01 / 32.0, 1.0 - 0.01 / 256.0 + shift]), "{strip:?}");
+    }
+
+    /// `rdModel3_Draw` (`0x445e10`) builds a weapon's nodes under the frame it is given: each is the
+    /// hilt's frame times the node's own. A node one unit along x, under a hilt turned 90 degrees
+    /// and lifted one, puts its origin at (0, 1, 1) and a vertex one unit further out at (0, 2, 1).
+    #[test]
+    fn a_weapon_follows_the_hilt_frame_over_its_own_nodes() {
+        let model = tdo::parse(
+            "SECTION: MODELRESOURCE\nMATERIALS 1\n0: hand.mat\nSECTION: GEOMETRYDEF\nGEOSETS 1\nGEOSET 0\nMESHES 1\nMESH 0\nNAME K_Rhand\n\
+             VERTICES 2\n0: 0 0 0\n1: 1 0 0\nTEXTURE VERTICES 2\n0: 0\n1: 1\nFACES 0\n\
+             SECTION: HIERARCHYDEF\nHIERARCHY NODES 1\n0: 0 0 0 -1 -1 -1 0 1 0 0 0 0 0 0 0 0 K_Rhand\n",
+        );
+        let frame = tdo::local_matrix([0.0, 0.0, 1.0], [0.0, 90.0, 0.0]);
+        let nodes = weapon_nodes(&model, &frame);
+        let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-5);
+        let node = nodes[0].apply([1.0, 0.0, 0.0]);
+        assert!(near(nodes[0].apply([0.0, 0.0, 0.0]), [0.0, 1.0, 1.0]));
+        assert!(near(node, [0.0, 2.0, 1.0]), "{node:?}");
     }
 }
 
@@ -35690,6 +35908,7 @@ mod rules_tests {
             drawn_mode: 0,
             drawing: None,
             hilt: None,
+            hilt2: None,
         };
         assert_eq!(animating_key(&actor, false), "kystand0.key");
         assert_eq!(animating_key(&actor, true), "kyftdeth.key");

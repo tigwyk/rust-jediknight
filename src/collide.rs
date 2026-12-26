@@ -3381,18 +3381,23 @@ pub(crate) fn test_room() -> Solids {
             verts: vec![[-2.0, -2.0, -1.0], [2.0, -2.0, -1.0], [2.0, 2.0, -1.0], [-2.0, 2.0, -1.0]],
             surface: 0,
         }],
-        // The four vertical faces, so `resolve` has polygons to push against.
+        // The two vertical faces with polygons, so `resolve` has one to push against. Their corners
+        // run as the shipped levels' do (`boxed` below is the same): the polygon's own normal, taken
+        // from its vertex order, points **into** the room, the way every one of level 1's 2 335 solid
+        // vertical surfaces is wound against its shipped normal. `TestSphereFaceHit`'s edge walk
+        // (`face_edge_mask`) reads that order, so a face wound the other way covers nothing: a sweep
+        // straight into it records no contact.
         walls: vec![
             Face {
                 normal: [1.0, 0.0, 0.0],
                 point: [2.0, 0.0, 0.0],
-                verts: vec![[2.0, -2.0, -1.0], [2.0, 2.0, -1.0], [2.0, 2.0, 1.0], [2.0, -2.0, 1.0]],
+                verts: vec![[2.0, -2.0, 1.0], [2.0, 2.0, 1.0], [2.0, 2.0, -1.0], [2.0, -2.0, -1.0]],
                 surface: 1,
             },
             Face {
                 normal: [-1.0, 0.0, 0.0],
                 point: [-2.0, 0.0, 0.0],
-                verts: vec![[-2.0, 2.0, -1.0], [-2.0, -2.0, -1.0], [-2.0, -2.0, 1.0], [-2.0, 2.0, 1.0]],
+                verts: vec![[-2.0, -2.0, -1.0], [-2.0, 2.0, -1.0], [-2.0, 2.0, 1.0], [-2.0, -2.0, 1.0]],
                 surface: 2,
             },
         ],

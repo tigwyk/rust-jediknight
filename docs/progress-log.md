@@ -14518,3 +14518,150 @@ committed oracle on 1204 fields, retail prefix 2 mismatches of 342. Audio gate: 
 1 drift against retail, 0 failures. Encounter gate: 0 drifts, 0 failures, all in a shell with no
 `BK_*` variable set. The fall-through moved no gate. Windowed, with the user's leave,
 `BK_NO_GRAB=1`: the `07yun` runs above.
+
+## The blade's faces, the strip's walk, Boc's second blade and the held weapon mesh (backlog tier 1, item 1)
+
+**What changed.** `draw_saber_blades` builds the three faces of `rdPolyline_Draw` (`0x448b10`) with
+the engine's vertices, texels and materials, and `jkSaber_PolylineRand` is ported into the
+runtime. `draw_weapon_meshes` draws the model `jkSetWeaponMesh` names at the hilt node. Boc's
+second blade is drawn. The faces and the weapon's parts put each new mesh back into its own
+handle; a new handle per face per frame had leaked a mesh each.
+
+**Vertices.** `saber_faces` returns the engine's order. Each square is V0 `(x - r, d, z - r)`, V1
+`(x + r, d, z - r)`, V2 `(x + r, d, z + r)`, V3 `(x - r, d, z + r)`, turned into the view by the
+same frame as the strip, at depth `p[1] + 0.001` (`_DAT_00522cdc` is -0.001). The strip is V0 tip
+plus the side vector, V1 tip minus it, V2 hilt minus it, V3 hilt plus it. The tip square is half
+`rt` wide and the hilt square half `rb`.
+
+**Texels.** `rdPolyline_NewEntry` (`0x448770`) sets the strip's to `(w - 0.01, 0)`, `(0, 0)`,
+`(0, h - 0.01)`, `(w - 0.01, h - 0.01)`, each from its own material's size, the side's for the
+strip and the tip's for both squares; `_DAT_00522cd4` is 0.01. The port had mapped each face 0..1
+with u rising toward the tip. `saber_texels` is the engine's: `u = 1 - 0.01 / w` at V0 and V3, v
+rising from the tip toward the hilt, which puts the bright end of `saber*0.mat` at the tip.
+
+**The walk.** `jkSaber_PolylineRand` (`0x40b590`) reads the polyline's word at `+0x64`: when
+`DAT_008ee640 & 0xf` is 0 it sets the word to 0, and otherwise it adds
+`(rand() * 3.0518509e-05 - 0.8) * 80.0` (`_DAT_005220b8`, `_DAT_005220bc`, `_DAT_005220c0`;
+`DAT_008ee640` is the frame counter `sithUpdate` steps). `rdPrimit3_ClipFace` (`0x447a60`) adds
+the face's own word, at `poly + 0x2c`, to every corner's v, and the strip's face is the only one
+whose word is written: F1 at `+0x38` has its texels at `+0xb8` and its word at `+0x64`, while F2's
+at `+0x78` has its texels at `+0xbc` and its word at `+0xa4`, never written. The strip's texels
+are therefore shifted by `word / h`, and the squares' never.
+
+`Runtime::jk_saber_polyline_rand` steps at most once per `update_frame`, resets at every sixteenth
+and draws its `rand` from `cog::pseudo_random`, the stream retail's `rand()` shares. Retail steps
+the word once per render pass; the port's choice is deterministic and does not scale with the
+display's rate. No gate scene has a lit blade, so no gate moved.
+
+**Materials.** The strip is drawn with face `+0x38` and material `+0x58`, the verb's side texture;
+both squares with face `+0x78` and material `+0x98`, the verb's tip texture. The port had drawn the
+hilt square with the side's.
+
+**The second blade.** `jkPlayer_renderSaberWeaponMesh` (`0x405520`) draws the polyline a second
+time from `actor + 0x1050` when `jkThing + 0x2a8` has bit `0x10`. The nodes are the puppet's
+`joints` rows (`sithAnimClass_LoadPupEntry` `0x4e5180` stores each at `0x1040 + 4 * joint`), so
+they are whatever the file names: `ky.pup` sends both to node 12, and `bo.pup` sends joint 3 to
+node 12, `lsaber`, and joint 4 to node 22, `rsaber`. `Actor.hilt2` is the second node, posed with
+the first, and both blades share the one walk word, as one call to `jkSaber_PolylineRand` precedes
+both draws.
+
+**The weapon mesh.** `jkSetWeaponMesh` (`0x40a4f0`) pops a model (`0x4e2eb0`) and a thing
+(`0x4e28c0`), and needs `thing + 0x2a4`, a model with `+0x44 == 1` and `+0x24 == 1`. It makes
+`jkThing + 4` with `rdThing_NewEntry` (`0x43e200`) and `rdThing_SetModel3` (`0x43e350`), and sends
+`jkDSS_SendJKSetWeaponMesh` (`0x40ccb0`) when `DAT_00847e70` is set and the sender is neither 3
+nor 0x16. The callback draws it first, when `jkThing + 8` is set and `0 < thing + 0xf8`:
+`rdThing_Draw(jkThing + 4, thing + 0xe4 + (actor + 0x104c) * 0x30)`, the hilt node's frame, which
+`rdModel3_Draw` (`0x445e10`) gives `rdPuppet_BuildJointMatrices` as the frame every node of the
+weapon is built under. No shipped cog unbinds it. The body's own hand mesh is left drawn under
+it: `rdThing + 0x28` is the per-node table that `rdThing_SetModel3` zeroes and that
+`rdModel3_Draw`, `rdModel3_DrawHNode` and `rdThing_AccumulateMatrices` read, and no function in
+`decomp/` writes one, so nothing in the code read hides a node.
+
+`draw_weapon_meshes` keeps one entity per material the weapon's faces use, loads the model and its
+`.mat` bitmaps from the archives when a body first has one, and rebuilds each part's vertices when
+the hilt's frame in the world changes (`weapon_nodes`: the weapon's own nodes under that frame).
+It is skipped for the local player under the POV camera, as the blade is, since the callback runs
+from the thing's own draw.
+
+**The gate.** `jkPlayer_renderSaberWeaponMesh` draws the weapon and the blade only while
+`0 < thing + 0xf8`. `SetThingCurGeoMode` (`0x5042c0`, found through its row in the verb table at
+`0x5017dd`) writes that word, and `rdThing_NewEntry` (`0x43e200`) gives a thing's render thing the
+geometry mode 4 at `rdThing + 0x34`: `thing + 0xf8` is the body's current geometry mode, so a body
+taken off screen takes its blade and its weapon with it. Both draws read `thing_geomode` for it,
+as `things_follow_geomode` does.
+
+**Reading.** Windowed, with the user's leave (`BK_NO_GRAB=1 BK_NO_HUD=1`, scratch frames outside
+the repo). `07yun`, 1950 frames from the spawn vantage: Yun's yellow blade has a bright core and
+a tip dot. `07yun`, 300 frames from a camera 0.7 units in front of the player looking back:
+Kyle's body holds the green blade, with the hilt of `sabg.3do` under his hands. `20aboc` at 400,
+1100 and 1500 frames from a camera 0.8 units in front of Boc: two purple blades, collinear, from
+his two saber hands across his body; at 1100 the second is a nub as it points at the camera.
+`01narshadda` from a camera inside the spawn's wall drew level geometry only; it says nothing.
+
+**Still open under it.** The material's blend: `rdCache_SendFaceListToHardware` (`0x43b1c0`) gives
+each cached face a state word and `std3D_AddRenderListTrisAttributes` (`0x429c80`) turns its bits
+into four Direct3D render states by number, `0x13`, `0x14`, `0x15` and `0x1b`; the `d3d.h` that
+numbered them is in neither the repo nor the image, so whether a blade is alpha blended, alpha
+tested or additive is a question for the user, written in the backlog. The port draws an unlit
+additive face. The first-person blade is the plain quad, and its question for a retail capture
+stays in the backlog.
+
+Tests: 691 pass, `a_blades_strip_walk_steps_once_an_update_frame`,
+`a_blades_faces_follow_the_engine_arithmetic`,
+`a_blades_face_maps_its_bitmap_with_the_engines_corners` and
+`a_weapon_follows_the_hilt_frame_over_its_own_nodes` among them. Headless (`BK_HEADLESS=1`):
+`--weapons`, `--tour`, `--save`, `--boot`, `--items`, `--use-item`, `--pickup`, `--cog-check`,
+`--walk all`, `--ai`, `--saber`, `--force jump`, `--force speed`, `--force healing`,
+`--force-grant --start 03katarn` and `--carry-check` pass. Route gate: the replay matches the
+committed oracle, retail prefix 2 mismatches of 342, 0 failures. Audio gate: the oracle matches,
+1 drift against retail, 0 failures. Encounter gate: 0 drifts, 0 failures. The gates ran with no
+`BK_*` variable set; the shell here carries `BK_BLADE_TRACE`, `BK_NO_GRAB` and `BK_NO_HUD`, which
+were unset for them.
+
+## `FireProjectile`'s sixth argument, and the test room's walls (backlog tier 1, item 16; tier 2)
+
+**The sixth argument turns the shot.** The Cog verb `FireProjectile` (`0x507650`) pops its ten
+arguments and calls `sithWeapon_FireProjectile` (`0x4d5f20`) with the fifth, the fire offset, as
+`param_5` and the sixth as `param_6`. That sixth argument is not an error to roll: unless it is the
+zero vector, the aim matrix is pre-rotated by it (`004d6041-004d6082`), `rdMatrix_PreRotate34`
+(`0x4419d0`) building `rdMatrix_BuildRotate34` (`0x43fcf0`) from the vector and pre-multiplying it
+into the orientation (`rdMatrix_PreMultiply34` `0x441020`: in the engine's row-vector convention
+the shot's world velocity is turned by the vector's pitch, yaw and roll, in degrees). The same call
+at `004d5f49-004d5f5a` puts a type 2 or 10 shooter's head PYR on the orientation first. The port
+read the vector's roll as a random cone to roll through `sithAI_RandomFireVector`, and every
+shipped call leaves that roll at 0, so no scripted shot turned: the crossbow's four bolts left
+parallel and the repeater's three with one aim.
+
+By a scan of the shipped scripts, 27 calls pass the argument: 19 pass `'0 0 0'`;
+`weap_crossbow.cog` passes `'0 6 0'`, `'0 -6 0'`, `'0 12 0'` and `'0 -12 0'`; `weap_repeater.cog`
+passes `'4.0 0 0'`, `'-2.5 2.5 0'` and `'-2.5 -2.5 0'`; and `weap_strifle.cog` passes its own
+`randVec`, `VectorSet((Rand()-0.5)*5, (Rand()-0.5)*5, 0.0)`. `fire_projectile` now turns the
+spawned bolt's velocity by the vector through `rotate_by_angles`, the port's `rdMatrix_Build34`,
+whose rows are the engine's. `a_fire_projectile_sixth_argument_turns_the_shot`: a bolt thrown at 6
+along +y leaves at `6 * (-sin 12, cos 12, 0)` with `'0 12 0'`, at `6 * (sin 12, cos 12, 0)` with
+`'0 -12 0'` and at `6 * (0, cos 4, sin 4)` with `'4.0 0 0'`. Not seen on screen: it needs the
+crossbow fired live.
+
+**The test room's walls were wound the other way.** Tier 2 held the reach test's wall crossing
+back with the note that a vertical wall's polygon coverage was a 2D mask in the port's sweep. It is
+not: a probe from `[1, 0, -0.5]` to `[3, 0, -0.5]` through the test room's +x wall recorded nothing
+under any search flags, while the same sweep through its floor recorded the floor face. The cause is
+the fixture. `sithIntersect_TestSphereFaceHit` (`0x508750`) projects to the two axes the normal is
+not dominant on and walks the edges, and an edge whose cross product is negative puts the point
+outside: it reads the vertex order. `collide::test_room` had wound its two wall faces so that the
+polygon's own normal pointed out of the room, where level 1's 2 335 solid vertical surfaces all
+wound theirs to agree with the shipped normal, which points in. `boxed` was already wound the
+shipped way. The two faces are reversed, and the reach test now holds a goal through either wall
+at code 3 and one through the -y wall, which has no polygon, at 0. No port code moved: a real
+level's walls were always hit.
+
+**Tier 2's first row is rewritten** to what remains of it: `turretfire` (`FUN_0050a0f0`), whose
+healthy arm reaches `WeaponFire` straight from the fire point with the head PYR clamped to
+`±arg2`/`±arg3`, and whose damaged arm fires from the body's own position on a random head PYR.
+
+Tests: 692 pass. Headless (`BK_HEADLESS=1`): `--weapons`, `--tour`, `--save`, `--boot`, `--items`,
+`--use-item`, `--pickup`, `--cog-check`, `--walk all`, `--ai`, `--saber`, `--force jump`,
+`--force speed`, `--force healing`, `--force-grant --start 03katarn` and `--carry-check` pass.
+Route gate: the oracle matches, retail prefix 2 mismatches of 342, 0 failures. Audio gate: 1
+drift, 0 failures. Encounter gate: 0 drifts, 0 failures. No oracle moved: the gates fire no
+turned shot, or their traces do not read one.
