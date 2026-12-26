@@ -15067,3 +15067,66 @@ for a source under water is real, and is a row.
 
 **Checks.** This is a documentation change: no test or gate was run, and none was needed. The
 baselines are those of the previous section.
+
+## A sound that is playing fades and stops (backlog, tier 1 second pass)
+
+**The engine.** `ChangeSoundVol(handle, volume, fade)` (`LAB_004ff950`, read in the disassembly:
+`0x4ff950` to `0x4ff9e2`) resolves the handle through `sithSoundMixer_GetChannelHandle` (`0x4dd040`),
+acts only for a positive fade, clamps the target to 0..1.5 and calls `sithSoundMixer_FadeVolume`
+(`0x4dc170`). There a change of 0 returns at once, which leaves a timed stop already running alone;
+otherwise the flags clear first (`uVar1 & 0xffffffcd`), a nonzero time stores the change over the
+time as the channel's rate with a direction bit (`0x10` up, `0x20` down), and a zero time writes the
+volume. `StopSound(handle, fade)` (`FUN_004ff7d0`) releases the channel at once through
+`sithSoundMixer_StopSound` (`0x4dce80`) when the fade is not positive, and otherwise fades it to 0
+and sets the release flag `0x2`. `sithSoundMixer_TickPlayingSound` (`0x4dc790:25-72`) moves the
+volume by `rate * dt`, holds the target when it arrives, writes `volume * 0.75` to the buffer, and
+releases a flagged channel when its fade lands on 0. The handle is `(player + 1) << 16 | serial`
+(`0x4db880:72-76`), never 0, and `GetChannelHandle(0)` answers nothing.
+
+**What the port did.** `ChangeSoundVol` ramped `Runtime::sound_volume`, which only a request made
+later on the same channel read; `StopSound` cleared the list of requests not yet played, whatever
+handle it was given; the script loops read their request's volume, never the channel's. The first
+channel was numbered 0, the value a refused play answers.
+
+**The port.** The channel is `Runtime::sound_volume[handle]`, and slot 0 is no channel.
+`advance_sound_fades` is the tick: it moves the volume by the rate and, for a channel `StopSound`
+flagged, releases it when the fade lands on 0 (`release_sound`: the loop and the request not yet
+played are dropped, and the handle joins `sound_released`). `StopSound` with no fade releases at
+once. `ChangeSoundVol` is `FadeVolume`: a change of 0 does nothing, a timed stop included;
+otherwise it stores the rate and clears the stop flag. A loop carries the handle of the call that
+started or last refreshed it (`SoundLoop::handle`), and `play_script_loops` plays each loop at its
+channel's live volume. A loop at volume 0 stays spawned, since before it was dropped at gain 0 and
+could never fade in. A one-shot spawned by `play_requested_sounds` carries a `PlayingChannel` with
+the parts of its gain, and `sound_channels_follow_their_fades` recomputes the gain from the live
+volume each frame and despawns a released channel. `sample_audio_state` reads the same live volume,
+so the audio trace's `ambient` column is what plays.
+
+**Why it matters.** The shipped force powers (`cog_force_blinding`, `cog_force_lightning`,
+`cog_force_persuasion`, `cog_force_pull`, `cog_force_seeing`) start a loop on the player at volume
+0 with flags `0x81`, fade it to 1.0 over 0.75 s, and end it with `StopSound(channel, 0.1)`;
+`cog_force_blinding` pulses its loop with `ChangeSoundVol(channel, 0.0, 0.1)` and
+`(channel, 1.0, 0.1)`. The dark Jedi's deadly sight (`cog_darkjedi_pic`) does the same on its
+victim, and the concussion rifle's charge (`cog_weap_concrifle`, flags `0x181`) fades in over 0.6 s
+and ends with `StopSound(channel, 0)`. In the port none of those loops was ever audible: each was
+requested at 0 and dropped. Shipped scripts call `StopSound` 38 times and `ChangeSoundVol` 11 times.
+
+**Teeth.** `a_script_loop_follows_its_channels_fades_and_stop` runs the shipped pattern through the
+verbs: 0 at the start, 0.5 after half of 0.75 s, 1.0 at the end, 0.5 halfway down a 0.1 s stop, and
+the loop gone and the handle released when the fade lands on 0.
+`a_stopped_sound_releases_and_a_refused_play_names_no_channel` holds the immediate release, the -1
+of a script's unset channel, the 0 of a refused play, a `ChangeSoundVol` that replaces a timed stop
+(volume 0.9 after 0.1 s, loop kept) and one that asks for the volume the channel already has (the
+stop runs on). The `PlayingChannel` checks in
+`static_template_class_cog_is_shared_across_level_things` run the two systems in an app: the
+one-shot starts at gain 0.75, follows its channel to 0.375, and is gone after `StopSound`. The
+first-channel assertion of
+`the_surface_material_attach_and_sound_verbs_run_the_engine_paths` moved from 0 to 1 with the
+numbering.
+
+**Checks.** Tests: 706 pass (704 and the two new ones). The test binary was built with `cargo rustc
+--tests -- -C debuginfo=0 -C codegen-units=8`. Headless, in a shell with no `BK_*` variable set
+(`route-gate.ps1`, which runs the audio and encounter gates as prerequisites): route gate 0 failures
+(the oracle matches, the retail prefix 2 mismatches of 342); audio gate 1 drift, 0 failures;
+encounter gate 0 drifts, 0 failures. No oracle moved: level 1's route fades and stops no scripted
+loop, so the gates say that nothing else broke and nothing about this change. **Not heard on
+screen**: no run listened for a faded loop.

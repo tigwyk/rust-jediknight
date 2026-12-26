@@ -13228,6 +13228,7 @@ fn main() {
                 .before(watch_level_complete)
                 .run_if(no_screen_open),
         )
+        .add_systems(Update, sound_channels_follow_their_fades.after(play_requested_sounds).run_if(no_screen_open))
         .add_systems(Update, (play_script_loops.after(play_requested_sounds),).run_if(no_screen_open))
         .add_systems(Update, palette_tint_pass.run_if(no_screen_open))
         .add_systems(Update, save_probe.before(quick_save).run_if(no_screen_open))
@@ -18289,7 +18290,13 @@ fn sample_audio_state(
 ) -> SampledAudio {
     let (music, music_volume, loops) = {
         let rt = sim.world.borrow();
-        (rt.music, rt.music_volume, rt.sound_loops.clone())
+        // Each loop with its channel's live volume, as `play_script_loops` plays it.
+        let loops: Vec<(runtime::SoundLoop, f32)> = rt
+            .sound_loops
+            .iter()
+            .map(|l| (l.clone(), rt.sound_volume.get(l.handle).copied().unwrap_or(l.volume)))
+            .collect();
+        (rt.music, rt.music_volume, loops)
     };
     let listener = [
         body.pos.x,
@@ -18314,7 +18321,7 @@ fn sample_audio_state(
             ambient = Some((name, volume));
         }
     }
-    for l in &loops {
+    for (l, live) in &loops {
         if let (Some(visible), Some(p)) = (visible.as_ref(), l.pos) {
             let source = collisions.and_then(|c| c.0.sector_at(p, 0.2));
             if !source.is_some_and(|s| visible.contains(&s)) {
@@ -18331,10 +18338,10 @@ fn sample_audio_state(
             }
             _ => 0.0,
         };
-        let gain = (l.volume * (1.0 - fade)).clamp(0.0, 1.0) * 0.75;
+        let gain = (live * (1.0 - fade)).clamp(0.0, 1.0) * 0.75;
         if gain > best {
             best = gain;
-            ambient = Some((l.name.clone(), l.volume));
+            ambient = Some((l.name.clone(), *live));
         }
     }
     if ambient.is_none()
@@ -28698,10 +28705,9 @@ fn play_requested_sounds(
         if gain <= 0.002 {
             continue;
         }
-        // `ChangeSoundVol`/`ChangeSoundPitch` act on a *channel* of the mixer. A one-shot mixer cannot
-        // ramp a sound that is already playing, but a request that arrives after the change reads the
-        // channel's own volume and rate — which is what `sithSoundMixer_FadeVolume`/`SetPitch` leave
-        // behind for the next play.
+        // `ChangeSoundVol`/`ChangeSoundPitch` act on a *channel* of the mixer: the request reads the
+        // channel's own volume and rate as they stand, and `sound_channels_follow_their_fades` moves
+        // a playing one's volume with the channel after this.
         let channel_pitch = channel_pitch_of.get(request.channel).copied().unwrap_or(1.0);
         let entity = commands
             .spawn((
@@ -28711,6 +28717,15 @@ fn play_requested_sounds(
                     volume: Volume::Linear(gain * sound_gain()),
                     speed: channel_pitch.clamp(0.01, 4.0),
                     ..default()
+                },
+                PlayingChannel {
+                    handle: request.channel,
+                    base: volume,
+                    min,
+                    max,
+                    distance,
+                    forward,
+                    gain,
                 },
             ))
             .id();
@@ -28753,6 +28768,56 @@ fn play_requested_sounds(
     }
     if played > 0 {
         println!("sound: {played} request(s) played with attenuation");
+    }
+}
+
+/// A one-shot the mixer is playing, with what its gain was made of: `ChangeSoundVol` and a timed
+/// `StopSound` move the channel's volume while it plays (`sithSoundMixer_TickPlayingSound`
+/// `0x4dc790:25-72`), and the gain follows the attenuation it was played at.
+#[derive(Component)]
+struct PlayingChannel {
+    /// The channel `PlaySound*` answered with.
+    handle: usize,
+    /// The request's own volume, before the channel's.
+    base: f32,
+    min: f32,
+    max: f32,
+    distance: f32,
+    forward: f32,
+    /// The attenuated gain last written to the sink.
+    gain: f32,
+}
+
+/// `sithSoundMixer_Update`: each playing one-shot takes its channel's volume as the fades move it,
+/// and a channel `StopSound` released without a fade ([`runtime::Runtime::sound_released`]) ends.
+fn sound_channels_follow_their_fades(
+    mut commands: Commands,
+    sim: Option<Res<Sim>>,
+    // The sink exists only where an audio output runs; the gain is kept either way.
+    mut channels: Query<(Entity, &mut PlayingChannel, Option<&mut AudioSink>)>,
+) {
+    let Some(sim) = sim else { return };
+    let released: Vec<usize> = std::mem::take(&mut sim.world.borrow_mut().sound_released);
+    let rt = sim.world.borrow();
+    for (entity, mut channel, sink) in &mut channels {
+        if released.contains(&channel.handle) {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        let Some(live) = rt.sound_volume.get(channel.handle) else { continue };
+        let gain = snd::volume(
+            channel.base * live.max(0.0),
+            channel.distance,
+            channel.min,
+            channel.max,
+            channel.forward,
+        );
+        if (gain - channel.gain).abs() > 0.002 {
+            channel.gain = gain;
+            if let Some(mut sink) = sink {
+                sink.set_volume(Volume::Linear(gain * sound_gain()));
+            }
+        }
     }
 }
 
@@ -29208,7 +29273,15 @@ fn play_script_loops(
     mut sinks: Query<&mut AudioSink>,
 ) {
     let (Some(sim), Some(player)) = (sim, player) else { return };
-    let loops = sim.world.borrow().sound_loops.clone();
+    // Each loop with its channel's live volume: `ChangeSoundVol` and `StopSound` move that, not the
+    // request's (`sithSoundMixer_FadeVolume` `0x4dc170`, the tick `0x4dc790:25-72`).
+    let loops: Vec<(runtime::SoundLoop, f32)> = {
+        let rt = sim.world.borrow();
+        rt.sound_loops
+            .iter()
+            .map(|l| (l.clone(), rt.sound_volume.get(l.handle).copied().unwrap_or(l.volume)))
+            .collect()
+    };
     let visible: Option<Vec<usize>> = collisions.as_ref().map(|c| {
         let rt = sim.world.borrow();
         drawn_sectors(&c.0, rt.gates(), player.body.sector, &cams)
@@ -29219,7 +29292,7 @@ fn play_script_loops(
         player.body.pos.z + PLAYER_RADIUS,
     ];
     let mut still: Vec<(String, Option<[f32; 3]>)> = Vec::new();
-    for l in &loops {
+    for (l, live) in &loops {
         if let (Some(visible), Some(p)) = (visible.as_ref(), l.pos) {
             let source = collisions.as_ref().and_then(|c| c.0.sector_at(p, 0.2));
             if !source.is_some_and(|s| visible.contains(&s)) {
@@ -29236,8 +29309,10 @@ fn play_script_loops(
             }
             _ => 0.0,
         };
-        let gain = (l.volume * (1.0 - fade)).clamp(0.0, 1.0) * sound_gain();
-        if gain <= 0.0 { continue; }
+        // Out of range the loop is silent and its player ends. At volume 0 it stays: the shipped
+        // force powers start theirs at 0 and fade it up.
+        if l.pos.is_some() && fade >= 1.0 { continue; }
+        let gain = (live * (1.0 - fade)).clamp(0.0, 1.0) * sound_gain();
         if std::env::var_os("BK_SOUND_TRACE").is_some() {
             eprintln!("loop: {} pos {:?} gain {gain:.3}", l.name, l.pos);
         }
@@ -34373,6 +34448,61 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
         app.world_mut().flush();
         let after = app.world_mut().query::<&PlaybackSettings>().iter(app.world()).count();
         assert_eq!(after, before - 1, "the released mode one-shot kept playing");
+        // `sound_channels_follow_their_fades`: `ChangeSoundVol` moves a one-shot that is already
+        // playing, and a `StopSound` with no fade ends it (`sithSoundMixer_TickPlayingSound`
+        // `0x4dc790:25-72`, `sithSoundMixer_StopSound` `0x4dce80`).
+        let follow = app.world_mut().register_system(sound_channels_follow_their_fades);
+        let faded = app.world_mut().resource_scope(|_, mut sim: Mut<Sim>| {
+            let mut rt = sim.world.borrow_mut();
+            let channel = rt.sound_volume.len();
+            rt.sound_volume.push(1.0);
+            rt.sound_pitch.push(1.0);
+            rt.sounds.push(runtime::SoundRequest {
+                name: "static.wav".into(),
+                volume: 1.0,
+                pos: None,
+                radii: None,
+                class_row: None,
+                thing: None,
+                channel,
+                pitch: 1.0,
+                source: "test",
+            });
+            channel
+        });
+        app.world_mut().run_system(play).unwrap();
+        app.world_mut().flush();
+        let played = |app: &mut App, handle: usize| -> Option<f32> {
+            app.world_mut()
+                .query::<&PlayingChannel>()
+                .iter(app.world())
+                .find(|c| c.handle == handle)
+                .map(|c| c.gain)
+        };
+        assert_eq!(played(&mut app, faded), Some(0.75), "the one-shot did not start at its channel's volume");
+        // `ChangeSoundVol(channel, 0.0, 0.5)`: the channel is at 0.5 after a quarter second, and the
+        // gain of the one-shot already playing follows it.
+        app.world_mut().resource_scope(|_, mut sim: Mut<Sim>| {
+            let mut rt = sim.world.borrow_mut();
+            rt.call(
+                "ChangeSoundVol",
+                &[cog::Value::Num(faded as f64), cog::Value::Num(0.0), cog::Value::Num(0.5)],
+            );
+            rt.step(None, 0.25);
+        });
+        app.world_mut().run_system(follow).unwrap();
+        app.world_mut().flush();
+        assert!(
+            (played(&mut app, faded).unwrap() - 0.375).abs() < 0.01,
+            "the playing one-shot did not follow its channel's fade"
+        );
+        app.world_mut().resource_scope(|_, mut sim: Mut<Sim>| {
+            let mut rt = sim.world.borrow_mut();
+            rt.call("StopSound", &[cog::Value::Num(faded as f64), cog::Value::Num(0.0)]);
+        });
+        app.world_mut().run_system(follow).unwrap();
+        app.world_mut().flush();
+        assert_eq!(played(&mut app, faded), None, "the stopped one-shot kept playing");
         app.insert_resource(AudioLog::default());
         app.world_mut().resource_scope(|world, mut sim: Mut<Sim>| {
             let index = sim.instances.iter().position(|(name, _)| name == "localvolume.cog").unwrap();

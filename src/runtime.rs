@@ -477,6 +477,10 @@ pub struct SoundLoop {
     /// The thing `PlaySoundThing` bound the channel to (`channel + 0x3c`), so
     /// `sithSoundMixer_FreeThing` can stop it when the thing is freed.
     pub thing: Option<usize>,
+    /// The channel the `PlaySound*` that started, or last refreshed, this loop answered with: the
+    /// channel's live volume ([`Runtime::sound_volume`]) is what `ChangeSoundVol` moves, and the
+    /// handle `StopSound` names (`sithSoundMixer_GetChannelHandle` `0x4dd040`).
+    pub handle: usize,
 }
 
 /// `RotatePivot(thing, frame, seconds)`: spin a thing about the pivot its own `frame=` entry names.
@@ -3088,10 +3092,19 @@ pub struct Runtime {
     /// `SetRespawnMask`: the player's respawn mask, i.e. which items a dying player keeps.
     pub player_respawn_mask: u32,
     /// Per sound channel, the volume `ChangeSoundVol` sets, and its in-flight fade
-    /// `(target, rate)`. The mixer reads the volume; the fade advances in `step`.
+    /// `(target, rate)`. The mixer reads the volume; the fade advances in `step`. Slot 0 is no
+    /// channel: the engine's handle is `(player + 1) << 16 | serial` (`0x4db880:72-76`), never 0,
+    /// and a refused play answers 0.
     pub sound_volume: Vec<f32>,
     pub sound_pitch: Vec<f32>,
     pub sound_fade: BTreeMap<usize, (f32, f32)>,
+    /// The channels fading to 0 whose arrival releases the sound: the flag `StopSound` with a fade
+    /// time sets (`FUN_004ff7d0`, `piVar3[3] | 2`). The next `ChangeSoundVol` that moves the volume
+    /// clears it (`sithSoundMixer_FadeVolume` `0x4dc170:20-21`, `uVar1 & 0xffffffcd`).
+    pub sound_stopping: BTreeSet<usize>,
+    /// The channels `StopSound` released this step, with no fade or by a fade that landed on 0: the
+    /// app ends the one-shots it started for them.
+    pub sound_released: Vec<usize>,
     /// `SectorSound(sector, sound, volume)`: a sector's ambient sound as a script overrode it,
     /// which the ambience system prefers over the level's own (`sithSoundMixer_SetSectorAmbientSound`
     /// writes `sector->hAmbientSound`/`ambientSoundVolume`).
@@ -4703,9 +4716,11 @@ impl Runtime {
             material_cel: BTreeMap::new(),
             face_light_mode: BTreeMap::new(),
             thing_geomode: BTreeMap::new(),
-            sound_volume: Vec::new(),
-            sound_pitch: Vec::new(),
+            sound_volume: vec![0.0],
+            sound_pitch: vec![1.0],
             sound_fade: BTreeMap::new(),
+            sound_stopping: BTreeSet::new(),
+            sound_released: Vec::new(),
             sector_ambient: BTreeMap::new(),
             player_respawn_mask: 0,
             sky_offset: [level.horizon_sky_offset, level.ceiling_sky_offset],
@@ -5555,7 +5570,10 @@ impl Runtime {
         out
     }
 
-    /// Advance `ChangeSoundVol`'s fades: the mixer reads `sound_volume`, so the ramp lives here.
+    /// Advance `ChangeSoundVol`'s and `StopSound`'s fades: the mixer reads `sound_volume`, so the
+    /// ramp lives here. `sithSoundMixer_TickPlayingSound` (`0x4dc790:25-72`) moves a channel's volume
+    /// by its rate each frame and holds the target when it arrives; a channel `StopSound` flagged
+    /// (`0x2`) is released when its fade lands on 0.
     fn advance_sound_fades(&mut self, dt: f32) {
         let done: Vec<usize> = self
             .sound_fade
@@ -5571,8 +5589,21 @@ impl Runtime {
             })
             .collect();
         for channel in done {
-            self.sound_fade.remove(&channel);
+            if self.sound_stopping.remove(&channel) {
+                self.release_sound(channel);
+            } else {
+                self.sound_fade.remove(&channel);
+            }
         }
+    }
+
+    /// `sithSoundMixer_StopSound` (`0x4dce80`): the channel's loop and its request not yet played
+    /// are dropped, and the app is told to end the one-shot it started for the channel.
+    fn release_sound(&mut self, channel: usize) {
+        self.sound_loops.retain(|l| l.handle != channel);
+        self.sounds.retain(|r| r.channel != channel);
+        self.sound_fade.remove(&channel);
+        self.sound_released.push(channel);
     }
 
     /// `SetPOVShake`'s offsets decay toward zero at their own rate, the way `sithCamera_Update`
@@ -18354,9 +18385,22 @@ impl Runtime {
             // here to suspend, so it reports the thing's state and lets the script
             // continue; a script that loops on it is caught by the interpreter's budget.
             "waitforstop" => Value::Num(self.thing(idx(0)).map(|t| t.is_moving() as i32).unwrap_or(0) as f64),
-            // Sounds are a list here, not handles: stopping one clears the list.
+            // `StopSound(handle, fade)` (`FUN_004ff7d0`): the handle names the channel. A positive
+            // fade ramps its volume to 0 and releases it on arrival (`sithSoundMixer_FadeVolume`,
+            // then the flag `0x2`); no fade releases it at once (`sithSoundMixer_StopSound`
+            // `0x4dce80`).
             "stopsound" => {
-                self.sounds.clear();
+                let fade = num(1) as f32;
+                if let Some(channel) =
+                    usize::try_from(idx(0)).ok().filter(|c| *c != 0 && *c < self.sound_volume.len())
+                {
+                    if fade > 0.0 {
+                        self.sound_fade.insert(channel, (0.0, -self.sound_volume[channel] / fade));
+                        self.sound_stopping.insert(channel);
+                    } else {
+                        self.release_sound(channel);
+                    }
+                }
                 Value::Nil
             }
             // Redbook music. `PlaySong(starttrack, endtrack, loopto)` names CD track numbers,
@@ -21037,6 +21081,7 @@ impl Runtime {
                             existing.min_radius = min_radius;
                             existing.max_radius = max_radius;
                             existing.flags = flags;
+                            existing.handle = channel;
                         } else {
                             self.sound_loops.push(SoundLoop {
                                 name,
@@ -21046,6 +21091,7 @@ impl Runtime {
                                 max_radius,
                                 flags,
                                 thing: lower.contains("thing").then(|| idx(1) as usize),
+                                handle: channel,
                             });
                         }
                     } else {
@@ -21057,19 +21103,24 @@ impl Runtime {
                     Value::Num(-1.0)
                 }
             }
-            // `ChangeSoundVol(channel, volume, fade)`: `sithCogFunctionSound_ChangeVolume` acts only
-            // when the fade is positive, clamps to [0, 1.5], and ramps the channel's volume — every
-            // shipped call passes a real time (`1.0`, `2.5`, `8.7`), so a zero fade really is a no-op.
+            // `ChangeSoundVol(handle, volume, fade)` (`LAB_004ff950`): the handle names the channel
+            // (`sithSoundMixer_GetChannelHandle` `0x4dd040`), the verb acts only when the fade is
+            // positive, clamps the target to [0, 1.5], and calls `sithSoundMixer_FadeVolume`
+            // (`0x4dc170`): a change of 0 leaves the channel alone, a timed stop included; otherwise
+            // the flags clear first and the rate is the change over the time.
             "changesoundvol" => {
                 let channel = usize::try_from(idx(0)).ok();
                 let volume = (num(1) as f32).clamp(0.0, 1.5);
                 let fade = num(2) as f32;
                 if let Some(channel) = channel
+                    && channel != 0
                     && channel < self.sound_volume.len()
                     && fade > 0.0
+                    && volume != self.sound_volume[channel]
                 {
                     let rate = (volume - self.sound_volume[channel]) / fade;
                     self.sound_fade.insert(channel, (volume, rate));
+                    self.sound_stopping.remove(&channel);
                 }
                 Value::Nil
             }
@@ -24850,8 +24901,9 @@ mod tests {
                 })],
             )]),
         );
+        // The first channel is 1: slot 0 is no channel, since the engine's handle is never 0.
         let played = rt.call("PlaySoundClass", &[Value::Num(player as f64), Value::Num(79.0)]);
-        assert_eq!(played, Value::Num(0.0), "the first channel");
+        assert_eq!(played, Value::Num(1.0), "the first channel");
         assert_eq!(rt.sounds.last().map(|sound| sound.name.as_str()), Some("fear.wav"));
         assert_eq!(rt.call("PlaySoundClass", &[Value::Num(player as f64), Value::Num(96.0)]), Value::Num(-1.0));
         assert_eq!(rt.call("PlaySoundClass", &[Value::Num(player as f64), Value::Num(87.0)]), Value::Num(-1.0));
@@ -34893,13 +34945,142 @@ mod tests {
         let mut rt = arm_runtime();
         let looping = |thing| SoundLoop {
             name: "hum.wav".into(), volume: 1.0, pos: Some([0.0; 3]),
-            min_radius: 0.5, max_radius: 2.5, flags: 1, thing,
+            min_radius: 0.5, max_radius: 2.5, flags: 1, thing, handle: 0,
         };
         rt.sound_loops = vec![looping(Some(1)), looping(Some(0)), looping(None)];
         rt.things[1].flags |= 2;
         rt.step(None, 1.0 / 30.0);
         assert_eq!(rt.types[1], 0, "the destroyed arm did not free the thing");
         assert_eq!(rt.sound_loops, vec![looping(Some(0)), looping(None)]);
+    }
+
+    /// `StopSound` and `ChangeSoundVol` reach the channel that is playing. The shipped force powers
+    /// start a loop on the player at volume 0 with flags `0x81` (`cog_force_blinding.cog`), fade it
+    /// to 1.0 over 0.75 s, and end it with `StopSound(channel, 0.1)`. `sithSoundMixer_FadeVolume`
+    /// (`0x4dc170`) stores the change over the time as the channel's rate, the tick
+    /// (`0x4dc790:25-47`) moves the volume by it each frame, and a channel `StopSound` flagged
+    /// releases when its fade lands on 0.
+    #[test]
+    fn a_script_loop_follows_its_channels_fades_and_stop() {
+        let mut rt = door_runtime();
+        let player = rt.player_thing();
+        let channel = rt
+            .call(
+                "PlaySoundThing",
+                &[
+                    super::Value::Str("hum.wav".into()),
+                    super::Value::Num(player as f64),
+                    super::Value::Num(0.0),
+                    super::Value::Num(-1.0),
+                    super::Value::Num(-1.0),
+                    super::Value::Num(0x81 as f64),
+                ],
+            )
+            .num() as usize;
+        assert_eq!(rt.sound_loops.len(), 1, "the loop was not started");
+        assert_eq!(rt.sound_loops[0].handle, channel, "the loop is not the channel the verb answered");
+        assert_eq!(rt.sound_volume[channel], 0.0);
+        // `ChangeSoundVol(channel, 1.0, 0.75)`: 1 over 0.75 a second, so 0.5 at half the time.
+        rt.call(
+            "ChangeSoundVol",
+            &[super::Value::Num(channel as f64), super::Value::Num(1.0), super::Value::Num(0.75)],
+        );
+        rt.step(None, 0.375);
+        assert!(
+            (rt.sound_volume[channel] - 0.5).abs() < 0.02,
+            "after half the fade: {}",
+            rt.sound_volume[channel]
+        );
+        rt.step(None, 0.375);
+        assert_eq!(rt.sound_volume[channel], 1.0, "the fade did not land on its target");
+        assert!(rt.sound_fade.is_empty());
+        // `StopSound(channel, 0.1)`: 10 a second down, and the loop goes when the fade lands on 0.
+        rt.call("StopSound", &[super::Value::Num(channel as f64), super::Value::Num(0.1)]);
+        rt.step(None, 0.05);
+        assert!(
+            (rt.sound_volume[channel] - 0.5).abs() < 0.02,
+            "half way down: {}",
+            rt.sound_volume[channel]
+        );
+        assert_eq!(rt.sound_loops.len(), 1, "the loop was dropped before its fade landed");
+        rt.step(None, 0.05);
+        assert_eq!(rt.sound_volume[channel], 0.0);
+        assert!(rt.sound_loops.is_empty(), "the loop outlived its stop fade");
+        assert_eq!(rt.sound_released, vec![channel], "the app was not told the channel ended");
+        assert!(
+            rt.sound_fade.is_empty() && rt.sound_stopping.is_empty(),
+            "the stop fade did not clear itself"
+        );
+    }
+
+    /// A `StopSound` with no fade releases at once (`sithSoundMixer_StopSound` `0x4dce80`), the 0 of a
+    /// refused play names no channel (the engine's handle is never 0, and
+    /// `sithSoundMixer_GetChannelHandle` answers nothing for it), a `ChangeSoundVol` that moves the
+    /// volume after a timed stop keeps the channel because `FadeVolume` clears the stop flag first
+    /// (`0x4dc170:20-21`), and one that asks for the volume the channel already has changes nothing
+    /// (`0x4dc170:15-19`).
+    #[test]
+    fn a_stopped_sound_releases_and_a_refused_play_names_no_channel() {
+        fn play_on(rt: &mut Runtime, thing: usize, volume: f64, flags: i32) -> f64 {
+            rt.call(
+                "PlaySoundThing",
+                &[
+                    super::Value::Str("shot.wav".into()),
+                    super::Value::Num(thing as f64),
+                    super::Value::Num(volume),
+                    super::Value::Num(-1.0),
+                    super::Value::Num(-1.0),
+                    super::Value::Num(flags as f64),
+                ],
+            )
+            .num()
+        }
+        let mut rt = door_runtime();
+        let player = rt.player_thing();
+        // A one-shot bound to the player.
+        let one = play_on(&mut rt, player, 1.0, 0x80) as usize;
+        assert!(rt.sounds.iter().any(|r| r.channel == one), "the one-shot was not requested");
+        // The scripts' "no channel" (`int channel = -1`): `StopSound(-1, 0.0)`.
+        rt.call("StopSound", &[super::Value::Num(-1.0), super::Value::Num(0.0)]);
+        assert_eq!(rt.sounds.len(), 1, "a handle of -1 stopped something");
+        rt.call("StopSound", &[super::Value::Num(one as f64), super::Value::Num(0.0)]);
+        assert!(rt.sounds.is_empty(), "the pending one-shot outlived StopSound");
+        assert_eq!(rt.sound_released, vec![one]);
+        // A refused play (a thing 10000 units off, past the 2.5 of `-1`) answers 0, and 0 is no channel.
+        let far = rt.things.len();
+        let base = rt.things[player].clone();
+        rt.things.push(ThingState { pos: [10000.0, 0.0, 0.0], sector: 7, ..base });
+        assert_eq!(play_on(&mut rt, far, 1.0, 0x80), 0.0);
+        let channels = rt.sound_volume.len();
+        rt.call("ChangeSoundVol", &[super::Value::Num(0.0), super::Value::Num(1.0), super::Value::Num(0.1)]);
+        rt.call("StopSound", &[super::Value::Num(0.0), super::Value::Num(0.0)]);
+        assert_eq!(rt.sound_volume.len(), channels);
+        assert!(rt.sound_fade.is_empty() && rt.sound_released == vec![one], "the handle 0 reached a channel");
+        // A timed stop, then a change that moves the volume: the stop flag is gone and the loop stays.
+        let kept = play_on(&mut rt, player, 1.0, 0x81) as usize;
+        rt.call("StopSound", &[super::Value::Num(kept as f64), super::Value::Num(0.1)]);
+        rt.call(
+            "ChangeSoundVol",
+            &[super::Value::Num(kept as f64), super::Value::Num(0.5), super::Value::Num(0.5)],
+        );
+        rt.step(None, 0.1);
+        assert!(
+            (rt.sound_volume[kept] - 0.9).abs() < 0.02,
+            "the change did not replace the stop fade: {}",
+            rt.sound_volume[kept]
+        );
+        assert_eq!(rt.sound_loops.len(), 1, "the kept loop was released");
+        rt.step(None, 0.4);
+        assert_eq!(rt.sound_volume[kept], 0.5);
+        // A change to the volume the channel already has leaves a timed stop running.
+        rt.call("StopSound", &[super::Value::Num(kept as f64), super::Value::Num(0.1)]);
+        rt.call(
+            "ChangeSoundVol",
+            &[super::Value::Num(kept as f64), super::Value::Num(0.5), super::Value::Num(0.5)],
+        );
+        rt.step(None, 0.1);
+        assert!(rt.sound_loops.is_empty(), "a zero change cancelled the stop fade");
+        assert_eq!(rt.sound_released, vec![one, kept]);
     }
 
     /// `opendoors` (handler 0x50abc0) runs the **player's activate action** on the actor's own body:
