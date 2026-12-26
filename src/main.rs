@@ -23373,6 +23373,9 @@ struct Ambience {
     last_sector: Option<usize>,
     /// The game time of the last tick, which the fades step by.
     clock: Option<f32>,
+    /// The [`runtime::Runtime::sound_resets`] last seen: a `sithSoundMixer_Reset` freed the sector
+    /// loop with every channel and forgot the last sector, so the next frame starts it again.
+    resets: u32,
 }
 
 /// One sector loop as a mixer channel: its volume (`channel[5]`), and the fade
@@ -29571,6 +29574,15 @@ fn ambient_follows_view(
     mut sinks: Query<&mut AudioSink>,
 ) {
     let (Some(world), Some(player)) = (world, player) else { return };
+    let resets = sim.as_deref().map_or(0, |sim| sim.world.borrow().sound_resets);
+    if resets != ambience.resets {
+        ambience.resets = resets;
+        for chan in ambience.playing.take().into_iter().chain(ambience.fading.drain(..)) {
+            commands.entity(chan.entity).despawn();
+        }
+        ambience.last_sector = None;
+        ambience.clock = None;
+    }
     let now = sim.as_deref().map(|sim| sim.world.borrow().time).unwrap_or(0.0);
     let dt = ambience.clock.map_or(0.0, |last| (now - last).max(0.0));
     ambience.clock = Some(now);
@@ -29661,6 +29673,9 @@ fn ambient_follows_view(
 struct LoopPlayers {
     /// `(name, position)` -> (sink entity, the gain it was set to, the pan its decoder reads).
     playing: Vec<(String, Option<[f32; 3]>, Entity, f32, Option<pan::Pan>)>,
+    /// The [`runtime::Runtime::sound_resets`] last seen: a `sithSoundMixer_Reset` freed every
+    /// channel, so every player ends and the restored loops start again from their beginning.
+    resets: u32,
 }
 
 fn play_script_loops(
@@ -29677,6 +29692,13 @@ fn play_script_loops(
     mut sinks: Query<&mut AudioSink>,
 ) {
     let (Some(sim), Some(player)) = (sim, player) else { return };
+    let resets = sim.world.borrow().sound_resets;
+    if resets != state.resets {
+        state.resets = resets;
+        for (_, _, entity, _, _) in state.playing.drain(..) {
+            commands.entity(entity).despawn();
+        }
+    }
     // Each loop with its channel's live volume: `ChangeSoundVol` and `StopSound` move that, not the
     // request's (`sithSoundMixer_FadeVolume` `0x4dc170`, the tick `0x4dc790:25-72`).
     let loops: Vec<(runtime::SoundLoop, f32)> = {
