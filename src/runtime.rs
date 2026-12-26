@@ -3063,6 +3063,18 @@ pub struct Runtime {
     /// `sithCamera_CycleCamera`'s own index (`DAT_008ee5a8`), which walks the engine's two-entry
     /// table `{0, 1}`: the toggle is not "whatever slot is current, plus one", it is this cursor.
     pub camera_cycle: usize,
+    /// `DAT_00835830`: `sithControl_Update`'s idle clock in milliseconds. It runs while the player
+    /// is alive and no key or axis is read, and past 30000 it makes slot 3 current.
+    pub idle_ms: u32,
+    /// `DAT_008ee5a4`: the camera state flags (`sithCamera_SetCameraStateFlags` `0x4c6160`,
+    /// `GetCameraStateFlags` `0x4c6170`; the Cog verbs `SetCameraStateFlags` and
+    /// `GetCameraStateFlags`). Bit 0 stops the idle camera; `sithCamera_ResetAllCameras`
+    /// (`0x4c5150`) clears it.
+    pub camera_state_flags: u32,
+    /// `DAT_0082f0b8`: the orbit camera's frame, three rows as `rdMatrix` stores them. It is the
+    /// focus's orientation yawed -45 degrees when the camera becomes current, and turns about X
+    /// by 8 degrees a second while it stays so.
+    pub orbit: [[f32; 3]; 3],
     /// `SetCurrentCamera`: a **script** camera is current, not the player's own view. A level's opening
     /// uses it to take the body over — level 14 points slot 0 at thing 45 (`MAcamera.key`) and retail's
     /// body then moves 0.00 units with forward held.
@@ -3807,6 +3819,48 @@ pub fn registered_item_flags(flags: u32) -> u32 {
 /// (`0x80`); fists (`0x024`) are not.
 fn backpack_bin(flags: Option<u32>) -> bool {
     flags.is_some_and(|flags| flags & 0x81 == 0x81)
+}
+
+/// `sithCamera_Startup`'s (`0x4c4de0`) slot 3, `DAT_008ed700` with type `0x20`: the orbit camera
+/// the idle clock turns on.
+pub const IDLE_CAMERA: usize = 3;
+
+fn identity34() -> [[f32; 3]; 3] {
+    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+}
+
+/// `rdMatrix_BuildRotate34` (`0x43fcf0`): the frame of pitch, yaw and roll in degrees, as the
+/// engine stores a `rdMatrix`'s 3x3 part, rows of three.
+fn build_rotate34(pitch: f32, yaw: f32, roll: f32) -> [[f32; 3]; 3] {
+    let (sx, cx) = pitch.to_radians().sin_cos();
+    let (sy, cy) = yaw.to_radians().sin_cos();
+    let (sz, cz) = roll.to_radians().sin_cos();
+    [
+        [-(sz * sy) * sx + cz * cy, sz * cy * sx + cz * sy, -sz * cx],
+        [-sy * cx, cy * cx, sx],
+        [cz * sy * sx + sz * cy, -sx * cy * cz + sz * sy, cz * cx],
+    ]
+}
+
+/// `rdMatrix_PostMultiply34` (`0x414f0`): `a * b` on the rows.
+fn post_multiply34(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    let mut out = [[0.0; 3]; 3];
+    for (i, row) in out.iter_mut().enumerate() {
+        for (j, cell) in row.iter_mut().enumerate() {
+            *cell = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+        }
+    }
+    out
+}
+
+/// `rdMatrix_TransformVector34` (`0x41e30`): `v` through the frame, `v.x` of row 0, `v.y` of row 1
+/// and `v.z` of row 2.
+fn transform_vector34(v: [f32; 3], m: [[f32; 3]; 3]) -> [f32; 3] {
+    let mut out = [0.0; 3];
+    for (k, cell) in out.iter_mut().enumerate() {
+        *cell = v[0] * m[0][k] + v[1] * m[1][k] + v[2] * m[2][k];
+    }
+    out
 }
 
 /// The item slot's reads (`jkHudInv_Draw` `0x4094a0:76-265`) against the runtime's inventory.
@@ -4753,6 +4807,9 @@ impl Runtime {
             camera_secondary: [None; 7],
             current_camera: 0,
             camera_cycle: 0,
+            idle_ms: 0,
+            camera_state_flags: 0,
+            orbit: identity34(),
             script_camera: false,
             shake_pos: [0.0; 3],
             shake_angle: [0.0; 3],
@@ -18253,6 +18310,78 @@ impl Runtime {
         }
     }
 
+    /// `sithControl_Update`'s idle arm (`0x4d6c70:13-29`). With the player thing present, neither
+    /// dead (`0x200`) nor flagged `0x2` or `0x800000`, and camera state bit 0 clear, a frame that
+    /// read no key or axis adds `dt_ms` to the idle clock; past 30000 the orbit camera becomes
+    /// current (`sithCamera_SetCurrentCamera` `0x4c5420`, which refuses no entry since every
+    /// camera's second word is 0). A frame with input clears the clock. Any other run of the arm
+    /// hands the view to the cycle camera (`sithCamera_SetCurrentToCycleCamera` `0x4c5590`) if the
+    /// orbit camera holds it. The engine's controls-enabled word (`DAT_00835838`) is on in play.
+    pub(crate) fn sith_control_idle(&mut self, dt_ms: u32, input: bool) {
+        let Some(player) = self.local_player() else { return };
+        let thing = &self.things[player];
+        let idle_ok = thing.flags & 0x202 == 0 && thing.type_flags & 0x800_000 == 0 && self.camera_state_flags & 1 == 0;
+        if idle_ok {
+            if !input {
+                self.idle_ms = self.idle_ms.wrapping_add(dt_ms);
+                if self.idle_ms > 30_000 && self.current_camera != IDLE_CAMERA {
+                    self.sith_camera_set_current_camera(IDLE_CAMERA);
+                }
+                return;
+            }
+            self.idle_ms = 0;
+        }
+        if self.current_camera == IDLE_CAMERA {
+            self.sith_camera_set_current_to_cycle_camera();
+        }
+    }
+
+    /// `sithCamera_SetCurrentCamera` (`0x4c5420`) on a slot: the entry becomes current, and the
+    /// orbit camera's frame is seeded first, from its focus's orientation (`thing + 0x88`) yawed
+    /// -45 degrees (`rdMatrix_PostRotate34` of `(0, -45, 0)`, `0x4c5420:22-34`).
+    pub(crate) fn sith_camera_set_current_camera(&mut self, slot: usize) {
+        self.current_camera = slot.min(6);
+        if slot == IDLE_CAMERA {
+            let player = self.player_thing();
+            let (pitch, yaw, roll) = match self.things.get(player) {
+                Some(thing) => (thing.pitch, thing.yaw, thing.roll),
+                None => (0.0, 0.0, 0.0),
+            };
+            self.orbit = post_multiply34(build_rotate34(pitch, yaw, roll), build_rotate34(0.0, -45.0, 0.0));
+        }
+    }
+
+    /// `sithCamera_SetCurrentToCycleCamera` (`0x4c5590`): the cycle index's entry of `{0, 1}`
+    /// becomes current; no current entry is refused, since every entry's second word is 0.
+    pub(crate) fn sith_camera_set_current_to_cycle_camera(&mut self) {
+        self.current_camera = self.camera_cycle;
+        if std::env::var_os("BK_CAMERA_TRACE").is_some() {
+            eprintln!("camera: back to the cycle camera, slot {}", self.current_camera);
+        }
+    }
+
+    /// `sithCamera_Update`'s `0x20` case (`0x4c56b0:154-172`), one frame of the orbit camera: the
+    /// eye is wanted at the focus's position `0.05` up (`0x522dec`) plus the frame's image of
+    /// `(0, 0.2, 0)` (`0x5490b0`), the view looks back at that point, and the frame then turns
+    /// about X by `dt` seconds times 8 degrees (`0x522de4`). The pull-in from the focus's position
+    /// (`sithCamera_SearchSectorInRadius`, radius 0.02, flags `0x2200`) is the caller's. `None`
+    /// while the slot is not current or has no focus.
+    pub fn idle_camera_frame(&mut self, dt: f32) -> Option<([f32; 3], [f32; 3])> {
+        if self.current_camera != IDLE_CAMERA {
+            return None;
+        }
+        let thing = self.things.get(self.player_thing())?;
+        let mut at = thing.pos;
+        // `0x522dec` is -0.05, and the engine subtracts it.
+        at[2] += 0.05;
+        let mut eye = transform_vector34([0.0, 0.2, 0.0], self.orbit);
+        for k in 0..3 {
+            eye[k] += at[k];
+        }
+        self.orbit = post_multiply34(self.orbit, build_rotate34(dt * 8.0, 0.0, 0.0));
+        Some((eye, at))
+    }
+
     /// The death camera's body: `sithCamera_Update`'s `0x40` case reads the focus thing's position
     /// (`thing+0xb8`). `Some` while camera 4 is current.
     pub fn death_camera_body(&self) -> Option<[f32; 3]> {
@@ -19093,6 +19222,13 @@ impl Runtime {
                 self.force_target_colors = [idx(0) as u8, idx(1) as u8, idx(2) as u8];
                 Value::Nil
             }
+            // `SetCameraStateFlags` (`0x507bf0`) and `GetCameraStateFlags` (`0x507bd0`): the camera
+            // state word, whose bit 0 stops `sithControl_Update`'s idle camera.
+            "setcamerastateflags" => {
+                self.camera_state_flags = idx(0) as u32;
+                Value::Nil
+            }
+            "getcamerastateflags" => Value::Num(self.camera_state_flags as f64),
 
             // ---- the targeting and force family, as `force_pull.cog` and `force_grip.cog` use it ----
             //
@@ -25745,6 +25881,74 @@ mod tests {
         let draw = slot.update(8, rt.cur_item, rt.cur_power, &|_| 1, &mut rt).expect("the bracket still draws");
         assert!(draw.entries.is_empty());
         assert_eq!(slot.update(9, rt.cur_item, rt.cur_power, &|_| 1, &mut rt), None);
+    }
+
+    /// `sithControl_Update`'s idle arm (`0x4d6c70:13-29`) and the orbit camera (`sithCamera_Update`'s
+    /// `0x20` case, `0x4c56b0:154-172`): the clock runs on frames without input and the camera takes
+    /// the view past 30000 ms; a frame with input clears the clock and hands the view back; a dead
+    /// player or camera state bit 0 stops the clock. The camera's eye is the focus `0.05` up plus its
+    /// frame's `(0, 0.2, 0)`, the frame seeded from the focus yawed -45 degrees and turned about X
+    /// by 8 degrees a second.
+    #[test]
+    fn the_idle_clock_turns_on_the_orbit_camera_after_thirty_seconds() {
+        let (mut rt, player) = selection_runtime();
+        let c45 = 0.2 * f32::sqrt(0.5);
+        // A living, unforced player.
+        rt.things[player].flags &= !0x202;
+        rt.things[player].type_flags &= !0x800_000;
+        for _ in 0..30 {
+            rt.sith_control_idle(1000, false);
+        }
+        assert_eq!((rt.idle_ms, rt.current_camera), (30_000, 0), "30000 is not past 30000");
+        rt.sith_control_idle(1000, false);
+        assert_eq!((rt.idle_ms, rt.current_camera), (31_000, IDLE_CAMERA));
+        rt.sith_control_idle(1000, false);
+        assert_eq!(rt.current_camera, IDLE_CAMERA, "already current: nothing to switch");
+
+        // The seed: the player at yaw 0, so the frame is yawed -45 degrees and its second row is the
+        // diagonal, and `(0, 0.2, 0)` through it is `0.2 * (cos 45, sin 45, 0)`.
+        rt.things[player].yaw = 0.0;
+        rt.things[player].pitch = 0.0;
+        rt.things[player].roll = 0.0;
+        rt.sith_camera_set_current_camera(IDLE_CAMERA);
+        let pos = rt.things[player].pos;
+        let close = |got: [f32; 3], want: [f32; 3]| {
+            assert!((got[0] - want[0]).abs() < 1e-4 && (got[1] - want[1]).abs() < 1e-4 && (got[2] - want[2]).abs() < 1e-4, "{got:?} != {want:?}");
+        };
+        let (eye, at) = rt.idle_camera_frame(1.0).expect("the orbit camera is current");
+        close(at, [pos[0], pos[1], pos[2] + 0.05]);
+        close(eye, [pos[0] + c45, pos[1] + c45, pos[2] + 0.05]);
+        // One second turns the frame 8 degrees about X: the offset turns in the YZ plane.
+        let (eye, _) = rt.idle_camera_frame(1.0).expect("still current");
+        let (s8, c8) = 8.0f32.to_radians().sin_cos();
+        close(eye, [pos[0] + c45, pos[1] + c45 * c8, pos[2] + 0.05 + c45 * s8]);
+
+        // Input: the clock clears and the cycle camera has the view again.
+        rt.sith_control_idle(16, true);
+        assert_eq!((rt.idle_ms, rt.current_camera), (0, rt.camera_cycle));
+        assert!(rt.idle_camera_frame(1.0).is_none(), "not current: no frame, and no turn");
+        // A dead player stops the clock, and takes the view from the orbit camera without switching.
+        rt.sith_control_idle(1000, false);
+        rt.sith_control_idle(1000, false);
+        rt.things[player].flags |= 0x200;
+        rt.sith_camera_set_current_camera(IDLE_CAMERA);
+        rt.sith_control_idle(1000, false);
+        assert_eq!((rt.idle_ms, rt.current_camera), (2000, rt.camera_cycle));
+        rt.things[player].flags &= !0x200;
+        for _ in 0..31 {
+            rt.sith_control_idle(1000, false);
+        }
+        assert_eq!(rt.current_camera, IDLE_CAMERA);
+        // `SetCameraStateFlags(1)`: bit 0 stops the arm the same way.
+        rt.sith_camera_set_current_to_cycle_camera();
+        rt.idle_ms = 29_000;
+        let flags = rt.call("GetCameraStateFlags", &[]);
+        assert_eq!(flags, Value::Num(0.0));
+        rt.call("SetCameraStateFlags", &[Value::Num(1.0)]);
+        assert_eq!(rt.call("GetCameraStateFlags", &[]), Value::Num(1.0));
+        rt.sith_control_idle(1000, false);
+        rt.sith_control_idle(1000, false);
+        assert_eq!((rt.idle_ms, rt.current_camera), (29_000, rt.camera_cycle), "the clock does not run under bit 0");
     }
 
     /// `sithInventory_SelectPower` (`0x4d3330`), `SelectPowerPrior` (`0x4d1a30`),

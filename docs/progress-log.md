@@ -15449,3 +15449,53 @@ in a shell with no `BK_*` variable set (`route-gate.ps1`, which runs the audio a
 as prerequisites): route gate 0 failures (oracle PASS, retail prefix 2 mismatches of 342); the
 audio gate passed as its prerequisite with 0 failures (1 drift run alone before this change);
 encounter gate 0 drifts, 0 failures. No oracle moved. PR #261, stacked on #254 to #260.
+
+## The idle clock turns on the orbit camera (backlog, tier 1 second pass)
+
+**The engine.** `sithControl_Update` (`0x4d6c70:13-29`) runs its idle arm before it reads the
+controls, on the word `stdControl_ReadControls` raises at the top of the last read (`0x42e560:39`)
+and the first key or axis lowers (`stdControl_ReadKey` `0x42eba0:13`, `stdControl_ReadAxis`
+`0x42e9b0:43`). With the player thing present, its flags free of `0x200` and `0x2`, its type flags
+free of `0x800000`, and camera state bit 0 clear (`DAT_008ee5a4`), a frame with no input adds the
+frame time to `DAT_00835830`; past 30000 it calls `sithCamera_SetCurrentCamera` on `DAT_008ed700`,
+the fourth entry of `sithCamera_g_aCameras` and the one `sithCamera_Startup` (`0x4c4de0`) gives type
+`0x20`. A frame with input clears the clock, and every other run of the arm hands the view to the
+cycle camera (`sithCamera_SetCurrentToCycleCamera` `0x4c5590`) when the orbit camera holds it.
+`SetCurrentCamera` (`0x4c5420`) refuses no entry, since the word it compares is every camera's
+second one, which `sithCamera_NewEntry` (`0x4c52b0`) stores from the 0 `sithCamera_Startup` passes;
+it copies the focus's orientation (`thing + 0x88`) into the orbit `DAT_0082f0b8` and post-rotates it
+by `(0, -45, 0)`. `sithCamera_Update`'s `0x20` case (`0x4c56b0:154-172`) puts the look point at the
+focus's position less `_DAT_00522dec` (-0.05), the eye there plus `rdMatrix_TransformVector34` of
+`DAT_005490b0` = (0, 0.2, 0) through the orbit, turns the view to it, pulls the eye in from the
+focus's position (`sithCamera_SearchSectorInRadius`, radius 0.02, flags `0x2200`) with the
+orientation already built, and then post-rotates the orbit by `(DAT_00836c0c * 8, 0, 0)`. The
+backlog row called that last turn a yaw. It is not: `rdMatrix_BuildRotate34` (`0x43fcf0`) takes the
+first angle about X, and `rdMatrix_PostMultiply34` (`0x414f0`) applies a post-rotation in the
+world's axes, so the eye circles the look point in the plane across X, over the head and under the
+feet, from a start 45 degrees off the focus's facing.
+
+**The port.** `Runtime::idle_ms` is the clock, `camera_state_flags` the state word with the verbs
+`SetCameraStateFlags` and `GetCameraStateFlags` (`0x507bf0`, `0x507bd0`), and `orbit` the frame, as
+the three rows `rdMatrix` stores. `sith_control_idle` is the arm, `sith_camera_set_current_camera`
+the switch and its seed, `sith_camera_set_current_to_cycle_camera` the return, and
+`idle_camera_frame` one frame of the `0x20` case; `build_rotate34`, `post_multiply34` and
+`transform_vector34` are the three `rdMatrix` functions. `read_controls` feeds the clock after its
+polls: live play counts any mouse motion, held key or held button, a replay a row with input, and a
+capture never idles. `place_camera` takes the orbit frame when slot 3 is current and pulls it from
+the body's position like the third person, and the body draws under it as under the external
+camera. Two things are the port's own: an unbound key counts as input, and the arm's
+controls-enabled word (`DAT_00835838`) is taken as on.
+
+**Teeth.** `the_idle_clock_turns_on_the_orbit_camera_after_thirty_seconds`: 30000 is not past
+30000 and 31000 is; the seeded eye at yaw 0 is `0.2 * (cos 45, sin 45, 0)` from the look point and
+one second later `(c45, c45 * cos 8, 0.05 + c45 * sin 8)`; input clears the clock and returns the
+view; a dead player and camera state bit 0 each stop the clock.
+
+**Not seen.** No windowed run was started, and no headless render shows the orbit view: a capture
+never idles.
+
+**Checks.** Tests: 720 pass (719 and the new one). `--camera-pull` and `--controls` pass headless.
+Headless, in a shell with no `BK_*` variable set (`route-gate.ps1`, which runs the audio and
+encounter gates as prerequisites): route gate 0 failures (oracle PASS, retail prefix 2 mismatches of
+342); the audio and encounter gates pass as its prerequisites (encounter 0 drifts, 0 failures). No
+oracle moved. PR #262, stacked on #254 to #261.
