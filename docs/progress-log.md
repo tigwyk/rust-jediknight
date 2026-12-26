@@ -15857,3 +15857,37 @@ headless. Headless, in a shell with no `BK_*` variable set (`route-gate.ps1`, wh
 and encounter gates as prerequisites): route gate 0 failures (oracle PASS, retail prefix 2
 mismatches of 342); the audio and encounter gates pass as its prerequisites (encounter 0 drifts, 0
 failures). No oracle moved. PR #271, stacked on #254 to #270.
+
+## The HUD reads its art once (backlog, tier 1 second pass)
+
+**The engine.** `jkHud_Open` (`0x407560`) returns at once when the HUD is already open
+(`DAT_00860798`, `:21-26`), then walks a table of the status bar's bitmaps (`:27-48`): for each it
+takes the 8-bit or the 16-bit name by whether the screen's depth is 8 (`:27-37`), loads it with
+`stdBitmap_Load` (`:39`), shows a message box if that fails (`:42`), and otherwise converts it to
+the screen's colour format (`:45`); then the same over the fonts with `stdFont_Load` (`:59-79`).
+The loads run once, at the open. `jkHudInv_LoadItemRes` (`0x409cb0`) loads the item art the same
+way, once a level: the two brackets (`:49-60`), each type's icon by the `ui\bm\ic%.5s%d.bm` rule
+(`:94-107`), and the default.
+
+**The port.** Every frame's draw read the GOB: seven bitmaps through `load`, three number fonts
+through `load_font`, `misc\items.dat` and its parse, one bitmap per carried icon, and, while the
+item slot showed, its bracket and `helthnum.sft`, for art that never changes. `hud::Art::load` is
+now the one read: the pieces, the brackets, the default icon, the number fonts by name, the count
+font, the definitions and their icons. `UiAssets` holds it from `setup`, with the strings and the
+fonts; `hud::draw_selected`, `draw_item` and `draw_carried` take `&Art` and no GOB, so a per-frame
+read is no longer expressible in them, and `health_follows_damage` reads `Art::bracket_cells` for
+the slot's frame step. The draws keep their pixels and their skip for a bitmap the install lacks.
+The 8-bit pair, for the port's indexed canvas, as before.
+
+**Teeth.** The existing tests: the draws read the same files through the same parsers, so the
+strip, the slot, the icons and the fonts' expected values (`carried_tests`) did not move.
+
+**Not measured, not seen.** No frame time was taken before or after: the claim is structural.
+No windowed run was started.
+
+**Checks.** Tests: 727 pass. `--hud` headless writes `hud.png`; `--use-item` draws the strip's
+35212 pixels unselected and 35311 with a selection. `--quicksave` passes headless. Headless, in a
+shell with no `BK_*` variable set (`route-gate.ps1`, which runs the audio and encounter gates as
+prerequisites): route gate 0 failures (oracle PASS, retail prefix 2 mismatches of 342); the audio
+and encounter gates pass as its prerequisites (encounter 0 drifts, 0 failures). No oracle moved.
+PR #272, stacked on #254 to #271.
