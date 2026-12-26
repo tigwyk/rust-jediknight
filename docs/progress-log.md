@@ -14780,17 +14780,35 @@ by name at 0.5 and 0.3, and `sithActor_SetHeadPYR` (`0x4ed280`) gives joints 1 a
 same two scales by joint instead of by name, on the composed node instead of before its own
 rotation, with the nodes under it not re-posed.
 
-Tests (699): `a_pre_rotation_turns_the_frame_before_the_nodes_own` (the pre-rotated node maps a
-point as its own rotation maps the point the PYR turned, and keeps its translation) and
+**The body without a keyfile.** The first windowed run showed the barrel still. A turret's
+template carries no `animclass`: `tur1.pup` and `tur2.pup` are joints only, so there is no
+keyfile, and `animate_actors` left an actor whose key it could not find at the mesh it was
+spawned with, before the aim table was ever built. That exit now asks only for the model. A
+body with a model and no key is the model's own pose with the aim table on it, laid again
+whenever its head moves and never by a frame; a body without aim joints is left alone there, as
+it was. The `render_animation` record is written only for a body with no model now.
+
+Tests (700): `a_pre_rotation_turns_the_frame_before_the_nodes_own` (the pre-rotated node maps a
+point as its own rotation maps the point the PYR turned, and keeps its translation),
 `a_turrets_aim_joints_turn_its_head_and_barrel` (a head yawed 90 takes its +Y to -X, the barrel
 under it pitched 30 points `(-cos 30, 0, sin 30)`, their places follow the pivots, and the plain
-pose turns nothing); `the_saber_record_and_hilt_nodes_come_from_the_verbs_and_the_puppet` now
-reads `tur1.pup`'s shipped lines through `Level::aim_nodes` (`[1, 2]`, and `[-1, -1]` for a
-puppet without them). Not seen on screen: the turrets are `boxturret` and `roundturret` in
-`06bbarons`, `08escape88`, `09fuelstation`, `10cargo`, `12escape`, `14tower` and `18ascend`, and
-no windowed run was made for this.
+pose turns nothing), `a_turret_without_a_keyfile_turns_its_barrel_with_its_head` (`animate_actors`
+on a `tur2.3do`-shaped body with no keyfile: the barrel's three points at `(0, 0.07, 0.20)`,
+`(0, 0.07, 0.24)` and `(0, 0.17, 0.22)`, and after a head yaw of 90 at `(-0.07, 0, 0.20)`,
+`(-0.07, 0, 0.24)` and `(-0.17, 0, 0.22)`), and
+`the_saber_record_and_hilt_nodes_come_from_the_verbs_and_the_puppet` reading `tur1.pup`'s
+shipped lines through `Level::aim_nodes` (`[1, 2]`, and `[-1, -1]` for a puppet without them).
 
-Tests: 699 pass. Headless (`BK_HEADLESS=1`): `--weapons`, `--tour`, `--save`, `--boot`, `--items`,
+Seen on screen, in `10cargo`: the `roundturret` thing 146 hangs under the duct at
+`(-1.72, 11.25, -0.39)`, facing west. A throwaway replay plan (`target/parity/shots/duct-plan.tsv`,
+not committed) warps the player beside it at `(-1.80, 11.40, -0.50)`, where the turret's line to
+the body is 54 degrees to its right and 42 down, and fires west along the duct to wake the
+sector; the capture camera stands in the duct at `(-2.6, 11.25, -0.52)` looking east. At tick 20
+the twin barrels point level at the camera; at tick 70, 110 and 200 they point at the body, left
+and down in the picture (`target/parity/shots/turret-barrel-turn.png`). The head is on the body
+by tick 70, 1.17 s in: 54 degrees at `turdefault.ai`'s 75 a second is 0.72 s of walk.
+
+Tests: 700 pass. Headless (`BK_HEADLESS=1`): `--weapons`, `--tour`, `--save`, `--boot`, `--items`,
 `--use-item`, `--pickup`, `--cog-check`, `--walk all`, `--ai`, `--saber`, `--force jump`,
 `--force speed`, `--force healing`, `--force-grant --start 03katarn` and `--carry-check` pass.
 Route gate: the oracle matches, retail prefix 2 mismatches of 342, 0 failures. Audio gate: 1

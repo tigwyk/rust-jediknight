@@ -22219,7 +22219,7 @@ struct Actor {
     hilt2: Option<tdo::Xform>,
     /// The head pitch and yaw the parts were last built with, `None` for a body whose puppet
     /// names no aim joints: a turret's barrel is rebuilt when its head moves, though its
-    /// animation stands still.
+    /// animation stands still or, with no `animclass`, there is no keyfile at all.
     aim_drawn: Option<(f32, f32)>,
 }
 
@@ -23598,13 +23598,48 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
             actor.phase = phase;
             actor.drawn = i32::MIN;
         }
-        let (Some(model), Some(key)) = (world.models.get(&actor.model), world.keys.get(&actor.drawn_key))
-        else {
+        let (model, key) = (world.models.get(&actor.model), world.keys.get(&actor.drawn_key));
+        let Some(model) = model else {
             if let Some(sim) = sim.as_deref() {
                 sim.world.borrow_mut().render_animation.insert(
                     actor.thing,
                     (actor.state.clone(), actor.drawn_key.clone(), actor.phase + start),
                 );
+            }
+            continue;
+        };
+        // `sithActor_turretfireidk` (`0x4ed3a0`): a puppet with aim joints takes the head PYR on
+        // them, the pitch on joint 7's node and the yaw on joint 8's, and
+        // `rdPuppet_BuildJointMatrices` pre-rotates each of those nodes by it (`0043eeb0:295-298`),
+        // so a turret's barrel turns with the shots its handler aims. `None` without the joints.
+        let aim = sim.as_deref().and_then(|sim| {
+            let rt = sim.world.borrow();
+            let t = rt.things.get(actor.thing)?;
+            let template = rt.templates.get(actor.thing)?.to_ascii_lowercase();
+            let [pitch, yaw] = *rt.aim_nodes.get(&template)?;
+            let angles = (t.head_pitch, t.head_yaw);
+            let mut pre = vec![[0.0f32; 3]; model.nodes.len()];
+            for (node, pyr) in [(pitch, [t.head_pitch, 0.0, 0.0]), (yaw, [0.0, t.head_yaw, 0.0])] {
+                if let Some(slot) = usize::try_from(node).ok().and_then(|node| pre.get_mut(node)) {
+                    *slot = pyr;
+                }
+            }
+            Some((angles, pre))
+        });
+        // A puppet without an `animclass` has no keyfile: a turret's `tur1.pup` and `tur2.pup` are
+        // joints only. Its body is the model's own pose, turned by the aim table and nothing else,
+        // and is laid again when its head moves; no frame ever moves it.
+        let Some(key) = key else {
+            let aim_angles = aim.as_ref().map(|(angles, _)| *angles);
+            if actor.aim_drawn == aim_angles {
+                continue;
+            }
+            actor.aim_drawn = aim_angles;
+            let pre = aim.map_or_else(Vec::new, |(_, pre)| pre);
+            for (handle, material, tex_size) in &actor.parts {
+                if let Some(mut slot) = meshes.get_mut(handle) {
+                    *slot = model_mesh_posed_aim(model, *material, *tex_size, None, 0.0, &pre);
+                }
             }
             continue;
         };
@@ -23665,23 +23700,6 @@ fn animate_actors(mut capture: Option<Res<CaptureDt>>,
         let second = runtime.as_ref().and_then(|rt| {
             let template = rt.templates.get(actor.thing)?.to_ascii_lowercase();
             usize::try_from(rt.saber_nodes.get(&template)?[1]).ok()
-        });
-        // `sithActor_turretfireidk` (`0x4ed3a0`): a puppet with aim joints takes the head PYR on
-        // them, the pitch on joint 7's node and the yaw on joint 8's, and
-        // `rdPuppet_BuildJointMatrices` pre-rotates each of those nodes by it (`0043eeb0:295-298`),
-        // so a turret's barrel turns with the shots its handler aims. `None` without the joints.
-        let aim = runtime.as_ref().and_then(|rt| {
-            let t = rt.things.get(actor.thing)?;
-            let template = rt.templates.get(actor.thing)?.to_ascii_lowercase();
-            let [pitch, yaw] = *rt.aim_nodes.get(&template)?;
-            let angles = (t.head_pitch, t.head_yaw);
-            let mut pre = vec![[0.0f32; 3]; model.nodes.len()];
-            for (node, pyr) in [(pitch, [t.head_pitch, 0.0, 0.0]), (yaw, [0.0, t.head_yaw, 0.0])] {
-                if let Some(slot) = usize::try_from(node).ok().and_then(|node| pre.get_mut(node)) {
-                    *slot = pyr;
-                }
-            }
-            Some((angles, pre))
         });
         struct Played<'a> {
             slot: u8,
@@ -33413,6 +33431,140 @@ mod registration_tests {
         assert_ne!(next[0].0, drawn[0].0, "with its own entity");
         assert!(app.world().get_entity(drawn[0].0).is_err(), "the old entity is despawned");
         assert_eq!(blend(&app, &next[0].2), Some(AlphaMode::Blend), "the `0x2` face flag blends");
+    }
+
+    /// A turret's template carries no `animclass`: `tur1.pup` and `tur2.pup` are joints only, so
+    /// its body has no keyfile. `animate_actors` left such an actor at the mesh it was spawned
+    /// with, and the head its handler aims (`sithActor_turretfireidk` `0x4ed3a0`) never reached
+    /// the barrel. The body is now the model's own pose with the aim table on it, laid again
+    /// whenever the head moves: `tur2.3do` is `base` -> `head` -> `barrel`, the pitch on node 1
+    /// and the yaw on node 2.
+    #[test]
+    fn a_turret_without_a_keyfile_turns_its_barrel_with_its_head() {
+        let node = |parent: i32, mesh: i32, pos: [f32; 3], pivot: [f32; 3]| crate::tdo::Node {
+            mesh,
+            parent,
+            pos,
+            rot: [0.0; 3],
+            pivot,
+            name: String::new(),
+            kind: 0,
+        };
+        let mut model = crate::tdo::Model::default();
+        model.materials.push("turret.mat".into());
+        // One triangle on the barrel: its tip is a tenth of a unit past the node's own place.
+        model.meshes.push(crate::tdo::Mesh {
+            name: "barrel".into(),
+            geoset: 0,
+            index: 0,
+            vertices: vec![[0.0, 0.1, 0.0], [0.0, 0.0, 0.02], [0.0, 0.0, -0.02]],
+            texverts: vec![[0.5, 0.0], [0.0, 1.0], [1.0, 1.0]],
+            faces: vec![crate::tdo::Face { material: 0, flags: 1, verts: vec![(0, 0), (1, 1), (2, 2)], normal: None }],
+        });
+        model.geosets = 1;
+        model.meshes_per_geoset = 1;
+        model.nodes.push(node(-1, -1, [0.0; 3], [0.0; 3]));
+        model.nodes.push(node(2, 0, [0.0, 0.05, 0.12], [0.0, 0.02, 0.0]));
+        model.nodes.push(node(0, -1, [0.0, 0.0, 0.1], [0.0, 0.0, 0.05]));
+
+        let mut world = bare_world(HashMap::new());
+        world.level.thing_capacity = 1;
+        world.models.insert("tur2.3do".into(), std::sync::Arc::new(model));
+        world.level.templates.push(jkl::Template {
+            name: "roundturret".into(),
+            base: None,
+            params: vec![("puppet".into(), "tur2.pup".into())],
+            model3d: Some("tur2.3do".into()),
+            sprite: None,
+        });
+        world.level.things.push(jkl::Thing {
+            template: "roundturret".into(),
+            pos: [0.0; 3],
+            pitch: 0.0,
+            yaw: 0.0,
+            roll: 0.0,
+            sector: 0,
+            flags: 0,
+            type_flags: None,
+            explosion_type_flags: 0,
+            frames: Vec::new(),
+            vel: [0.0; 3],
+            aiclass: None,
+            cogs: Vec::new(),
+        });
+        world.level.puppets.insert(
+            "tur2.pup".into(),
+            std::sync::Arc::new(crate::pup::parse("joints\n7=1\n8=2\nend\n")),
+        );
+        assert!(world.keys.is_empty(), "a turret has no keyfile");
+        let handle = runtime::Runtime::handle(&world.level);
+        assert_eq!(handle.borrow().aim_nodes["roundturret"], [1, 2]);
+        let mut app = App::new();
+        app.insert_resource(Assets::<Mesh>::default());
+        let mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::RENDER_WORLD,
+        ));
+        app.insert_resource(world)
+            .insert_resource(Sim {
+                world: handle.clone(),
+                instances: Vec::new(),
+                entities: HashMap::new(),
+                elapsed: 0.0,
+                reported: 0.0,
+                escaped: Default::default(),
+            })
+            .insert_resource(Time::<()>::default())
+            .insert_resource(CaptureDt(Some(0.0)))
+            .insert_resource(Actors(vec![Actor {
+                thing: 0,
+                model: "tur2.3do".into(),
+                key: String::new(),
+                death: None,
+                states: Default::default(),
+                state: String::new(),
+                phase: 0.0,
+                parts: vec![(mesh.clone(), 0, (1.0, 1.0))],
+                drawn: i32::MIN,
+                tracks_drawn: Vec::new(),
+                drawn_key: String::new(),
+                dying: false,
+                drawn_at: Vec3::ZERO,
+                drawn_vis: Quat::IDENTITY,
+                drawn_yaw: None,
+                drawn_mode: 0,
+                drawing: None,
+                hilt: None,
+                hilt2: None,
+                aim_drawn: None,
+            }]));
+        let animate = app.world_mut().register_system(animate_actors);
+        // The mesh's points, sorted so a wound triangle reads the same as its face.
+        let points = |app: &App| -> Vec<[f32; 3]> {
+            let positions = app.world().resource::<Assets<Mesh>>().get(&mesh).unwrap()
+                .attribute(Mesh::ATTRIBUTE_POSITION).unwrap();
+            let bevy::mesh::VertexAttributeValues::Float32x3(positions) = positions else { panic!("expected 3D positions") };
+            let mut points = positions.clone();
+            points.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            points
+        };
+        let near = |got: &[[f32; 3]], want: &[[f32; 3]]| {
+            assert_eq!(got.len(), want.len(), "{got:?}");
+            for (got, want) in got.iter().zip(want) {
+                assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1e-5), "{got:?} vs {want:?}");
+            }
+        };
+
+        app.world_mut().run_system(animate).unwrap();
+        // Nothing turned: the barrel's place is `pos + pivot - the head's pivot`, then the head's
+        // frame: `(0, 0.07, 0.07) + (0, 0, 0.15)`; the tip is a tenth past it.
+        near(&points(&app), &[[0.0, 0.07, 0.20], [0.0, 0.07, 0.24], [0.0, 0.17, 0.22]]);
+
+        // The head yawed 90 takes +Y to -X: the place is `(0, 0, 0.15) + (-0.07, 0, 0.07)`, and
+        // the tip, a tenth along the barrel, swings from +Y to -X with it.
+        handle.borrow_mut().things[0].head_yaw = 90.0;
+        app.world_mut().run_system(animate).unwrap();
+        near(&points(&app), &[[-0.17, 0.0, 0.22], [-0.07, 0.0, 0.20], [-0.07, 0.0, 0.24]]);
     }
 
     #[test]
