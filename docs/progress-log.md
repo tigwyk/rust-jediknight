@@ -15623,3 +15623,40 @@ restored in place). Headless, in a shell with no `BK_*` variable set (`route-gat
 the audio and encounter gates as prerequisites): route gate 0 failures (oracle PASS, retail prefix 2
 mismatches of 342); the audio and encounter gates pass as its prerequisites (encounter 0 drifts, 0
 failures). No oracle moved. PR #265, stacked on #254 to #264.
+
+## A sound class stop frees the thing's channels (backlog, tier 1 second pass)
+
+**The engine.** `sithSoundClass_StopSound(thing, sound)` (`0x4dd080`) walks the mixer's channels
+(`:19-50`): one bound to a thing (`flags & 0x80`) whose thing is `param_1` (`channel + 0x48`) and
+whose sound is `param_2`, or any sound when `param_2` is 0, has its buffers released and its slot
+returned to the free stack. Then (`:52-54`) the all-modes call clears the replay gate of an actor
+(type 2) and any call clears the player's (type 10), `thing + 0x1bc`. `sithActor_KillActor`
+(`0x4ecfe0:20`) and `sithPlayer_KillPlayer` (`0x4c91e0:21`) call it with sound 0, and
+`sithSoundClass_StopMode(thing, mode)` (`0x4e6ca0:11-14`) with the mode's **first** entry's sound
+(`thing + 0x124 + 0x20 + mode * 4`, then its first word): a channel of a row the mode drew instead
+is not the mode's first sound, and plays on.
+
+**The port.** `Runtime::sound_bound` is the channel table: per handle the thing it is bound to and
+its sound, as the engine's `channel + 0x48` and `channel + 8` keep them, and `None` once released.
+`push_sound_channel` is the one place a channel is taken, by the cog `PlaySound*`, the class row
+and the shot. `sith_sound_class_stop_sound(thing, sound)` scans it and releases what matches, the
+loop, the queued row and the player with it; `sith_sound_class_stop_mode` names the mode's first
+row's wav; `sith_sound_mixer_free_thing` unbinds the thing's channels there too. The stop list
+(`sound_stops`) and the app's `mode_players` are gone: `sound_channels_follow_their_fades` ends a
+released channel's player through `sound_released`, and `play_requested_sounds` skips a released
+channel's row. A restore, which #265 had left with handle 0 free for the next channel, puts the
+null channel back.
+
+**Teeth.** `a_class_stop_frees_the_thing_channels_of_that_sound`: `StopMode` frees the mode's first
+sound alone and leaves the row drawn instead; `StopSound` with a sound frees the loop and the
+one-shots of that wav on the thing and leaves another thing's; a named sound keeps an actor's
+replay gate and sound 0 clears it. The mode-stop tests read the channels on the thing (`wavs_on`),
+and the app's `static_template_class_cog_is_shared_across_level_things` stops through the runtime.
+
+**Not heard.** No windowed run was started, and no stop was listened to.
+
+**Checks.** Tests: 724 pass (723 and the new one). `--quicksave` passes headless. Headless, in a
+shell with no `BK_*` variable set (`route-gate.ps1`, which runs the audio and encounter gates as
+prerequisites): route gate 0 failures (oracle PASS, retail prefix 2 mismatches of 342); the audio
+and encounter gates pass as its prerequisites (encounter 0 drifts, 0 failures). No oracle moved.
+PR #266, stacked on #254 to #265.
