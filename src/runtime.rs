@@ -501,6 +501,15 @@ pub struct SoundLoop {
     pub handle: usize,
 }
 
+/// One looping channel as the save carries it: the loop, and the rate it was played at, which
+/// `sithSoundMixer_SyncSounds` (`0x4dd360`) writes from the channel and the receiver (`0x4f3870`)
+/// hands back to the `PlaySound*` that replays it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SavedLoop {
+    pub sound: SoundLoop,
+    pub pitch: f32,
+}
+
 /// `RotatePivot(thing, frame, seconds)`: spin a thing about the pivot its own `frame=` entry names.
 ///
 /// The engine keeps this on the track parameters (`curOrient.scale` is the pivot, `moveFrameDeltaAngles`
@@ -1272,6 +1281,9 @@ pub struct Snapshot {
     pub(crate) cog_states: Option<Vec<crate::cog::VmState>>,
     pub(crate) ai_state: Option<Vec<u8>>,
     pub(crate) puppet_state: Option<Vec<u8>>,
+    /// The mixer's looping channels ([`Runtime::sound_loops`]), in a `BKSL` block when there are
+    /// any: what `sithSoundMixer_SyncSounds` (`0x4dd360`) writes for `sithGamesave_SaveCurrentWorld`.
+    pub(crate) sound_loops: Option<Vec<SavedLoop>>,
     /// The player's carries bits ([`Runtime::inv_carries`]), in a `BKC3` block when any is set.
     pub carries: BTreeSet<i32>,
 }
@@ -1517,6 +1529,35 @@ impl Snapshot {
                 out.extend_from_slice(state);
             }
         }
+        // `sithSoundMixer_SyncSounds` (`0x4dd360`) writes every looping channel but the sector
+        // loop's: its thing or its place, the sound, the volume and rate it was played at, its
+        // flags, and the handle the receiver gives the channel back (`0x4f3870`, `channel + 0x58`).
+        if let Some(loops) = self.sound_loops.as_ref().filter(|loops| !loops.is_empty()) {
+            out.extend_from_slice(b"BKSL");
+            out.extend_from_slice(&(loops.len() as u32).to_le_bytes());
+            for saved in loops {
+                let r#loop = &saved.sound;
+                out.extend_from_slice(&(r#loop.name.len() as u16).to_le_bytes());
+                out.extend_from_slice(r#loop.name.as_bytes());
+                out.extend_from_slice(&r#loop.volume.to_le_bytes());
+                out.extend_from_slice(&saved.pitch.to_le_bytes());
+                out.push(u8::from(r#loop.pos.is_some()));
+                if let Some(pos) = r#loop.pos {
+                    for value in pos {
+                        out.extend_from_slice(&value.to_le_bytes());
+                    }
+                }
+                for value in [r#loop.min_radius, r#loop.max_radius] {
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+                out.extend_from_slice(&r#loop.flags.to_le_bytes());
+                out.push(u8::from(r#loop.thing.is_some()));
+                if let Some(thing) = r#loop.thing {
+                    out.extend_from_slice(&(thing as u32).to_le_bytes());
+                }
+                out.extend_from_slice(&(r#loop.handle as u32).to_le_bytes());
+            }
+        }
         // The health ceiling (`thing + 0x134`): a thing a difficulty scaled reloads scaled.
         if self.things.iter().any(|thing| thing.max_health.is_some()) {
             out.extend_from_slice(b"BKT2");
@@ -1565,7 +1606,8 @@ impl Snapshot {
         if at.take(4)? != b"BKSV" {
             return None;
         }
-        let mut save = Snapshot { time: at.f32()?, ..Snapshot::default() };
+        // A save with no `BKSL` block was taken with no loop playing, or before the block.
+        let mut save = Snapshot { time: at.f32()?, sound_loops: Some(Vec::new()), ..Snapshot::default() };
         for _ in 0..at.u32()? {
             save.things.push(ThingSave {
                 template: at.text()?,
@@ -1883,6 +1925,30 @@ impl Snapshot {
                     let state = at.take(len)?;
                     if !crate::save_puppet::validate(state, save.things.len()) { return None; }
                     save.puppet_state = Some(state.to_vec());
+                }
+                if data[at.at..].starts_with(b"BKSL") {
+                    at.take(4)?;
+                    let mut loops = Vec::new();
+                    for _ in 0..at.u32()? {
+                        let name = at.text()?;
+                        let volume = at.f32()?;
+                        let pitch = at.f32()?;
+                        let pos = if at.u8()? != 0 { Some([at.f32()?, at.f32()?, at.f32()?]) } else { None };
+                        let min_radius = at.f32()?;
+                        let max_radius = at.f32()?;
+                        let flags = at.i32()?;
+                        let thing = if at.u8()? == 0 {
+                            None
+                        } else {
+                            Some(usize::try_from(at.i32()?).ok().filter(|thing| *thing < save.things.len())?)
+                        };
+                        let handle = usize::try_from(at.u32()?).ok()?;
+                        loops.push(SavedLoop {
+                            pitch,
+                            sound: SoundLoop { name, volume, pos, min_radius, max_radius, flags, thing, handle },
+                        });
+                    }
+                    save.sound_loops = Some(loops);
                 }
                 if data[at.at..].starts_with(b"BKT2") {
                     at.take(4)?;
@@ -3443,6 +3509,9 @@ pub struct Runtime {
     /// Script-started loop channels (`PlaySound*` with the loop/ambient flag), one entry per
     /// name+place: a timer that repeats the same request every 0.5 s refreshes it, it does not stack.
     pub sound_loops: Vec<SoundLoop>,
+    /// Counted by every `sithSoundMixer_Reset` (`0x4dbf90`), which frees every channel and the
+    /// sector loop's with it: the app's sector loop watches it to start again.
+    pub sound_resets: u32,
     /// `(thing, sound-class mode)` pairs whose playing channels `sithSoundClass_StopMode` released
     /// this frame; the mixer drops the one-shots it started for them.
     pub sound_stops: Vec<(usize, String)>,
@@ -4773,6 +4842,7 @@ impl Runtime {
             surface_touched_ms: BTreeMap::new(),
             sounds: Vec::new(),
             sound_loops: Vec::new(),
+            sound_resets: 0,
             sound_stops: Vec::new(),
             sound_channels: Vec::new(),
             timers: 0.0,
@@ -17715,6 +17785,14 @@ impl Runtime {
             cog_states: None,
             ai_state: Some(crate::save_ai::capture(self)),
             puppet_state: Some(crate::save_puppet::capture(self)),
+            sound_loops: Some(self
+                .sound_loops
+                .iter()
+                .map(|sound| SavedLoop {
+                    pitch: self.sound_pitch.get(sound.handle).copied().unwrap_or(1.0),
+                    sound: sound.clone(),
+                })
+                .collect()),
         }
     }
 
@@ -17908,8 +17986,30 @@ impl Runtime {
         self.player_dead = false;
         self.restore_requested = false;
         self.death_prompt_at = None;
-        // and no channel either: the clock went back, so every timed channel is dropped.
+        // and no timed channel either: the clock went back, so every one is dropped.
         self.sound_channels.clear();
+        // `sithSoundMixer_Reset` (`0x4dbf90:18-54`), which `sithGamesave_RestoreFile` (`0x4dab70:62`)
+        // runs before it replays the saved records: every channel is freed, the sector loop's with
+        // them. The saved loops come back as the receiver of `sithDSSThing_PlaySound`'s message
+        // (`0x4f3870`) replays them: played again as the `PlaySound*` that started them, at the
+        // volume and rate they were played at, with the handle they had (`channel + 0x58`).
+        self.sound_released.extend(0..self.sound_volume.len());
+        self.sound_volume.clear();
+        self.sound_pitch.clear();
+        self.sound_fade.clear();
+        self.sound_stopping.clear();
+        self.sounds.clear();
+        self.sound_stops.clear();
+        self.sound_loops.clear();
+        self.sound_resets = self.sound_resets.wrapping_add(1);
+        for saved in save.sound_loops.iter().flatten() {
+            let handle = saved.sound.handle;
+            self.sound_volume.resize(self.sound_volume.len().max(handle + 1), 0.0);
+            self.sound_pitch.resize(self.sound_pitch.len().max(handle + 1), 1.0);
+            self.sound_volume[handle] = saved.sound.volume;
+            self.sound_pitch[handle] = saved.pitch;
+            self.sound_loops.push(saved.sound.clone());
+        }
         if let Some(blade) = &save.saber {
             let player = self.player_thing();
             self.saber.insert(player, blade.clone());
@@ -21981,6 +22081,48 @@ mod tests {
         assert!(rt.ai.contains_key(&0));
         assert_eq!(rt.armed_mode.get(&0), Some(&2));
         assert!(rt.free_things.is_empty());
+    }
+
+    /// `sithSoundMixer_SyncSounds` (`0x4dd360`) writes every looping channel for the save, and
+    /// `sithGamesave_RestoreFile` (`0x4dab70:62`) runs `sithSoundMixer_Reset` (`0x4dbf90`) before
+    /// the saved ones are replayed with the handles they had: a loop started after the save is gone,
+    /// the saved one is back on its own handle and at the volume it was played at, and every channel
+    /// that was playing is released. A save with no loop block restores to silence.
+    #[test]
+    fn a_save_carries_the_looping_channels_and_the_restore_frees_the_rest() {
+        let r#loop = |name: &str, handle: usize| SoundLoop {
+            name: name.into(),
+            volume: 0.4,
+            pos: Some([1.0, 2.0, 3.0]),
+            min_radius: 0.5,
+            max_radius: 9.0,
+            flags: 0x81,
+            thing: Some(0),
+            handle,
+        };
+        let mut rt = Runtime::new(&pool_level(1));
+        // The level's own channels go, so the handles below are the test's.
+        rt.sound_volume.clear();
+        rt.sound_pitch.clear();
+        rt.sound_released.clear();
+        rt.sound_volume.extend([0.0, 0.9, 0.0, 0.4]);
+        rt.sound_pitch.extend([1.0, 1.0, 1.0, 1.25]);
+        rt.sound_loops.push(r#loop("00rumbleamb01.wav", 3));
+        let save = Snapshot::from_bytes(&rt.snapshot().to_bytes()).unwrap();
+        rt.sound_loops.clear();
+        rt.sound_volume.push(0.7);
+        rt.sound_loops.push(r#loop("00rumbleamb02.wav", 4));
+        rt.restore(&save);
+        assert_eq!(rt.sound_loops, vec![r#loop("00rumbleamb01.wav", 3)]);
+        assert_eq!(rt.sound_volume, vec![0.0, 0.0, 0.0, 0.4]);
+        assert_eq!(rt.sound_pitch, vec![1.0, 1.0, 1.0, 1.25]);
+        assert_eq!(rt.sound_released, (0..5).collect::<Vec<usize>>());
+        assert_eq!(rt.sound_resets, 1);
+        // A save taken before the block, or with no loop playing: the reset alone.
+        let silent = Snapshot { sound_loops: None, ..save };
+        rt.restore(&silent);
+        assert!(rt.sound_loops.is_empty() && rt.sound_volume.is_empty());
+        assert_eq!(rt.sound_resets, 2);
     }
 
     #[test]
@@ -28063,11 +28205,11 @@ mod tests {
         rt.game_clock = std::time::Duration::from_secs(60);
         rt.queue_mode_sound(1, "hurt", [1.0, 0.0, 0.0]);
         assert_eq!(rt.things[1].sound_replay_until, 660_000);
-        let queued = rt.sounds.len();
         rt.restore(&save);
+        assert!(rt.sounds.is_empty(), "the restore kept a queued row: `sithSoundMixer_Reset` freed every channel");
         assert_eq!(rt.things[1].sound_replay_until, 0, "the restore kept a stamp from after the save");
         rt.queue_mode_sound(1, "hurt", [1.0, 0.0, 0.0]);
-        assert_eq!(rt.sounds.len(), queued + 1, "a stamp from before the restore refused the row");
+        assert_eq!(rt.sounds.len(), 1, "a stamp from before the restore refused the row");
         assert_eq!(rt.things[1].sound_replay_until, 610_000, "stamped on the rewound clock");
     }
 
