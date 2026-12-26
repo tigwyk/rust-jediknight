@@ -230,6 +230,76 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
     that at 0, so no scripted shot turned. `fire_projectile` now turns the spawned bolt's velocity
     by the vector (`a_fire_projectile_sixth_argument_turns_the_shot`).
 
+## Tier 1, second pass: the camera, the HUD and the sound
+
+The three subsystems `sithCamera`, `jkHud` and `sithSound` were read whole on 2026-12-25 (98 functions
+in `decomp/`: 18 camera, 23 HUD and 57 sound; 61 of the 98 were cited by nothing in `src/`, and the
+sixteen `rdCamera_*` files and `rdThing_SetCamera` were sorted with the camera) and compared with the
+port, as tier 1 was. Nothing here is ported. Each row names the engine function and lines that own the
+behaviour, what the port does instead, and a size (S an afternoon, M a few days). Ordered by what a
+player notices. The constants were read from the image, not from a capture. Nothing in `src/` changed
+with this section.
+
+| Item | Engine | Size |
+|---|---|---|
+| A sound that is playing never fades or stops. `ChangeSoundVol(channel, volume, seconds)` and `StopSound(handle, seconds)` reach `sithSoundMixer_FadeVolume`, which stores the change over the time as the channel's rate with a direction bit, or writes the volume at once for a time of 0; `sithSoundMixer_TickPlayingSound` moves the channel's volume by `rate * dt` each frame, writes the buffer's volume times 0.75, and releases the channel when a stop fade lands on 0. The port ramps `Runtime::sound_volume`, which only a request made later on the same channel reads (`advance_sound_fades`, `src/runtime.rs:5559`; the read at `src/main.rs:28691`); its `stopsound` clears the requests not yet played (`src/runtime.rs:18358`); the script loops (`play_script_loops`) read neither. Shipped scripts call `StopSound` 38 times and `ChangeSoundVol` 11 times (for example `ChangeSoundVol(channel, 0.0, 0.1)`), so a hum a script fades out plays until the level ends | `sithSoundMixer_FadeVolume` `0x4dc170`, `sithSoundMixer_TickPlayingSound` `0x4dc790:25-72`, the `StopSound` verb `FUN_004ff7d0`, `sithSoundMixer_StopSound` `0x4dce80` | M |
+| Most shipped sound rows take the engine's defaults, and the port gives them zeros. `sithSoundClass_LoadEntry` sets `playflags 0x40`, `minRadius 0.5`, `maxRadius 2.5` and `maxVolume 1.0` on every row before the optional columns (`004e67d0:62-65`), so a row with two or three fields keeps the radii and the flag. The port parses a missing column as `0`, `0.0`, `0.0` (`src/snd.rs:81-89`). Of the rows in the 105 shipped `.snd` files, 75 have two fields and 312 have three. In the port those 387 never fade (`fade` returns 0 when the radii are equal) where the engine fades them from 0.5 to 2.5, and a class row played on the player or a `move=path` thing raises an awareness event where the engine's `0x40` sends `sithSoundClass_PlayModeEntry` through `PlaySoundPos`, which has no thing to alert (`004e6cd0:34-46`) | `sithSoundClass_LoadEntry` `0x4e67d0` | S |
+| The force meter, the battery meter, the field-light lamp and the two super states are never fed. `jkHud_Draw` draws bin `0xe` clamped to 0..400 on `stFrc.bm` at `(400 - v) * (mips - 1) / 400`, bin `0xd` clamped to 0..200 on `stBat.bm` at `(mips - 1) * v / 200`, `stFieldLite.bm` on the frame `IsInventoryActivated(player, 0x2a)` selects, `stFrcSuper.bm` while `(&DAT_0085b7a4)[player]` is set, and the `ArmorNumsSuper` and `AmoNumsSuper` fonts for the shield and ammo numbers while `(&DAT_0085b7a0)[player]` is set (`0x407c10:104-220`). The port's `Hud` has a field for each (`force`, `battery`, `field_light`, `force_surge`, `super_shields`) and nothing writes them: `health_follows_damage` feeds `health`, `shields` and `ammo` alone (`src/main.rs:26300-26370`). Both meters sit at half through a whole level, whatever the player spends | `jkHud_Draw` `0x407c10` | S |
+| The external camera is the port's own, not the engine's. Camera 1 (type 4) sits at the focus's eye offset plus its orientation times `(0, -0.2, 0.06)` (`sithCamera_Startup` `0x4c4de0:13-15`), is turned to look at the focus, and is pulled in from the focus to the eye (`SearchSectorInRadius`, radius 0.02, flags `0x2200`) (`sithCamera_Update` `0x4c56b0:111-153`). The port's third person is `Chase { length: 3.0 }` (`src/main.rs:30595-30640`): the eye 3 units behind the body at eye height, looking along the aim (`camera_placement`, `src/main.rs:31031-31072`), with the body hidden nearer than 0.6 (`draw_player_body`, `src/main.rs:27238-27262`). `CycleCamera()` (3 shipped calls), `SetCurrentCamera(1)` (1 call) and the pit arm (`sithPlayer_Update` `0x4c89d0:84-86`) reach it. The body has to draw from 0.2 away, which makes it M with the draw | `sithCamera_Update` `0x4c56b0` | S |
+| A sound's gain is fixed when it is requested. The engine measures each channel from its thing's current position every frame unless the row's `0x40` is set (`sithSoundMixer_UpdatePlayingSoundPosition` `0x4dd190:22-46`), and `sithSoundMixer_UpdateSoundPos` then applies the rear pull `(1 + dot * 0.3)` for a sound behind, the ramp `1 - clamp((distance - min) * atan, 0, 1)`, a clamp to 1.5 and the final 0.75, and pans by the listener's right vector (`0x4dcc00:33-62`). A source outside the box of half-size `maxRadius` reads `maxRadius + 1.0` (`0x4dd190:47-56, 86-88`), which the ramp takes to silence. The port computes distance and facing once, at the request (`src/main.rs:28683-28690`), and fixes the gain on a `PlaybackMode::Despawn` player (`src/main.rs:28706-28714`): a mover's loop, a walking actor's voice and a turning listener do not change it, and nothing pans | `sithSoundMixer_UpdatePlayingSoundPosition` `0x4dd190`, `sithSoundMixer_UpdateSoundPos` `0x4dcc00` | M |
+| The item slot is always the same. The engine shows it for 5000 ms after a weapon or item change (`jkHudInv_Draw` `0x4094a0:82-108`), draws the bracket art the item's class names in `jkHudInv_LoadItemRes` (`forcebrack` for a force power) and advances its frame every 100 ms (`0x4094a0:128-133`), draws the previous and next types at 0x20, 0x40 and 0x60 (`0x4094a0:171-200`, `255-265`), and a count only for a weapon (type flag `0x2`) with 2 to 99 rounds (`0x4094a0:153-166`). The port draws `icbrack8.bm`'s first frame and the first carried entry's count from 1 on every frame (`draw_item`, `src/hud.rs:398-428`, fed at `src/main.rs:26364`), and nothing times it out | `jkHudInv_Draw` `0x4094a0` | M |
+| The inventory strip lists the wrong bins. The engine draws the types with flag `0x8` in `items.dat` order (`jkHudInv_InitItems` `0x409c10:19-44`), then the weapons (flag `0x2`) by bin number, each only while it is activated and has its own art, at most `(height - 0x4c) / 28` of them, 28 apart from `y = 8` at `x = width - 0x20` (`jkHudInv_Draw` `0x4094a0:41-74`, `jkHudInv_LoadItemRes` `0x409cb0:167-168`). The port lists every bin whose count is above 0 in file order with no cap and keeps the flags as text (`carried`, `src/hud.rs:112-121`; `draw_carried`, `src/hud.rs:435-488`), so ammo and batteries show where the engine shows the items it can select | `jkHudInv_Draw` `0x4094a0` | M |
+| After 30 seconds without input the camera does not orbit. `sithControl_Update` adds the frame time to `DAT_00835830` on every frame that read no axis or key, while the player is alive, not flagged `0x800000`, and camera state bit 0 is clear; past 30000 ms it makes camera 3 current (`0x4d6c70:13-29`). `sithCamera_SetCurrentCamera` seeds that camera's orbit with the focus's orientation yawed -45 degrees (`0x4c5420:22-34`), and its update puts the eye at the focus plus `orbit * (0, 0.2, 0)` plus `(0, 0, 0.05)`, looks at the focus, pulls the eye in (radius 0.02, flags `0x2200`) and yaws the orbit 8 degrees a second (`0x4c56b0:154-172`). The first frame with input clears the timer and returns to the cycle camera (`sithCamera_SetCurrentToCycleCamera` `0x4c5590`). The port cites `sithControl_Update` for movement alone (`src/main.rs:31983`, `31998`, `32118`) and has no idle camera | `sithControl_Update` `0x4d6c70`, `sithCamera_Update` `0x4c56b0` | S |
+| The sector ambient hard-cuts. On a sector change the engine fades the old loop out at twice its volume a second and the new one in over 0.5 s (rate `2 * delta`, `sithSoundMixer_Update` `0x4dc2f0:45-155`). The port despawns the old player and spawns the new one at full volume (`ambient_follows_view`, `src/main.rs:29161-29195`) | `sithSoundMixer_Update` `0x4dc2f0` | S |
+| A sound under water is not muffled. When exactly one of the source's sector and the listener's carries the under-water bit (`sector + 0x34`, bit 2), the engine takes the distance times 1.5 (`sithSoundMixer_UpdatePlayingSoundPosition` `0x4dd190:34-36`, `56-70`). The port has neither the bit nor the factor | `sithSoundMixer_UpdatePlayingSoundPosition` `0x4dd190` | S |
+| A save does not carry the looping sounds. `sithSoundMixer_SyncSounds` (`0x4dd360`, called by `sithGamesave_SaveCurrentWorld`) writes each looping channel bound to a thing into the save, and `sithGamesave_RestoreFile` releases every channel through `sithSoundMixer_Reset` (`0x4dbf90`) before the saved ones are replayed. The port's save has no `sound_loops`, and its restore clears the timed `sound_channels` alone (`src/runtime.rs:17734`), so a restore keeps whatever loops were playing and loses the saved ones | `sithSoundMixer_SyncSounds` `0x4dd360`, `sithSoundMixer_Reset` `0x4dbf90` | S |
+| A killed actor's scripted sound plays on. `sithSoundClass_StopSound` releases every channel bound to the thing (flag `0x80`) whose sound is the mode's, or all of them for mode 0. The port stops the one-shots a class row started (`mode_players`, `src/main.rs:28659-28670`); a cog's own `PlaySoundThing` on the same thing is not tracked and plays to its end | `sithSoundClass_StopSound` `0x4dd080` | S |
+| The damage sound draws one row late. `sithSoundClass_PlayMode` clamps `rand * count` to `count - 1` and then steps one row fewer (`0x4e6c10:26-35`), so the last row is never drawn and the first is drawn twice as often; it plays at volume 1.0. The port sends the damage sound through `PlayModeRandom`'s walk, every row as likely, with the caller's volume (`src/runtime.rs:8560-8569`) | `sithSoundClass_PlayMode` `0x4e6c10` | S |
+| The ammo readout's bin comes from the scripts, not the engine's table. `jkHud_GetWeaponAmmo` maps the player's weapon mode (`playerInfo + 0x134c`) through `[-1, -1, 11, 11, 4, 12, 12, 15, 8, 12, -1]` and prints `max(bin, 0)`, or -999 (`0x408cc0:13-39`). The port searches the level's COGs for an `ammobin` symbol (`ammo_bin_for_bin`, `src/main.rs:23948-23990`), which is right while the scripts agree with the table | `jkHud_GetWeaponAmmo` `0x408cc0` | S |
+| The POV shake turns about the wrong axes. `SetPOVShake`'s angle triple is (pitch, yaw, roll): the engine adds it to the head's angles and applies the position offset in the view's frame (`sithCamera_Update` `0x4c56b0:93-104`). The port turns by `.z`, the engine's roll, drops `.y`, and adds the offset in world axes (`camera_placement`, `src/main.rs:31043-31050`). The verb's argument mapping and the decay rates match (`src/runtime.rs:19461-19466`, `5581-5599`). The shipped weapon cogs pass `shakeAngle = VectorScale(RandVec(), 0.5)`, so all three components are live | `sithCamera_Update` `0x4c56b0` | S |
+| There is no cap on sounds at once. The mixer plays at most 16 buffers (`DAT_0054a680`); at the cap `sithSoundMixer_sub_4DD3F0` releases the first channel with buffer flag `0x20000` that is neither looping nor flagged `0x100` or `0x200` before it takes the new sound. The port spawns a player for every request (`play_requested_sounds`, `src/main.rs:28633`), so a busy fight plays more sounds at once than retail | `sithSoundMixer_sub_4DD3F0` `0x4dd3f0` | M |
+| The in-game command line is missing. `jkHud_Chat` opens it with the prompt `HUD_COMMAND` in single player (`DAT_00552d10` is -2 when no multiplayer game is up), and `jkHud_SendChat` runs the line on Enter through `jkDev_TryCommand`, then `sithConsole_ExeCommand` (`0x408e50:15-26`). The port has no console input. The key that opens it is in a table `decomp/` does not show | `jkHud_Chat` `0x408d80`, `jkHud_SendChat` `0x408e50` | M |
+| The HUD re-reads its art on every frame. The engine loads the bitmaps and fonts once, in `jkHud_Open`, one of each 8-bit and 16-bit pair by the screen's depth, and the item art once a level, in `jkHudInv_LoadItemRes`. The port reads and decodes `ui\bm\*.bm`, `ui\sft\*.sft` and `misc\items.dat` inside each draw (`src/hud.rs:248`, `276`, `319`, `405-420`, `446-449`, `461`), a GOB read and a parse per frame for art that never changes | `jkHud_Open` `0x407560` | S |
+
+**Ported, and checked against the engine in this pass.** Camera: `sithCamera_NewEntry`, `CycleCamera`,
+`SetCameraFocus`, `GetPrimaryFocus` and `GetSecondaryFocus`, the POV case of `sithCamera_Update` (the
+head's angles, the lean `5 * dot(velocity, right)` clamped to 8 degrees, the eye offset), the death
+camera (type `0x40`; the port measures from the eye where the engine measures from `thing + 0xb8`,
+0.037 apart), `SetPOVShake`'s verb and decay, `sithCamera_SearchSectorInRadius` as
+`collide::camera_pull`, and the projection (FOV 90, near 1/64, far 64). HUD: the status bar's shield
+meter and health number, the reticle for a live player in the POV camera, the force target marker, and
+`jkHud_Open`'s layout. Sound: `PlaySong`, `StopSong`, `ResumeMusic`, `SetMusicVol`,
+`UpdateMusicVolume`, `PlaySound`, `PlaySoundPos`, `PlaySoundThing` (listener cull, replay gate,
+awareness arm), `GetThingSoundIdx`, the class `PlayMode*` verbs and `StopMode`, `sithSoundClass_Load`
+and `sithSound_Load`'s length.
+
+**Dead in the shipped game** (no caller in `decomp/`): `sithCamera_ResetAllCameras`,
+`sithSoundMixer_ClearAll`, `ResumeAll`, `jkHud_Tally`. **Console only**: `sithSoundMixer_SetPitch`,
+`GetFromIdx`, `InitFromPath`. **Multiplayer**: `sithSoundClass_SetThingClass`
+(`jkDSS_ProcessSetSaberInfo`) and `rdThing_SetCamera` (the setup screen's model). **Plumbing Bevy
+replaces**: `sithCamera_Open`, `Close` and `RenderScene`, the sixteen `rdCamera_*` files (attenuation
+0.4 and 0.8, the camera's lights), the mixer's open, close, startup, shutdown and buffer loaders,
+DirectSound and MCI, `SetVelocity` (Doppler) and `StopAll` (`jk_GameplayLeave`).
+
+**Not read.** Camera: for a `move=path` focus, what the POV case reads at `thing + 0xe4`
+(`0x4c56b0:63-70`); whether the port selects the camera again after a restore
+(`sithGamesave_RestoreFile` `0x4dab70:104` calls `SetCurrentCamera`); the thing filter in
+`sithCamera_SearchSectorInRadius` (collide types 5 and 3 at zero distance, `0x4c6050:37-50`) against
+`collide::camera_pull`; and the sixteen `rdCamera_*` files one by one (read as a group: attenuation
+0.4 and 0.8, the camera's lights). HUD: the effect of the panels' blit coming after the meters
+(`0x407c10:437-442`); `jkHudInv_InputInit`'s control bindings `0x3b` to `0x42` against the port's
+keys; `sithOverlayMap_Draw`'s placement; whether `jkHudInv_ItemDatLoad` takes a `cog <path>` pair (the
+port reads `cog=` alone); what sets the super-shield and force-surge player words; and `HUD_SCALE = 2`,
+which has no scale behind it in `decomp/` (the port cites `jkHud.c:147`). Sound: the `chatter_wav`
+draw and `sithSound_FreeUpMemory`'s eviction order.
+
+**Checked and are not gaps.** The status bar's meters: the engine draws bin `0xd` on `stBat.bm` at
+`(mips - 1) * v / 200` and bin `0x3c` on `stShield.bm` at `(200 - v) * (mips - 1) / 200` (the bitmap
+table in `jkHud_Open` at `0x5259e8` names the slots), and the port's `Fill` for `stBat` and `Deplete`
+for `stShield` (`src/hud.rs:290-300`) are those two. The sound distance box: its half-size is
+`maxRadius` (`PlaySoundPos` `0x4db880:82-84` writes the channel's `+0x1c` from its sixth argument),
+and a source outside it reads `maxRadius + 1.0`, the silence `snd::fade` already gives.
+
 ## Tier 2: the tracker's own items
 
 The three `shortcut:` comments left in `src/runtime.rs` and `src/main.rs`, and the roadmap rows that
@@ -345,4 +415,5 @@ single-caller helpers of `0x4237b0` (`0x424750`, `0x424bc0`, `0x424e80`), six 28
 from `0x4c0370` to `0x4c3b10` that nothing calls, and one unregistered verb body (`0x5022b0`, a
 create-at-position-with-angles that no table names).
 
-Still unread: `sithSound`, `sithCamera` and the HUD beyond the subsystem reads above.
+`SithSound`, `sithCamera` and the HUD are read: their gaps are the second pass of tier 1 above, with
+what was ported, dead, replaced and left unread.

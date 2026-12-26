@@ -15035,3 +15035,35 @@ low-memory build the last section describes; the release build was unaffected. H
 `--force-grant --start 03katarn` and `--carry-check` pass. Route gate: the oracle matches, retail
 prefix 2 mismatches of 342, 0 failures. Audio gate: 1 drift, 0 failures. Encounter gate: 0 drifts,
 0 failures. No oracle moved and no gate line changed.
+
+## The camera, the HUD and the sound are read (backlog, tier 1 second pass)
+
+**What was read.** The 98 functions of `sithCamera`, `jkHud` and `sithSound` in `decomp/` (18 camera,
+23 HUD and 57 sound), the 61 of them nothing in `src/` cited, and the callers and constants behind
+them, each set against the port's own code. The constants were read from the image
+`target/parity/retailcopy/JK.EXE`, not from a capture: the camera's six slots and offsets in
+`sithCamera_Startup` (`0x4c4de0`), the orbit's seed and rates (`0x522dcc` to `0x522df0`), the HUD's
+bitmap and font tables in `jkHud_Open` (`0x52599c` to `0x525a48`), the reticle's `0x522090` and
+`0x5220a4`, and the mixer's `0x522f64` to `0x522fa0` with the 16-buffer cap at `DAT_0054a680`.
+
+**What it found.** Eighteen rows, in `docs/backlog.md` under "Tier 1, second pass", ordered by what a
+player notices. The first four are in every level: a sound that is playing never fades or stops
+(`ChangeSoundVol` and `StopSound` reach only requests made later), 387 shipped `.snd` rows take the
+engine's default radii and flag where the port reads zeros, the force and battery meters and the
+field-light lamp are never fed, and the external camera is the port's own geometry. Then the per-frame
+attenuation and pan, the item slot, the inventory strip, the idle orbit camera and the sector
+ambient's cross-fade, and nine smaller rows. What is ported, dead, replaced by Bevy and left unread is
+listed under the table. Nothing in `src/` changed.
+
+**Two survey claims were wrong, and are not rows.** A read-only pass reported the status bar's shield
+meter running backwards. It had taken `stBat.bm` for the shields: `jkHud_Open`'s bitmap table names the
+slots, and the engine draws bin `0xd` on `stBat.bm` at `(mips - 1) * v / 200` and bin `0x3c` on
+`stShield.bm` at `(200 - v) * (mips - 1) / 200` (`0x407c10:104-178`), which is the port's `Fill` and
+`Deplete` (`src/hud.rs:290-300`). The same pass took the sound distance box as `minRadius`. The
+channel's `+0x1c` is `maxRadius` (`PlaySoundPos` `0x4db880:82-84` writes its sixth argument there),
+and the disassembly at `0x4dd23e` jumps to `maxRadius + 1.0` when an axis offset is the larger: a
+source outside the box is silent, as `snd::fade` already makes it. The factor of 1.5 in that function
+for a source under water is real, and is a row.
+
+**Checks.** This is a documentation change: no test or gate was run, and none was needed. The
+baselines are those of the previous section.
