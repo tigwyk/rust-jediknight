@@ -5789,14 +5789,16 @@ reproduce it. `DAT_0082f0b8`, the persistent matrix it spins, is all zeros in th
 scratch state built at run time (the map-screen camera at `0x4c5150` fills it from a thing's
 orient).
 
-The port's own chase camera is mode 4's shape, not the orbit's:
+The port's chase camera is mode 4 itself, not the orbit's:
 
-* **the boom** — one `CameraMode` (first person, or third with `Chase::length`, 3.0 or
+* **the boom** — one `CameraMode` (first person, or third with `Chase::length`, the engine's 0.2 or
   `BK_CHASE_DIST`), toggled with **`V`** or its old **`C`** alias, started on with `BK_CHASE=1`
   for captures. `camera_placement` is the single placement: body eye,
   mode, boom, scripted focus, `SetPOVShake`, and a capture's shot; `walk_player` asks it for the
-  eye and look, and `collide::camera_pull` shortens the boom. `--controls`, `--camera`, and
-  `--camera-pull` call the same placement, so the gate cannot drift from the view.
+  eye and look. In third person it backs off by the boom along the aim and 0.06 up, in the frame of
+  the aim without the shake's angles, and looks back at the eye; `collide::camera_pull` shortens
+  the boom. `--controls`, `--camera`, and `--camera-pull` call the same placement, so the gate
+  cannot drift from the view.
 * **the pull-in** — `collide::camera_pull` is `sithCamera_SearchSectorInRadius`'s own shape:
   normalise `focus -> want`, cast with the sector walk (`sweep_rooms`, so a camera behind a doorway
   is not pulled in by the wall beside the door), and **return the contact point** — the engine puts

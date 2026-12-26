@@ -1203,7 +1203,7 @@ What that leaves for the port: first person matches retail's maths already (eye 
 
 `collide::camera_pull` is the routine's own shape: normalise `focus -> want`, cast with the sector walk (`sweep_rooms`, so a camera behind a doorway is not pulled in by the wall beside the door), and **return the contact point** — the engine puts the camera at `hit_t * dir + focus`, not a radius short of it.
 
-The view is a boom behind the eye along the look direction, `Chase::length` long (3.0, or `BK_CHASE_DIST`), toggled with **`V`** and started on with `BK_CHASE=1` for captures. Every frame the boom is wanted, then pulled:
+The view is a boom behind the eye along the look direction, `Chase::length` long (the engine's 0.2, or `BK_CHASE_DIST`), 0.06 above it and turned back to look at the eye, toggled with **`V`** and started on with `BK_CHASE=1` for captures. Every frame the boom is wanted, then pulled:
 
     camera: third person wanted Vec3(-13.04, -6.96, -1.15), pulled to Vec3(-10.48, -5.48, -1.15) (surface 3304)
 
