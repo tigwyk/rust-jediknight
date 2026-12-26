@@ -2673,6 +2673,31 @@ impl LevelGeometry {
         best
     }
 
+    /// How far the body at `pos` sits above its floor `surface`, measured straight up: over the plane
+    /// of the surface's landing in [`Self::floor_candidates`]. `None` when the sweep finds no face of
+    /// the surface under the body.
+    ///
+    /// A body at rest is `GetThingHeight` above its floor (`sithPhysics_UpdateAttachedThingPhysics`
+    /// `0x4f7430:491-535`; straight up for a physflag-`0x800` body, `0x4f7430:76-80` dividing by the
+    /// normal's rise). The sweep stops a radius short of the plane along its normal, so a landing
+    /// `travelled` below the body is `radius / rise + travelled` above the plane's vertical foot.
+    /// The floor is named, not searched for: a steep face the body only touches sideways sweeps to
+    /// zero travel and reads as the higher floor (level 1's booth).
+    pub fn height_above_surface(
+        &self,
+        sector: usize,
+        pos: [f32; 3],
+        height: f32,
+        radius: f32,
+        surface: usize,
+    ) -> Option<f32> {
+        self.floor_candidates(sector, pos, height, radius)
+            .into_iter()
+            .filter(|(_, _, _, _, s)| *s == surface)
+            .map(|(_, travelled, _, normal, _)| radius / normal[2].abs() + travelled)
+            .max_by(f32::total_cmp)
+    }
+
     /// Every face a downward sphere sweep from `pos` lands on, as `(floor height, distance travelled,
     /// owning sector, the face's own normal, surface id)`. The recovery probe picks the highest of these; the
     /// `--floor-at` probe prints them all, which is what makes a floor disagreement a table instead of
@@ -3855,6 +3880,50 @@ mod tests {
             (height - 0.0).abs() < 0.01,
             "the floor under a seam body is {height}, not the patch plane"
         );
+    }
+
+    /// `walk_level`'s rest measure, taken on the floor the body is attached to: `GetThingHeight` above
+    /// it is rest, on the flat and on a slope, where the sweep touches the plane a `radius / rise`
+    /// below the body. A hovering body reads higher, a sunk one reads as the overlap it is (zero
+    /// travel, a radius above the foot), and a body under the plane, or off the face, has none. The
+    /// floor is named because a steep face the body only touches sweeps to zero travel and reads as
+    /// the higher floor (level 1's booth).
+    #[test]
+    fn the_height_above_the_named_floor_is_measured_straight_up() {
+        let mut flat = seam_floor();
+        // A steep face 0.049 from the body's centre, overlapping its sphere sideways.
+        flat.faces.push(Face {
+            normal: [0.9797959, 0.0, -0.2],
+            point: [0.55, 0.0, 0.12],
+            verts: vec![[0.55, -1.0, 0.12], [0.55, 1.0, 0.12], [0.754124, 1.0, 1.12], [0.754124, -1.0, 1.12]],
+            surface: 9000,
+        });
+        let rest = flat.height_above_surface(0, [0.5, 0.0, 0.12], 1.1, 0.065, 5618);
+        assert!((rest.unwrap() - 0.12).abs() < 1e-5, "{rest:?}");
+        let hover = flat.height_above_surface(0, [0.5, 0.0, 0.2], 1.1, 0.065, 5618);
+        assert!((hover.unwrap() - 0.2).abs() < 1e-5, "{hover:?}");
+        let sunk = flat.height_above_surface(0, [0.5, 0.0, 0.03], 1.1, 0.065, 5618);
+        assert!((sunk.unwrap() - 0.065).abs() < 1e-5, "{sunk:?}");
+        assert!(flat.height_above_surface(0, [0.5, 0.0, -0.5], 1.1, 0.065, 5618).is_none());
+        assert!(
+            flat.height_above_surface(0, [0.5, 0.0, 0.12], 1.1, 0.065, 5619).is_none(),
+            "the other patch is not under the body"
+        );
+        // The steep face answers for itself: zero travel, a radius over its rise.
+        let touch = flat.height_above_surface(0, [0.5, 0.0, 0.12], 1.1, 0.065, 9000);
+        assert!((touch.unwrap() - 0.325).abs() < 1e-4, "{touch:?}");
+
+        // A 45-degree bank rising with y, its file normal pointing out of the room as the shipped
+        // floors' do.
+        let mut slope = seam_floor();
+        slope.faces = vec![Face {
+            normal: [0.0, 0.70710678, -0.70710678],
+            point: [0.0, 0.0, 2.0],
+            verts: vec![[-2.0, -2.0, 0.0], [2.0, -2.0, 0.0], [2.0, 2.0, 4.0], [-2.0, 2.0, 4.0]],
+            surface: 5618,
+        }];
+        let rest = slope.height_above_surface(0, [0.0, 0.0, 2.12], 1.1, 0.065, 5618);
+        assert!((rest.unwrap() - 0.12).abs() < 1e-4, "{rest:?}");
     }
 
     /// A non-mesh thing is the engine's `size=` sphere in 3D (`0x508540` gate, `0x5080d0:108-119`

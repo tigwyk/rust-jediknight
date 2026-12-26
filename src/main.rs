@@ -19367,6 +19367,9 @@ struct WalkResult {
     /// A floor existed under the start pose. A level that starts the body over nothing (an airlock,
     /// a shaft) falls by design, so its `void_frames` are not a collision failure.
     floor_at_start: bool,
+    /// The body rested on the level's own floor in the last second of the walk: attached to a floor
+    /// the landing probe also finds under it, a rest height above its plane.
+    rested: bool,
     start_sector: usize,
     end_sector: usize,
 }
@@ -19480,6 +19483,21 @@ fn walk_level(
         ..Default::default()
     };
     let input = runtime::PlayerInput { forward: 1.0, yaw, ..Default::default() };
+    // Whether the body rests on the level's own floor at the end: attached to a surface the landing
+    // probe also finds under it, `GetThingHeight` above its plane, the engine's rest
+    // (`sithPhysics_UpdateAttachedThingPhysics` `0x4f7430:491-535`). One frame in the last second is
+    // the test, not the last frame's state: a body pressed up a steep bank (`06bbarons`) detaches for
+    // a few frames in every cycle of its climb. The rest allows one step of the hold's correction,
+    // `0.5 * dt` (`0x523198`) at the walk's 30 steps a second, so a body that lands in its last three
+    // frames is not read as hovering.
+    const SETTLE: u32 = 30;
+    const REST: f32 = 0.02;
+    let height = collide::get_thing_height(
+        level.template_f32("walkplayer", "height").unwrap_or(0.0),
+        runtime::template_insert("walkplayer")[2],
+        radius,
+    );
+    let mut nearest_rest = f32::INFINITY;
     for frame in 0..frames {
         let before = body.pos.to_array();
         // What the body asked for this frame: the frame is blocked when it achieved less than half
@@ -19512,6 +19530,15 @@ fn walk_level(
                 worst.1,
                 solids.sectors[sector].len()
             );
+        }
+        if frame + SETTLE >= frames
+            && let Some(above) = body
+                .attach
+                .as_ref()
+                .and_then(|a| a.surface)
+                .and_then(|surface| solids.height_above_surface(sector, pos, 1.1, radius, surface))
+        {
+            nearest_rest = nearest_rest.min((above - height).abs());
         }
         let moved = ((pos[0] - before[0]).powi(2) + (pos[1] - before[1]).powi(2)).sqrt();
         if want > 0.0 && moved < want * 0.5 {
@@ -19569,7 +19596,19 @@ fn walk_level(
     }
     let floor_at_start = solids.floor_under(start_sector, start, 1.1, radius).is_some()
         || solids.floor_below(start_sector, start).is_some();
+    let rested = nearest_rest < REST;
+    if !quiet {
+        println!(
+            "  ends {}",
+            if rested {
+                format!("on the level's floor, {nearest_rest:.3} from its rest height")
+            } else {
+                format!("off the level's floor (nearest rest {nearest_rest:.3})")
+            }
+        );
+    }
     Some(WalkResult {
+        rested,
         floor_at_start,
         dropped: start[2] - pos[2],
         void_frames,
@@ -19802,10 +19841,11 @@ fn walk_all(gobs: &gob::GobSet, frames: u32) {
         "level", "travelled", "blocked", "sectors", "contained", "hull", "drop"
     );
     let (mut kept, mut agreed, mut no_start, mut transitions) = (0usize, 0usize, 0usize, 0usize);
-    // The two things that must hold on *every* level, containment or not: the body is never left in
-    // the void, and a body that ends lower than it started has *walked* down the level from inside a
-    // sector. A descending ramp is a walk (17asarris: 2.76 units over 20 s, contained, hull agreeing);
-    // the old "further than a step" bound only held because the walker could not enter a slope at all.
+    // The three things that must hold on *every* level, containment or not: the body is never left in
+    // the void; a body that ends lower than it started has *walked* down the level from inside a
+    // sector; and it ends on the level's own floor. A descending ramp is a walk (17asarris: 2.76
+    // units over 20 s, contained, hull agreeing); the old "further than a step" bound only held
+    // because the walker could not enter a slope at all.
     let (mut voids, mut over_nothing, mut worst_drop) = (0usize, 0usize, 0.0f32);
     let mut void_names: Vec<String> = Vec::new();
     let mut worst_name = String::new();
@@ -19813,43 +19853,9 @@ fn walk_all(gobs: &gob::GobSet, frames: u32) {
     // Every level that walked out of its own sector after a drop. One global `worst` said nothing about
     // the others: `11gorc` falling 739 units masked `08escape88`'s 2.92 outright.
     let mut stray: Vec<String> = Vec::new();
-    // The levels where the synthetic spawn-yaw walk leaves the level's geometry, or (`10cargo`)
-    // cannot walk it. Each records the outcome it has today — `(level, void, contained, drop)` —
-    // so none of them can change silently while the worst-drop/stray checks skip the list. No
-    // retail trace exists for any of these lines; the rows are port measurements.
-    // Re-recorded on issue #31's collision chain, one pass: the attached hold
-    // (`PrepareBody` `0x4f7430` with physflag `0x800` clear, `GetThingHeight` `0x4f6210`) rides the
-    // body `height` above each floor, so every row that kept its descent shape is 0.05 shallower
-    // (11.17/0.08/0.17/2.72/2.72). Three descents changed shape: `m10` walks deeper (2.86 vs 2.12),
-    // and `15maw`/`m_boss15` (its boss arena) fall a contained 58.86. `BK_FLOOR_TRACE` on `15maw`
-    // shows why: main's global floor fallback rests mid-shaft on faces owned by other sectors
-    // (161/owner 13, 551/owner 46, z 28.2 -> 26.5), while the chain's own-sector hold walks
-    // 432 -> 430 -> 507 (z 28.2 -> -30.6) and ends in sector 41, the sector both binaries name.
-    // Re-recorded again on issue #78's floor finder: the two-pass search keeps Yun's descent
-    // attached to the slope it walks down, and the hold corrects at most `0.5 * dt` a step
-    // (`0x4f7430:517-521`, `0x523198`), so the 1.50 free descent became a held 0.07 slide.
-    // The sarris pair (2.72 -> 2.74) gains the same remainder. `10cargo` surfaces 0.08 -> 0.13 for the same reason: the radius pass holds the body to the
-    // 45° corner face `0.1` away one step longer before the walk-off, so the measured drop gains
-    // the held slide's remainder. No retail trace exists for these lines either; pinned with the rest.
-    // Re-recorded on spec #99 (#101): `UpdateAttachedThingPhysics` now writes the projected,
-    // snapped velocity back into the thing (`0x4f7430:439-489`) instead of projecting only the
-    // move. The along-normal velocity no longer builds up under the hold, so the held slide's
-    // remainder is gone and the three rows return to their pre-#78 values: Yun 0.07 -> 1.50,
-    // `10cargo` 0.13 -> 0.08, the sarris pair 2.74 -> 2.72. Measured the same on #101 alone and
-    // on #101 + #102. Both sarris walks take a 149-point `CollideHurt` charge (`0x4e9090:56-60`)
-    // on that drop, a world-surface contact from the authored spawn.
-    const WALK_OFF_THE_EDGE: &[(&str, bool, bool, f32)] = &[
-        ("jkl\\02narshadda.jkl", false, true, 11.17),
-        ("jkl\\07yun.jkl", false, true, 1.50),
-        ("jkl\\10cargo.jkl", false, true, 0.08),
-        ("jkl\\11gorc.jkl", false, true, 0.17),
-        ("jkl\\15maw.jkl", false, true, 58.86),
-        ("jkl\\17asarris.jkl", false, true, 2.72),
-        ("jkl\\m10.jkl", false, true, 2.86),
-        ("jkl\\m_boss15.jkl", false, true, 58.86),
-        ("jkl\\m_boss17.jkl", false, true, 2.72),
-    ];
-    let off_edge = |name: &str| WALK_OFF_THE_EDGE.iter().find(|(level, ..)| *level == name);
+    // Every level whose body did not rest on the level's own floor in the last second of its walk.
+    // `walk_level` measures that against the landing probe's own floor, from the level's bare geometry.
+    let mut off_floor: Vec<String> = Vec::new();
     // `BK_WALK_ONLY=<substring>`: one level, with its traces, instead of the whole install.
     let only = std::env::var("BK_WALK_ONLY").ok();
     // `BK_WALK_AT="x,y,z,yaw"`: start the body at a recorded pose (the eye convention the retail walk
@@ -20047,20 +20053,6 @@ fn walk_all(gobs: &gob::GobSet, frames: u32) {
                 transitions += r.transitions;
                 kept += r.contained as usize;
                 agreed += r.in_hull as usize;
-                if let Some((_, void, contained, known_drop)) = off_edge(name.as_str()) {
-                    if (r.void_frames > 0) != *void {
-                        stray.push(format!("{name} changed its known walk-off void outcome"));
-                    }
-                    if r.contained != *contained {
-                        stray.push(format!("{name} changed its known walk-off containment"));
-                    }
-                    if (r.dropped.max(0.0) - known_drop).abs() >= 0.01 {
-                        stray.push(format!(
-                            "{name} dropped {:.2} against the recorded {known_drop:.2}",
-                            r.dropped.max(0.0)
-                        ));
-                    }
-                }
                 if r.void_frames > 0 {
                     if r.floor_at_start {
                         voids += 1;
@@ -20069,23 +20061,17 @@ fn walk_all(gobs: &gob::GobSet, frames: u32) {
                         over_nothing += 1;
                     }
                 }
-                // Only a walk that stayed in the world speaks about descent: a known walk-off level
-                // is recorded and asserted per level above. A run that lands one of those bodies
-                // but ends outside its sector is still that walk-off, not a new drop.
-                if r.void_frames == 0
-                    && off_edge(name.as_str()).is_none()
-                    && r.dropped.max(0.0) >= worst_drop
-                {
+                // Only a walk that stayed in the world speaks about descent.
+                if r.void_frames == 0 && r.dropped.max(0.0) >= worst_drop {
                     worst_drop = r.dropped.max(0.0);
                     worst_name = name.to_string();
                     worst_contained = r.contained;
                 }
-                if r.void_frames == 0
-                    && off_edge(name.as_str()).is_none()
-                    && r.dropped.max(0.0) > 0.1
-                    && !r.contained
-                {
+                if r.void_frames == 0 && r.dropped.max(0.0) > 0.1 && !r.contained {
                     stray.push(name.clone());
+                }
+                if r.void_frames == 0 && !r.rested {
+                    off_floor.push(name.clone());
                 }
                 println!(
                     "{:<30} {:>9.1} {:>8} {:>10} {:>9}  {} {:>7.2}",
@@ -20109,28 +20095,30 @@ fn walk_all(gobs: &gob::GobSet, frames: u32) {
         levels.len() - no_start
     );
     // The assertions: containment varies for reasons the table shows, but a body must never be left
-    // in the void, and a drop that leaves its sector must be a recorded one. Without these the sweep
-    // asserted nothing.
-    // The walk is the level's own spawn yaw, straight forward. Nine lines descend off the level's
-    // authored path; each records its exact outcome (void, containment, drop) in
-    // `WALK_OFF_THE_EDGE` above and is asserted there, so none can change silently. All nine stay
-    // contained today; the levels that drop *and* leave their sector are asserted separately in
-    // `WALK_STRAY` below. Level 18's shaft (`18Ascend`) lands.
-    // `shortcut: those nine lines are excluded from the worst-drop/stray bounds, upgrade when each
-    // level's own floor under the spawn yaw is measured (gaps §5.9 has the walk traces for three of
-    // them).`
+    // in the void, a drop that leaves its sector must be a recorded one, and every walk must end on
+    // the level's own floor. Without these the sweep asserted nothing.
+    // The walk is the level's own spawn yaw, straight forward. Nine lines leave the level's authored
+    // path and drop — `02narshadda` 11.17, `15maw` and `m_boss15` 58.86 down the boss shaft, `m10`
+    // 2.86, `17asarris` and `m_boss17` 2.72, `07yun` 1.50, `11gorc` 0.17 and `10cargo` 0.08 — and
+    // are held by the same bounds as every other level: each stays in its sector and ends its walk
+    // resting on a floor face of the level. They used to pin their exact drop instead, port
+    // measurements re-recorded on three collision changes (#31, #78, #101). No retail trace exists
+    // for these lines. Both sarris walks take a 149-point `CollideHurt` charge (`0x4e9090:56-60`) on
+    // that drop, a world-surface contact from the authored spawn. Level 18's shaft (`18Ascend`)
+    // lands. The levels that drop *and* leave their sector are asserted separately in `WALK_STRAY`
+    // below.
     println!(
-        "sweep: {voids} level(s) left the body in the void, {over_nothing} started over no floor, worst drop {worst_drop:.2} ({worst_name})"
+        "sweep: {voids} level(s) left the body in the void, {over_nothing} started over no floor, {} ended off the level's floor, worst drop {worst_drop:.2} ({worst_name})",
+        off_floor.len()
     );
-    for name in &void_names {
-        assert!(
-            off_edge(name.as_str()).is_some(),
-            "{name} left the body in the void: not one of the known walk-off levels"
-        );
-    }
+    assert!(void_names.is_empty(), "levels that left the body in the void: {void_names:?}");
     assert!(
         worst_contained,
         "the worst drop was {worst_drop:.2} on {worst_name} and the body also left its sector"
+    );
+    assert!(
+        off_floor.is_empty(),
+        "levels whose body did not rest on the level's own floor in its last second: {off_floor:?}"
     );
     // Known: the synthetic spawn-yaw walk leaves the ledge on these. Recorded so the gate fails only
     // when a level *newly* drops and leaves its sector (the single-worst assert hid three of these).

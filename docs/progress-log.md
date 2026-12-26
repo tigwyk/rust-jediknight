@@ -14966,3 +14966,72 @@ from `target/debug/build/bevi-knight/`; the release build was unaffected. Headle
 `--force-grant --start 03katarn` and `--carry-check` pass. Route gate: the oracle matches, retail
 prefix 2 mismatches of 342, 0 failures. Audio gate: 1 drift, 0 failures. Encounter gate: 0 drifts,
 0 failures. No oracle moved and no gate line changed.
+
+## Every walk ends on the level's floor (backlog tier 2)
+
+**What the nine rows were.** `walk_all` kept a `WALK_OFF_THE_EDGE` table with one row for each
+level whose spawn-yaw walk leaves the authored path: `02narshadda` 11.17, `07yun` 1.50, `10cargo`
+0.08, `11gorc` 0.17, `15maw` 58.86, `17asarris` 2.72, `m10` 2.86, `m_boss15` 58.86 and `m_boss17`
+2.72. Each pinned its outcome as (in the void, contained, drop) to a hundredth of a unit and was
+left out of the sweep's worst-drop and stray bounds. The rows were port measurements with no retail
+trace behind them, and they moved each time the collision moved: issue #31's chain, issue #78's
+floor finder and spec #99 (#101) each re-recorded them, with a comment per re-record. A row could
+say that a number had changed. It could not say whether the body was standing right.
+
+**The engine's rest.** `sithPhysics_UpdateAttachedThingPhysics` holds an attached body
+`sithPhysics_GetThingHeight` (`0x4f6210`) above its floor (`0x4f7430:491-535`). For a body with
+physflag `0x800` that height is measured straight up: `0x4f7430:76-80` divides it by the floor
+normal's rise, and the correction moves the body along world up (`0x4f7430:517-529`) by at most
+`0.5 * dt` a step (`0x523198`), which is 0.017 at the walk's 30 steps a second.
+
+**The rule.** `walk_level` now measures the last second of each walk, 30 frames. The body rested
+on the level's own floor if, on at least one of those frames, it was attached to a surface that the
+landing probe (`LevelGeometry::floor_candidates`) also finds under it, and its height over that
+face's plane came within 0.02 of its own height, one step of the hold's correction. The height is
+`radius / rise + travelled`: the downward sweep stops a radius short of the plane along its normal,
+so a landing that far under the body is that much over the plane's vertical foot. It is taken from
+the level's bare geometry, not from the body's own attach, so a body attached to a floor whose
+polygon is not under it does not pass. A body resting on a prop does not count; none does today.
+
+`walk_all` asserts that every walk which stayed in the world rests this way, and the nine rows sit
+under the sweep's bounds with every other level. Each still stays in its sector and lands. The
+sweep reads `0 level(s) left the body in the void, 0 started over no floor, 0 ended off the level's
+floor, worst drop 58.86 (jkl\m_boss15.jkl)`, the boss shaft now the worst drop because nothing is
+excluded, over 32/34 levels contained, 17 with the hull test agreeing and 95 sector crossings.
+`WALK_STRAY` is a different contract, five levels whose drop leaves its sector with a newcomer
+failing, and stays.
+
+**Two variants were rejected on the levels' own evidence.**
+
+- *The last frame's state.* `06bbarons` spends its walk pressed up a steep bank (surface 2831),
+  attached on most frames and detached for about five in each cycle of its climb. Frames 68 to 72
+  of one cycle read no attach, with vertical velocity 0.11, 0.08, 0.02, -0.04 and -0.07, and the
+  body re-attaches at 73. A rule on the last frame passes or fails by the phase it ends in. One
+  frame of rest in the last second is the test instead.
+- *The highest landing under the body, with the floor unnamed.* `01narshadda` ended `0.092 above
+  the floor under it` against a rest of 0.120. A steep face the body only touches sideways (level
+  1's booth) overlaps the sphere, sweeps to zero travel and passes for the higher floor. The body
+  was attached to surface 3372 at z -1.3 and rested 0.120 over it. Naming the attached surface
+  reads 0.120.
+
+**Teeth.** The A/B mode `BK_WALK_NO_GRAVITY=1` keeps the body floating, and the assertion fires:
+`21 ended off the level's floor`, exit 101.
+
+**Held by** `the_height_above_the_named_floor_is_measured_straight_up` in `src/collide.rs`. Over a
+flat floor the rest height is 0.12, a hovering body reads 0.2 and a sunk one reads its radius,
+0.065: zero travel, a radius over the foot. Under the plane, or off the face, there is none. A
+steep face the body touches answers for itself at a radius over its rise, 0.325. A 45-degree bank
+rising with y, its file normal pointing out of the room as the shipped floors' do, reads 0.12 at
+rest. The single-level `--walk` report prints the same measure (`ends on the level's floor, 0.000
+from its rest height`).
+
+Nothing in the game moved: the change is the check (`walk_level`, `walk_all`,
+`LevelGeometry::height_above_surface`). The backlog row is closed, the roadmap's walk row and the
+pitfalls list name the three bounds. Tests: 704 pass. The test binary was built with `cargo rustc
+--tests -- -C debuginfo=0 -C codegen-units=8` and run from `target/debug/build/bevi-knight/`, the
+low-memory build the last section describes; the release build was unaffected. Headless
+(`BK_HEADLESS=1`): `--weapons`, `--tour`, `--save`, `--boot`, `--items`, `--use-item`, `--pickup`,
+`--cog-check`, `--walk all`, `--ai`, `--saber`, `--force jump`, `--force speed`, `--force healing`,
+`--force-grant --start 03katarn` and `--carry-check` pass. Route gate: the oracle matches, retail
+prefix 2 mismatches of 342, 0 failures. Audio gate: 1 drift, 0 failures. Encounter gate: 0 drifts,
+0 failures. No oracle moved and no gate line changed.
