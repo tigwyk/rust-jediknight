@@ -15971,3 +15971,43 @@ freeing anything.
 variable set: `route-gate.ps1` 0 failures (oracle PASS, retail prefix 2 mismatches of 342); the
 audio and encounter gates pass as its prerequisites (encounter 0 drifts, 0 failures). No oracle
 moved. PR #274, stacked on #254 to #273.
+
+## The under-water A3D call is `IA3d::SetHFAbsorbFactor` (backlog, tier 1 second pass)
+
+**The engine.** `stdSound_Startup` (`0x436e80`) makes its DirectSound with `CoCreateInstance`
+(`0x436eac`) of Aureal's `CLSID_A3d` `{D8F1EEE0-F634-11CF-8700-00A0245D918B}` (`0x522908`) as an
+`IDirectSound` (`0x522578`), calls `Initialize` on it (`0x436ec3`, slot 10) and `QueryInterface`s
+it for `IID_IA3d` `{D8F1EEE1-F634-11CF-8700-00A0245D918B}` (`0x522918`, `0x436efa`) into
+`DAT_00563710`; when that answers and the player's `b3DSound` (`DAT_00563704`, read at `0x410dfc`)
+is set, it calls slot 5 (`0x436f12`, `+0x14`) with 2. `stdSound_IA3D_idk` (`0x437540`) calls slot 7
+of the same interface (`+0x1c`) with its float, and `sithSoundMixer_Update` (`0x4dc2f0:35-44`)
+passes 2.0 when the camera's sector takes the under-water bit (`0x2` at sector `+0x34`) and 1.0 when
+it loses it.
+
+**The reading.** Ghidra 12.1.4, headless, read the three GUIDs and the calls above. Aureal's SDK
+header `Ia3d.h` (versions 1.0 and 1.2) declares `IA3d` as `SetOutputMode`, `GetOutputMode`,
+`SetResourceManagerMode`, `GetResourceManagerMode`, `SetHFAbsorbFactor(FLOAT)` and
+`GetHFAbsorbFactor(FLOAT*)` after `IUnknown`, which puts `SetResourceManagerMode` at slot 5 and
+`SetHFAbsorbFactor` at slot 7, under the same two GUIDs; `A3D_RESOURCE_MODE_DYNAMIC` is 2. Two
+binaries agree. Aureal's own `a3d.dll`, from the SDK's `Drivers` folder, has the `IA3d` table at
+`0x10019390`: its slot 5 (`0x10001e70`) stores a mode it refuses above 3, and its slot 7
+(`0x10001ed0`) takes a float to `SetHFAbsorbFactor` (`0x1000a1a0`), which keeps `17.0 / factor`, or
+1700.0 for a factor of 0.05 or less. Per source (`0x10009b50`, `0x10009bb0`), past its minimum
+distance, the absorption it hands the driver is `range * d / (d + D)`, truncated to `range`: `d` is
+the distance past the minimum, clamped at the maximum, `D` is the minimum distance times
+`1 + 17 / factor`, or the minimum distance plus `17 / factor` under a driver flag, and `range` comes
+from the driver's initialisation (`DAT_100259d0`); the value goes into the source's parameter block
+at `+0xec` (`0x10009430`). What the driver does with that field, the filter itself, is not in the
+DLL. The `a3d.dll` registered on this machine (`C:\Windows\SysWOW64`, Creative's Audigy shim, under
+the same `CLSID_A3d`) has the same nine slots at `0x02003030`, and its `SetHFAbsorbFactor`
+(`0x0200181e`) stores the float in a global (`0x02003114`) that only its getter (`0x02001836`)
+reads.
+
+**Not ported.** Under water JK halves the absorption's distance scale: `17 / factor` falls from 17
+to 8.5, so the highs are absorbed over half the distance. Three things keep that out of the port:
+the filter's curve is the driver's and is in none of the binaries read; a retail run on this machine
+resolves `CLSID_A3d` to the Creative shim, which applies nothing, so its captures carry no
+under-water absorption to match; and the port has no A3D. A low-pass of the port's own would be a
+feature, not a port.
+
+**Checks.** None: a reading and docs only. PR #275.
