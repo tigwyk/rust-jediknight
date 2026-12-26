@@ -18346,11 +18346,13 @@ fn sample_audio_state(
     // Retail starts from a zero gain and only replaces it when a loop is **audible**; a positional
     // loop beyond its `maxDist` is silent and does not name the ambience (`00rumbleamb01` at spawn).
     let mut best = 0.0f32;
-    if let Some((name, volume, _)) = ambience.and_then(|a| a.playing.clone()) {
-        let gain = volume.clamp(0.0, 1.0) * 0.75;
+    // The trace's `ambient_vol` is the sector's own volume, the fade's end, as retail's capture
+    // prints the sector's `SOUND` line.
+    if let Some(chan) = ambience.and_then(|a| a.playing.as_ref()) {
+        let gain = chan.end.max(chan.volume).clamp(0.0, 1.0) * 0.75;
         if gain > best {
             best = gain;
-            ambient = Some((name, volume));
+            ambient = Some((chan.name.clone(), chan.end));
         }
     }
     for (l, live) in &loops {
@@ -23360,12 +23362,114 @@ fn cull_sectors(
 #[derive(Resource, Default)]
 struct Ambience {
     sources: HashMap<String, Handle<AudioSource>>,
-    /// The sector loop that is **playing** — `name`, the sector `SOUND` volume, and its sink.
-    playing: Option<(String, f32, Entity)>,
+    /// The sector loop that is **current** (`DAT_00836bf8`): the mixer channel of the sector the
+    /// camera is in.
+    playing: Option<AmbientLoop>,
+    /// The loops of the sectors left behind, fading out; each is freed when its fade lands on 0.
+    fading: Vec<AmbientLoop>,
     /// The sector the loop state was last computed for: one frame behind the body, which is the
     /// phase retail's console `warp` lands on (the sample on the warp's grid point still sees the
     /// room being left). Reset on every level swap.
     last_sector: Option<usize>,
+    /// The game time of the last tick, which the fades step by.
+    clock: Option<f32>,
+}
+
+/// One sector loop as a mixer channel: its volume (`channel[5]`), and the fade
+/// `sithSoundMixer_FadeVolume` (`0x4dc170`) stores, a signed rate a second and the volume it stops
+/// at. A loop leaving its sector carries the `0x2` `StopSound` gives and is freed when its fade lands
+/// on 0 (`sithSoundMixer_TickPlayingSound` `0x4dc790:25-72`).
+struct AmbientLoop {
+    name: String,
+    volume: f32,
+    entity: Entity,
+    rate: f32,
+    end: f32,
+    release: bool,
+}
+
+impl AmbientLoop {
+    /// The fade to `target` over `seconds`: the target clamped to 0..1.5, and nothing written when
+    /// the channel is already there (`fVar3 != 0`). The words `0x32` are cleared first: a fade in
+    /// progress and the release both end.
+    fn fade_to(&mut self, target: f32, seconds: f32) {
+        let end = target.clamp(0.0, 1.5);
+        let delta = end - self.volume;
+        if delta == 0.0 {
+            return;
+        }
+        self.rate = delta / seconds;
+        self.end = end;
+        self.release = false;
+    }
+
+    /// One tick of the fade: `volume += rate * dt`, held at the end, and the fade over there. `true`
+    /// when it arrived.
+    fn tick(&mut self, dt: f32) -> bool {
+        if self.rate == 0.0 {
+            return false;
+        }
+        self.volume += self.rate * dt;
+        let arrived = if self.rate > 0.0 { self.volume >= self.end } else { self.volume <= self.end };
+        if arrived {
+            self.volume = self.end;
+            self.rate = 0.0;
+        }
+        arrived
+    }
+}
+
+#[cfg(test)]
+mod ambient_fade_tests {
+    use super::AmbientLoop;
+    use bevy::ecs::entity::Entity;
+
+    /// `sithSoundMixer_FadeVolume` (`0x4dc170`) and the tick (`0x4dc790:25-72`): a first entry to
+    /// 0.30 rises 0.6 a second and holds from 0.5 s; leaving falls the same way and is freed there;
+    /// the same loop at a new volume moves by twice the difference; the target is clamped to 1.5;
+    /// and a channel already at its target is left alone.
+    #[test]
+    fn a_sector_loop_fades_over_half_a_second() {
+        let chan = |name: &str| AmbientLoop {
+            name: name.to_string(),
+            volume: 0.0,
+            entity: Entity::PLACEHOLDER,
+            rate: 0.0,
+            end: 0.0,
+            release: false,
+        };
+        let mut a = chan("01cantinaband02.wav");
+        a.fade_to(0.30, 0.5);
+        assert_eq!((a.rate, a.end, a.release), (0.6, 0.30, false));
+        assert!(!a.tick(0.25));
+        assert!((a.volume - 0.15).abs() < 1e-6, "{}", a.volume);
+        assert!(a.tick(0.25));
+        assert_eq!((a.volume, a.rate), (0.30, 0.0), "held at the end, the fade over");
+        assert!(!a.tick(1.0), "held");
+        // Leaving: to 0 at `2 * 0.30`, freed on arrival.
+        a.fade_to(0.0, 0.5);
+        a.release = true;
+        assert_eq!(a.rate, -0.6);
+        assert!(!a.tick(0.1));
+        assert!((a.volume - 0.24).abs() < 1e-6, "{}", a.volume);
+        assert!(a.tick(0.5) && a.volume == 0.0);
+        // The same loop at a new volume: 0.3 to 0.9 is `2 * 0.6` a second.
+        let mut b = chan("00techamb03.wav");
+        b.volume = 0.3;
+        b.fade_to(0.9, 0.5);
+        let near = |got: f32, want: f32| (got - want).abs() < 1e-5;
+        assert!(near(b.rate, 1.2) && near(b.end, 0.9), "{} {}", b.rate, b.end);
+        // The clamp: 2.0 is 1.5.
+        let mut c = chan("00techamb03.wav");
+        c.fade_to(2.0, 0.5);
+        assert_eq!((c.rate, c.end), (3.0, 1.5));
+        // At the target already: the fade in progress and the release are both left as they were.
+        c.volume = 1.5;
+        c.rate = 0.5;
+        c.release = true;
+        c.fade_to(1.5, 0.5);
+        assert_eq!((c.rate, c.release), (0.5, true));
+    }
 }
 
 /// Every `.wav` the shipped `.snd` classes name, ready to play, with the fade radii and
@@ -29392,7 +29496,20 @@ fn event_time(event: &runtime::EncounterEvent) -> f32 {
     }
 }
 
-/// Swap the sector ambience when the player enters a sector with a different `SOUND`.
+/// A new ambience channel's player, as `sithSoundMixer_PlayingSoundFromSound` (`0x4db460`) and
+/// `sithSoundMixer_SetVolume(…, 0)` leave it before the caller's fade (`0x4dc2f0:125-143`,
+/// `:174-193`): the loop, at volume 0.
+fn ambient_player(source: Handle<AudioSource>) -> (AudioPlayer, PlaybackSettings) {
+    // A sector `SOUND` is a loop: the mixer never restarts it while the body stays.
+    (AudioPlayer::new(source), PlaybackSettings { mode: PlaybackMode::Loop, volume: Volume::Linear(0.0), ..default() })
+}
+
+/// The sector ambience, `sithSoundMixer_Update`'s arm (`0x4dc2f0:22-207`): the sector the camera is
+/// in picks the loop (`:22-29`); a change to another loop, or to none, fades the old one out at
+/// twice its volume a second and frees it at 0 (`:50-80`, `:111-143`), while the new one starts at 0
+/// and fades to the sector's volume, clamped to 1.5, over 0.5 s (`sithSoundMixer_FadeVolume`
+/// `0x4dc170`); the same loop at a new volume fades by the difference (`:83-110`). Every channel then
+/// steps its fade by the frame time (`:199-207`).
 fn ambient_follows_view(
     mut commands: Commands,
     world: Option<Res<World>>,
@@ -29402,6 +29519,9 @@ fn ambient_follows_view(
     mut sinks: Query<&mut AudioSink>,
 ) {
     let (Some(world), Some(player)) = (world, player) else { return };
+    let now = sim.as_deref().map(|sim| sim.world.borrow().time).unwrap_or(0.0);
+    let dt = ambience.clock.map_or(0.0, |last| (now - last).max(0.0));
+    ambience.clock = Some(now);
     // The engine starts a sector's `SOUND` loop on a sector **entry**. The sector the level starts in
     // is not an entry: level 1's start sector names `01cantinaband02.wav` in the JKL, yet retail's
     // capture is silent there until the body leaves and comes back.
@@ -29416,38 +29536,71 @@ fn ambient_follows_view(
         .map(|sim| sim.world.borrow().sector_ambient.get(&(here as i32)).cloned())
         .unwrap_or_default()
         .or_else(|| world.level.sectors.get(here).and_then(|s| s.sound.clone()));
-    if let Some((name, current, entity)) = ambience.playing.clone() {
-        if let Some((wanted, volume)) = wanted.clone()
-            && wanted == name
-        {
-            // `SectorSound` can move the volume while the body stays in the sector.
-            if (current - volume).abs() > 0.005
-                && let Ok(mut sink) = sinks.get_mut(entity)
-            {
-                sink.set_volume(Volume::Linear(volume.clamp(0.0, 1.0) * sound_gain()));
-                ambience.playing = Some((name, volume, entity));
-            }
-            return;
+    // `0x4dc2f0:47-48`: a sector whose volume is 0 has no loop.
+    let wanted = wanted.filter(|(_, volume)| *volume != 0.0);
+    // The old loop on the way out: to 0 at `2 * volume`, freed there (`:50-80`, `:111-143`); one
+    // already at 0 is freed at once (`:53-56`).
+    let leaving = |commands: &mut Commands, old: AmbientLoop, fading: &mut Vec<AmbientLoop>| {
+        if old.volume == 0.0 {
+            commands.entity(old.entity).despawn();
+        } else {
+            let mut old = old;
+            old.fade_to(0.0, 0.5);
+            old.release = true;
+            fading.push(old);
         }
-        commands.entity(entity).despawn();
-        ambience.playing = None;
+    };
+    let start = |sources: &HashMap<String, Handle<AudioSource>>, commands: &mut Commands, name: &str, volume: f32| {
+        let source = sources.get(name).cloned()?;
+        let entity = commands.spawn(ambient_player(source)).id();
+        println!("ambience: {name} in sector {}", player.body.sector);
+        let mut chan = AmbientLoop { name: name.to_string(), volume: 0.0, entity, rate: 0.0, end: 0.0, release: false };
+        chan.fade_to(volume, 0.5);
+        Some(chan)
+    };
+    let old = ambience.playing.take();
+    match (old, wanted) {
+        (None, None) => {}
+        // `:173-197`: the first entry fades in over 0.5 s.
+        (None, Some((name, volume))) => {
+            let chan = start(&ambience.sources, &mut commands, &name, volume);
+            ambience.playing = chan;
+        }
+        (Some(mut old), wanted) => {
+            if let Some((name, volume)) = &wanted
+                && *name == old.name
+            {
+                // `:83-110`: the same loop at a new volume fades by the difference.
+                old.fade_to(*volume, 0.5);
+                ambience.playing = Some(old);
+            } else {
+                let mut fading = std::mem::take(&mut ambience.fading);
+                leaving(&mut commands, old, &mut fading);
+                let chan = wanted.and_then(|(name, volume)| start(&ambience.sources, &mut commands, &name, volume));
+                ambience.fading = fading;
+                ambience.playing = chan;
+            }
+        }
     }
-    let Some((name, volume)) = wanted else { return };
-    let Some(source) = ambience.sources.get(&name).cloned() else { return };
-    let entity = commands
-        .spawn((
-            AudioPlayer::new(source),
-            PlaybackSettings {
-                // A sector `SOUND` is a loop: retail keeps the channel playing while the body is in
-                // the sector, so the mixer never restarts it.
-                mode: PlaybackMode::Loop,
-                volume: Volume::Linear(volume.clamp(0.0, 1.0) * sound_gain()),
-                ..default()
-            },
-        ))
-        .id();
-    println!("ambience: {name} (volume {volume:.2}) in sector {}", player.body.sector);
-    ambience.playing = Some((name, volume, entity));
+    // The tick, for the current loop and every one leaving: the mixer's `0.75` is `sound_gain()`.
+    let mut still = Vec::new();
+    for mut chan in ambience.fading.drain(..) {
+        if chan.tick(dt) && chan.release {
+            commands.entity(chan.entity).despawn();
+            continue;
+        }
+        if let Ok(mut sink) = sinks.get_mut(chan.entity) {
+            sink.set_volume(Volume::Linear(chan.volume * sound_gain()));
+        }
+        still.push(chan);
+    }
+    ambience.fading = still;
+    if let Some(chan) = ambience.playing.as_mut() {
+        chan.tick(dt);
+        if let Ok(mut sink) = sinks.get_mut(chan.entity) {
+            sink.set_volume(Volume::Linear(chan.volume * sound_gain()));
+        }
+    }
 }
 
 /// The script-started loop channels the mixer is playing (`Runtime::sound_loops`): one looping
@@ -29585,12 +29738,14 @@ fn setup(
         let source = audio.add(AudioSource { bytes: bytes.clone().into() });
         ambience.sources.insert(name.clone(), source);
     }
-    if let Some((_, _, entity)) = ambience.playing.take() {
-        commands.entity(entity).despawn();
+    for chan in ambience.playing.take().into_iter().chain(ambience.fading.drain(..)) {
+        commands.entity(chan.entity).despawn();
     }
     ambience.last_sector = None;
+    ambience.clock = None;
     // The engine starts the sector the player loads in straight away (level 1: sector 339,
-    // `01cantinaband02.wav` 0.30), so the first audio sample already has it.
+    // `01cantinaband02.wav` 0.30), so the first audio sample already names it; its first mixer
+    // update has no channel yet, so that one fades in like any first entry (`0x4dc2f0:173-197`).
     {
         // The level's own `walkplayer` thing (the runtime's `player_thing` order is the same index).
         let player = world
@@ -29608,18 +29763,18 @@ fn setup(
         if let Some((name, volume)) = world.level.sectors.get(sector).and_then(|s| s.sound.clone())
             && let Some(source) = ambience.sources.get(&name).cloned()
         {
-            let entity = commands
-                .spawn((
-                    AudioPlayer::new(source),
-                    PlaybackSettings {
-                        mode: PlaybackMode::Loop,
-                        volume: Volume::Linear(volume.clamp(0.0, 1.0) * sound_gain()),
-                        ..default()
-                    },
-                ))
-                .id();
+            let entity = commands.spawn(ambient_player(source)).id();
             println!("ambience: {name} (volume {volume:.2}) at load, sector {sector}");
-            ambience.playing = Some((name, volume, entity));
+            let mut chan = AmbientLoop {
+                name,
+                volume: 0.0,
+                entity,
+                rate: 0.0,
+                end: 0.0,
+                release: false,
+            };
+            chan.fade_to(volume, 0.5);
+            ambience.playing = Some(chan);
         }
     }
 
