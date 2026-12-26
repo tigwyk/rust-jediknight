@@ -15499,3 +15499,45 @@ Headless, in a shell with no `BK_*` variable set (`route-gate.ps1`, which runs t
 encounter gates as prerequisites): route gate 0 failures (oracle PASS, retail prefix 2 mismatches of
 342); the audio and encounter gates pass as its prerequisites (encounter 0 drifts, 0 failures). No
 oracle moved. PR #262, stacked on #254 to #261.
+
+## The sector ambient cross-fades (backlog, tier 1 second pass)
+
+**The engine.** `sithSoundMixer_Update` (`0x4dc2f0:22-48`) takes the sector the current camera is
+in (`DAT_0082f104 + 0x18`) and runs the ambient arm only when it differs from the last one
+(`DAT_00836bf4`): the sector's loop (`sector + 0x50`) and volume (`sector + 0x54`), a volume of 0
+meaning no loop. `DAT_00836bf8` is the current loop's channel. Four cases. No loop and a channel
+present (`:50-80`): at volume 0 it is freed at once, else it fades to 0 at `2 * volume` a second
+with the release word (`0x2`) set, and is freed when the fade lands on 0. The same loop at a new
+volume (`:83-110`): nothing when the difference is 0, else a fade to the clamped volume (0..1.5) at
+`2 * |difference|`. Another loop (`:111-170`): the old channel leaves as above and is released;
+`sithSoundMixer_PlayingSoundFromSound` (`0x4db460`) takes a fresh channel from the free stack,
+`sithSoundMixer_SetVolume` (`0x4dc280`) puts it at 0, and it fades up to the clamped volume at
+`2 * clamp(vol)`. No channel (`:173-197`): the new one plays at 0 and `sithSoundMixer_FadeVolume`
+(`0x4dc170`) does the same with 0.5 as its seconds, storing `|delta| / seconds` and the end volume
+and clearing `0x32` first, which the other two cases spell out as `rate * 2`. Then every channel
+ticks (`sithSoundMixer_TickPlayingSound`, `:199-207`), and `stdSound_BufferSetVolume` writes
+`volume * 0.75` (`_DAT_00522f70`), the clamp being 1.5.
+
+**The port.** `Ambience.playing` is an `AmbientLoop`, the channel as the mixer keeps it (its name,
+the channel's `volume`, its entity, the fade's signed `rate` and `end`, and the release word);
+`fading` holds the loops leaving and `clock` the game time of the last tick. `fade_to` is
+`FadeVolume` and `tick` the step `advance_sound_fades` already takes for script channels.
+`ambient_follows_view` runs the four cases on the sector change it already detects one frame late,
+then steps the current loop and every leaving one by the frame's game time and writes
+`volume * sound_gain()`; a released loop at 0 is despawned, and the level swap despawns the leaving
+ones too. The level's first loop fades in the same way, since the first update finds no channel. The
+audio trace keeps printing the sector's own volume (`end`), which is what retail's capture prints,
+so no oracle moved.
+
+**Teeth.** `a_sector_loop_fades_over_half_a_second`: a first entry to 0.30 rises at 0.6 a second,
+is 0.15 after a quarter of a second and holds at 0.30 from 0.5; leaving falls at 0.6 and is freed on
+arrival; 0.3 to 0.9 moves at 1.2 a second; a target of 2.0 is 1.5; and a channel at its target keeps
+its fade and release.
+
+**Not heard.** No windowed run was started, and nothing was listened to.
+
+**Checks.** Tests: 721 pass (720 and the new one). Headless, in a shell with no `BK_*` variable set:
+the audio gate alone, port oracle PASS, door oracle PASS, schedule PASS, 1 drift against retail
+(`ambient_vol` tick 180, the known one), 0 failures; `route-gate.ps1`: route gate 0 failures (oracle
+PASS, retail prefix 2 mismatches of 342), the audio and encounter gates pass as its prerequisites
+(encounter 0 drifts, 0 failures). No oracle moved. PR #263, stacked on #254 to #262.
