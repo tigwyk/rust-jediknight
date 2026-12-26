@@ -24133,6 +24133,65 @@ fn ammo_bin_for_bin(world: &World, bin: i32) -> Option<i32> {
         .and_then(|raw| raw.trim().parse().ok())
 }
 
+/// `jkHud_GetWeaponAmmo` (`0x408cc0:13-39`): the rounds the status bar counts for the armed weapon,
+/// by the engine's own table over the weapon bin (`playerInfo + 0x134c`):
+/// `[-1, -1, 11, 11, 4, 12, 12, 15, 8, 12, -1]`. A bin past 10, a `-1` and an empty bin are the
+/// marker `-999`; otherwise `ftol` of the amount, not below 0.
+fn jk_hud_get_weapon_ammo(rt: &runtime::Runtime) -> i32 {
+    const ROUNDS: [i32; 11] = [-1, -1, 11, 11, 4, 12, 12, 15, 8, 12, -1];
+    let Some(bin) = usize::try_from(rt.cur_bin).ok().and_then(|bin| ROUNDS.get(bin)).copied() else {
+        return -999;
+    };
+    if bin < 0 {
+        return -999;
+    }
+    let amount = rt.inventory_amount(bin);
+    if amount == 0.0 {
+        return -999;
+    }
+    (amount.trunc() as i32).max(0)
+}
+
+#[cfg(test)]
+mod weapon_ammo_tests {
+    use super::jk_hud_get_weapon_ammo;
+    use crate::runtime::Runtime;
+    use crate::jkl::Level;
+
+    /// `jkHud_GetWeaponAmmo` (`0x408cc0:13-39`): bins 2 and 3 count bin 11 and bin 4 its own; the
+    /// marker is -999 for a bin past the table, a -1 in it, and a bin with nothing in it; the amount
+    /// is truncated and never below 0.
+    #[test]
+    fn the_ammo_readout_is_the_engine_table_over_the_armed_bin() {
+        let mut rt = Runtime::new(&Level::default());
+        rt.item_flags.insert(11, 1);
+        rt.inv.insert(11, 37.9);
+        rt.item_flags.insert(4, 1);
+        rt.inv.insert(4, -2.0);
+        for (bin, want) in [
+            (-1, -999),
+            (0, -999),
+            (1, -999),
+            (2, 37),
+            (3, 37),
+            (4, 0),
+            (5, -999),
+            (7, -999),
+            (8, -999),
+            (9, -999),
+            (10, -999),
+            (11, -999),
+        ] {
+            rt.cur_bin = bin;
+            assert_eq!(jk_hud_get_weapon_ammo(&rt), want, "bin {bin}");
+        }
+        rt.inv.insert(12, 5.0);
+        rt.item_flags.insert(12, 1);
+        rt.cur_bin = 9;
+        assert_eq!(jk_hud_get_weapon_ammo(&rt), 5, "bin 9 counts bin 12");
+    }
+}
+
 /// The ammo bin the player's weapon spends: the weapon's `cog=`, that cog's `ammobin` symbol, and the
 /// value the level's own instance gave it.
 ///
@@ -26467,15 +26526,9 @@ fn health_follows_damage(
     };
     let health = rt.things[index].health;
     let shields = rt.player_shields();
-    // The status bar's ammo readout is the weapon's own bin (`--ammo` resolves which), so it runs out
-    // when the weapon does. `-999` is the engine's "no ammo" marker, drawn as `:::`.
-    // The readout follows the bin the player has armed; `AmmoBin` is only the level's default.
-    // `jkHud_GetWeaponAmmo` (`0x408cc0:26-37`) prints `ftol` of the bin, not below 0, and an
-    // unregistered bin is the marker too.
-    let ammo = ammo_bin_for_bin(&world, rt.cur_bin)
-        .or_else(|| ammo_bin.as_ref().and_then(|a| a.0))
-        .and_then(|bin| rt.item_flags.contains_key(&bin).then(|| rt.inventory_amount(bin).trunc().max(0.0) as i32))
-        .unwrap_or(-999);
+    // The status bar's ammo readout is the engine's own table over the armed bin: `-999` is its
+    // "no ammo" marker, drawn as `:::`.
+    let ammo = jk_hud_get_weapon_ammo(&rt);
     if (player.health - health).abs() > 0.01 || (player.shields - shields).abs() > 0.01 {
         player.health = health;
         player.shields = shields;

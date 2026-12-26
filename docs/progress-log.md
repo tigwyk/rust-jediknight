@@ -15694,3 +15694,31 @@ variable set (`route-gate.ps1`, which runs the audio and encounter gates as prer
 gate 0 failures (oracle PASS, retail prefix 2 mismatches of 342); the audio and encounter gates
 pass as its prerequisites (encounter 0 drifts, 0 failures). No oracle moved. PR #267, stacked on
 #254 to #266.
+
+## The ammo readout counts the engine's table (backlog, tier 1 second pass)
+
+**The engine.** `jkHud_GetWeaponAmmo(hud)` (`0x408cc0`) fills a table of eleven (`:13-24`),
+`[-1, -1, 11, 11, 4, 12, 12, 15, 8, 12, -1]`, and reads the player's weapon bin, the word
+`sithInventory_SetCurrentWeapon` (`0x4d1710`) writes at `playerInfo + 0x134c`. A bin above 10 is
+the marker -999 (`:25-27`); a `-1` in the table is too (`:28`, `:39`); otherwise
+`sithInventory_GetBin` names the rounds bin, 0 is the marker (`:29-31`), and the answer is
+`(int)` of the amount, not below 0 (`:33-37`).
+
+**The port.** `jk_hud_get_weapon_ammo(rt)` is the readout: the table over `Runtime::cur_bin`,
+then `inventory_amount`, which is 0 for a bin the inventory does not hold. The readout had
+searched the level's COGs for the bin's `ammobin` (`ammo_bin_for_bin`), which is right only while
+the scripts agree with the table; that search stays for the spend and the `--ammo` probe, which
+are the scripts' own, and the probe shows this level's cogs name the table's bins:
+`(2, 11), (3, 11), (5, 12), (6, 12), (7, 15), (9, 12)`.
+
+**Teeth.** `the_ammo_readout_is_the_engine_table_over_the_armed_bin`: bins 2 and 3 count bin 11
+and bin 4 its own; -1, 0, 1, 10 and 11 are the marker, and so is an empty bin; 37.9 reads 37 and
+-2 reads 0; bin 9 counts bin 12 once it has rounds.
+
+**Not seen.** No windowed run was started, and the readout was not looked at.
+
+**Checks.** Tests: 725 pass (724 and the new one). `--ammo` and `--hud` pass headless. Headless,
+in a shell with no `BK_*` variable set (`route-gate.ps1`, which runs the audio and encounter gates
+as prerequisites): route gate 0 failures (oracle PASS, retail prefix 2 mismatches of 342); the
+audio and encounter gates pass as its prerequisites (encounter 0 drifts, 0 failures). No oracle
+moved. PR #268, stacked on #254 to #267.
