@@ -29918,6 +29918,7 @@ fn play_script_loops(
     let listener = placed.as_deref().map_or_else(|| listener_frame(&player), |placed| placed.or_eye(&player));
     let rt = sim.world.borrow();
     let mut still: Vec<(String, Option<[f32; 3]>)> = Vec::new();
+    let mut out_of_box = Vec::new();
     for (l, live) in &loops {
         // A loop bound to a thing follows it unless its flags carry `0x40`
         // (`sithSoundMixer_UpdatePlayingSoundPosition` `0x4dd190:22-29`).
@@ -29933,9 +29934,14 @@ fn play_script_loops(
         }
         let water = under_water(&rt, l.thing.filter(|_| l.flags as u32 & snd::FIXED == 0), player.body.sector);
         let (distance, _, gain, pan_value) = channel_gain(pos, l.flags as u32, *live, l.min_radius, l.max_radius, listener, water);
-        // Out of range the loop is silent and its player ends. At volume 0 it stays: the shipped
-        // force powers start theirs at 0 and fade it up.
-        if pos.is_some() && distance > l.max_radius { continue; }
+        // Out of range the loop is silent and its player ends: `sithSoundMixer_TickPlayingSound`
+        // releases the buffer when the distance passes the radius (`0x4dc790:96-107`) and the loop
+        // takes another when it is back, so the mixer's cap does not count it meanwhile. At volume
+        // 0 it stays: the shipped force powers start theirs at 0 and fade it up.
+        if pos.is_some() && distance > l.max_radius {
+            out_of_box.push(l.handle);
+            continue;
+        }
         let gain = gain * sound_gain();
         if std::env::var_os("BK_SOUND_TRACE").is_some() {
             eprintln!("loop: {} pos {:?} gain {gain:.3}", l.name, pos);
@@ -29975,6 +29981,8 @@ fn play_script_loops(
         };
         state.playing.push((l.name.clone(), l.pos, entity, gain, pan));
     }
+    drop(rt);
+    sim.world.borrow_mut().sound_loops_out_of_box = out_of_box;
     state.playing.retain(|(name, pos, entity, _, _)| {
         if still.iter().any(|(n, p)| n.eq_ignore_ascii_case(name) && p == pos) {
             true
