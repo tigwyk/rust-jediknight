@@ -3645,6 +3645,11 @@ pub struct Runtime {
     /// `DAT_008ee66c & 1`: the engine's global AI kill-switch, checked by `sithAI_EmitEvent`
     /// (`0x4e9f80`) before any dispatch. The replay's `--no-ai` sets this switch.
     pub ai_disabled_global: bool,
+    /// `DAT_0054a680`: the mixer's buffers, the cap `sithSoundMixer_sub_4DD3F0` holds a new sound
+    /// to. Its static value is 16; `jkGuiSound_Startup` (`0x410d70:16`) reads the registry's
+    /// `numChannels` over it once at startup, and the sound setup's slider moves it
+    /// (`jkGuiSound_Show` `0x410e70:33`).
+    pub sound_buffers: usize,
     // (talk's clock lives in `ai_inst`: the handler re-arms at its own first number.)
     /// When a **damaged** turret's `turretfire` handler kills it. `FUN_0050a0f0` arms this slot to
     /// `now + arg7` (the shipped `10000` = 10 s) the first time it runs below `arg5` of full health,
@@ -4925,6 +4930,7 @@ impl Runtime {
             sound_volume: vec![0.0],
             sound_pitch: vec![1.0],
             sound_bound: vec![None],
+            sound_buffers: Self::DEFAULT_SOUND_BUFFERS,
             ambient_playing: false,
             sound_victim_mark: 0,
             sound_loops_out_of_box: Vec::new(),
@@ -5807,12 +5813,12 @@ impl Runtime {
         }
     }
 
-    /// The mixer's buffers in play: `DAT_0054a680` is 16, and `sithSoundMixer_sub_4DD3F0` refuses
-    /// the new sound when it can free none.
-    pub const MAX_SOUND_BUFFERS: usize = 16;
+    /// The static `DAT_0054a680`: what a runtime holds until the player's `numChannels` is read
+    /// into [`Self::sound_buffers`].
+    pub const DEFAULT_SOUND_BUFFERS: usize = 16;
 
     /// `sithSoundMixer_sub_4DD3F0` (`0x4dd3f0`): a new sound takes a buffer while fewer than
-    /// [`Self::MAX_SOUND_BUFFERS`] are in play. At the cap it frees, from the mark `DAT_00836c04`
+    /// [`Self::sound_buffers`] are in play. At the cap it frees, from the mark `DAT_00836c04`
     /// on and wrapping to the table's start (`:19-73`), the first channel that is neither looping
     /// nor flagged `0x100` or `0x200` (`:25`, the buffer's `0x20000` standing for a channel in
     /// play), the mark moving past it (`:63`); with none to free the sound is refused (`:76-78`).
@@ -5820,7 +5826,7 @@ impl Runtime {
         let now_ms = self.game_clock.as_millis() as u32;
         self.sound_channels.retain(|c| c.until == u32::MAX || now_ms < c.until);
         let buffers = self.sound_channels.iter().filter(|c| !self.sound_loops_out_of_box.contains(&c.channel)).count();
-        if buffers + usize::from(self.ambient_playing) < Self::MAX_SOUND_BUFFERS {
+        if buffers + usize::from(self.ambient_playing) < self.sound_buffers {
             return true;
         }
         let count = self.sound_channels.len();
@@ -28657,18 +28663,18 @@ mod tests {
             rt
         };
         let mut rt = fresh();
-        let channels: Vec<usize> = (0..Runtime::MAX_SOUND_BUFFERS).map(|_| play(&mut rt, 0)).collect();
+        let channels: Vec<usize> = (0..Runtime::DEFAULT_SOUND_BUFFERS).map(|_| play(&mut rt, 0)).collect();
         assert!(channels.iter().all(|c| *c != 0), "one of sixteen was refused");
         let seventeenth = play(&mut rt, 0);
         assert_ne!(seventeenth, 0, "the cap refused a sound with a freeable channel in play");
         assert_eq!(rt.sound_released, [channels[0]], "the first channel was not freed");
-        assert_eq!(rt.sound_channels.len(), Runtime::MAX_SOUND_BUFFERS);
+        assert_eq!(rt.sound_channels.len(), Runtime::DEFAULT_SOUND_BUFFERS);
         let eighteenth = play(&mut rt, 0);
         assert_ne!(eighteenth, 0);
         assert_eq!(rt.sound_released, [channels[0], channels[1]], "the mark did not move on");
         // A sector loop in play takes the last buffer.
         let mut rt = fresh();
-        for _ in 0..Runtime::MAX_SOUND_BUFFERS - 1 {
+        for _ in 0..Runtime::DEFAULT_SOUND_BUFFERS - 1 {
             assert_ne!(play(&mut rt, 0), 0);
         }
         rt.ambient_playing = true;
@@ -28676,20 +28682,20 @@ mod tests {
         assert_eq!(rt.sound_released.len(), 1);
         // Loops are never freed, so with sixteen of them the new sound is refused.
         let mut rt = fresh();
-        for _ in 0..Runtime::MAX_SOUND_BUFFERS {
+        for _ in 0..Runtime::DEFAULT_SOUND_BUFFERS {
             assert_ne!(play(&mut rt, 1), 0);
         }
         assert_eq!(play(&mut rt, 0), 0, "a sound was played over sixteen loops");
         assert!(rt.sound_released.is_empty(), "a loop was freed for it");
         // Nor is a row flagged `0x100`.
         let mut rt = fresh();
-        for _ in 0..Runtime::MAX_SOUND_BUFFERS {
+        for _ in 0..Runtime::DEFAULT_SOUND_BUFFERS {
             assert_ne!(play(&mut rt, 0x100), 0);
         }
         assert_eq!(play(&mut rt, 0), 0, "a sound was played over sixteen `0x100` rows");
         // Fifteen loops and one freeable one-shot: the one-shot goes.
         let mut rt = fresh();
-        for _ in 0..Runtime::MAX_SOUND_BUFFERS - 1 {
+        for _ in 0..Runtime::DEFAULT_SOUND_BUFFERS - 1 {
             assert_ne!(play(&mut rt, 1), 0);
         }
         let lone = play(&mut rt, 0);
@@ -28698,13 +28704,43 @@ mod tests {
         // A loop out of its box holds no buffer: fifteen one-shots and such a loop leave a slot,
         // and the sixteenth one-shot plays without freeing anything.
         let mut rt = fresh();
-        for _ in 0..Runtime::MAX_SOUND_BUFFERS - 1 {
+        for _ in 0..Runtime::DEFAULT_SOUND_BUFFERS - 1 {
             assert_ne!(play(&mut rt, 0), 0);
         }
         let far = play(&mut rt, 1);
         rt.sound_loops_out_of_box.push(far);
         assert_ne!(play(&mut rt, 0), 0);
         assert!(rt.sound_released.is_empty(), "a channel was freed under the cap");
+    }
+
+    /// The cap is the runtime's `sound_buffers`, the player's `numChannels` (`jkGuiSound_Startup`
+    /// `0x410d70:16`): with two, the third sound frees the first; with none, no sound plays, since
+    /// `DAT_0054a680 <= DAT_00836be8` (`0x4dd3f0:17`) holds for an empty mixer and it has nothing
+    /// to free.
+    #[test]
+    fn the_cap_is_the_player_s_num_channels() {
+        let play = |rt: &mut Runtime| {
+            rt.call(
+                "PlaySoundLocal",
+                &[super::Value::Str("a.wav".into()), super::Value::Num(1.0), super::Value::Num(0.0), super::Value::Num(0.0)],
+            )
+            .num() as usize
+        };
+        let fresh = |buffers| {
+            let mut rt = door_runtime();
+            rt.game_clock = std::time::Duration::from_secs(10);
+            rt.wav_length_ms.insert("a.wav".into(), 60_000);
+            rt.sound_buffers = buffers;
+            rt
+        };
+        let mut rt = fresh(2);
+        let first = play(&mut rt);
+        assert!(first != 0 && play(&mut rt) != 0, "a sound under the cap was refused");
+        assert_ne!(play(&mut rt), 0, "the third sound freed nothing for itself");
+        assert_eq!(rt.sound_released, [first]);
+        let mut rt = fresh(0);
+        assert_eq!(play(&mut rt), 0, "a sound played with no buffers");
+        assert!(rt.sound_released.is_empty());
     }
 
     /// `FUN_0050aa80`'s find is a **broadcast**: the branch clears the actor's awake bit, sets the

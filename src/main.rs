@@ -30238,6 +30238,7 @@ fn setup(
         reported: 0.0,
     };
     sim.world.borrow_mut().ai_disabled_global = disabled.0;
+    sim.world.borrow_mut().sound_buffers = sound_buffers();
     // How many cels each surface's material has, so `SurfaceAnim` knows where to wrap. The runtime
     // has no file access, so the loader hands the counts over once.
     // `GetInvMax` needs the same table's `max` column, or a powerup's "is there room" guard compares
@@ -31477,6 +31478,19 @@ fn sound_gain() -> f32 {
     } else {
         env_f32("BK_VOLUME", AUDIO_GAIN).clamp(0.0, 1.0)
     }
+}
+
+/// `DAT_0054a680`, the mixer's buffer cap: the player's `numChannels` over its static 16, read once
+/// a run as `jkGuiSound_Startup` (`0x410d70:16`) does at `Main_Startup` (`0x401000:103`). A
+/// negative value is none, as in the engine, where `DAT_0054a680 <= DAT_00836be8`
+/// (`sithSoundMixer_sub_4DD3F0` `0x4dd3f0:17`) then holds for an empty mixer with nothing to free.
+fn sound_buffers() -> usize {
+    static BUFFERS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        gamepath::num_channels()
+            .unwrap_or(runtime::Runtime::DEFAULT_SOUND_BUFFERS as i32)
+            .max(0) as usize
+    });
+    *BUFFERS
 }
 
 /// The default master gain: the engine's own mixer scale (`snd::FINAL_SCALE` 0.75), so the mix is
