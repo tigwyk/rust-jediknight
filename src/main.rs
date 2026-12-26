@@ -29638,6 +29638,7 @@ fn ambient_follows_view(
     let here = ambience.last_sector.unwrap_or(player.body.sector);
     ambience.last_sector = Some(player.body.sector);
     let wanted = sim
+        .as_deref()
         .map(|sim| sim.world.borrow().sector_ambient.get(&(here as i32)).cloned())
         .unwrap_or_default()
         .or_else(|| world.level.sectors.get(here).and_then(|s| s.sound.clone()));
@@ -29705,6 +29706,10 @@ fn ambient_follows_view(
         if let Ok(mut sink) = sinks.get_mut(chan.entity) {
             sink.set_volume(Volume::Linear(chan.volume * sound_gain()));
         }
+    }
+    // The sector loop holds a mixer buffer, which the mixer's cap counts (`sithSoundMixer_sub_4DD3F0`).
+    if let Some(sim) = sim.as_deref() {
+        sim.world.borrow_mut().ambient_playing = ambience.playing.is_some();
     }
 }
 

@@ -15756,3 +15756,37 @@ in a shell with no `BK_*` variable set (`route-gate.ps1`, which runs the audio a
 as prerequisites): route gate 0 failures (oracle PASS, retail prefix 2 mismatches of 342); the
 audio and encounter gates pass as its prerequisites (encounter 0 drifts, 0 failures). No oracle
 moved. PR #269, stacked on #254 to #268.
+
+## The mixer plays at most sixteen sounds at once (backlog, tier 1 second pass)
+
+**The engine.** `sithSoundMixer_sub_4DD3F0` (`0x4dd3f0`) runs for every new channel before its
+buffer is played. While fewer than `DAT_0054a680`, 16, buffers are in play (`DAT_00836be8`,
+`:17`) it takes one. At the cap it searches the channel table from the mark `DAT_00836c04` to its
+end and then, once, from the start (`:19-73`) for a channel whose buffer flag `0x20000` is set and
+whose flags carry none of `0x301`, the loop bit, `0x100` and `0x200` (`:25`); it resets and
+releases that buffer, frees the channel and returns its slot (`:26-62`), and moves the mark past
+it (`:63`). Still at the cap, it answers 0 and the caller plays nothing (`:76-78`); in
+`sithSoundMixer_Update`'s sector arm that stops the new loop and leaves the channel `None`
+(`0x4dc2f0:125-143`).
+
+**The port.** `Runtime::take_sound_buffer` is the take: the timed channels (`SoundChannel`, which
+now carries the handle and the flags it was played with) within their wav's length or looping,
+plus the sector loop through `ambient_playing`, which `ambient_follows_view` sets; at the cap the
+first channel with `flags & 0x301 == 0` from `sound_victim_mark` on is released and the mark set
+past it, and with none the take fails. `push_sound_channel` runs it before any channel is taken,
+so the cog `PlaySound*` answers 0, a class row is not queued and a shot is not pushed. Two things
+are the port's own: a one-shot the port has no wav length for ends at once, and the sector loop's
+own take of a buffer is not modelled.
+
+**Teeth.** `the_mixer_plays_sixteen_sounds_at_once_and_frees_the_first_freeable`: sixteen
+one-shots play and the seventeenth frees the first, the eighteenth the next; a sector loop takes
+the last buffer; sixteen loops refuse the seventeenth sound and free nothing, and so do sixteen
+`0x100` rows; fifteen loops and one one-shot lose the one-shot.
+
+**Not heard.** No windowed run was started, and no capped fight was listened to.
+
+**Checks.** Tests: 726 pass (725 and the new one). `--quicksave` passes headless. Headless, in a
+shell with no `BK_*` variable set (`route-gate.ps1`, which runs the audio and encounter gates as
+prerequisites): route gate 0 failures (oracle PASS, retail prefix 2 mismatches of 342); the audio
+and encounter gates pass as its prerequisites (encounter 0 drifts, 0 failures). No oracle moved.
+PR #270, stacked on #254 to #269.
