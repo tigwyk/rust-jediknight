@@ -15179,3 +15179,54 @@ mover's (`004dba60:56-59`).
 (oracle PASS, retail prefix 2 mismatches of 342); audio gate 1 drift, 0 failures, the same
 `ambient_vol` at tick 180 as before; encounter gate 0 drifts, 0 failures. **Not heard on screen.**
 The three gates cover level 1's route: the other levels' short rows are unheard by any gate.
+
+## The status bar reads the bins and the super words (backlog, tier 1 second pass)
+
+**The engine.** `jkHud_Draw` (`0x407c10:104-220`) reads a player's status in this order, for a thing
+of type 10. The battery, bin `0xd`, `ftol` and held to 0..200, picks the frame of `stBat.bm` at
+`(mips - 1) * v / 200` (`:105-121`). The field light, `IsInventoryActivated(player, 0x2a)`, picks the
+frame of `stFieldLite.bm` (`:122-128`). The force pool, bin `0xe`, `ftol` and held to 0..400, picks
+the frame of `stFrc.bm` at `(400 - v) * (mips - 1) / 400`, unless the player's surge word is set,
+when the one frame of `stFrcSuper.bm` takes its place (`:130-155`). The shields, bin `0x3c`, fill
+`stShield.bm` and a number in `ArmorNum.sft`, or in `ArmorNumsSuper.sft` while the super-shield word
+is set (`:156-178`). The health, `ftol` and held under `ftol` of its ceiling, fills `stHealth.bm` and
+a number in `HelthNum.sft`, or in `ArmorNumsSuper.sft` under the same word (`:176-203`). The ammo is
+a number in `AmoNums.sft`, or in `AmoNumsSuper.sft` while the third word is set (`:204-220`); it is
+`ftol` of the weapon mode's bin, not below 0, and -999 for a mode with no bin or an unregistered one
+(`jkHud_GetWeaponAmmo`, `0x408cc0:26-37`).
+
+The three words belong to `jkSetSuperFlags`, `jkClearSuperFlags` and `jkGetSuperFlags`
+(`LAB_0040a970`, `0040a9e0`, `0040aa50`; Ghidra made no file for them, so they were read in the
+disassembly): a mask whose bit 1, 2 and 4 each set one word. `jkHud_Draw` reads them from
+`DAT_0085b79c[player]` (bit 1, the ammo font), `DAT_0085b7a0[player]` (bit 2, the shield and health
+font) and `DAT_0085b7a4[player]` (bit 4, the force meter's frame). The shipped scripts set bit 4
+(`cog_pow_crossbow`, `cog_pow_keyyellow`, `cog_pow_strifle`) and bit 1 (`cog_pow_power`). None sets
+bit 2.
+
+**The port.** `Hud` had a field for every reading, and `health_follows_damage` wrote `health`,
+`shields` and `ammo` alone, rounding where the engine truncates. So the force meter sat at 200 of
+400 and the battery at 100 of 200 through a whole level, the lamp never lit, and no font swapped.
+`Runtime::hud_readings` is the reader: each bin through `inventory_amount`, which is
+`sithInventory_GetInventory`'s registered-bin rule, then `ftol` and the engine's clamp; the health
+held under `ftol` of its ceiling; the lamp from `is_inventory_activated(0x2a)`, the function the
+`IsInventoryActivated` verb now shares; and the three words from `super_flags`. The system copies
+them into the HUD when one changes. The ammo number prints `ftol` of its bin, not below 0, and an
+unregistered bin is the `:::` marker. `number_font` names each number's font: its own, until bit 2
+puts the shield and health numbers in `ArmorNumsSuper.sft` or bit 1 puts the ammo number in
+`AmoNumsSuper.sft`.
+
+**Teeth.** `the_status_bar_reads_the_bins_and_the_super_words`: an unregistered bin reads 0; 250
+reads 200 and 123.9 reads 123; the lamp is the activated bit of a registered bin; `jkSetSuperFlags(7)`
+sets the three words and `jkClearSuperFlags(5)` leaves bit 2; a thing at 150 under a ceiling of 120
+reads 120. `a_super_word_swaps_its_number_font` holds the three fonts and their two swaps.
+
+**Seen.** `--hud` composes the status bar headlessly from `Hud::default()`. A throwaway line of
+readings in that path, reverted before the commit, showed the new states on the canvas: with bit 1
+set the ammo number drew in `AmoNumsSuper.sft`'s yellow, the lamp drew lit, the battery bar took 30
+of 200 and the force arc 90 of 400. The live values were **not seen on screen**: `--shot` needs a
+window, and no windowed run was started.
+
+**Checks.** Tests: 709 pass (707 and the two new ones). Headless, in a shell with no `BK_*`
+variable set (`route-gate.ps1`, which runs the audio and encounter gates as prerequisites): route
+gate 0 failures (oracle PASS, retail prefix 2 mismatches of 342); audio gate 1 drift, 0 failures;
+encounter gate 0 drifts, 0 failures.
