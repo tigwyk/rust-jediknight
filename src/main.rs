@@ -1865,7 +1865,7 @@ fn main() {
         // key by bin (`jkHudInv_Draw` `0x4094a0:27-66`).
         hud.carried = vec![21, 41, 46];
         let mut canvas = ui::Canvas::new(640, 480);
-        hud::draw(&mut canvas, &gobs, &palette, &hud);
+        hud::draw(&mut canvas, &hud::Art::load(&gobs), &palette, &hud);
         // The message area: `jkStringOutput`/`jkPrintUNIString` compose a line and this draws it where
         // the engine does. `BK_HUD_MESSAGE` is a capture aid, so the line can be seen and hashed
         // without a window — the same role `BK_HUD_TINT` plays for a screen effect.
@@ -5683,13 +5683,14 @@ fn main() {
             // A white palette: the canvas stores palette *indices*, so a zeroed palette would read as
             // black whatever was drawn.
             let palette = [[255u8, 255, 255]; 256];
-            hud::draw_selected(&mut canvas, &gobs, &palette, &shown, None, false);
+            let art = hud::Art::load(&gobs);
+            hud::draw_selected(&mut canvas, &art, &palette, &shown, None, false);
             let lit_pixels = |canvas: &ui::Canvas| {
                 canvas.rgba.chunks(4).filter(|p| p[3] != 0).count()
             };
             let plain = lit_pixels(&canvas);
             let mut canvas = ui::Canvas::new(ui::CANVAS[0] as u32, ui::CANVAS[1] as u32);
-            hud::draw_selected(&mut canvas, &gobs, &palette, &shown, Some(0), true);
+            hud::draw_selected(&mut canvas, &art, &palette, &shown, Some(0), true);
             let lit = lit_pixels(&canvas);
             println!(
                 "use-item: the inventory strip draws {plain} pixel(s) unselected and {lit} with a selection"
@@ -14808,6 +14809,8 @@ struct UiAssets {
     /// The engine's fonts in `text_type` order: `small0`, `small1`, `med0`, … `FLTitle`.
     fonts: Vec<sft::Font>,
     palette: [[u8; 3]; 256],
+    /// The status bar's art, read once (`jkHud_Open`, `jkHudInv_LoadItemRes`) for every frame's draw.
+    hud: hud::Art,
 }
 
 /// The screen-space UI: a 640x480 canvas drawn on a quad in front of the camera. The
@@ -15009,6 +15012,7 @@ fn setup_overlay(
             .unwrap_or_default(),
         fonts: load_fonts(&gobs, &screens),
         palette,
+        hud: hud::Art::load(&gobs),
     });
 
     // One quad, sized to the **overlay** camera's frustum at half a unit out, so the 640x480
@@ -15398,7 +15402,7 @@ fn refresh_overlay(
         // the status bar's item tile and gauges sit over the arm the measurement is about.
         None if std::env::var_os("BK_NO_HUD").is_none() => hud::draw_selected(
             &mut overlay.canvas,
-            &gobs.0,
+            &assets.hud,
             &assets.palette,
             &hud,
             Some(inv_selected),
@@ -26628,7 +26632,7 @@ fn health_follows_damage(
     world: Option<Res<World>>,
     player: Option<ResMut<Player>>,
     ammo_bin: Option<Res<AmmoBin>>,
-    archives: Option<Res<Archives>>,
+    ui_assets: Res<UiAssets>,
     mut overlay: Option<ResMut<Overlay>>,
 ) {
     let (Some(sim), Some(mut player), Some(world)) = (sim, player, world) else { return };
@@ -26725,7 +26729,7 @@ fn health_follows_damage(
             (rt.time * 1000.0) as u64,
             rt.cur_item,
             rt.cur_power,
-            &|class| archives.as_deref().map_or(0, |gobs| hud::bracket_cells(&gobs.0, class)),
+            &|class| ui_assets.hud.bracket_cells(class),
             &mut *rt,
         );
         if draw != overlay.hud.slot_draw {
