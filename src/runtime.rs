@@ -8725,6 +8725,13 @@ impl Runtime {
         if self.local_player() != Some(thing) && !path_mover {
             return true;
         }
+        if std::env::var_os("BK_SOUND_TRACE").is_some() {
+            eprintln!(
+                "sound: thing {thing} is heard to {:.2} at {} ms",
+                max_radius * AI_AWARE_SOUND_SCALE,
+                self.game_clock.as_millis()
+            );
+        }
         self.sith_ai_awareness_create_transmitting_event(sector, pos, 0, max_radius * AI_AWARE_SOUND_SCALE, Some(thing));
         true
     }

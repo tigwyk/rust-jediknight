@@ -12,6 +12,9 @@
 //! column is the engine event that triggers it (`create`, and further event names
 //! in larger tables). Several rows may share an event: the engine picks one at
 //! random, which is why a blaster hit has both `ShotHit02.wav` and friends.
+//!
+//! The columns after the wav are optional. `sithSoundClass_LoadEntry` (`004e67d0:62-65`)
+//! gives every row flag `0x40`, radii 0.5 and 2.5 and volume 1.0 before it reads them.
 
 use crate::rows::fields;
 
@@ -39,7 +42,8 @@ pub const REAR_PAN: f32 = 0.3;
 pub fn fade(distance: f32, min_radius: f32, max_radius: f32) -> f32 {
     let span = max_radius - min_radius;
     // `minRadius == maxRadius` makes the engine's own ramp multiplier 0, so such a sound
-    // never fades at all — it is audible at every distance (475 of the install's 1976 entries).
+    // never fades at all — it is audible at every distance (88 of the install's 1976 entries
+    // say their radii so; the short rows take the loader's defaults, which fade).
     if span <= 0.0 {
         return 0.0;
     }
@@ -75,14 +79,18 @@ pub fn parse(text: &str) -> Vec<Entry> {
         if f.len() < 2 || !f[1].to_ascii_lowercase().ends_with(".wav") {
             continue;
         }
+        // `sithSoundClass_LoadEntry` (`004e67d0:62-65`) gives every row flag `0x40`, radii 0.5 and
+        // 2.5 and volume 1.0 before it reads the optional columns (`:66-78`: the flags from the
+        // third token, then a radius and the volume each). A column that is missing or unreadable
+        // keeps its default. 387 of the install's 1976 rows stop at two or three tokens.
         let num = |i: usize, d: f32| f.get(i).and_then(|v| v.parse().ok()).unwrap_or(d);
         out.push(Entry {
             event: f[0].to_ascii_lowercase(),
             wav: f[1].to_string(),
-            playflags: u32::from_str_radix(f.get(2).unwrap_or(&"0").trim_start_matches("0x"), 16)
-                .unwrap_or(0),
-            min_radius: num(3, 0.0),
-            max_radius: num(4, 0.0),
+            playflags: u32::from_str_radix(f.get(2).unwrap_or(&"40").trim_start_matches("0x"), 16)
+                .unwrap_or(0x40),
+            min_radius: num(3, 0.5),
+            max_radius: num(4, 2.5),
             max_volume: num(5, 1.0),
         });
     }
@@ -136,5 +144,31 @@ mod tests {
         assert_eq!(rows[0].playflags, 0);
         assert_eq!((rows[0].min_radius, rows[0].max_radius), (0.1, 1.5));
         assert!((rows[0].max_volume - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_short_row_takes_the_engines_defaults() {
+        // `sithSoundClass_LoadEntry` (`004e67d0:62-65`): flag `0x40`, radii 0.5 and 2.5 and volume
+        // 1.0 stand until a column replaces them. Two and three tokens are 387 shipped rows; an
+        // unreadable flag is not replaced.
+        let rows = parse(
+            "startmove\t09PipesDetatch.wav\n\
+             moving\t\t00ConveyorAmb02.wav\t0x0001\n\
+             stopmove\t\tFunicularStop01.wav\tbogus\t\t1.0\n",
+        );
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            (rows[0].playflags, rows[0].min_radius, rows[0].max_radius, rows[0].max_volume),
+            (0x40, 0.5, 2.5, 1.0)
+        );
+        assert_eq!(
+            (rows[1].playflags, rows[1].min_radius, rows[1].max_radius, rows[1].max_volume),
+            (0x1, 0.5, 2.5, 1.0)
+        );
+        assert_eq!((rows[2].playflags, rows[2].min_radius, rows[2].max_radius), (0x40, 1.0, 2.5));
+        // At the default radii a sound is whole inside 0.5, half gone at 1.5 and gone at 2.5.
+        assert_eq!(volume(1.0, 0.5, 0.5, 2.5, 1.0), FINAL_SCALE);
+        assert!((volume(1.0, 1.5, 0.5, 2.5, 1.0) - 0.5 * FINAL_SCALE).abs() < 1e-6);
+        assert_eq!(volume(1.0, 2.5, 0.5, 2.5, 1.0), 0.0);
     }
 }
