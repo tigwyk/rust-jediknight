@@ -16339,3 +16339,80 @@ identical replays; the unit tests, 732 passed; the harness's self-check accepts 
 record's data rows are byte-identical to the capture (`cmp`). Nothing under `src/` changed its
 behaviour: the one edit there is a test, so level 1's gate and the chain gates of levels 3, 4 and
 6 were not run again.
+
+## A headless replay draws through the engine's view, and a positional loop is no longer culled by it (#285)
+
+**The engine.** A script's `sighted` message is sent the first time the renderer draws the thing
+the script is on. `sithRender_RenderThing` (`0x4c8070:18-25`) sends message 9 to a thing whose
+flags carry `0x400`, clears the AI word's `0x1000` of an actor, and latches `0x100000`. Which
+things are drawn is the renderer's own test: `sithRender_RenderThings` (`0x4c7be0`) clips each
+thing's sphere with `rdClip_SphereInFrustrum`, through a camera whose horizontal angle is 90
+degrees (`rdCamera_SetFOV`'s `0x42b400000`, cited above `vertical_fov` in `src/main.rs`). The
+sound mixer has no such test. `sithSoundMixer_PlaySoundThing` (`0x4dba60:34-47`) refuses a call
+only beyond its maximum radius, and the loop flag `0x1` lifts even that;
+`sithSoundMixer_TickPlayingSound` (`0x4dc790:96-107`) releases a playing sound when the listener
+passes that radius. Neither reads whether a sector is drawn.
+
+**The port.** Two things stood between a headless replay and those rules.
+
+The camera. Bevy computes a camera's `clip_from_view` only for a render target it can resolve
+(`camera_system`, bevy_render 0.20.0), and a headless run has no window, so the matrix stayed the
+identity. `cull_sectors` drew through it: a thing was on screen when it lay within about a metre
+of the eye, so `sighted` reached its script when the player touched the thing, and an actor woke
+only then. That is the divergence recorded on #106 on 28 November, the sighting of 8t88 at 20.42
+s headless against 16.27 s windowed. The world camera is now born with the engine's view:
+`engine_projection()` gives it the engine's angle for 640x480, the window `retail-capture.ps1`
+runs the game in, and `engine_projection_camera()` writes the matrix Bevy would have computed for
+it. A windowed run recomputes the matrix from its own window on its first frame, as it did
+before. Level 1's route now sights 8t88 between ticks 972 and 1008, from the top of the ramp;
+the windowed run's 16.27 s is tick 976.
+
+The loop cull. Since #14 (`5bdbb1b`, 9 November), `play_script_loops` and the audio trace's
+sample dropped a positional loop whose source sector was not in the drawn set. The engine has no
+such rule, and the silence it was written for, the bar's `00rumbleamb01` at the spawn, is the
+loop's own maximum radius, which the next lines of the same function already applied. With the
+camera alone fixed, that cull would have silenced the loop from the door segment's pose, with the
+player's back to the bar. The cull is removed from both places and `drawn_sectors` with it;
+`cull_sectors`'s doorway test calls `doorway_on_screen` instead of carrying its own copy.
+
+**What moved.** Each oracle below is a plain copy of the trace its gate wrote. No retail fixture
+was touched.
+
+- Level 1's route: `goal_bin100` 1 to 3 at ticks 1008 to 1260 and `level_end` 0 to 1 at 1188 to
+  1440, the sighting above. `y` at ticks 1296 to 1512 and `vel_y` at 1296 and 1332:
+  `01_endlevel.cog`'s `StopThing` (`0x502c40`, through `sithPhysics_ResetThingMovement`
+  `0x4f61a0`) now lands while the body waits at the upper door, where before it landed mid-stride
+  at tick 1296 and left the body 0.31 short of its rest (16.1774 against 16.4898). `sounds` at
+  ticks 1008 to 1404: the actors by the door wake when they are first drawn (`0x4c8070:22-24`),
+  so their scripted walks and footsteps are heard where before they stayed dormant.
+- Level 1's audio: `sounds` at ticks 216, 252, 288, 324, 432, 576, 612 and 684, and a schedule of
+  47 one-shots against 44. The audio route replays with the AI on, and the troopers and the
+  ReeYees by the door now act when the player's view reaches them: shots and flesh hits move by a
+  few ticks through the fight, `pistol-1.wav` is heard at tick 288, and the ReeYees' call moves
+  from tick 612 to 576.
+- Level 1's door audio: unchanged in the end. The camera alone moved its `ambient` at ticks 36 to
+  144; the cull's removal put it back.
+- Level 2's route and chain: `ambient` and `ambient_vol` at ticks 36 to 216 of the route (6 rows)
+  and 2016 to 3024 of the chain (29 rows), `00wind03.wav` at 0.5 and at 0.6 replaced by
+  `CrowEngineWhine02.wav` at 1.0 and at 0.85 rising to 1.5. The ship's loop is in range by
+  distance and is the louder loop channel, which is what retail's `ambient` column names (the loop
+  channel with the largest gain, and its script volume; `retail-capture.ps1`).
+- Level 4's chain: `ambient` and `ambient_vol` at ticks 144 to 216, none to `LtSaberLp01.WAV` at
+  1.0, the player's own saber hum.
+- Level 3's chain, level 6's chain and the encounter's oracles: unchanged.
+
+**Teeth.** `a_camera_without_a_window_is_born_with_the_engine_s_view` holds the matrix: 90 degrees
+horizontally at any depth and three quarters of that vertically at 4:3, where the identity puts
+the same points at 2 and 3.
+
+**Not heard, not seen.** No windowed run. The match with the windowed sighting is by the clock of
+a run made on 28 November at another commit, not of a fresh one.
+
+**Checks.** Headless, in a shell with no `BK_*` variable set, on the release build of this branch:
+733 unit tests; `route-gate.ps1` on level 1, 12 passed, 0 failures, with its two prerequisites
+(the audio gate 1 drift and 0 failures, the encounter gate 0 drifts and 0 failures); the chain
+gates of levels 2, 3, 4 and 6, 11 passed and 0 failures each; `route-gate.ps1 -Manifest
+tools/parity/routes/level2-manifest.tsv`, 11 passed, 0 failures. What retail still reports on
+level 1 is what it reported before this change: `sector` 339 against 349 at ticks 36 and 72 of the
+route, `ambient_vol` 0.600 against 0.300 at tick 180 of the audio route, and the door fight's
+settled health 22.0 against 22.3.

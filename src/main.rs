@@ -51,6 +51,7 @@ use bevy::mesh::{Indices, Mesh, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow, WindowResolution};
 use bevy::camera::visibility::RenderLayers;
+use bevy::camera::ComputedCameraValues;
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use surface::{
     SURFFLAG_CEILING_SKY, SURFFLAG_SKY, SurfaceBatches, SurfaceLook, SurfaceScene,
@@ -18350,9 +18351,7 @@ fn sample_audio_state(
     body: &runtime::PlayerBody,
     leaving: usize,
     ambience: Option<&Ambience>,
-    collisions: Option<&Collision>,
     world: Option<&World>,
-    cams: &Query<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>,
     log: &mut Option<ResMut<AudioLog>>,
 ) -> SampledAudio {
     let (music, music_volume, loops) = {
@@ -18370,13 +18369,6 @@ fn sample_audio_state(
         body.pos.y,
         body.pos.z + PLAYER_RADIUS,
     ];
-    // Retail mixes a 3D sound only while its source is in the active sector set: the bar's
-    // `00rumbleamb01` (a positional loop on thing 220) is silent at the level start and audible once
-    // the player reaches the bar. Portal reachability from the player's sector is that set's safe half.
-    let visible: Option<Vec<usize>> = collisions.map(|c| {
-        let rt = sim.world.borrow();
-        drawn_sectors(&c.0, rt.gates(), body.sector, cams)
-    });
     let mut ambient: Option<(String, f32)> = None;
     // Retail starts from a zero gain and only replaces it when a loop is **audible**; a positional
     // loop beyond its `maxDist` is silent and does not name the ambience (`00rumbleamb01` at spawn).
@@ -18391,12 +18383,6 @@ fn sample_audio_state(
         }
     }
     for (l, live) in &loops {
-        if let (Some(visible), Some(p)) = (visible.as_ref(), l.pos) {
-            let source = collisions.and_then(|c| c.0.sector_at(p, 0.2));
-            if !source.is_some_and(|s| visible.contains(&s)) {
-                continue;
-            }
-        }
         let fade = match l.pos {
             Some(p) if l.max_radius > l.min_radius => {
                 let d = ((p[0] - listener[0]).powi(2)
@@ -18455,9 +18441,7 @@ fn audio_trace_sample(
     player: Option<Res<Player>>,
     sim: Option<Res<Sim>>,
     ambience: Option<Res<Ambience>>,
-    collisions: Option<Res<Collision>>,
     world: Option<Res<World>>,
-    cams: Query<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>,
     mut last_sector: Local<Option<usize>>,
     mut log: Option<ResMut<AudioLog>>,
 ) {
@@ -18484,9 +18468,7 @@ fn audio_trace_sample(
         &player.body,
         leaving,
         ambience.as_deref(),
-        collisions.as_deref(),
         world.as_deref(),
-        &cams,
         &mut log,
     );
     write_audio_trace_row(
@@ -23115,9 +23097,7 @@ fn thing_clip_radius(rt: &runtime::Runtime, world: Option<&World>, index: usize)
 }
 
 /// Is a portal's polygon in front of the eye and on screen? `sithRender_SectorPortals` admits the
-/// room behind a doorway only while the doorway itself is on screen. The audio cull reuses the same
-/// rule: retail mixes a 3D sound only while its source room is drawn, which is why the bar's
-/// `00rumbleamb01` positional loop is silent from the level's spawn corridor.
+/// room behind a doorway only while the doorway itself is on screen.
 fn doorway_on_screen(clip_from_world: Mat4, verts: &[[f32; 3]]) -> bool {
     let (mut in_front, mut min_x, mut max_x, mut min_y, mut max_y) =
         (false, f32::MAX, f32::MIN, f32::MAX, f32::MIN);
@@ -23133,25 +23113,7 @@ fn doorway_on_screen(clip_from_world: Mat4, verts: &[[f32; 3]]) -> bool {
         min_y = min_y.min(y);
         max_y = max_y.max(y);
     }
-    in_front && max_x >= -1.0 && min_x <= 1.0 && max_y >= -1.0 && min_y <= 1.0
-}
-
-/// The rooms retail would have drawn from `seed`: the portal walk, with each doorway admitted only
-/// while it is on screen. Falls back to the unfiltered walk when there is no camera.
-fn drawn_sectors(
-    solids: &collide::LevelGeometry,
-    gates: collide::Gates<'_>,
-    seed: usize,
-    cams: &Query<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>,
-) -> Vec<usize> {
-    let clip = cams
-        .iter()
-        .find(|(camera, _, _)| camera.order == 0)
-        .map(|(camera, transform, _)| camera.clip_from_view() * Mat4::from(transform.affine().inverse()));
-    match clip {
-        Some(clip) => solids.visible_sectors(&[seed], gates, &mut |verts| doorway_on_screen(clip, verts)),
-        None => solids.visible_sectors(&[seed], gates, &mut |_| true),
-    }
+        in_front && max_x >= -1.0 && min_x <= 1.0 && max_y >= -1.0 && min_y <= 1.0
 }
 
 fn cull_sectors(
@@ -23238,23 +23200,7 @@ fn cull_sectors(
         // the eye cannot be seen through at all (its room is behind the camera or beside it), and one
         // whose projected corners miss the viewport is off-screen. A doorway that straddles the eye
         // plane keeps its room — the test may only *add* a room, never hide one that shows.
-        let mut on_screen = |verts: &[[f32; 3]]| {
-            let (mut in_front, mut min_x, mut max_x, mut min_y, mut max_y) =
-                (false, f32::MAX, f32::MIN, f32::MAX, f32::MIN);
-            for v in verts {
-                let p = clip_from_world * Vec4::new(v[0], v[1], v[2], 1.0);
-                if p.w <= 0.0 {
-                    continue;
-                }
-                in_front = true;
-                let (x, y) = (p.x / p.w, p.y / p.w);
-                min_x = min_x.min(x);
-                max_x = max_x.max(x);
-                min_y = min_y.min(y);
-                max_y = max_y.max(y);
-            }
-            in_front && max_x >= -1.0 && min_x <= 1.0 && max_y >= -1.0 && min_y <= 1.0
-        };
+        let mut on_screen = |verts: &[[f32; 3]]| doorway_on_screen(clip_from_world, verts);
         let runtime = sim.as_deref().map(|s| s.world.borrow());
         let gates = runtime.as_ref().map(|rt| rt.gates()).unwrap_or_default();
         // The unfiltered walk first, exactly as before this round: it is the *baseline* set, and the
@@ -29888,8 +29834,6 @@ fn play_script_loops(
     sources: Option<Res<Assets<AudioSource>>>,
     mut panned: Option<ResMut<Assets<pan::PannedWav>>>,
     ambience: Option<Res<Ambience>>,
-    collisions: Option<Res<Collision>>,
-    cams: Query<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>,
     mut state: ResMut<LoopPlayers>,
     mut sinks: Query<&mut AudioSink>,
     placed: Option<Res<ListenerFrame>>,
@@ -29911,10 +29855,6 @@ fn play_script_loops(
             .map(|l| (l.clone(), rt.sound_volume.get(l.handle).copied().unwrap_or(l.volume)))
             .collect()
     };
-    let visible: Option<Vec<usize>> = collisions.as_ref().map(|c| {
-        let rt = sim.world.borrow();
-        drawn_sectors(&c.0, rt.gates(), player.body.sector, &cams)
-    });
     let listener = placed.as_deref().map_or_else(|| listener_frame(&player), |placed| placed.or_eye(&player));
     let rt = sim.world.borrow();
     let mut still: Vec<(String, Option<[f32; 3]>)> = Vec::new();
@@ -29926,12 +29866,6 @@ fn play_script_loops(
             (Some(thing), p) => rt.things.get(thing).map_or(p, |t| Some(t.pos)),
             (None, p) => p,
         };
-        if let (Some(visible), Some(p)) = (visible.as_ref(), pos) {
-            let source = collisions.as_ref().and_then(|c| c.0.sector_at(p, 0.2));
-            if !source.is_some_and(|s| visible.contains(&s)) {
-                continue;
-            }
-        }
         let water = under_water(&rt, l.thing.filter(|_| l.flags as u32 & snd::FIXED == 0), player.body.sector);
         let (distance, _, gain, pan_value) = channel_gain(pos, l.flags as u32, *live, l.min_radius, l.max_radius, listener, water);
         // Out of range the loop is silent and its player ends: `sithSoundMixer_TickPlayingSound`
@@ -30856,6 +30790,7 @@ fn setup(
                 println!("framing `{template}` at {target} (thing sector {}, room {room:?})", t.sector);
                 commands.spawn((
                     Camera3d::default(),
+                    engine_projection_camera(),
                     WorldCamera,
                     EngineFov,
                     engine_projection(),
@@ -30866,6 +30801,7 @@ fn setup(
                 println!("no thing with template `{template}`; using default view");
                 commands.spawn((
                     Camera3d::default(),
+                    engine_projection_camera(),
                     WorldCamera,
                     EngineFov,
                     engine_projection(),
@@ -30903,6 +30839,7 @@ fn setup(
         }
         commands.spawn((
             Camera3d::default(),
+            engine_projection_camera(),
             WorldCamera,
             EngineFov,
             engine_projection(),
@@ -31865,11 +31802,35 @@ const NEAR_PLANE: f32 = 0.015625;
 
 fn engine_projection() -> Projection {
     Projection::Perspective(PerspectiveProjection {
+        fov: vertical_fov(HARNESS_VIEWPORT.0 / HARNESS_VIEWPORT.1),
         near: NEAR_PLANE,
         far: 1000.0,
         ..default()
     })
 }
+
+/// The viewport a run without a window sees through: the harness runs retail in a 640x480 window
+/// (`tools/parity/retail-capture.ps1`), and the engine's camera takes its aspect from its window.
+const HARNESS_VIEWPORT: (f32, f32) = (640.0, 480.0);
+
+/// A `Camera` that already holds [`engine_projection`] at [`HARNESS_VIEWPORT`]. Bevy computes a
+/// camera's `clip_from_view` only for a render target it can resolve (`camera_system`), so a
+/// headless run, which has no window, kept the identity matrix, and `cull_sectors` drew through a
+/// one-metre box at the eye: `sighted` (`sithRender_RenderThing` `0x4c8070`) reached a script when
+/// the player came within its thing's radius, not when the thing came into view (#285). A windowed
+/// run recomputes this on its first frame from its own window.
+fn engine_projection_camera() -> Camera {
+    let mut projection = engine_projection();
+    projection.update(HARNESS_VIEWPORT.0, HARNESS_VIEWPORT.1);
+    Camera {
+        computed: ComputedCameraValues {
+            clip_from_view: projection.get_clip_from_view(),
+            ..default()
+        },
+        ..default()
+    }
+}
+
 /// Marks a camera whose projection is the engine's, so `engine_fov` keeps it in step with the window.
 #[derive(Component)]
 struct EngineFov;
@@ -31885,6 +31846,27 @@ fn engine_fov(
         if let Projection::Perspective(perspective) = projection.as_mut() {
             perspective.fov = fov;
         }
+    }
+}
+
+#[cfg(test)]
+mod engine_projection_camera_tests {
+    use super::engine_projection_camera;
+    use bevy::math::Vec4;
+
+    /// A run without a window sees through the engine's view: 90 degrees horizontally at any
+    /// depth (`rdCamera_SetFOV`'s `0x42b400000`), and three quarters of that vertically at the
+    /// harness's 4:3. The identity matrix a targetless camera otherwise keeps puts (2, 0, -4) at
+    /// x = 2 and (0, 3, -4) at y = 3.
+    #[test]
+    fn a_camera_without_a_window_is_born_with_the_engine_s_view() {
+        let clip = engine_projection_camera().clip_from_view();
+        let ndc = |x: f32, y: f32, z: f32| {
+            let p = clip * Vec4::new(x, y, z, 1.0);
+            (p.x / p.w, p.y / p.w)
+        };
+        assert!((ndc(2.0, 0.0, -4.0).0 - 0.5).abs() < 1e-4, "{:?}", ndc(2.0, 0.0, -4.0));
+        assert!((ndc(0.0, 3.0, -4.0).1 - 1.0).abs() < 1e-4, "{:?}", ndc(0.0, 3.0, -4.0));
     }
 }
 
@@ -32622,7 +32604,6 @@ fn route_replay(
     mut player: Option<ResMut<Player>>,
     solids: Option<Res<Collision>>,
     ambience: Option<Res<Ambience>>,
-    cams: Query<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>,
     mut log: Option<ResMut<AudioLog>>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -32686,9 +32667,7 @@ fn route_replay(
                 &player.body,
                 sector_before,
                 ambience.as_deref(),
-                Some(solids),
                 world.as_deref(),
-                &cams,
                 &mut log,
             ),
             None => SampledAudio {
