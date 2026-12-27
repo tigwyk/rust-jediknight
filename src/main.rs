@@ -13172,6 +13172,7 @@ fn main() {
         )
         .insert_resource(TriggerCount::default())
         .init_resource::<ControlFrame>()
+        .init_resource::<CameraSector>()
         .init_resource::<CommandLine>()
         .init_resource::<ListenerFrame>()
         // A hard frame budget runs whatever else is happening, menu open or not: a gate that forgets to
@@ -13213,7 +13214,7 @@ fn main() {
                     cull_sectors.before(deliver_cog_messages).before(deliver_thing_messages),
                     rebuild_surfaces,
                     sky_follows_camera,
-                    ambient_follows_view,
+                    ambient_follows_view.after(camera_sector_follows_focus),
                     play_exit,
                 )
                     .run_if(no_screen_open),
@@ -13272,6 +13273,7 @@ fn main() {
                         .after(sith_update)
                         .after(play_requested_sounds)
                         .after(music_follows_scripts)
+                        .after(camera_sector_follows_focus)
                         .before(ambient_follows_view),
                     queue_next_level,
                 )
@@ -13288,6 +13290,7 @@ fn main() {
                 // after the key system ran, and the press is lost for the rest of the replay.
                 route_replay.before(read_controls).before(use_key),
                 goal_probe.after(sith_update).before(place_camera).before(cull_sectors),
+                camera_sector_follows_focus.after(sith_update),
             )
                 .run_if(no_screen_open),
         )
@@ -13298,7 +13301,11 @@ fn main() {
                 .run_if(no_screen_open),
         )
         .add_systems(Update, sound_channels_follow_their_fades.after(play_requested_sounds).run_if(no_screen_open))
-        .add_systems(Update, (play_script_loops.after(play_requested_sounds),).run_if(no_screen_open))
+        .add_systems(
+            Update,
+            (play_script_loops.after(play_requested_sounds).after(camera_sector_follows_focus),)
+                .run_if(no_screen_open),
+        )
         .add_systems(Update, palette_tint_pass.run_if(no_screen_open))
         .add_systems(Update, save_probe.before(quick_save).run_if(no_screen_open))
         .add_systems(Update, save_slots_probe)
@@ -18364,11 +18371,8 @@ fn sample_audio_state(
             .collect();
         (rt.music, rt.music_volume, loops)
     };
-    let listener = [
-        body.pos.x,
-        body.pos.y,
-        body.pos.z + PLAYER_RADIUS,
-    ];
+    // The ear the port's own mixer listens from when it placed no camera (`listener_frame`).
+    let listener = [body.pos.x, body.pos.y, body.pos.z + body.eye];
     let mut ambient: Option<(String, f32)> = None;
     // Retail starts from a zero gain and only replaces it when a loop is **audible**; a positional
     // loop beyond its `maxDist` is silent and does not name the ambience (`00rumbleamb01` at spawn).
@@ -18442,6 +18446,7 @@ fn audio_trace_sample(
     sim: Option<Res<Sim>>,
     ambience: Option<Res<Ambience>>,
     world: Option<Res<World>>,
+    camera: Res<CameraSector>,
     mut last_sector: Local<Option<usize>>,
     mut log: Option<ResMut<AudioLog>>,
 ) {
@@ -18461,8 +18466,9 @@ fn audio_trace_sample(
     }
     // The sample grid lands one frame after a console `warp`; retail's row on that grid point still
     // names the room being left, so this sample uses the *previous* frame's sector.
-    let leaving = last_sector.unwrap_or(player.body.sector);
-    *last_sector = Some(player.body.sector);
+    let listening = camera.listening_sector(current_camera(Some(&sim)), player.body.sector);
+    let leaving = last_sector.unwrap_or(listening);
+    *last_sector = Some(listening);
     let state = sample_audio_state(
         &sim,
         &player.body,
@@ -29702,6 +29708,74 @@ fn ambient_player(source: Handle<AudioSource>) -> (AudioPlayer, PlaybackSettings
     (AudioPlayer::new(source), PlaybackSettings { mode: PlaybackMode::Loop, volume: Volume::Linear(0.0), ..default() })
 }
 
+/// `sithCamera_Startup`'s entries by slot, each one's type word (`0x4c4de0:11-19`): the
+/// first-person camera, the external one, one the game never makes current, the orbit camera, the
+/// death camera and the mounted one. A seventh slot is never built, so its word is 0.
+const CAMERA_TYPES: [u32; 7] = [1, 4, 8, 0x20, 0x40, 0x80, 0];
+
+/// The current camera's sector word ([`collide::Solids::camera_sector_word`]), which
+/// `sithSoundMixer_Update` reads in place of the player's sector (`0x4dc2f0:32-35`), and the
+/// listener's water state with it (`sithSoundMixer_UpdatePlayingSoundPosition` `0x4dd190:73`,
+/// `:80`). At level 1's spawn the player's sector is 349 from the first steps, where the word holds
+/// 339, and retail's ambience stays at 339's 0.30 where the body's sector fades it to 349's 0.40.
+#[derive(Resource)]
+struct CameraSector {
+    /// Each entry's vector at `+0x58` (`param_1 + 0x16`): the origin until a sweep stops on something.
+    stop: [[f32; 3]; 7],
+    /// Each entry's word 6, the sector.
+    sector: [usize; 7],
+    /// Set by the first update: until then no word holds a sector.
+    placed: bool,
+}
+
+impl Default for CameraSector {
+    fn default() -> Self {
+        Self { stop: [[0.0; 3]; 7], sector: [0; 7], placed: false }
+    }
+}
+
+impl CameraSector {
+    /// The current camera's word: the body's sector until the first update has set one.
+    fn listening_sector(&self, slot: usize, body_sector: usize) -> usize {
+        if self.placed { self.sector[slot.min(6)] } else { body_sector }
+    }
+}
+
+fn current_camera(sim: Option<&Sim>) -> usize {
+    sim.map_or(0, |sim| sim.world.borrow().current_camera)
+}
+
+/// `sithDrawScene` updates the current camera alone (`0x4c4d30:15`), after the tick.
+fn camera_sector_follows_focus(
+    sim: Option<Res<Sim>>,
+    player: Option<Res<Player>>,
+    solids: Option<Res<Collision>>,
+    mut camera: ResMut<CameraSector>,
+) {
+    let (Some(sim), Some(player), Some(solids)) = (sim, player.as_deref(), solids.as_deref()) else {
+        return;
+    };
+    let rt = sim.world.borrow();
+    let slot = rt.current_camera.min(6);
+    let (focus_sector, focus_pos) = match rt.camera_focus_thing() {
+        Some(thing) => match rt.things.get(thing) {
+            Some(focus) => (usize::try_from(focus.sector).unwrap_or(player.body.sector), focus.pos),
+            None => return,
+        },
+        None => (player.body.sector, player.body.pos.to_array()),
+    };
+    let sector = solids.0.camera_sector_word(
+        CAMERA_TYPES[slot],
+        focus_sector,
+        focus_pos,
+        &mut camera.stop[slot],
+        rt.gates(),
+    );
+    let Some(sector) = sector else { return };
+    camera.sector[slot] = sector;
+    camera.placed = true;
+}
+
 /// The sector ambience, `sithSoundMixer_Update`'s arm (`0x4dc2f0:22-207`): the sector the camera is
 /// in picks the loop (`:22-29`); a change to another loop, or to none, fades the old one out at
 /// twice its volume a second and frees it at 0 (`:50-80`, `:111-143`), while the new one starts at 0
@@ -29714,6 +29788,7 @@ fn ambient_follows_view(
     sim: Option<Res<Sim>>,
     player: Option<Res<Player>>,
     mut ambience: ResMut<Ambience>,
+    camera: Res<CameraSector>,
     mut sinks: Query<&mut AudioSink>,
 ) {
     let (Some(world), Some(player)) = (world, player) else { return };
@@ -29729,16 +29804,17 @@ fn ambient_follows_view(
     let now = sim.as_deref().map(|sim| sim.world.borrow().time).unwrap_or(0.0);
     let dt = ambience.clock.map_or(0.0, |last| (now - last).max(0.0));
     ambience.clock = Some(now);
-    // The engine starts a sector's `SOUND` loop on a sector **entry**. The sector the level starts in
-    // is not an entry: level 1's start sector names `01cantinaband02.wav` in the JKL, yet retail's
-    // capture is silent there until the body leaves and comes back.
+    // The engine starts a sector's `SOUND` loop on a sector **entry**, and the start sector counts
+    // as one: level 1 opens in 339, and retail's capture reads its `01cantinaband02.wav` at 0.300
+    // from tick 0.
     // `SectorSound` may have replaced the sector's ambient: the script's override wins over the
     // level's own (`sithSoundMixer_SetSectorAmbientSound` writes the sector itself).
     // Retail's console `warp` takes effect on the **next** frame, so the sample on the warp's grid
-    // point still sees the room the body is leaving. Apply the body's sector one frame late, which
+    // point still sees the room the body is leaving. Apply the camera's word one frame late, which
     // is the same phase: `audio_trace_sample` runs before this system.
-    let here = ambience.last_sector.unwrap_or(player.body.sector);
-    ambience.last_sector = Some(player.body.sector);
+    let listening = camera.listening_sector(current_camera(sim.as_deref()), player.body.sector);
+    let here = ambience.last_sector.unwrap_or(listening);
+    ambience.last_sector = Some(listening);
     let wanted = sim
         .as_deref()
         .map(|sim| sim.world.borrow().sector_ambient.get(&(here as i32)).cloned())
@@ -29834,6 +29910,7 @@ fn play_script_loops(
     sources: Option<Res<Assets<AudioSource>>>,
     mut panned: Option<ResMut<Assets<pan::PannedWav>>>,
     ambience: Option<Res<Ambience>>,
+    camera: Res<CameraSector>,
     mut state: ResMut<LoopPlayers>,
     mut sinks: Query<&mut AudioSink>,
     placed: Option<Res<ListenerFrame>>,
@@ -29857,6 +29934,7 @@ fn play_script_loops(
     };
     let listener = placed.as_deref().map_or_else(|| listener_frame(&player), |placed| placed.or_eye(&player));
     let rt = sim.world.borrow();
+    let listening = camera.listening_sector(rt.current_camera, player.body.sector);
     let mut still: Vec<(String, Option<[f32; 3]>)> = Vec::new();
     let mut out_of_box = Vec::new();
     for (l, live) in &loops {
@@ -29866,7 +29944,7 @@ fn play_script_loops(
             (Some(thing), p) => rt.things.get(thing).map_or(p, |t| Some(t.pos)),
             (None, p) => p,
         };
-        let water = under_water(&rt, l.thing.filter(|_| l.flags as u32 & snd::FIXED == 0), player.body.sector);
+        let water = under_water(&rt, l.thing.filter(|_| l.flags as u32 & snd::FIXED == 0), listening);
         let (distance, _, gain, pan_value) = channel_gain(pos, l.flags as u32, *live, l.min_radius, l.max_radius, listener, water);
         // Out of range the loop is silent and its player ends: `sithSoundMixer_TickPlayingSound`
         // releases the buffer when the distance passes the radius (`0x4dc790:96-107`) and the loop
@@ -32604,6 +32682,7 @@ fn route_replay(
     mut player: Option<ResMut<Player>>,
     solids: Option<Res<Collision>>,
     ambience: Option<Res<Ambience>>,
+    camera: Res<CameraSector>,
     mut log: Option<ResMut<AudioLog>>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -32616,7 +32695,7 @@ fn route_replay(
     }
     // The sector a sample on this frame's grid point names: retail's `coords` row on a warp still
     // reports the room being left, so the audio state is sampled against the pre-warp sector.
-    let sector_before = player.body.sector;
+    let sector_before = camera.listening_sector(current_camera(sim.as_deref()), player.body.sector);
     if let Some(warp) = plan.warp_at(tick)
         && let Some((at, yaw)) = warp.at
     {
