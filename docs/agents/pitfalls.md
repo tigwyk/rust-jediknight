@@ -166,6 +166,12 @@ each conversion: `fldcw [0x860802]` (round down), `[0x860804]` (truncate), `[0x8
   floors under it in the level's `World sectors`. At the west end of `02narshadda`'s spawn ledge a
   walkway 0.3 wide runs beside a wedge-shaped sector with no floor, and a yaw along its edge turned
   on 0.01 of y. Aim a leg at the middle of a walkway, never along its edge.
+- A camera without a window keeps the identity. Bevy computes `clip_from_view` only for a camera
+  whose render target resolves, so `BK_HEADLESS=1` leaves it untouched, and anything that reads the
+  camera's planes (`cull_sectors`, so `sighted` and which rooms are drawn) sees a one-metre box at
+  the eye unless the camera is born with its matrix (`engine_projection_camera`). The first
+  `BK_CULL_TRACE=1` line of a replay says how many sectors the frustum holds: 19 was the identity,
+  454 the engine's view.
 
 ## 7. When the decomp does not answer the question
 
