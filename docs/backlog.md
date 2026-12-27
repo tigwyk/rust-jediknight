@@ -373,8 +373,34 @@ port has no netcode, so these are gaps only if multiplayer is wanted.
   `GetSurfaceNormal`, `GetSurfaceVertexPos`), `vectortest`. They are in `Res2.gob` and placed nowhere.
 - `GetFaceLightMode` (`0x5008a0`): `Runtime::call` answers it and no route names it, so a script's call
   would answer `0`. No shipped script calls it; the tool lists it last.
+- `jkPlayer_renderSaberTwinkle` (`0x405720`): every 40 ms it asks `sithTemplate_GetTemplate` for
+  `_twinkle`, a template neither the engine's defaults nor any shipped `.dat` or `.jkl` defines (the
+  levels define `+twinkle`, `sprite=twinkle.spr`), so retail would pass 0 to `sithThing_CreateThingAtPos`,
+  which would then read address `0xc`. Its only caller, `jkPlayer_renderSaberWeaponMesh` (`0x405520`),
+  reaches it when the saber's flag `0x20` is clear and the word at `DAT_008319a8 + 0x2b8` lacks
+  flag `2`.
+- `jkPlayer_ResetPowers` (`0x406990`, bins 21 to 34 cleared) and `jkHud_Tally` (`0x4091c0`): reached
+  from the multiplayer setup and the multiplayer HUD only.
+- `jkHud_idk_time` (`0x4090a0`): a second close of the chat mode (`DAT_00553e94`, cleared as
+  `jkHud_Close` `0x407980` and `jkHud_SendChat` `0x408e50` clear it) that no function calls by name.
 - Software renderer (`rdClip`, `rdActive`, `std3D`), DirectPlay and DSS sync, Win32 and GOB plumbing:
   replaced by Bevy or not needed.
+
+## Tier 1, third pass: a census of the engine's functions
+
+Every function in `decomp/INDEX.txt` (2459) was checked for its address in `src/`: 507 are cited. All
+from `0x4c0000` up, the engine and the verb bodies, are. The 857 uncited from `0x402000` to
+`0x47595f` are the shell, replaced by Bevy or not needed (the menus `jkGui*`, startup and shutdown,
+GOB and resource loading, DirectPlay and `jkDSS`, the Smacker cutscenes and credits, the dev
+console's drawing, the options `jkGame_Screenshot`, `_Gamma` and `_Screensize*`, the platform's
+`std*`, `rd*` and `std3D`), and the gameplay functions read under "Checked and not gaps" above.
+What the census leaves open:
+
+| Item | Engine | Size |
+|---|---|---|
+| The player's file is not read. `jkPlayer_ReadConf` reads `player.<name>.plr`: `version`, `diff` (clamped 0 to 2), `fullsubtitles`, `disablecutscenes`, `rotateoverlaymap`, then through `sithWeapon_ReadConf` the weapon options `autopickup`, `autoswitch`, `autoreload` and their multiplayer twins, each a bit mask (`jkGuiGameplay_Show` `0x41c220` shows the bits). With no file the engine keeps `sithWeapon_InitDefaults` (`0x4d3430`): auto pickup 1, auto switch 3, auto reload 0, which are the port's answers to `GetAutoPickup`, `GetAutoSwitch` and `GetAutoReload`. No such file is on this machine, so a retail capture here ran on the defaults | `jkPlayer_ReadConf` `0x404ea0`, `sithWeapon_ReadConf` `0x4d6430` | S |
+| A thing's and a face's light and texture modes and the headlight, the first bullet of "Read, not ported": the port has no render state for them | `rdActive_BuildSpans` `0x44be00`, the verb bodies `SetThingLightMode` to `SetThingCurTexMode` | M |
+| A per-thing thrust, the third bullet: `SetThingThrust` is absent and answers `0.0`; the engine's movers write the word it names | `SetThingThrust` `0x504540`, `sithPhysics_UpdateThingPhysics` `0x4f6270` | M |
 
 ## Read, not ported
 
