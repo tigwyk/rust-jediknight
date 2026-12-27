@@ -1,0 +1,9 @@
+# 06bbarons spawn walk (issue #7, "What remains" 3). A port oracle only: no retail capture grades it.
+# The plan stands at the level's own start for 1.2 s, holds forward for 3.6 s and stands for 1.2 s, on
+# the 36-tick sample grid. It holds what a load of the level produces: its things, cogs, music and
+# ambience at the spawn, and the first collisions met walking straight ahead. The `warp` row is an
+# anchor: it names tick 0 and moves nothing.
+warp	spawn	-	-	-	-
+wait	72
+input	216	1	0
+wait	72

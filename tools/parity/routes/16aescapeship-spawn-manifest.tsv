@@ -1,0 +1,9 @@
+# 16aescapeship spawn walk manifest (issue #7). The keys are documented in `level1-manifest.tsv`.
+#
+# No `retail` row: the port oracle is port-side evidence, a regression net for the level's load and its
+# first seconds, not parity.
+level	16aescapeship
+plan	tools/parity/routes/16aescapeship-spawn-route.tsv
+port	tools/parity/routetrace/16aescapeship-spawn-port.tsv
+provenance	tools/parity/routes/16aescapeship-spawn-provenance.tsv
+mechanics	walk	floor	collision	audio state
