@@ -371,7 +371,7 @@ Files:
 | `tools/parity/routetrace/level1-route-retail.tsv` | Retail-derived reference, one row every 600 ms (36 ticks). Provenance is in the file header. |
 | `tools/parity/routetrace/level1-route-port.tsv` | The port's committed oracle, produced by the replay. |
 | `tools/parity/routes/level1-manifest.tsv` | Level 1's route manifest: the trace's cog watches and events, the exit evidence below, both fixtures, the provenance file and the prerequisite gates. |
-| `tools/parity/routes/level2-manifest.tsv`, `level2-route.tsv`, `level2-route-provenance.tsv`, `routetrace/level2-route-port.tsv` | Level 2's spawn walk (watches door cog 2). No retail prefix, so its oracle is port-side evidence and the gate prints `SKIP  retail`. |
+| `tools/parity/routes/level2-manifest.tsv`, `level2-route.tsv`, `level2-route-provenance.tsv`, `routetrace/level2-route-port.tsv` | Level 2's route: nine legs from posed warps, from the spawn ledge over the two tiers and the ramp to the data disc, along the lower corridor, through the first door (used and crossed) and on from three `walkplayer` placements. Watches door cog 2 and `02_endlevel.cog`'s `gotdisk`. No retail prefix until the capture below is committed, so until then its oracle is port-side evidence and the gate prints `SKIP  retail`. |
 | `tools/parity/route-gate.ps1` | The gate, driven by `-Manifest` (default level 1): replay twice (identical bytes), check the manifest's own evidence (level 1: use names things 4 and 47, `door0_opened` latches after the use, the body crosses the leaf, `goal_bin100` = 3, `level_end` = 1), assert the trace spans the whole plan (sample count and final tick) and carries the audio columns with no `-`, compare to the committed port fixture, reject a trace with one position moved 0.25 units, match a retail prefix (when the manifest names one) within the epsilon **the fixture states** (`# epsilon <units>`; `-Epsilon` overrides it) over the rows **before** the manifest's port-only warp (level 1: `exit_door`), check the mechanic provenance below, and run the manifest's prerequisite gates (level 1: `audio-gate.ps1` and `encounter-gate.ps1`; `-SkipPrereqs` for iteration). |
 | `tools/parity/routes/level1-route-provenance.tsv` | Issue #14 AC2: every mechanic the route exercises names its engine function, decomp address, port symbol and source. A `deviated` row names its deviation-ledger entry in `docs/porting-roadmap.md`; the route gate verifies it. |
 
@@ -451,6 +451,29 @@ that requires `--replay`). The route measures movement and cog state, so the can
 part of it: it used to kill retail's player (100/100 to 0/0 between ticks 180 and 252) while the
 port survived, which made every later bar a guaranteed mismatch. Combat parity is the door
 encounter's job, and ordinary play keeps the AI.
+
+**Capturing another level's route.** The route trace's columns after the eleven fixed ones come from
+the manifest (`-RouteManifest`, default level 1's): its `watch` rows are read with one `cogstatus`
+per cog after each leg's warp, at each leg's end and after each `use`, its `latch` rows turn 1 once
+any variable they name reads nonzero, and its `bin` rows read the player's inventory bins on every
+row. Level 1's manifest gives the 21 columns the harness wrote before the manifest drove them. The
+plan must be one the harness can run, and the harness refuses any other before it touches the
+console: no `yaw`, `pitch` or `fire` row (a warp's yaw is the only turn), every `input` and `wait`
+a multiple of 36 ticks, and every posed `warp` row in level 1's seven tab-separated fields (the
+name, an empty column, then x, y, z and the yaw: the port's replay drops empty fields, the harness
+does not). Run the self-check before the capture, then the capture on a level-start row (no pose),
+booted by its Debug level number (the self-check also says whether the plan runs; a plan that does not is a note, since level 1's default carries its port-only exit):
+
+```
+pwsh -NoProfile -File tools/parity/retail-capture.ps1 -RouteManifestSelfCheck -RouteManifest tools/parity/routes/level2-manifest.tsv -RoutePlan tools/parity/routes/level2-route.tsv
+pwsh -NoProfile -File tools/parity/retail-capture.ps1 -Shots tools/parity/shots.tsv -Only level2_route -StartLevel 2 -RouteWalk -RoutePlan tools/parity/routes/level2-route.tsv -RouteManifest tools/parity/routes/level2-manifest.tsv -RouteName level2-route-retail
+```
+
+The run writes `target/parity/routetrace/level2-route-retail.tsv`. To commit it, copy it to
+`tools/parity/routetrace/`, give it a header in the style of `level1-route-retail.tsv` whose
+`# epsilon` is one sample's travel at the level's measured walk speed, add the `retail` row to the
+manifest naming the plan's last warp (`end`), and read the gate's `DRIFT` lines against the decomp.
+The retail trace has no audio columns: those are the audio route's (`-AudioRoute`).
 
 **The exit segment (issue #15)** appends the level's own way to 8t88 to those four legs. It starts at
 tick 684 — the frozen retail fixture's own last sample — with a port-only warp, so the gate grades

@@ -148,6 +148,11 @@ each conversion: `fldcw [0x860802]` (round down), `[0x860804]` (truncate), `[0x8
   another level's file.
 - A bash path in a variable that a Windows program reads is not translated. `CARGO_TARGET_DIR=/g/GameDev/...`
   built into `G:\g\GameDev\...`. Write `G:/GameDev/...` for cargo, the exe and PowerShell.
+- A route plan is read by two parsers. The port's replay drops empty fields, so a `warp` row with six
+  works there; retail's `-RouteWalk` splits on tabs and reads x as the fourth field, so the same row
+  is misread. Write every posed `warp` row as level 1's: the name, an empty column, then x, y, z and
+  the yaw. `-RouteManifestSelfCheck` says whether the plan runs, and the capture itself refuses the
+  rest at the route's start, before any console traffic.
 
 ## 7. When the decomp does not answer the question
 

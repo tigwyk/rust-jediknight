@@ -16189,3 +16189,50 @@ chains: 0 failures and 11 checks passed each, the events reading level 2 `gotdis
 `deadyees` 4.000, `level_end` 1; level 3 `goal_done2` 1.000; level 4 `endthelevel` 1.000,
 `playonce` 1.000; level 6 `played` 1.000. Level 1's gate is this tree's, 0 failures (#278). No
 retail fixture was touched.
+
+## Level 2 gets a route retail can run, and the route harness reads its manifest
+
+**The engine.** Nothing is ported: the change is in the parity tooling, so that retail can grade a
+second level. The route measures `sithControl_PlayerMovement` (`0x4d8a00`) and
+`sithPhysics_UpdatePlayerPhysics` (`0x4f6860`) on level 2's spawn ledge, its two tiers and the ramp
+down to the data disc, `sithCollision_MoveThing` (`0x4e7950`) and its thing search
+(`sithCollision_SearchForThingCollisions`, `0x4e8430`) at the closed door a hold stops on,
+`sithPlayerActions_Activate` (`0x4fc0a0`) on that door, and `pow_datadisk.cog`'s `touched:`, which
+`02_endlevel.cog` answers with `gotdisk`.
+
+**The port.** `tools/parity/routes/level2-route.tsv` replaces the seven-sample spawn walk with nine
+legs, each a posed warp and a held-forward walk: the ledge (walkplayer placement 0) west over
+sectors 22, 36, 38, 35 and 39; the 1.8 tier east; the step down to the 0.8 tier; the ramp through
+107 and 108 into the disc's sector 109; placement 1's lower corridor through 86, 100 and 101; a
+warp south of door thing 50 where `use` opens the leaf and the next hold walks north through it;
+and placements 3, 4 and 189. Every leg is a whole number of 600 ms segments and no row is a `yaw`
+or a `fire`, because retail's `-RouteWalk` turns the body only through a warp's yaw. The manifest
+watches door cog 2 and cog 44's `gotdisk`, carries bin 45, and its evidence is the use naming thing
+50, `door2_opened` latching after it, and the body passing `y -17.135`. The port oracle is
+regenerated because the plan moved: 34 rows, 782 fields. Nothing in `src/` changed.
+
+`retail-capture.ps1 -RouteWalk` had level 1's cogs and columns in its code (`cogstatus 0` and
+`11`, `door0_opened`, bin 100). Its route trace now takes `-RouteManifest` (default level 1's) and
+builds its columns from the manifest's `watch`, `latch` and `bin` rows (`Read-JkRouteManifest`,
+`Read-JkInventoryBin`); level 1's manifest gives the same 21 columns in the same order.
+`Assert-JkRoutePlan` runs before any console traffic and refuses a plan the harness would misread:
+a six-field warp row (the port drops empty fields and takes x from the third, the harness reads the
+fourth), a tick count that is not a multiple of 36, or a `yaw`, `pitch` or `fire` row.
+`-RouteManifestSelfCheck` prints the columns, says whether `-RoutePlan` is a plan the trace can
+run, and exits without resolving retail. `shots.tsv` gains
+the pose-less row `level2_route`, the level's own start for the `-RouteWalk` row check.
+
+**Teeth.** Level 2's route gate: 11 checks passed, 0 failures, over the regenerated oracle. The
+self-check: level 1's manifest gives the 21 columns the frozen fixture has; level 2's gives 16; a
+latch on an unwatched column fails closed. `Assert-JkRoutePlan` accepts this plan and the four legs
+of level 1's that retail captured, and refuses a six-field copy of this plan and level 1's full
+plan at its first `yaw` row. `Invoke-JkRouteTrace` run against stubs with this manifest and plan
+wrote 34 rows on the port's own ticks, reading only `cogstatus 2` and `cogstatus 44`, with
+`gotdisk`, `door2_status`, the `door2_opened` latch and the bin in the manifest's columns.
+
+**Not heard, not seen.** No retail run: the capture is the owner's to start. No windowed run of the
+port.
+
+**Checks.** Headless, in a shell with no `BK_*` variable set, on the release build of this tree:
+`route-gate.ps1 -Manifest tools/parity/routes/level2-manifest.tsv`, 11 passed, 0 failures. The
+harness parses (`[System.Management.Automation.Language.Parser]`, 0 errors).
