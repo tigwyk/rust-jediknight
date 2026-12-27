@@ -16532,3 +16532,36 @@ rows above), with its two prerequisites (the audio gate 1 drift, tick 108's name
 the encounter gate 0 drifts and 0 failures, settled health 22.0 against 22.3);
 `route-gate.ps1 -Manifest tools/parity/routes/level2-manifest.tsv`, 11 passed, 0 failures; the
 chain gates of levels 2, 3, 4 and 6, 11 passed and 0 failures each.
+
+## Port oracles for the twenty-nine levels that had no replay (issue #7, "What remains" 3)
+
+**What they are.** One spawn walk for every level file the gates did not touch: 06bbarons, 07yun,
+08escape88, 09fuelstation, 10cargo, 11gorc, 12escape, 14tower, 15maw, 16aescapeship, 16bescapeship,
+17asarris, 17bsarris, 18ascend, 19a, 19b, 20aboc, 20bboc, 21ajerec, 21bjerec, c1, c2, c3, m2, m4,
+m5, m10, m_boss15 and m_boss17. Each plan, `tools/parity/routes/<level>-spawn-route.tsv`, stands at
+the level's own start for 1.2 s, holds forward for 3.6 s and stands for 1.2 s, on the 36-tick
+grid: eleven rows. The manifest, `<level>-spawn-manifest.tsv`, names no retail prefix, so the
+oracle, `tools/parity/routetrace/<level>-spawn-port.tsv`, is port-side evidence, a regression net
+for what a load of the level produces; nothing in it says a value is the engine's. The provenance
+file carries the walk's rows (`sithControl_PlayerMovement`, `sithPhysics_UpdatePlayerPhysics`,
+`sithPhysics_FindFloor`, the three collision searches and `sithCollision_MoveThing`) and the audio
+state's, as level 2's does.
+
+**What a row holds.** The level's song (`music` 18 on 07yun, 30 on 17asarris, 0 on the multiplayer
+maps, which have none), the loop the spawn's sector names, the landing sound (`landbasic01.wav` at
+tick 36 in 23 of the 29) and the hold's footsteps (24), the body's pose and sector every 0.6 s, and
+the collisions that stop it. 07yun and 10cargo face a wall within 0.13 m; 12escape, 15maw,
+17bsarris, c2, m10 and m_boss15 walk more than 3.5 m, through one to five sectors.
+
+Two starts face a drop. 17asarris and m_boss17 are one map, and a 3.6 s hold carries the body off
+the start, down the slope of sector 30, over the edge at tick 216 and dead at tick 252. Their plans
+hold forward for 1.2 s and stop in the start sector.
+
+**Not.** The AI is off, as every route gate runs it. No scripted door, lift or fight is walked:
+that is a plan per level, shaped as level 2's was (#282), and none of these oracles is graded by
+retail.
+
+**Checks.** Headless, in a shell with no `BK_*` variable set, on the release build of this branch:
+`route-gate.ps1 -Manifest tools/parity/routes/<level>-spawn-manifest.tsv` for each of the
+twenty-nine, 10 passed, 0 failures, `SKIP retail`. The release build is the one the branch below
+this commit made; no source file changes here.

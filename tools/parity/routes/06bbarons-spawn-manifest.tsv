@@ -1,0 +1,9 @@
+# 06bbarons spawn walk manifest (issue #7). The keys are documented in `level1-manifest.tsv`.
+#
+# No `retail` row: the port oracle is port-side evidence, a regression net for the level's load and its
+# first seconds, not parity.
+level	06bbarons
+plan	tools/parity/routes/06bbarons-spawn-route.tsv
+port	tools/parity/routetrace/06bbarons-spawn-port.tsv
+provenance	tools/parity/routes/06bbarons-spawn-provenance.tsv
+mechanics	walk	floor	collision	audio state

@@ -1,0 +1,9 @@
+# 08escape88 spawn walk manifest (issue #7). The keys are documented in `level1-manifest.tsv`.
+#
+# No `retail` row: the port oracle is port-side evidence, a regression net for the level's load and its
+# first seconds, not parity.
+level	08escape88
+plan	tools/parity/routes/08escape88-spawn-route.tsv
+port	tools/parity/routetrace/08escape88-spawn-port.tsv
+provenance	tools/parity/routes/08escape88-spawn-provenance.tsv
+mechanics	walk	floor	collision	audio state
