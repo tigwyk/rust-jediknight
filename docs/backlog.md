@@ -144,8 +144,9 @@ Ordered by what a player notices. "Verified" means the port's code and the shipp
     `deactivated`; `Runtime::cur_item` is the slot. The press arm gates on the bin's wait clock,
     `playerInfo + bin * 0x18 + 0x9c`: `SetBinWait` (`0x4e1690` through `sithInventory_SetBinWait`
     `0x4d32f0`) sets it to `secWait + gameTime` on a registered bin, and the port's `setbinwait`
-    is that write. **Open in that function:** the per-bin keys (`0x2a + n`, one per bin with flag
-    `0x100`, from `sithInventory_KeybindInit` `0x4d3120`), which have no default DIK bind.
+    is that write. **Not ported, closed on 26 December:** the per-bin keys (`0x2a + n`, one per bin
+    with flag `0x100`, from `sithInventory_KeybindInit` `0x4d3120`), which have no default DIK bind;
+    the port has no controls menu to bind them in.
 12. **Difficulty** (ported). `--difficulty 0|1|2` sets `runtime::DIFFICULTY` (`DAT_008ee670`),
     which the loader's `thingflags` gate, `sithActor_SetDifficulty` `0x4ecb70` (an actor's health
     takes 0.8 on Easy, 1.2 on Hard, at level open) and `GetDifficulty` read. The per-difficulty AI
@@ -401,12 +402,14 @@ from `0x4c0000` up, the engine and the verb bodies, are. The 857 uncited from `0
 GOB and resource loading, DirectPlay and `jkDSS`, the Smacker cutscenes and credits, the dev
 console's drawing, the options `jkGame_Screenshot`, `_Gamma` and `_Screensize*`, the platform's
 `std*`, `rd*` and `std3D`), and the gameplay functions read under "Checked and not gaps" above.
-What the census leaves open:
+The census left three rows. All are closed: the thrust word by its writers, the other two by the
+owner's decision of 26 December. Nothing in this backlog is open; the multiplayer verbs of tier 3
+stay gaps only if multiplayer is wanted.
 
 | Item | Engine | Size |
 |---|---|---|
-| The player's file is not read. `jkPlayer_ReadConf` reads `player.<name>.plr`: `version`, `diff` (clamped 0 to 2), `fullsubtitles`, `disablecutscenes`, `rotateoverlaymap`, then through `sithWeapon_ReadConf` the weapon options `autopickup`, `autoswitch`, `autoreload` and their multiplayer twins, each a bit mask (`jkGuiGameplay_Show` `0x41c220` shows the bits). With no file the engine keeps `sithWeapon_InitDefaults` (`0x4d3430`): auto pickup 1, auto switch 3, auto reload 0, which are the port's answers to `GetAutoPickup`, `GetAutoSwitch` and `GetAutoReload`. No such file is on this machine, so a retail capture here ran on the defaults | `jkPlayer_ReadConf` `0x404ea0`, `sithWeapon_ReadConf` `0x4d6430` | S |
-| A thing's light and texture modes (`SetThingLightMode` to `SetThingCurTexMode`) and the headlight. A face's light mode is routed (`Runtime::call`'s `setfacelightmode`, `surface.rs`'s `light_modes`); the thing's modes have no render state, and the headlight is the software renderer's (`rdActive_BuildSpans` `0x44be00`). No shipped script calls the verbs | `rdActive_BuildSpans` `0x44be00`, the verb bodies `SetThingLightMode` to `SetThingCurTexMode` | M |
+| The player's file is not read. `jkPlayer_ReadConf` reads `player.<name>.plr`: `version`, `diff` (clamped 0 to 2), `fullsubtitles`, `disablecutscenes`, `rotateoverlaymap`, then through `sithWeapon_ReadConf` the weapon options `autopickup`, `autoswitch`, `autoreload` and their multiplayer twins, each a bit mask (`jkGuiGameplay_Show` `0x41c220` shows the bits). With no file the engine keeps `sithWeapon_InitDefaults` (`0x4d3430`): auto pickup 1, auto switch 3, auto reload 0, which are the port's answers to `GetAutoPickup`, `GetAutoSwitch` and `GetAutoReload`. No such file is on this machine, so a retail capture here ran on the defaults. Closed: the port has no options menus and none are wanted, so there is nothing to write the file and no name to find it by | `jkPlayer_ReadConf` `0x404ea0`, `sithWeapon_ReadConf` `0x4d6430` | closed |
+| A thing's light and texture modes (`SetThingLightMode` to `SetThingCurTexMode`) and the headlight. A face's light mode is routed (`Runtime::call`'s `setfacelightmode`, `surface.rs`'s `light_modes`); the thing's modes have no render state, and the headlight is the software renderer's (`rdActive_BuildSpans` `0x44be00`). No shipped script calls the verbs. Closed: nothing a script or a capture can see | `rdActive_BuildSpans` `0x44be00`, the verb bodies `SetThingLightMode` to `SetThingCurTexMode` | closed |
 | A thing's thrust, the third bullet: not a gap, the word's writers are filed under "Checked and not gaps" | `SetThingThrust` `0x504540` | closed |
 
 ## Read, not ported
