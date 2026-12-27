@@ -16416,3 +16416,119 @@ tools/parity/routes/level2-manifest.tsv`, 11 passed, 0 failures. What retail sti
 level 1 is what it reported before this change: `sector` 339 against 349 at ticks 36 and 72 of the
 route, `ambient_vol` 0.600 against 0.300 at tick 180 of the audio route, and the door fight's
 settled health 22.0 against 22.3.
+
+## The mixer listens through the camera's sector word, and level 1's three retail drifts are read from the code
+
+**The engine.** `sithSoundMixer_Update` reads the sector of the **current camera**, not of the
+player: `iVar5 = *(int *)(DAT_0082f104 + 0x18)` (`0x4dc2f0:32`), compared with the sector it
+handled last (`:33-34`). A change runs the underwater arm and the ambient arm, which retunes the
+sector's loop to the entered sector's volume when the sound is the same (`:81-110`, the clamp at
+1.5 being `_DAT_00522f74`). `DAT_0082f104` is the current camera (`sithCamera_SetCurrentCamera`
+`0x4c5420:19`). The listener's water state reads the same word
+(`sithSoundMixer_UpdatePlayingSoundPosition` `0x4dd190:73`, `:80`).
+
+That word, word 6 of the camera entry, is written in one place: `sithCamera_Update`
+(`0x4c56b0`), which `sithDrawScene` runs for the current camera alone (`0x4c4d30:15`). It is the
+sector a sweep 0.02 wide reaches from the focus's position (`:107`) toward the entry's own vector
+at `+0x58` (`param_1 + 0x16`). The first-person camera (type 1, `:54`, `:214-217`) and the
+mounted one (`0x80`, `:204`, `:213-215`) go through `sithCollision_FindSectorInRadius`; the
+external (4, `:111`, `:134-136`), orbit (`0x20`, `:154`, `:163-167`) and death (`0x40`, `:173`,
+`:200`) cameras through `sithCamera_SearchSectorInRadius` (`0x4c6050`), the death camera writing
+the vector itself first, `_DAT_005490a0` (0, 1, 1) normalised, times 0.2 (`:196-198`). Any other
+type keeps its word. The types are `sithCamera_Startup`'s, one per slot (`0x4c4de0:11-19`).
+
+The vector starts at the origin, since `sithCamera_NewEntry` (`0x4c52b0`) does not write it, and
+each sweep rewrites it to the point it stopped on (`0x4e71b0:37-49`, `0x4c6050:37-49`), while each
+adjoin crossing on the way moves the answer into the far sector (`0x4e71b0:52`, `0x4c6050:52`). A
+vector already inside the starting sector answers at once (`0x4e71b0:25`). So the word is sticky:
+the body can walk into the next room and leave the word behind, until it has moved far enough that
+the sweep toward the stored point is stopped on the far side of the doorway.
+
+**The port.** It read `player.body.sector` in four places: `ambient_follows_view`,
+`audio_trace_sample`, `route_replay`, and `play_script_loops`'s water state. They read
+`CameraSector` now, which `camera_sector_follows_focus` updates after each tick for the current
+camera, as `sithDrawScene` does. `collide::Solids::camera_sector_word` is the sweep above, by
+type, with the sticky vector kept per slot; `collide::Solids::camera_sector` is
+`sithCamera_SearchSectorInRadius`'s answer, with the engine's flags `0x2800`. The three samplers
+keep their one-frame-late phase: a sample names the word the previous frame's update wrote, which
+is the room retail's row on a warp's grid point shows. The audio sampler's ear is the port's own
+stand-in listener, `body.eye`, where it was the body's collision radius.
+
+**What moved.** Each oracle below is a plain copy of the trace its gate wrote. No retail fixture
+was touched.
+
+- Level 1's audio and route: `ambient` at tick 108, `01cantinaband02.wav` to `00rumbleamb01.wav`,
+  its `ambient_vol` 0.400 to 1.000, the loop's script volume, which is what retail's harness
+  prints for a loop channel; `ambient_vol` at tick 180, 0.600 to 0.400. At tick 108 the word is
+  still 339, the spawn sector, while the body is in 349, from tick 90 on the audio route: 339's
+  loop gains 0.225, and the bar's rumble loop (`00_PlayAmbient.cog`, volume 1.0, radii 0 and 3.5
+  once the verb has taken its tenth) gains 0.232 from an ear 2.42 m from its ghost, so it is the
+  louder channel. The word leaves 339 at tick 116: the sweep toward its stored stop, (−10.19,
+  −5.33, −1.10) on table 210's mesh in 339, is stopped by column 213 at (−10.15, −5.05) in 349,
+  0.2 m short of the doorway, and the stop moves there. Tick 180 is the frame before the cantina
+  warp: the body stands in 361 (0.60) and the word in 349 (0.40).
+- Level 2's route, 23 rows, each the word's sector where the row's body sector was read before:
+  ticks 756 and 792, none to `00techamb02.wav` at 1.000, the word in 261 from tick 289 to 829
+  while the body walked on into 148 at tick 724, the sweep back toward the stop (8.27, −17.22,
+  −3.55) crossing into 261 every frame; tick 828, the `disc` warp's row, the same word; tick 1008
+  and 1044, `00rumbleamb02.wav` to none, the word in 110 from tick 1004, a sector with no loop;
+  tick 1224, the `ramp` warp's row, 0.700 to 0.500, the word in 39 until tick 1259; tick 1260,
+  none to `00wind03.wav` at 0.700, the word in 61; tick 1296, `00rumbleamb02.wav` to
+  `00wind03.wav` at 0.300, the word in 63 from tick 1268; tick 1332 and 1368,
+  `00rumbleamb02.wav` to none, the word in 107 from tick 1326; tick 1440 and 1476, none to
+  `00rumbleamb02.wav` at 0.300, the word in 86 from tick 1369; tick 1584, `00wind03.wav` at 1.000
+  to `ForceFieldHum01.wav` at 1.500, the word in 631 from tick 1477 while the body had walked on;
+  ticks 1728 to 1800, `00wind03.wav` at 0.800 to none, the word in 529 from tick 1693 while the
+  body is in 520; ticks 1836 to 2052, `ambient_vol` 1.000 to 0.600, the word in 29 from tick
+  1801 while the body is in 22 and 36.
+- Level 2's chain, level 3's chain, level 4's chain, level 6's chain, the door audio and the
+  encounter: unchanged.
+
+**Retail's three drifts on level 1.**
+
+The audio rows at ticks 108 to 180. Retail's fixture reads `01cantinaband02.wav` at 0.300 there,
+and the port read 0.400, 0.400 and 0.600 before this change, 0.400 and 0.400 now within the gate's
+tolerance and tick 180's 0.600 gone. What the fixture cannot show is the word lagging: its first
+three seconds carry no footstep (`sounds` is empty from tick 36 to 144 and first carries
+`kwalk02.wav` at tick 180), so retail's body stood at the spawn and never left 339, and its rows
+are the same whether the mixer reads the body or the camera. Tick 108 differs in the name, and
+that is the pose: retail's ear stood 2.77 m from the rumble's ghost, where the loop
+gains 0.156 and the sector's 0.225 names the row; the port's route brings the ear to 2.42 m,
+where the loop gains 0.232 and names it.
+
+The route rows at ticks 36 and 72, `sector` 339 against 349. Retail's session ran 1.2 s of AI
+before `disableai on` arrived. `01_initialry.cog`'s startup walks the Rodian 207
+(`reeyeesbhgun`) off the spawn aisle, `AISetMovePos(joery, GetThingPos(pos1))`, and retail's body
+followed him through: x −10.25 at tick 36 and −9.84 at 72. The port's `--no-ai` holds 207 where the
+level places him, at (−10.27, −5.25) on the aisle, and the body is stopped by him at x −10.24
+until the route steers around at tick 108. It is the capture window, not a port defect: with the
+AI on, the port's audio route has the body in 349 at tick 90.
+
+The door fight's settled health, 22.0 against 22.3. Both land thirteen damage windows in the same
+order and empty the shields: retail's amounts are 11.4, 11.2, 11.3, 11.3, 12.2, 15.3, 18.2, 20.5,
+21.0, 11.3, 11.2, 11.4, 11.3 and the port's 11.3, 11.3, 11.3, 11.3, 12.2, 15.4, 18.0, 20.6,
+21.1, 11.3, 11.3, 11.3, 11.3. A bolt's damage is its template's constant, handed over unmodified
+(`0x4d48c0:87` and `:123`, `sithThing_DamageThing(target, bolt, bolt[0x4f], bolt[0x4d])`), and
+`sithThing_DamageThing` (`0x4cc7d0:14-35`) passes it to the thing's `damaged` message, which
+splits it between shields and health; there is no per-hit spread to port. Retail's bars are float
+sums printed to a tenth (`retail-capture.ps1:817`), so the single-hit windows read 11.2, 11.3 and
+11.4 for one bolt, and the port's own float sums print the same windows 11.3. The three tenths at
+the end are what thirteen such windows add up to, inside the encounter gate's tolerance, which is
+that noise (`encounter-gate.ps1:62-64`, `:94-96`). No rule was found that would move the port's
+last bar by three tenths, and a fixture printed in tenths cannot say whether one is missing.
+
+**Teeth.** `a_camera_s_sector_word_is_swept_toward_its_vector_and_the_vector_moves_to_where_it_stops`
+holds the rule in `src/collide.rs`: a vector inside the sector answers at once and is left alone;
+a vector beyond the wall is moved to where the sweep stopped, for the first-person and the
+external camera alike; type 8 has no case and keeps its word; the death camera's vector is its
+own.
+
+**Not heard, not seen.** No windowed run. Retail's audio session recorded no pose, so the stand
+at the spawn is read from its footstep column alone.
+
+**Checks.** Headless, in a shell with no `BK_*` variable set, on the release build of this branch:
+734 unit tests; `route-gate.ps1` on level 1, 12 passed, 0 failures, 1 drift (the two `sector`
+rows above), with its two prerequisites (the audio gate 1 drift, tick 108's name, and 0 failures;
+the encounter gate 0 drifts and 0 failures, settled health 22.0 against 22.3);
+`route-gate.ps1 -Manifest tools/parity/routes/level2-manifest.tsv`, 11 passed, 0 failures; the
+chain gates of levels 2, 3, 4 and 6, 11 passed and 0 failures each.

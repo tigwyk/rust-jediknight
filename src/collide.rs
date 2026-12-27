@@ -2572,6 +2572,65 @@ impl LevelGeometry {
         }
         (want, None)
     }
+
+    /// `sithCamera_SearchSectorInRadius`'s answer (`0x4c6050`): the sector a sweep of `radius` from
+    /// `focus` toward `to` reaches, each adjoin crossing moving it into the far sector (`:52`), and
+    /// `to` rewritten to where the sweep stops on something that is not a crossing (`:37-49`). The
+    /// pull of the camera itself is [`Self::camera_pull`]. The flags are the engine's, `0x2200 |
+    /// 0x800` (`:28-30`).
+    pub fn camera_sector(
+        &self, sector: usize, focus: [f32; 3], to: &mut [f32; 3], radius: f32, gates: Gates<'_>,
+    ) -> usize {
+        let mut dir = [to[0] - focus[0], to[1] - focus[1], to[2] - focus[2]];
+        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+        if len > 0.0 {
+            dir = dir.map(|v| v / len);
+        }
+        let mut search = CollisionSearch::new();
+        self.search_for_collisions(sector, None, focus, dir, len, radius, gates, 0x2800, &mut search);
+        let mut here = sector;
+        while let Some(record) = search.pop() {
+            match record {
+                CollisionRecord::Crossing { sector, .. } => here = sector,
+                CollisionRecord::Solid(hit) => {
+                    *to = [
+                        hit.distance * dir[0] + focus[0],
+                        hit.distance * dir[1] + focus[1],
+                        hit.distance * dir[2] + focus[2],
+                    ];
+                    return here;
+                }
+                CollisionRecord::Adjoin { .. } => {}
+            }
+        }
+        here
+    }
+
+    /// One update of a camera's sector word (`sithCamera_Update` `0x4c56b0`, for the camera that is
+    /// current: `sithDrawScene` calls it for that one alone, `0x4c4d30:15`). The word is swept, 0.02
+    /// wide, from the focus's position toward the entry's own vector at `+0x58`, which starts at the
+    /// origin (`sithCamera_NewEntry` leaves the zero it was built on, `0x4c52b0`) and is rewritten
+    /// where a sweep stops (`sithCollision_FindSectorInRadius` `0x4e71b0:25`, `:63`), so the sector
+    /// is sticky. By the entry's type word: the first-person camera (1) and the mounted one (`0x80`)
+    /// go through `FindSectorInRadius` (`:107`, `:213-217`); the external (4), orbit (`0x20`) and
+    /// death (`0x40`) cameras through `SearchSectorInRadius` (`:134-136`, `:163-167`, `:200`), the
+    /// death camera writing its vector first, `_DAT_005490a0` (0, 1, 1) normalised, times 0.2
+    /// (`:196-198`). Any other type has no case and keeps its word: `None`.
+    pub fn camera_sector_word(
+        &self, kind: u32, focus_sector: usize, focus: [f32; 3], word: &mut [f32; 3], gates: Gates<'_>,
+    ) -> Option<usize> {
+        match kind {
+            1 | 0x80 => Some(self.find_sector_in_radius(focus_sector, focus, word, 0.02, gates)),
+            4 | 0x20 => Some(self.camera_sector(focus_sector, focus, word, 0.02, gates)),
+            0x40 => {
+                let along = 0.2 / 2.0f32.sqrt();
+                *word = [0.0, along, along];
+                Some(self.camera_sector(focus_sector, focus, word, 0.02, gates))
+            }
+            _ => None,
+        }
+    }
+
     /// The sector a body at `pos` can actually stand in, and the floor it would land on.
     ///
     /// This is the criterion the spawn needs: the level's recorded sector for a thing can be a trigger
@@ -5411,6 +5470,40 @@ mod tests {
         let mut far = floor_state([0.26, -0.11, -0.88], Some(lip), 10);
         solids.find_floor(&mut far, 0.065, 0.12, Gates::default(), false);
         assert_eq!(far.attach, None, "0.11 past the edge neither the strip nor the floor 0.32 down is in reach");
+    }
+
+    /// `sithCamera_Update` (`0x4c56b0`) keeps a camera's sector word by sweeping 0.02 from the focus
+    /// toward the entry's own vector, which starts at the origin and is rewritten where the sweep
+    /// stops (`sithCollision_FindSectorInRadius` `0x4e71b0:25`, `:63`; `sithCamera_SearchSectorInRadius`
+    /// `0x4c6050:45`, `:52`). One room, so the word is the room and the vector shows the rule. A type
+    /// with no case keeps its word, and the death camera's own vector is (0, 1, 1) normalised, times
+    /// 0.2 (`0x4c56b0:196-198`).
+    #[test]
+    fn a_camera_s_sector_word_is_swept_toward_its_vector_and_the_vector_moves_to_where_it_stops() {
+        let solids = room();
+        let gates = Gates::default();
+        let mut word = [0.0; 3];
+        assert_eq!(solids.camera_sector_word(1, 0, [0.0, 0.0, 0.0], &mut word, gates), Some(0));
+        assert_eq!(word, [0.0; 3], "a vector inside the sector answers at once and is left alone");
+        let mut word = [40.0, 0.0, 0.0];
+        assert_eq!(solids.camera_sector_word(4, 0, [0.0, 0.0, 0.0], &mut word, gates), Some(0));
+        assert!(
+            word[0] > 1.0 && word[0] < 2.0 && word[1] == 0.0 && word[2] == 0.0,
+            "the external camera's sweep stopped at {word:?}"
+        );
+        let mut word = [40.0, 0.0, 0.0];
+        assert_eq!(solids.camera_sector_word(1, 0, [0.0, 0.0, 0.0], &mut word, gates), Some(0));
+        assert!(word[0] > 1.0 && word[0] < 2.0, "the first-person camera stops the vector too: {word:?}");
+        let mut word = [7.0, 7.0, 7.0];
+        assert_eq!(solids.camera_sector_word(8, 0, [0.0, 0.0, 0.0], &mut word, gates), None);
+        assert_eq!(word, [7.0, 7.0, 7.0], "type 8 has no case and keeps its word");
+        let mut word = [7.0, 7.0, 7.0];
+        assert_eq!(solids.camera_sector_word(0x40, 0, [0.0, 0.0, 0.0], &mut word, gates), Some(0));
+        let along = 0.2 / 2.0f32.sqrt();
+        assert!(
+            word[0] == 0.0 && (word[1] - along).abs() < 1e-6 && (word[2] - along).abs() < 1e-6,
+            "the death camera's vector is its own, inside the room, so no sweep rewrites it: {word:?}"
+        );
     }
 
     #[test]
