@@ -1,43 +1,78 @@
-# Level-2 route (issue #24; retail-graded from 2026-12-27). Nine legs from posed warps, each a
+# Level-2 route (issue #24; reshaped for retail on 2026-12-27). Legs from posed warps, each a
 # held-forward walk, written so that retail's `-RouteWalk` can run it: that harness turns the body
 # only through a warp's yaw and stops a hold on its 600 ms grid, so the plan has no `yaw` or `fire`
 # row, every `input` and `wait` is a multiple of 36 ticks, and every leg starts on its own floor.
-# A tick is the engine's own step (1/60 s). The poses are the positions retail's `coords` reports:
-# one attach height (0.120114) above the floor the body stands on. A warp row keeps level 1's seven
-# tab-separated fields (the name, an empty column, then x, y, z and the yaw): retail's harness reads
-# x as the fourth field, while the port's replay drops the empty fields first and takes it from the
-# third.
+# A tick is the engine's own step (1/60 s). A warp row keeps level 1's seven tab-separated fields
+# (the name, an empty column, then x, y, z and the yaw): retail's harness reads x as the fourth
+# field, while the port's replay drops the empty fields first and takes it from the third.
 #
-#   leg       pose                                            yaw    ticks  what it measures
-#   ledge     walkplayer placement 0, the level's own start  105    180    the spawn ledge (floor 2.9) west
-#                                                                         through sectors 22, 36, 38 and 35
-#                                                                         down onto the 1.8 tier (39)
-#   tier      the ledge walk's west stop pose                 -90    108    the 1.8 tier east, a straight hold
-#   north     the tier walk's east stop pose                 -39     72    toward the step down to the 0.8 tier (61)
-#   ramp      the 0.8 tier at the head of the ramp             90    108    down the ramp (107, 108) into the disc's
-#                                                                         sector 109: `pow_datadisk.cog` runs
-#                                                                         `touched:` when the body passes
-#                                                                         thing 15, and `02_endlevel.cog`
-#                                                                         (cog 44) sets `gotdisk`
-#   corridor  walkplayer placement 1                          -90    108    the lower corridor east (86, 100, 101)
-#   door      sector 261, south of door thing 50                0     72    the first door (`00_door.cog`, cog 2):
-#                                                                         `use` presses the player's ACTIVATE
-#                                                                         binding on the closed leaf, and the
-#                                                                         next hold walks north through it
-#   wp3       walkplayer placement 3                          -48     72    sectors 631, 13 and 1
-#   wp4       walkplayer placement 4                          -90     72    sectors 354 and 371, a step down
-#   wp189     walkplayer placement 189                          0     72    sector 520
+# Two parts. The legs before `end` are the retail-graded ones: the manifest's `retail` row names
+# `end`, so the gate grades every row up to it against the retail capture, and the rows after it are
+# the port's own. A retail-graded leg is shaped by what the first capture (`level2-route-retail-run1.tsv`)
+# showed of the harness:
+#   - the first sample after a warp carries two samples of travel (the harness pre-presses the key,
+#     then raises the window), so retail leads the port by 0.4 to 1.0 units for the rest of the leg;
+#   - the gate grades `sector` exactly, so every graded row must find both bodies in one sector:
+#     a graded leg crosses no sector boundary between where the port's sample and retail's sample
+#     fall, and ends against a wall or inside one wide sector;
+#   - between two samples retail's clock runs about 2.8 s more than the port's (the console read
+#     between holds), so nothing timed is graded: the pipe door past the disc (`02_pipedoor.cog`,
+#     3.0 s after the disc is touched) and the first door's auto-close belong to the port's part;
+#   - sector 33 (x 10.44 to 12.44 beside the tier, flags 0x50) and the ledge's east end (adjoin 77
+#     into sector 45, flags 0x1050) are death pits: falling into one restores the autosave, which
+#     reset the first capture's run twice. No graded leg reaches either.
 #
-# `tier` and `north` are two stops of the port's own spawn-to-disc walk (`level2-disc.tsv`, derived
-# from `--floor-at`/`--waypoints` probes); `ramp` and `door` are points of the same probe routes.
-# `end` is the resting pose of the `wp189` hold: the manifest's `retail` row names it, so the gate
-# grades every row before it against the retail capture and this row is the port's own.
+# The poses are the positions retail's `coords` reports, one attach height (0.120114) above the
+# floor the body stands on, with one exception. The harness warps the body 0.037 below a pose (the
+# eye offset) and reads it seconds later, after it has risen to its resting height; the port
+# replays a warp and samples at once, still 0.037 low. Over the spawn ledge's recess (sector 29,
+# floor 2.9) that 0.037 straddles the boundary of sector 22, so `ledge` is written one eye offset
+# above its `coords` height and both bodies read it resting in 22.
+#
+#   leg     pose                                      yaw   ticks  what it measures
+#   ledge   walkplayer placement 0, the level's start 105     72    the spawn ledge (floor 2.9) west: one
+#                                                                     graded row in sector 22
+#   tier    the tier's west wall                      -90     72    the 1.8 tier (39) east: one row
+#   tier_w  the tier, 1.7 units east of its west wall  90    144    the 1.8 tier west to the wall at x 8.10
+#   disc    the ramp corridor (108)                    90     72    west through 109 to the closed pipe door
+#                                                                     (thing 51): `pow_datadisk.cog` runs `touched:`
+#                                                                     and `02_endlevel.cog` (cog 44) sets `gotdisk`
+#   door    sector 261, south of door thing 50          0     72    the first door (`00_door.cog`, cog 2):
+#                                                                     the hold stops on the closed leaf and `use`
+#                                                                     opens it (the latch)
+#   end     the door approach's resting pose            0       -    the retail anchor
+#
+# The rows after `end` are the port's own evidence, the legs the first capture showed the gate
+# cannot grade but the port still replays: `cross` walks north through the opened door 50 (the
+# manifest's `cross` row); `pipe` waits out `02_pipedoor.cog`'s 3.0 s and walks through the pipe
+# door into sector 102; `north`, `ramp`, `corridor`, `wp3`, `wp4` and `wp189` are the step down
+# toward the 0.8 tier (61), the ramp (107, 108), the lower corridor (86, 100, 101) and three
+# `walkplayer` placements.
 #
 # kind	name		x		y		z		yaw_deg
-warp	ledge		10.798077	-11.982778	3.020114	105
-input	180	1	0
+warp	ledge		10.798077	-11.982778	3.057114	105
+input	72	1	0
 warp	tier		8.105000	-12.949100	1.920100	-90
-input	108	1	0
+input	72	1	0
+warp	tier_w		9.800000	-12.949100	1.920100	90
+input	144	1	0
+warp	disc		9.600000	-11.100000	-0.244000	90
+input	72	1	0
+warp	door		8.150000	-17.900000	-3.954900	0
+input	72	1	0
+use
+wait	36
+warp	end		8.150000	-17.230000	-3.955000	0
+wait	180
+warp	cross		8.150000	-17.900000	-3.954900	0
+input	72	1	0
+use
+wait	72
+input	72	1	0
+wait	36
+warp	pipe		9.600000	-11.100000	-0.244000	90
+input	288	1	0
+wait	36
 warp	north		9.799100	-13.034700	1.920100	-39
 input	72	1	0
 warp	ramp		10.400000	-11.300000	0.920100	90
@@ -45,12 +80,6 @@ input	108	1	0
 wait	36
 warp	corridor		5.450000	-16.499992	-3.629996	-90
 input	108	1	0
-warp	door		8.150000	-17.900000	-3.954900	0
-input	72	1	0
-use
-wait	72
-input	72	1	0
-wait	36
 warp	wp3		-0.550021	-11.600050	-2.979986	-48
 input	72	1	0
 wait	36
@@ -60,4 +89,3 @@ wait	36
 warp	wp189		7.574960	-1.600000	2.620114	0
 input	72	1	0
 wait	36
-warp	end		7.575000	-0.338000	2.570100	0

@@ -153,6 +153,14 @@ each conversion: `fldcw [0x860802]` (round down), `[0x860804]` (truncate), `[0x8
   is misread. Write every posed `warp` row as level 1's: the name, an empty column, then x, y, z and
   the yaw. `-RouteManifestSelfCheck` says whether the plan runs, and the capture itself refuses the
   rest at the route's start, before any console traffic.
+- A retail capture is another session, not another replay. After every warp its first sample carries
+  two samples of travel (the key is pre-pressed, then the window is raised), between two samples its
+  clock runs about 2.8 s more than the port's (the console read), and it reads a warp after the body
+  has settled where the port samples at once. A leg the gate grades row by row must keep both bodies
+  in one sector on every row (`sector` is exact), so it ends against a wall or inside one wide
+  sector; anything timed stays after the anchor warp. Read the level's `World sectors` for flags
+  with 0x40 first: a fall into one restores retail's autosave, and every later row is a new session
+  (`level2-route-retail-run1.tsv` lost two legs that way).
 
 ## 7. When the decomp does not answer the question
 

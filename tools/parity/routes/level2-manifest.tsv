@@ -1,7 +1,10 @@
 # Level-2 route manifest (issue #24). The keys are documented in `level1-manifest.tsv`.
 #
 # No `retail` row yet: the capture of `level2-route.tsv` is the user's to run. When it exists, the
-# row is `retail tools/parity/routetrace/level2-route-retail.tsv end`.
+# row is `retail tools/parity/routetrace/level2-route-retail.tsv end`: the rows up to the `end` warp
+# are the retail-graded legs, the rows after it the port's own. `level2-route-retail-run1.tsv` is
+# the first capture, of the route as #282 wrote it; the plan was reshaped after it, and it is
+# recorded, not graded.
 
 level	02narshadda
 plan	tools/parity/routes/level2-route.tsv

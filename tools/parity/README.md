@@ -371,7 +371,8 @@ Files:
 | `tools/parity/routetrace/level1-route-retail.tsv` | Retail-derived reference, one row every 600 ms (36 ticks). Provenance is in the file header. |
 | `tools/parity/routetrace/level1-route-port.tsv` | The port's committed oracle, produced by the replay. |
 | `tools/parity/routes/level1-manifest.tsv` | Level 1's route manifest: the trace's cog watches and events, the exit evidence below, both fixtures, the provenance file and the prerequisite gates. |
-| `tools/parity/routes/level2-manifest.tsv`, `level2-route.tsv`, `level2-route-provenance.tsv`, `routetrace/level2-route-port.tsv` | Level 2's route: nine legs from posed warps, from the spawn ledge over the two tiers and the ramp to the data disc, along the lower corridor, through the first door (used and crossed) and on from three `walkplayer` placements. Watches door cog 2 and `02_endlevel.cog`'s `gotdisk`. No retail prefix until the capture below is committed, so until then its oracle is port-side evidence and the gate prints `SKIP  retail`. |
+| `tools/parity/routes/level2-manifest.tsv`, `level2-route.tsv`, `level2-route-provenance.tsv`, `routetrace/level2-route-port.tsv` | Level 2's route in two parts. Up to the `end` warp, five legs retail can be graded on row by row: the spawn ledge, the 1.8 tier east and west to its wall, the disc behind its pipe door, and the first door (used, latched). After it, the port's own legs: through the opened door, through the pipe door once `02_pipedoor.cog` has opened it, and five more placements. Watches door cog 2 and `02_endlevel.cog`'s `gotdisk`. No retail prefix until the capture below is committed, so until then its oracle is port-side evidence and the gate prints `SKIP  retail`. |
+| `tools/parity/routetrace/level2-route-retail-run1.tsv` | The first retail capture of level 2 (26 December 2026), of the route as #282 wrote it. Recorded, not graded: the plan led retail into a death pit twice and its door closed between samples, and the header says what each row shows. The rest points it shares with the port agree within 0.12, 0.02 and 0.05. |
 | `tools/parity/route-gate.ps1` | The gate, driven by `-Manifest` (default level 1): replay twice (identical bytes), check the manifest's own evidence (level 1: use names things 4 and 47, `door0_opened` latches after the use, the body crosses the leaf, `goal_bin100` = 3, `level_end` = 1), assert the trace spans the whole plan (sample count and final tick) and carries the audio columns with no `-`, compare to the committed port fixture, reject a trace with one position moved 0.25 units, match a retail prefix (when the manifest names one) within the epsilon **the fixture states** (`# epsilon <units>`; `-Epsilon` overrides it) over the rows **before** the manifest's port-only warp (level 1: `exit_door`), check the mechanic provenance below, and run the manifest's prerequisite gates (level 1: `audio-gate.ps1` and `encounter-gate.ps1`; `-SkipPrereqs` for iteration). |
 | `tools/parity/routes/level1-route-provenance.tsv` | Issue #14 AC2: every mechanic the route exercises names its engine function, decomp address, port symbol and source. A `deviated` row names its deviation-ledger entry in `docs/porting-roadmap.md`; the route gate verifies it. |
 
@@ -462,7 +463,10 @@ console: no `yaw`, `pitch` or `fire` row (a warp's yaw is the only turn), every 
 a multiple of 36 ticks, and every posed `warp` row in level 1's seven tab-separated fields (the
 name, an empty column, then x, y, z and the yaw: the port's replay drops empty fields, the harness
 does not). Run the self-check before the capture, then the capture on a level-start row (no pose),
-booted by its Debug level number (the self-check also says whether the plan runs; a plan that does not is a note, since level 1's default carries its port-only exit):
+booted by its Debug level number (the self-check also says whether the plan runs; a plan that does
+not is a note, since level 1's default carries its port-only exit). The level 2 command is for the
+plan as reshaped after its first capture; that capture (`level2-route-retail-run1.tsv`, recorded,
+not graded) is where the next paragraph comes from.
 
 ```
 pwsh -NoProfile -File tools/parity/retail-capture.ps1 -RouteManifestSelfCheck -RouteManifest tools/parity/routes/level2-manifest.tsv -RoutePlan tools/parity/routes/level2-route.tsv
@@ -474,6 +478,24 @@ The run writes `target/parity/routetrace/level2-route-retail.tsv`. To commit it,
 `# epsilon` is one sample's travel at the level's measured walk speed, add the `retail` row to the
 manifest naming the plan's last warp (`end`), and read the gate's `DRIFT` lines against the decomp.
 The retail trace has no audio columns: those are the audio route's (`-AudioRoute`).
+
+**Shaping the legs a retail prefix grades.** The gate grades the rows before the anchor warp, and
+grades `sector` exactly, so a graded leg has to keep both bodies in one sector on every row. Three
+things the harness does make that a design rule rather than a given:
+
+- the first sample after a warp carries two samples of travel (the key is pre-pressed, then the
+  window is raised), and the port's first sample is its slowest, so retail leads by 0.4 to 1.0 units
+  for the rest of the leg: no sector boundary may fall between the two bodies, which in practice
+  means a leg ends against a wall or inside one wide sector;
+- between two samples the game's clock runs about 2.8 s more than the port's (the console read
+  between holds), so anything timed differs: a door with a 2 s auto-close closes before the next
+  hold, and a script that waits 3 s has already run. Timed behaviour belongs after the anchor;
+- the harness reads a warp seconds later, after the body has risen the 0.037 it was warped below,
+  while the port samples at once: where that 0.037 straddles a sector boundary (level 2's spawn
+  recess), write the pose one eye offset higher.
+
+Read the level for death sectors (flags with 0x40, `World sectors` in the `.jkl`) before a leg goes
+near an edge: a fall into one restores retail's autosave and every later row is another session.
 
 **The exit segment (issue #15)** appends the level's own way to 8t88 to those four legs. It starts at
 tick 684 — the frozen retail fixture's own last sample — with a port-only warp, so the gate grades
