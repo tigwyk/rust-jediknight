@@ -16565,3 +16565,53 @@ retail.
 `route-gate.ps1 -Manifest tools/parity/routes/<level>-spawn-manifest.tsv` for each of the
 twenty-nine, 10 passed, 0 failures, `SKIP retail`. The release build is the one the branch below
 this commit made; no source file changes here.
+
+## A route for every story level that had none: a walkthrough from the spawn, one leg per portal (issue #7, "What remains" 3)
+
+**What they are.** One route for each story level file that had none: 03katarn, 04escapehouse,
+06abarons, 06bbarons, 07yun, 08escape88, 09fuelstation, 10cargo, 11gorc, 12escape, 14tower, 15maw,
+16aescapeship, 16bescapeship, 17asarris, 17bsarris, 18ascend, 19a, 19b, 20aboc, 20bboc, 21ajerec
+and 21bjerec. Each plan, `tools/parity/routes/<name>.tsv`, is shaped as level 2's
+(`level2-route.tsv`): posed warps, each a held-forward walk, `input` and `wait` multiples of 36, no
+`fire`, and a warp row in the seven tab-separated fields retail's harness reads. The manifest names
+no retail prefix, so each oracle, `tools/parity/routetrace/<name>-port.tsv`, is port-side evidence
+only. The provenance rows are level 2's route (walk, floor, collision, use, cog messages, audio
+state) and, where the level has an exit chain, that chain's (sleep, level end).
+
+**The walkthrough.** The level file gives the path: the shortest chain of adjoins from the spawn
+sector (the first `walkplayer` thing's) to a goal sector, the exit chain's goal sector where the
+level has a chain and otherwise the sector farthest from the spawn by adjoin count. One leg per
+adjoin: the body is warped in beside the adjoin, on its own sector's floor 0.12 above it, and holds
+forward for 72 ticks, so a leg holds the crossing, the far side's floor and its ambience, and no leg
+depends on another. Each leg was tried from both sides at 0.12 and 0.35 units, then as a door leg
+(walk up to the leaf, `use`, wait 1.2 s, walk through) where a door thing stands within 1.0 of the
+adjoin; the first try that put the body past the adjoin's plane at the leg's second sample is kept.
+A leg no try crossed stays in the plan as a bump, and is named below with what stands in its way.
+
+**The door legs.** Every generic door (`00_door.cog`) gets a tour leg as level 2's `door` leg: warp
+0.75 in front of the leaf, hold forward 72 ticks (the leaf stops the body), `use`, wait 72, hold 72
+through, wait 36. The legs whose press activated their leaf are kept; the manifest names those
+things (`use`), watches each door cog's own status symbol and latches its opening.
+
+**Not.** The AI is off, as every route gate runs it: actors stand where the level places them and a
+hold that meets one stops there. No fight is fought, no switch thrown, no lift taken: those are the
+next plans. Nothing here is graded by retail.
+
+**The levels.**
+
+*03katarn*, `level3-route`. The spawn is sector 405 and the goal the exit chain's, 249. The path is
+55 adjoins: 405 > 370 > 369 > 412 > 387 > 386 > 425 > 437 > 438 > 436 > 17 > 20 > 291 > 289 > 287 >
+288 > 290 > 15 > 533 > 329 > 328 > 586 > 587 > 106 > 510 > 509 > 233 > 234 > 592 > 591 > 235 > 236 >
+238 > 237 > 239 > 241 > 240 > 242 > 243 > 244 > 246 > 245 > 247 > 248 > 556 > 548 > 547 > 549 > 550 >
+551 > 553 > 552 > 554 > 557 > 250 > 249. 47 legs cross. Legs 6 to 9 are the garage: `03_garage_door.cog`
+(placed cog 28, leaf 122) has a `startup` and no `activate`, the script raises the leaf, so each
+hold stops on it. Legs 12 to 15 are the closet behind the garage, 291 > 289 > 287 > 288 > 290, four
+`03_2x3door2` leaves in a row (things 322 to 327 over cogs 27, 29, 30, 33 and 34; 323 and 325 are
+`00_doorlocked1side.cog`), and in every try the player key opened a neighbouring leaf (326), not the
+one in front. The door legs keep four leaves the key opened and the body walked through: 19 (cog
+1), 26 (cog 5), 326 (cog 27) and 124 (cog 31), each cog's `doorStatus` latched. The chain closes the
+plan: goal 2 (`done2` of cog 39) and `level_end` 1. 177 rows over 6360 ticks.
+
+**Checks.** Headless, in a shell with no `BK_*` variable set, on the release build of `main` after
+the merges of #286, #287 and #288 (rebuilt; no source change since): `route-gate.ps1 -Manifest
+tools/parity/routes/level3-route-manifest.tsv`, 11 passed, 0 failures, `SKIP retail`.
