@@ -16268,32 +16268,74 @@ file's header; the three findings that are the engine's:
 pose, the north pose, the disc room's closed pipe door (8.80 against 8.855), the corridor pose, the
 door pose and its rest, wp3, wp4 and the last row, within 0.12 in x, 0.02 in y and 0.05 in z, in the
 same sector. The port's first sample after a warp is its slowest (0.38 against retail's 1.38) and
-its cruise matches retail's (0.65 to 0.69 a sample). Nothing in `src/` changed.
+its cruise matches retail's (0.65 to 0.69 a sample). Nothing in `src/` changed its behaviour: the
+one edit there is the test named under Teeth.
 
-**The route.** `level2-route.tsv` now has two parts. Up to the `end` warp, five legs that hold both
-bodies in one sector on every row and end at a wall or a rest: the spawn ledge (one row, sector 22;
-the pose is one eye offset above its `coords` height because the harness's 0.037 straddles the
-recess of sector 29 there), the tier east, the tier west to its wall, the disc behind its closed
-pipe door, and the first door used. After it, the port's own evidence: the crossing of the opened
-door (the manifest's `cross` row), the pipe door once `02_pipedoor.cog` has opened it (into 102 and
-on to 105), and the north, ramp, corridor, wp3, wp4 and wp189 legs the first capture showed the gate
-cannot grade. The oracle is regenerated because the plan moved: 53 rows.
+**The route.** `level2-route.tsv` now has two parts. Up to the `end` warp, four legs that hold both
+bodies in one sector on every row and end at a wall or a rest: the tier east, the tier west to its
+wall, the disc behind its closed pipe door, and the first door used. After it, the port's own
+evidence: the crossing of the opened door (the manifest's `cross` row), the pipe door once
+`02_pipedoor.cog` has opened it (into 102 and on to 105), the north, ramp, corridor, wp3, wp4 and
+wp189 legs the first capture showed the gate cannot grade, and `strip`, the last leg: the spawn
+ledge's own way west from the level's start. Its pose is walkplayer placement 0 written one eye
+offset above its `coords` height, because the harness's 0.037 straddles the recess of sector 29
+there; with it the port rests in sector 22 on its first row, as retail did. The leg walks at yaw
+95.5 for 216 ticks: over the recess's west bevel and the lip, onto the walkway and up its climb to
+the closed 3x3 door (thing 9), where it rests at (8.067, -12.335, 3.512) in sector 36 with its
+health whole. The oracle is regenerated because the plan moved: 58 rows.
 
-**Not explained.** At the ledge's west end retail passes (9.00, -12.51) at the ledge's height in
-sector 32, under the ramp of sector 36 (surface 348, rising from 3.00 at x 9.44 to 3.40 at x 8.04);
-the port's body, 0.01 further north, climbs that ramp (z 3.17 at its third sample) and leaves it at
-x 8.67. A dedicated capture (a pose at the ramp's edge) or a read of `sithPhysics_FindFloor`
-(`0x4f5550`) on a sloped surface at a sector's edge would settle it.
+**The ledge's west end, read from the level file.** The one open row of the first capture is
+settled by `JK1.GOB:jkl/02narshadda.jkl` and the engine, with no second capture. West of the spawn
+ledge, from x 9.44 to 8.04, the level has a walkway 0.3 wide: surface 348 of sector 36, y -12.40 to
+-12.10, rising from 3.00 to 3.40, 16 degrees, with the 3x3 door (thing 9) at its top. On either
+side of it lies a wedge-shaped sector 0.10 thick, 32 to the south and 37 to the north, whose floor
+and ceiling are both portals, so neither has a walkable floor of its own. Under the southern wedge,
+sector 38's floor 364 is at 2.80 for y -12.60 to -12.40, and south of that a portal opens to the
+tier at 1.80. The walkplayer's `movesize` is 0.065 and its height 0.12, so an attached body's
+`sithPhysics_FindFloor` (`0x4f5550`) reaches 0.24 straight down (`:59-63`, the doubling under
+physflags `0xc0`) and, in its second pass, the 0.065 of its radius (`:96-100`): a body 0.021 past
+the walkway's edge is still held by it, one 0.11 past it is not, and for a body at the lip's height
+of 3.12 the floor under the wedge is 0.32 below, 0.015 past the 0.305 that the reach and the radius
+cover together. What the two passes find nothing of, the body is detached from (`:102-104`).
+
+Both walkers rode the walkway. The port's body at (9.259, -12.4212) sits at 3.1718, the walkway's
+plane there, 3.0517, plus its 0.12 exactly; it leaves the walkway at x 8.67, where its path has
+taken it 0.196 past the edge, and drops 0.20 onto 364. Retail's 52.3 of lost health is one fall of
+about 1.6 from the walkway's top, 3.50 at the west wall, to the tier: the port's own replay from
+the same walkway 0.04 lower loses 48.3, and `(v - 2.5)^2 * 45` (`sithCollision_FallHurt`
+`0x4e9550:13-16`) gives 3.578 u/s for 52.3. A fall is charged only when a body attaches to a floor
+from falling free, not when it changes floors while attached (`sithThing_AttachThingToSurface`
+`0x4cde80:23-28`, `:55-62`), which is why the port's 0.20 drop onto 364 costs nothing and its last
+one costs 6.5.
+
+Retail's row at tick 72 (9.00, -12.51, 3.12, sector 32, `vel_z` 0.0000) is not a standing state
+these rules produce: at that point FindFloor has no floor in reach, so a body there is in transit.
+Nor is the row one moment. Its position is the console's `coords`; its velocity and its sector are
+memory reads, taken a console call away, and the body moves in between. The row is kept as the
+record of a harness limit, not of a port difference.
+
+**Why the first yaw had to change.** The first route's yaw of 105 entered the walkway 0.02 from
+its south edge, and the two walkers arrived there 0.01 apart: the port's body was caught by the
+walkway, and retail's, 0.01 further south, was read beside it while its lost health says it also
+reached the walkway's top. A leg whose outcome turns on hundredths of a unit cannot be graded by
+any capture, so `strip` aims at the walkway's middle instead. The attached velocity is projected
+on the surface's plane each step (`sithPhysics_UpdateAttachedThingPhysics` `0x4f7430:441-453`),
+which turns a walk on the 16-degree climb about one degree further south; the leg therefore enters
+near the walkway's north edge, at y -12.12, and is at y -12.27 when the door stops it.
 
 **Teeth.** Level 2's route gate over the regenerated oracle: the `door2_opened` latch after the
-recorded use, the body through the leaf after the latch, the finals, 53 samples over the whole plan.
-`Assert-JkRoutePlan` and `-RouteManifestSelfCheck` accept the reshaped plan.
+recorded use, the body through the leaf after the latch, the finals, 58 samples over the whole
+plan. `Assert-JkRoutePlan` and `-RouteManifestSelfCheck` accept the plan. In `src/collide.rs`,
+`a_body_beside_a_narrow_strip_is_held_within_its_radius_and_no_further` holds the walkway's edge
+arithmetic with the walkplayer's own radius and height: 0.021 past the edge attaches to the strip
+with its plane's normal, 0.11 past it attaches to nothing.
 
 **Not heard, not seen.** No windowed run of the port. The retail capture is the owner's run; its
 sound was not recorded (a route trace carries no audio columns).
 
-**Checks.** Headless, in a shell with no `BK_*` variable set, on the release build of `main` (built
-at `551b89d`; #282 changed no `src/`): `route-gate.ps1 -Manifest
-tools/parity/routes/level2-manifest.tsv`, 11 passed, 0 failures, two identical replays; the harness
-parses with 0 errors and its self-check accepts the new plan. The record's data rows are
-byte-identical to the capture (`cmp`).
+**Checks.** Headless, in a shell with no `BK_*` variable set, on the release build of this tree:
+`route-gate.ps1 -Manifest tools/parity/routes/level2-manifest.tsv`, 11 passed, 0 failures, two
+identical replays; the unit tests, 732 passed; the harness's self-check accepts the plan. The
+record's data rows are byte-identical to the capture (`cmp`). Nothing under `src/` changed its
+behaviour: the one edit there is a test, so level 1's gate and the chain gates of levels 3, 4 and
+6 were not run again.

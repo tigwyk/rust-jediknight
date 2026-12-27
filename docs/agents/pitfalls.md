@@ -161,6 +161,11 @@ each conversion: `fldcw [0x860802]` (round down), `[0x860804]` (truncate), `[0x8
   sector; anything timed stays after the anchor warp. Read the level's `World sectors` for flags
   with 0x40 first: a fall into one restores retail's autosave, and every later row is a new session
   (`level2-route-retail-run1.tsv` lost two legs that way).
+- A trace row is three reads: the position from the console's `coords`, the velocity and the sector
+  from memory, a console call apart. Before a row's difference is read as a port defect, look up the
+  floors under it in the level's `World sectors`. At the west end of `02narshadda`'s spawn ledge a
+  walkway 0.3 wide runs beside a wedge-shaped sector with no floor, and a yaw along its edge turned
+  on 0.01 of y. Aim a leg at the middle of a walkway, never along its edge.
 
 ## 7. When the decomp does not answer the question
 
