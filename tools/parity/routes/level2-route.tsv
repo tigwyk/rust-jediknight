@@ -26,12 +26,10 @@
 # floor the body stands on, with one exception. The harness warps the body 0.037 below a pose (the
 # eye offset) and reads it seconds later, after it has risen to its resting height; the port
 # replays a warp and samples at once, still 0.037 low. Over the spawn ledge's recess (sector 29,
-# floor 2.9) that 0.037 straddles the boundary of sector 22, so `ledge` is written one eye offset
+# floor 2.9) that 0.037 straddles the boundary of sector 22, so `strip` is written one eye offset
 # above its `coords` height and both bodies read it resting in 22.
 #
 #   leg     pose                                      yaw   ticks  what it measures
-#   ledge   walkplayer placement 0, the level's start 105     72    the spawn ledge (floor 2.9) west: one
-#                                                                     graded row in sector 22
 #   tier    the tier's west wall                      -90     72    the 1.8 tier (39) east: one row
 #   tier_w  the tier, 1.7 units east of its west wall  90    144    the 1.8 tier west to the wall at x 8.10
 #   disc    the ramp corridor (108)                    90     72    west through 109 to the closed pipe door
@@ -49,9 +47,17 @@
 # toward the 0.8 tier (61), the ramp (107, 108), the lower corridor (86, 100, 101) and three
 # `walkplayer` placements.
 #
+# `strip` is the spawn ledge's own way west, from the level's start: over the recess's bevel and
+# the lip onto the walkway 0.3 wide (surface 348, y -12.40 to -12.10, rising from 3.00 at x 9.44
+# to 3.40 at x 8.04) and up its 16-degree climb to the closed 3x3 door (thing 9) at the top. It
+# takes the walkway's north half on purpose: a walk drifts about one degree further south on the
+# slope (the attached velocity is projected on the surface's plane each step,
+# `sithPhysics_UpdateAttachedThingPhysics` 0x4f7430:441-453), so the leg enters at y -12.12 and
+# is at y -12.27 when the door stops it. The first route's yaw of 105 ran along the walkway's south
+# edge, where hundredths of a unit decide between it and the wedge-shaped sector 32 beside it
+# (`docs/progress-log.md`).
+#
 # kind	name		x		y		z		yaw_deg
-warp	ledge		10.798077	-11.982778	3.057114	105
-input	72	1	0
 warp	tier		8.105000	-12.949100	1.920100	-90
 input	72	1	0
 warp	tier_w		9.800000	-12.949100	1.920100	90
@@ -88,4 +94,7 @@ input	72	1	0
 wait	36
 warp	wp189		7.574960	-1.600000	2.620114	0
 input	72	1	0
+wait	36
+warp	strip		10.798077	-11.982778	3.057114	95.5
+input	216	1	0
 wait	36

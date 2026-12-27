@@ -52,10 +52,13 @@
 # The rows that differ are the plan's and the harness's: the two samples of lead after every warp
 # (the port's first sample is also its slowest, 0.38 against 1.38), the two deaths, the door's
 # auto-close, the pipe door's 3.0 s, and the two warps retail displaced (the ramp pose, wp189).
-# One difference is the port's to explain. At the ledge's west end retail passes (9.00, -12.51)
-# at the ledge's height in sector 32, under the ramp of sector 36 (surface 348, rising from 3.00
-# at x 9.44 to 3.40 at x 8.04); the port's body, 0.01 further north, climbs that ramp (z 3.17 at
-# tick 108) and leaves it at x 8.67. Recorded in `docs/progress-log.md`, not yet explained.
+# One row is read from the level file, not graded. At the ledge's west end the level has a walkway
+# 0.3 wide (surface 348, rising from 3.00 at x 9.44 to 3.40 at x 8.04) beside a wedge-shaped sector
+# (32) with no floor of its own: retail's tick 72 reads (9.00, -12.51, 3.12) in that wedge and the
+# port's body, 0.01 further north, rides the walkway (z 3.17 at its third sample). The 52.3 retail
+# lost is one fall of 1.63 from the walkway's top (3.50 at the west wall) to the tier, so it rode
+# the walkway too. `docs/progress-log.md` has the arithmetic and why that row's three fields (a
+# console read and two memory reads) do not sit on one timeline.
 #
 tick	t_s	x	y	z	sector	vel_x	vel_y	vel_z	health	shields	door2_status	door2_movestatus	gotdisk	door2_opened	disk
 0	0.0000	10.8000	-11.9800	3.0200	22	0.0000	0.0000	0.0000	100.0	100.0	0.000	0.000	0.000	0	0

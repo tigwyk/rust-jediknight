@@ -5372,6 +5372,47 @@ mod tests {
         assert_eq!(state.attach.map(|a| a.friction), Some(0.1));
     }
 
+    /// Level 2's spawn ledge ends in a walkway 0.3 wide (`02narshadda` surface 348, rising 0.4
+    /// over 1.4) beside a wedge-shaped sector with no floor of its own and, 0.32 below, the floor
+    /// under it. The radius pass (`0x4f5550:96-100`) is what makes such a strip walkable at all:
+    /// with the walkplayer's `movesize` 0.065 and height 0.12, a body 0.021 past the edge and 0.068
+    /// above the strip's plane is held by it, and one 0.11 past it is not, the lower floor being
+    /// 0.015 beyond what the attached reach covers (2 x 0.12 down and the 0.065 of the sphere).
+    #[test]
+    fn a_body_beside_a_narrow_strip_is_held_within_its_radius_and_no_further() {
+        let mut solids = room();
+        // The strip in place of the room's floor: y -0.3 to 0, z -1 at x 0.7 rising to -0.6 at
+        // x -0.7, wound as the shipped floors are, its vertex order against its stored normal.
+        let strip = Face {
+            normal: [-0.2747211, 0.0, -0.9615240],
+            point: [0.7, -0.3, -1.0],
+            verts: vec![[0.7, -0.3, -1.0], [0.7, 0.0, -1.0], [-0.7, 0.0, -0.6], [-0.7, -0.3, -0.6]],
+            surface: 0,
+        };
+        solids.sectors[0][0] = Plane { normal: strip.normal, point: strip.point, surface: 0 };
+        solids.floors[0] = strip;
+        let lower = Face {
+            normal: [0.0, 0.0, -1.0],
+            point: [0.0, -1.0, -1.32],
+            verts: vec![[-2.0, -2.0, -1.32], [2.0, -2.0, -1.32], [2.0, 0.0, -1.32], [-2.0, 0.0, -1.32]],
+            surface: 9,
+        };
+        solids.sectors[0].push(Plane { normal: lower.normal, point: lower.point, surface: 9 });
+        solids.floor_of.insert(9, solids.floors.len());
+        solids.floors.push(lower);
+        // Both bodies stand at the lip's height, as the port's did at x 9.259 and retail's row at
+        // x 9.00: the first where the strip's plane is 0.068 under it, the second where the plane
+        // has risen past it.
+        let lip = Attach { surface: Some(5), ..FLAT };
+        let mut near = floor_state([0.519, -0.021, -0.88], Some(lip), 10);
+        solids.find_floor(&mut near, 0.065, 0.12, Gates::default(), false);
+        let held = near.attach.expect("0.021 past the edge is within the 0.065 radius");
+        assert_eq!((held.surface, held.normal), (Some(0), [0.2747211, 0.0, 0.9615240]));
+        let mut far = floor_state([0.26, -0.11, -0.88], Some(lip), 10);
+        solids.find_floor(&mut far, 0.065, 0.12, Gates::default(), false);
+        assert_eq!(far.attach, None, "0.11 past the edge neither the strip nor the floor 0.32 down is in reach");
+    }
+
     #[test]
     fn forced_floor_search_uses_explicit_height_without_a_radius_clamp() {
         let solids = room();
