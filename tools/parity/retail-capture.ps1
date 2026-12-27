@@ -66,6 +66,13 @@ param(
   [string]$RoutePlan = 'tools/parity/routes/level1-route.tsv',
   [string]$RouteOut = 'target/parity/routetrace',
   [string]$RouteName = 'level1-route-retail-continuous',
+  # The route manifest whose `watch`, `latch` and `bin` rows name the trace's columns after the eleven
+  # fixed ones (issue #24: a level's cog variables are its manifest's, not this script's). The default
+  # is level 1's, whose rows are the 21 columns the harness wrote before this parameter existed.
+  [string]$RouteManifest = 'tools/parity/routes/level1-manifest.tsv',
+  # Parse `-RouteManifest`, print the columns the route trace would write, and exit. Never resolves or
+  # launches retail: the check to run before a capture on a new level.
+  [switch]$RouteManifestSelfCheck,
   # Capture a walk leg even when the headless preflight says the body cannot advance from the pose
   # (`tools/parity/walk-preflight.ps1`). Not recommended: a blocked leg parks the game against a wall.
   [switch]$ForceWalk,
@@ -151,6 +158,7 @@ function Resolve-FromRepo([string]$Path) {
 
 $Shots = Resolve-FromRepo $Shots
 $Out = Resolve-FromRepo $Out
+$RouteManifest = Resolve-FromRepo $RouteManifest
 $WorkCopy = Resolve-FromRepo $WorkCopy
 if ($GamePath) { $GamePath = Resolve-FromRepo $GamePath }
 
@@ -602,6 +610,143 @@ function Read-JkPlayerBars {
   if ($goal -lt -0.01 -or $goal -gt 65535.0) { throw "player bars: implausible goal counter $goal at inventory bin 100" }
   [pscustomobject]@{ Health = $health; Shields = $shields; Goal = $goal }
 }
+
+# One inventory bin of the player: the float at `inventory + 0x88 + bin * 0x18`, the stride
+# `Read-JkPlayerBars` reads bin 60 (shields) and bin 100 (the goal counter) with. A route manifest's
+# `bin` rows name the bins the route trace carries.
+function Read-JkInventoryBin {
+  param([Parameter(Mandatory)][int]$ProcessId, [Parameter(Mandatory)][int]$Bin)
+  $thing = [JkRetail]::ReadU32($ProcessId, 0x008319A4)
+  if ($thing -le 0) { throw "inventory bin: the player thing pointer (0x008319A4) read $thing" }
+  $inv = [JkRetail]::ReadU32($ProcessId, $thing + 0x1C0)
+  if ($inv -le 0) { throw "inventory bin: the inventory pointer (thing+0x1C0) read $inv" }
+  $value = [JkRetail]::ReadFloat($ProcessId, $inv + 0x88 + $Bin * 0x18)
+  if ([double]::IsNaN($value)) { throw "inventory bin: bin $Bin could not be read ($value)" }
+  return $value
+}
+
+# The route manifest's `watch`, `latch` and `bin` rows are the route trace's columns after the eleven
+# fixed ones (issue #24: a level's cog variables belong to its manifest, not to this script). The
+# same rows drive the port's replay and `route-gate.ps1`, which split the lines the same way.
+# `level_end` is the port's own column: the retail trace does not read the engine's end-level latch,
+# and the gate does not grade a column the fixture omits. Every other key is the gate's and is
+# ignored here.
+function Read-JkRouteManifest {
+  param([Parameter(Mandatory)][string]$Path)
+  $m = [pscustomobject]@{
+    Fixed = @('tick', 't_s', 'x', 'y', 'z', 'sector', 'vel_x', 'vel_y', 'vel_z', 'health', 'shields')
+    Watches = (New-Object System.Collections.Generic.List[object])
+    Latches = (New-Object System.Collections.Generic.List[object])
+    Bins = (New-Object System.Collections.Generic.List[object])
+  }
+  foreach ($line in Get-Content -LiteralPath $Path) {
+    if ($line -match '^\s*(#|$)') { continue }
+    $f = @($line -split "`t" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+    switch ($f[0]) {
+      'watch' { $m.Watches.Add([pscustomobject]@{ Column = $f[1]; Cog = [int]$f[2]; Symbol = $f[3] }) }
+      'latch' { $m.Latches.Add([pscustomobject]@{ Column = $f[1]; Depends = @($f | Select-Object -Skip 2) }) }
+      'bin' { $m.Bins.Add([pscustomobject]@{ Column = $f[1]; Bin = [int]$f[2] }) }
+    }
+  }
+  if ($m.Watches.Count -eq 0) { throw "$Path names no 'watch' row" }
+  $names = @($m.Watches | ForEach-Object { $_.Column }) +
+    @($m.Latches | ForEach-Object { $_.Column }) + @($m.Bins | ForEach-Object { $_.Column })
+  foreach ($name in $names) {
+    if (@($names | Where-Object { $_ -eq $name }).Count -gt 1) { throw "$Path names column '$name' twice" }
+  }
+  foreach ($latch in $m.Latches) {
+    foreach ($dep in $latch.Depends) {
+      if ($dep -notin $m.Watches.Column) {
+        throw "${Path}: latch '$($latch.Column)' depends on '$dep', which no 'watch' row names"
+      }
+    }
+  }
+  $m | Add-Member -NotePropertyName Fields -NotePropertyValue (@($m.Fixed) + $names)
+  return $m
+}
+
+# A plan the route trace can run, checked before any console traffic: every `warp` row has level 1's
+# seven tab-separated fields (a six-field row would be misread, its x taken from y), every `input`
+# and `wait` is a whole number of 600 ms segments, no `input` strafes, and no row is a kind the
+# trace does not run (`yaw`, `pitch`, `fire`). Throws on the first row that fails.
+function Assert-JkRoutePlan {
+  param([Parameter(Mandatory)][string]$Plan)
+  $lineNo = 0
+  $number = 0.0
+  $ticks = 0
+  foreach ($line in Get-Content -LiteralPath $Plan) {
+    $lineNo++
+    if ($line -match '^\s*(#|$)') { continue }
+    $f = $line -split "`t"
+    $where = "{0}:{1}" -f (Split-Path -Leaf $Plan), $lineNo
+    switch ($f[0]) {
+      'warp' {
+        # A posed row is `warp`, the name, an empty column, then x, y, z and the yaw; a pose-less one
+        # (`warp spawn - - - -`) pads each dash and may run to more fields.
+        if ($f.Count -lt 7) {
+          throw "${where}: a warp row needs seven tab-separated fields (the name, an empty column, x, y, z, yaw), got $($f.Count)"
+        }
+        if ($f[3] -and $f[3] -ne '-') {
+          if ($f.Count -ne 7) {
+            throw "${where}: a posed warp row needs exactly seven tab-separated fields, got $($f.Count)"
+          }
+          foreach ($value in $f[3..6]) {
+            if (-not [double]::TryParse($value, [ref]$number)) { throw "${where}: warp value '$value' is not a number" }
+          }
+        }
+      }
+      'input' {
+        if ($f.Count -lt 3) { throw "${where}: an input row needs a tick count and a forward value" }
+        if (-not [int]::TryParse($f[1], [ref]$ticks) -or $ticks % 36 -ne 0) {
+          throw "${where}: an input row's ticks must be a multiple of 36 (600 ms segments), got '$($f[1])'"
+        }
+        if ($f.Count -ge 4 -and [double]$f[3] -ne 0) { throw "${where}: a strafing input row is not supported" }
+      }
+      'wait' {
+        if ($f.Count -lt 2 -or -not [int]::TryParse($f[1], [ref]$ticks) -or $ticks % 36 -ne 0) {
+          throw "${where}: a wait row's ticks must be a multiple of 36 (600 ms segments), got '$($f[1])'"
+        }
+      }
+      'use' { }
+      'switch' { }
+      'seed' { }
+      default { throw "${where}: unknown row kind '$($f[0])' (the route trace runs warp, input, wait, use, switch and seed rows)" }
+    }
+  }
+}
+
+# `-RouteManifestSelfCheck`: parse `-RouteManifest`, print the columns the route trace would write,
+# and hold level 1's manifest to the 21 columns the harness wrote before the manifest drove them
+# (the frozen fixture has exactly those). Never starts retail, so it is safe to run anywhere.
+function Invoke-JkRouteManifestSelfCheck {
+  param([Parameter(Mandatory)][string]$Path)
+  $route = Read-JkRouteManifest -Path $Path
+  $columns = $route.Fields -join ' '
+  Write-Host ("route manifest {0}: {1} column(s)" -f $Path, $route.Fields.Count)
+  Write-Host ("  " + $columns)
+  $failures = 0
+  if ((Split-Path -Leaf $Path) -eq 'level1-manifest.tsv') {
+    $legacy = 'tick t_s x y z sector vel_x vel_y vel_z health shields door0_status door0_movestatus ' +
+      'door0_opendoors door0_closedoors switch_status switch_movestatus switch_opendoors switch_closedoors door0_opened goal_bin100'
+    if ($columns -ne $legacy) {
+      Write-Host 'FAIL  level 1''s manifest no longer gives the 21 columns the frozen fixture has'
+      $failures++
+    } else {
+      Write-Host 'PASS  level 1''s manifest gives the 21 columns the frozen fixture has'
+    }
+  }
+  foreach ($w in $route.Watches) {
+    Write-Host ("  watch {0}: `cogstatus {1}` symbol {2}" -f $w.Column, $w.Cog, $w.Symbol)
+  }
+  foreach ($l in $route.Latches) {
+    Write-Host ("  latch {0}: 1 once any of {1} reads nonzero" -f $l.Column, ($l.Depends -join ', '))
+  }
+  foreach ($b in $route.Bins) {
+    Write-Host ("  bin {0}: inventory bin {1}" -f $b.Column, $b.Bin)
+  }
+  return $failures
+}
+
 function Invoke-JkWalkTrace {
   param(
     [Parameter(Mandatory)][int]$ProcessId,
@@ -804,9 +949,11 @@ function Invoke-JkUseKey {
 # synthetic message. Cogs are read with `cogstatus` at every sample; `seed`/`switch` rows need no
 # action here.
 #
-# The trace is the port's 21-column route schema, including the two event columns:
-# `door0_opened` latches nonzero `doorstatus`/`movestatus` (the door closes again two seconds after
-# it opens), and `goal_bin100` is inventory bin 100 (1 at start, 3 after the sighting).
+# The trace is the port's route schema: eleven fixed columns, then the manifest's `watch` columns
+# (one `cogstatus` per cog), its `latch` columns (1 once any of the variables they name reads
+# nonzero, because a door closes again two seconds after it opens) and its `bin` columns (inventory
+# bins). Level 1's manifest gives the 21 columns the harness always wrote, the last two being
+# `door0_opened` and `goal_bin100` (1 at start, 3 after the sighting).
 function Invoke-JkRouteTrace {
   param(
     [Parameter(Mandatory)][int]$ProcessId,
@@ -815,37 +962,37 @@ function Invoke-JkRouteTrace {
     [Parameter(Mandatory)][string]$Name,
     [string]$UseKey = 'SPACE',
     [int]$UseHoldMs = 600,
-    [int]$UseSettleMs = 900
+    [int]$UseSettleMs = 900,
+    [Parameter(Mandatory)][string]$Manifest
   )
   $path = Join-Path $OutDir ("{0}.tsv" -f $Name)
-  $fields = @('tick', 't_s', 'x', 'y', 'z', 'sector', 'vel_x', 'vel_y', 'vel_z', 'health', 'shields',
-    'door0_status', 'door0_movestatus', 'door0_opendoors', 'door0_closedoors',
-    'switch_status', 'switch_movestatus', 'switch_opendoors', 'switch_closedoors',
-    'door0_opened', 'goal_bin100')
+  $route = Read-JkRouteManifest -Path $Manifest
+  Assert-JkRoutePlan -Plan $Plan
+  $fields = $route.Fields
   $rows = New-Object System.Collections.Generic.List[string]
-  $cogs = [ordered]@{
-    door0_status = $null; door0_movestatus = $null; door0_opendoors = $null; door0_closedoors = $null
-    switch_status = $null; switch_movestatus = $null; switch_opendoors = $null; switch_closedoors = $null
-  }
-  # A hashed latch: a `$script`-scope scalar assigned inside a scriptblock stays local to it.
-  $state = @{ Door0Opened = $false }
-  $wanted = @{
-    0  = @{ doorstatus = 'door0_status'; movestatus = 'door0_movestatus'; opendoors = 'door0_opendoors'; closedoors = 'door0_closedoors' }
-    11 = @{ doorstatus = 'switch_status'; movestatus = 'switch_movestatus'; open_doors = 'switch_opendoors'; close_doors = 'switch_closedoors' }
-  }
+  $cogs = [ordered]@{}
+  foreach ($w in $route.Watches) { $cogs[$w.Column] = $null }
+  # Latched events live in a hashtable: a `$script`-scope scalar assigned inside a scriptblock stays
+  # local to it.
+  $state = @{}
+  foreach ($l in $route.Latches) { $state[$l.Column] = $false }
   # A reply can carry the previous command's tail, so a symbol that does not appear keeps its value.
   $readCogs = {
-    foreach ($cog in 0, 11) {
+    foreach ($cog in @($route.Watches | ForEach-Object { $_.Cog } | Sort-Object -Unique)) {
       foreach ($line in @(Invoke-JkDevConsoleCommand -ProcessId $ProcessId -Command ("cogstatus {0}" -f $cog))) {
         if ($line -match "Symbol \d+: '([a-zA-Z_0-9]+)'\s*=\s*([-0-9.]+)") {
           $symbol = $Matches[1]
-          if ($wanted[$cog].ContainsKey($symbol)) { $cogs[$wanted[$cog][$symbol]] = [double]$Matches[2] }
+          $value = [double]$Matches[2]
+          foreach ($w in $route.Watches) {
+            if ($w.Cog -eq $cog -and $w.Symbol -eq $symbol) { $cogs[$w.Column] = $value }
+          }
         }
       }
     }
-    if (($null -ne $cogs['door0_status'] -and [double]$cogs['door0_status'] -ne 0) -or
-        ($null -ne $cogs['door0_movestatus'] -and [double]$cogs['door0_movestatus'] -ne 0)) {
-      $state.Door0Opened = $true
+    foreach ($l in $route.Latches) {
+      foreach ($dep in $l.Depends) {
+        if ($null -ne $cogs[$dep] -and [double]$cogs[$dep] -ne 0) { $state[$l.Column] = $true }
+      }
     }
   }
   # One trace row. `$Coords` is a `Read-JkCoords` result (body position and tracked sector).
@@ -865,12 +1012,14 @@ function Invoke-JkRouteTrace {
       ('{0:F1}' -f $bars.Health),
       ('{0:F1}' -f $bars.Shields)
     )
-    foreach ($key in $cogs.Keys) {
-      $value = $cogs[$key]
+    foreach ($w in $route.Watches) {
+      $value = $cogs[$w.Column]
       $cells += $(if ($null -eq $value) { '-' } else { '{0:F3}' -f [double]$value })
     }
-    $cells += $(if ($state.Door0Opened) { '1' } else { '0' })
-    $cells += ('{0:F0}' -f $bars.Goal)
+    foreach ($l in $route.Latches) { $cells += $(if ($state[$l.Column]) { '1' } else { '0' }) }
+    foreach ($b in $route.Bins) {
+      $cells += ('{0:F0}' -f (Read-JkInventoryBin -ProcessId $ProcessId -Bin $b.Bin))
+    }
     $line = ($cells -join ([char]9))
     if ($Replace -and $rows.Count -gt 0) { $rows[$rows.Count - 1] = $line } else { $rows.Add($line) }
   }
@@ -1061,7 +1210,10 @@ function Invoke-JkRouteTrace {
   Set-Content -LiteralPath $path -Value $out -Encoding utf8
   Log ("route trace: wrote {0} ({1} row(s))" -f $path, ($rows.Count))
   $finalBars = Read-JkPlayerBars -ProcessId $ProcessId
-  Log ("route trace: final goal bin 100 = {0:F0}, health {1:F1}, shields {2:F1}" -f $finalBars.Goal, $finalBars.Health, $finalBars.Shields)
+  Log ("route trace: final health {0:F1}, shields {1:F1}" -f $finalBars.Health, $finalBars.Shields)
+  foreach ($b in $route.Bins) {
+    Log ("route trace: final {0} (inventory bin {1}) = {2:F0}" -f $b.Column, $b.Bin, (Read-JkInventoryBin -ProcessId $ProcessId -Bin $b.Bin))
+  }
   # The level-end tally is retail's level-complete witness: `01_endlevel.cog`'s `user0` sleeps 3 s
   # after the sighting and calls `jkEndLevel`. Keep the frame; the trace's last row is the state
   # before the swap.
@@ -2577,7 +2729,7 @@ $process = Start-Process -FilePath $exe -ArgumentList $launchArgs -WorkingDirect
       if ($null -ne $requestedPose) { throw "route walk '$name' must be a level-start row (no pose), not a warp row" }
       $routeDir = Resolve-FromRepo $RouteOut
       New-Item -ItemType Directory -Force -Path $routeDir | Out-Null
-      $routePath = Invoke-JkRouteTrace -ProcessId $process.Id -Plan (Resolve-FromRepo $RoutePlan) -OutDir $routeDir -Name $RouteName -UseKey $UseKey -UseHoldMs $ActionHoldMs -UseSettleMs $UseSettleMs
+      $routePath = Invoke-JkRouteTrace -ProcessId $process.Id -Plan (Resolve-FromRepo $RoutePlan) -OutDir $routeDir -Name $RouteName -UseKey $UseKey -UseHoldMs $ActionHoldMs -UseSettleMs $UseSettleMs -Manifest $RouteManifest
       Log "route trace mode: skipped the screenshot series/reference for '$name' (wrote $routePath)"
       return
     }
@@ -2991,6 +3143,21 @@ if ($ProbeBox) {
 if ($EngineCaptureSelfCheck) {
     $selfCheckFailures = Invoke-JkEngineCaptureSelfCheck
     exit ([int]($selfCheckFailures -gt 0))
+}
+
+# `-RouteManifestSelfCheck`: parse the route manifest, print its columns, and say whether `-RoutePlan`
+# is a plan the route trace can run. Also before the install lookup and the launch path: this mode
+# never starts retail. A plan the trace cannot run is a note, not a failure: level 1's default plan
+# carries its port-only exit segment, which a capture never runs whole.
+if ($RouteManifestSelfCheck) {
+    $routeManifestFailures = Invoke-JkRouteManifestSelfCheck -Path $RouteManifest
+    try {
+      Assert-JkRoutePlan -Plan (Resolve-FromRepo $RoutePlan)
+      Write-Host ("PASS  -RoutePlan {0} is a plan the route trace can run" -f $RoutePlan)
+    } catch {
+      Write-Host ("note  -RoutePlan {0} stops the route trace at once: {1}" -f $RoutePlan, $_.Exception.Message)
+    }
+    exit ([int]($routeManifestFailures -gt 0))
 }
 
 Log "=== retail-capture run $(Get-Date -Format o) ==="

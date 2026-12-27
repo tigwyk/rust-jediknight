@@ -1,19 +1,30 @@
 # Level-2 route manifest (issue #24). The keys are documented in `level1-manifest.tsv`.
 #
-# No `retail` row: there is no retail capture of this route, so the `port` fixture is port-side
-# evidence (the replay is deterministic and keeps its own columns), not parity.
+# No `retail` row yet: the capture of `level2-route.tsv` is the user's to run. When it exists, the
+# row is `retail tools/parity/routetrace/level2-route-retail.tsv end`.
 
 level	02narshadda
 plan	tools/parity/routes/level2-route.tsv
 port	tools/parity/routetrace/level2-route-port.tsv
 provenance	tools/parity/routes/level2-route-provenance.tsv
-mechanics	walk	floor	collision	audio state
+mechanics	walk	floor	collision	use	cog messages	audio state
 
-# The first door (`00_door.cog`, placed cog 2, door thing 50 in the level's `cogs` section).
+# The first door (`00_door.cog`, placed cog 2, door thing 50 in the level's `cogs` section), and
+# `02_endlevel.cog` (placed cog 44), whose `gotdisk` the data disc sets through `pow_datadisk.cog`.
+# The disc is inventory bin 45.
 watch	door2_status	2	doorstatus
 watch	door2_movestatus	2	movestatus
-latch	door2_opened	door2_status	door2_movestatus
+watch	gotdisk	44	gotdisk
+bin	disk	45
 level_end	level_end
 
+latch	door2_opened	door2_status	door2_movestatus
+use	50
+after_use	door2_opened
+cross	door2_opened	y	-17.135000
+
 # The walk does not reach the level's end.
+final	door2_opened	1
+final	gotdisk	1.000
+final	disk	1
 final	level_end	0

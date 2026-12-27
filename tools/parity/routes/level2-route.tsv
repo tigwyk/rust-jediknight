@@ -1,8 +1,63 @@
-# Level-2 scripted route (issue #24): the level's own start, then a held-forward walk. It exists to
-# run `route-gate.ps1` on a second manifest (`level2-manifest.tsv`); it is not a retail route and
-# has no retail capture. A `warp spawn` with no pose keeps the level's own start (see level 1's plan).
+# Level-2 route (issue #24; retail-graded from 2026-12-27). Nine legs from posed warps, each a
+# held-forward walk, written so that retail's `-RouteWalk` can run it: that harness turns the body
+# only through a warp's yaw and stops a hold on its 600 ms grid, so the plan has no `yaw` or `fire`
+# row, every `input` and `wait` is a multiple of 36 ticks, and every leg starts on its own floor.
+# A tick is the engine's own step (1/60 s). The poses are the positions retail's `coords` reports:
+# one attach height (0.120114) above the floor the body stands on. A warp row keeps level 1's seven
+# tab-separated fields (the name, an empty column, then x, y, z and the yaw): retail's harness reads
+# x as the fourth field, while the port's replay drops the empty fields first and takes it from the
+# third.
+#
+#   leg       pose                                            yaw    ticks  what it measures
+#   ledge     walkplayer placement 0, the level's own start  105    180    the spawn ledge (floor 2.9) west
+#                                                                         through sectors 22, 36, 38 and 35
+#                                                                         down onto the 1.8 tier (39)
+#   tier      the ledge walk's west stop pose                 -90    108    the 1.8 tier east, a straight hold
+#   north     the tier walk's east stop pose                 -39     72    toward the step down to the 0.8 tier (61)
+#   ramp      the 0.8 tier at the head of the ramp             90    108    down the ramp (107, 108) into the disc's
+#                                                                         sector 109: `pow_datadisk.cog` runs
+#                                                                         `touched:` when the body passes
+#                                                                         thing 15, and `02_endlevel.cog`
+#                                                                         (cog 44) sets `gotdisk`
+#   corridor  walkplayer placement 1                          -90    108    the lower corridor east (86, 100, 101)
+#   door      sector 261, south of door thing 50                0     72    the first door (`00_door.cog`, cog 2):
+#                                                                         `use` presses the player's ACTIVATE
+#                                                                         binding on the closed leaf, and the
+#                                                                         next hold walks north through it
+#   wp3       walkplayer placement 3                          -48     72    sectors 631, 13 and 1
+#   wp4       walkplayer placement 4                          -90     72    sectors 354 and 371, a step down
+#   wp189     walkplayer placement 189                          0     72    sector 520
+#
+# `tier` and `north` are two stops of the port's own spawn-to-disc walk (`level2-disc.tsv`, derived
+# from `--floor-at`/`--waypoints` probes); `ramp` and `door` are points of the same probe routes.
+# `end` is the resting pose of the `wp189` hold: the manifest's `retail` row names it, so the gate
+# grades every row before it against the retail capture and this row is the port's own.
 #
 # kind	name		x		y		z		yaw_deg
-warp	spawn		-		-		-		-
+warp	ledge		10.798077	-11.982778	3.020114	105
 input	180	1	0
+warp	tier		8.105000	-12.949100	1.920100	-90
+input	108	1	0
+warp	north		9.799100	-13.034700	1.920100	-39
+input	72	1	0
+warp	ramp		10.400000	-11.300000	0.920100	90
+input	108	1	0
 wait	36
+warp	corridor		5.450000	-16.499992	-3.629996	-90
+input	108	1	0
+warp	door		8.150000	-17.900000	-3.954900	0
+input	72	1	0
+use
+wait	72
+input	72	1	0
+wait	36
+warp	wp3		-0.550021	-11.600050	-2.979986	-48
+input	72	1	0
+wait	36
+warp	wp4		-1.300000	-0.099950	-4.279886	-90
+input	72	1	0
+wait	36
+warp	wp189		7.574960	-1.600000	2.620114	0
+input	72	1	0
+wait	36
+warp	end		7.575000	-0.338000	2.570100	0
