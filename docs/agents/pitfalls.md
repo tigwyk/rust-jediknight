@@ -139,6 +139,15 @@ each conversion: `fldcw [0x860802]` (round down), `[0x860804]` (truncate), `[0x8
 - A shell can keep `CARGO_TARGET_DIR` from an earlier worktree. Then `target/release` in your worktree
   is missing or stale, and an A/B can compare a missing or identical binary. Compare the `sha256sum`
   of both binaries before you compare their output.
+- The chain gates, `route-gate.ps1 -Manifest tools/parity/routes/level<N>-chain-manifest.tsv` for
+  levels 2, 3, 4 and 6, grade their own oracles, `tools/parity/routetrace/level<N>-chain-port.tsv`. A
+  route-oracle refresh does not touch them. When a change moves a walk, a sound or a COG field, run
+  the four and refresh the ones that moved, naming the fields; they went six weeks stale once.
+- Each manifest writes its own columns (level 2's chain has `gotdisk`, `deadyees` and `disk`; the
+  others do not). Read a trace column by its header name, never by a number carried over from
+  another level's file.
+- A bash path in a variable that a Windows program reads is not translated. `CARGO_TARGET_DIR=/g/GameDev/...`
+  built into `G:\g\GameDev\...`. Write `G:/GameDev/...` for cargo, the exe and PowerShell.
 
 ## 7. When the decomp does not answer the question
 
