@@ -16236,3 +16236,64 @@ port.
 **Checks.** Headless, in a shell with no `BK_*` variable set, on the release build of this tree:
 `route-gate.ps1 -Manifest tools/parity/routes/level2-manifest.tsv`, 11 passed, 0 failures. The
 harness parses (`[System.Management.Automation.Language.Parser]`, 0 errors).
+
+## Level 2's first retail capture is recorded, and its route is reshaped so the second can be graded
+
+**The capture.** The owner ran `retail-capture.ps1 -RouteWalk` on the route of #282 (26 December
+2026, one session, the AI off). It is committed as `tools/parity/routetrace/level2-route-retail-run1.tsv`,
+its rows the harness's file unedited, and no `retail` row names it: the run left the port's timeline
+twice, so a row-by-row grade would measure the plan and the harness. What each row shows is in the
+file's header; the three findings that are the engine's:
+
+- A landing hurts. The 1.2-unit drop from the spawn ledge onto the tier took retail's health from
+  100 to 47.7 and left its shields at 100. `sithThing_AttachThingToSurface` (`0x4cde80:58-62`)
+  measures the speed into the floor and, above 2.5, calls `sithCollision_FallHurt` (`0x4e9550`),
+  whose damage is `(v - 2.5)^2 * 45` with flag 0x40: 52.3 at 3.578 u/s. The port has the same call
+  (`src/runtime.rs`, `attach_thing_to_surface`); its replay of that plan had not reached the edge
+  before the leg ended, so the capture does not compare the two.
+- A death sector restores the autosave. Sector 33 beside the tier (x 10.44 to 12.44, flags 0x50) is
+  the pit under the ledge's east end. `sithPlayer_Update` (`0x4c89d0:80-92`) marks a body that is
+  airborne, falling faster than 3.0 u/s and inside a 0x40 sector, and counts a palette effect down
+  to `sithPlayer_KillPlayer` (`0x4c91e0`), which asks `sithGamesave_Restore` (`0x4da6a0`) for the
+  autosave; `sithGamesave_RestoreFile` resets the clock through `sithTime_SetGameTime` (`0x4dd830`).
+  The log's game clock drops from 67057 to 18221 ms across the tier leg and from 21567 to 1012
+  inside one hold of the next, and both legs end on the level's start pose and PYR.
+- Timed scripts do not compare across the harness. `00_door.cog` sleeps 2.0 s after it opens; the
+  clock ran 14 s between the end of retail's last approach hold and its first wait after the `use`,
+  and the leg's end reads `doorstatus` 0 with the body still south of the leaf. `02_pipedoor.cog`
+  opens the disc room's door 3.0 s after the disc is touched, and retail was through it by its third
+  sample where the port, at 0.6 s per sample, holds the body at the leaf for the whole leg.
+
+**The port.** Where both bodies rest at the same point of the route they agree: the start, the tier
+pose, the north pose, the disc room's closed pipe door (8.80 against 8.855), the corridor pose, the
+door pose and its rest, wp3, wp4 and the last row, within 0.12 in x, 0.02 in y and 0.05 in z, in the
+same sector. The port's first sample after a warp is its slowest (0.38 against retail's 1.38) and
+its cruise matches retail's (0.65 to 0.69 a sample). Nothing in `src/` changed.
+
+**The route.** `level2-route.tsv` now has two parts. Up to the `end` warp, five legs that hold both
+bodies in one sector on every row and end at a wall or a rest: the spawn ledge (one row, sector 22;
+the pose is one eye offset above its `coords` height because the harness's 0.037 straddles the
+recess of sector 29 there), the tier east, the tier west to its wall, the disc behind its closed
+pipe door, and the first door used. After it, the port's own evidence: the crossing of the opened
+door (the manifest's `cross` row), the pipe door once `02_pipedoor.cog` has opened it (into 102 and
+on to 105), and the north, ramp, corridor, wp3, wp4 and wp189 legs the first capture showed the gate
+cannot grade. The oracle is regenerated because the plan moved: 53 rows.
+
+**Not explained.** At the ledge's west end retail passes (9.00, -12.51) at the ledge's height in
+sector 32, under the ramp of sector 36 (surface 348, rising from 3.00 at x 9.44 to 3.40 at x 8.04);
+the port's body, 0.01 further north, climbs that ramp (z 3.17 at its third sample) and leaves it at
+x 8.67. A dedicated capture (a pose at the ramp's edge) or a read of `sithPhysics_FindFloor`
+(`0x4f5550`) on a sloped surface at a sector's edge would settle it.
+
+**Teeth.** Level 2's route gate over the regenerated oracle: the `door2_opened` latch after the
+recorded use, the body through the leaf after the latch, the finals, 53 samples over the whole plan.
+`Assert-JkRoutePlan` and `-RouteManifestSelfCheck` accept the reshaped plan.
+
+**Not heard, not seen.** No windowed run of the port. The retail capture is the owner's run; its
+sound was not recorded (a route trace carries no audio columns).
+
+**Checks.** Headless, in a shell with no `BK_*` variable set, on the release build of `main` (built
+at `551b89d`; #282 changed no `src/`): `route-gate.ps1 -Manifest
+tools/parity/routes/level2-manifest.tsv`, 11 passed, 0 failures, two identical replays; the harness
+parses with 0 errors and its self-check accepts the new plan. The record's data rows are
+byte-identical to the capture (`cmp`).
