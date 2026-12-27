@@ -16085,3 +16085,51 @@ Level 2's chain gate (`-Manifest tools/parity/routes/level2-chain-manifest.tsv`)
 required fields PASS, and its last row records `gotdisk` 1.000 and `disk` 1, where the port recorded
 0. It still fails on `deadyees` 0.000 against the oracle's 4.000, which the next change closes: a
 shot born outside its own sector. No oracle moved in this change.
+
+## A shot is born in the sector that holds its muzzle (level 2's chain oracle)
+
+**The engine.** `sithWeapon_WeaponFireProjectile` (`0x4d45a0:26-29`) creates the shot in the
+shooter's sector (`+0x5c`) at the shooter's position (`+0xb8`), and when the muzzle point is not
+that position moves the shot there with one `sithCollision_MoveThing` (`:49-53`). That function
+(`0x4e7950`) ends the move of a physics mover in the sector that holds the end point, by
+`sithIntersect_IsSphereInSector` (`0x507f30`) at radius 0 (`:251-252`); when none does, it puts
+the mover back where the round began and in the sector the round began in (`:253-260`). The
+holding test walks the sector's own surfaces, and a portal's plane bounds the sector as a wall's
+does: a surface counts when it has `HAS_COLLISION` or its adjoin row allows movement
+(`0x507f30:29-30`).
+
+**The port.** `fire_toward` asked `LevelGeometry::sector_at` which sector the muzzle lies in. That
+lookup takes the smallest bounding sphere whose solid planes contain the point and does not test
+a portal's plane, so a muzzle beside a doorway read as the room behind it. 02narshadda's corridor
+`624` lies behind the portal at `x = -6.10`; the player's muzzle in the room `622`, at
+`(-6.68, -11.94, 3.56)`, was born in `624`, and `move_thing_with`, which undoes a move that ends
+outside its sector, undid every move of the bolt's life: it stood at the muzzle until its clock ran
+out, and the ReeYees of level 2's chain fight never died. The lookup came with `acb0ff6` (rows 207
+and 208, 2 December), the day after the route oracles were refreshed, so level 1's audio oracle had
+recorded the frozen shots as well. Now the shot is born in the shooter's sector when that sector
+holds the muzzle, else in the roomiest hull that holds it (`sector_for_body`), and when none does
+it stays where it was created, in the shooter's sector, as the engine's undo leaves it.
+
+**Teeth.** `a_shot_is_born_in_the_sector_that_holds_its_muzzle`: a room and a corridor behind one
+open portal. A muzzle 0.1 short of the portal is the room's, though the corridor's walls go on to
+contain it; one 0.1 past it is the corridor's; one behind the room's west wall is undone to the
+shooter's position.
+
+**Not heard.** No windowed run was started.
+
+**Checks.** Tests: 731 pass. **Port oracles regenerated**, in the change that moved them:
+`level1-audio-port.tsv` and `level1-audio-schedule.tsv`. In the route's fight the ReeYees' shots
+(`reeyeesgun`, `reeyeesbhgun`) are born where their muzzles are and now fly. Six `kbodyhit01.wav`
+flesh-hit rows land on the player where the oracle had three (new at ticks 260, 298, 309 and 660;
+609 and 678 become 610 and 660), `shothit02.wav` moves from tick 468 to 411 with the wall it
+finds, a `kyljpa.wav` hurt row follows the hit at 660, and the droid's `ptcldroidwalk01.wav` at
+401 is gone with the walk that fight now sets off; the rows' `distance` and `forward` read the
+shooter's live position (`0x4dd190:23-29`). `level1-route-port.tsv` and `level1-audio-door-port.tsv`
+do not move: the route replays with the AI off, and the door segment fires no shot that was
+frozen. Level 2's chain gate: determinism and required fields PASS, and its last row records
+`deadyees` 4.000 and `level_end` 1, where the port recorded 0; the gate still fails against its
+oracle of 15 November in the body and sound columns, which the next section accounts for. Retail
+is not touched: `--audio-compare` of the new trace against `level1-audio-retail.tsv` lists the
+three known `ambient_vol` rows and nothing else, and the encounter gate reads 0 drifts and 0
+failures, settled health 22.0 to retail's 22.3. Headless, in a shell with no `BK_*` variable set,
+`route-gate.ps1` 0 failures over the regenerated oracles.
