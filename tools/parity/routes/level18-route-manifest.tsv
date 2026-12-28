@@ -1,0 +1,27 @@
+level	18ascend
+plan	tools/parity/routes/level18-route.tsv
+port	tools/parity/routetrace/level18-route-port.tsv
+provenance	tools/parity/routes/level18-route-provenance.tsv
+mechanics	walk	floor	collision	use	cog messages	audio state
+watch	door4_status	4	doorStatus
+latch	door4_opened	door4_status
+watch	door5_status	5	doorStatus
+latch	door5_opened	door5_status
+watch	door15_status	15	doorStatus
+latch	door15_opened	door15_status
+watch	door42_status	42	doorStatus
+latch	door42_opened	door42_status
+watch	door43_status	43	doorStatus
+latch	door43_opened	door43_status
+use	25
+use	26
+use	32
+use	132
+use	111
+use	117
+after_use	door4_opened
+final	door4_opened	1
+final	door5_opened	1
+final	door15_opened	1
+final	door42_opened	1
+final	door43_opened	1
