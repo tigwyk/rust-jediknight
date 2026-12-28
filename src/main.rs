@@ -24420,7 +24420,9 @@ impl CogHost<'_> {
         let params = std::mem::replace(&mut rt.last_params, vec![0.0, 0.0]);
         let result = self.run_borrowed(target, label, rt);
         rt.last_params = params;
-        self.instances[target].1.restore_message_sender(own);
+        if !self.instances[target].1.slept_in(label) {
+            self.instances[target].1.restore_message_sender(own);
+        }
         if let (Some(active), Some(index)) = (active, index) {
             std::mem::swap(active, &mut self.instances[index].1);
         }
@@ -24440,7 +24442,9 @@ impl cog::CogDispatch for CogHost<'_> {
         let old_params = std::mem::replace(&mut rt.last_params, params.to_vec());
         let result = self.run_borrowed(target, &resolved, rt);
         rt.last_params = old_params;
-        self.instances[target].1.restore_message_sender(own);
+        if !self.instances[target].1.slept_in(&resolved) {
+            self.instances[target].1.restore_message_sender(own);
+        }
         if let Err(error) = result && error != cog::SLEEPING {
             println!("trigger: `{}`'s `{resolved}` failed: {error}", self.instances[target].0);
         }
@@ -24514,7 +24518,9 @@ impl cog::CogDispatch for CogHost<'_> {
             _ => runtime::COG_NO_ANSWER,
         };
         rt.last_params = old_params;
-        self.instances[target].1.restore_message_sender(own);
+        if !self.instances[target].1.slept_in(&resolved) {
+            self.instances[target].1.restore_message_sender(own);
+        }
         answer
     }
 }
@@ -24577,8 +24583,10 @@ fn pump_thing_messages(cogs: &HashMap<String, cog::Cog>, sim: &mut Sim) -> usize
             println!("pending: `{}` runs `{resolved}` (message `{label}`) sender {source:?}", sim.instances[instance].0);
         }
         let ran = run_cog(cogs, sim, instance, &resolved);
-        sim.instances[instance].1.restore_message_sender(own_sender);
-        sim.instances[instance].1.source = own_source;
+        if !sim.instances[instance].1.slept_in(&resolved) {
+            sim.instances[instance].1.restore_message_sender(own_sender);
+            sim.instances[instance].1.source = own_source;
+        }
         // `::sleeping` is the sleep unwind, not a failure: the handler is suspended and resumes later.
         if let Err(error) = &ran
             && error != cog::SLEEPING
@@ -24711,14 +24719,19 @@ fn deliver_pending_messages(
                     println!("sighted: `{}` ran `{label}`", sim.instances[instance].0);
                 }
             }
-                // `::sleeping` is the sleep unwind, not a failure: the handler is suspended and
-                // resumes on its own clock (`00_doorswitch.cog`'s `arrived` sleeps 2 s before closing).
+                // `::sleeping` is the sleep unwind of a label re-entered while it sleeps, not a
+                // failure: the handler is suspended and resumes on its own clock.
                 Err(error) if error == cog::SLEEPING => {
                     fired += 1;
                 }
                 Err(error) => println!("sighted: `{}`'s `{label}` failed: {error}", sim.instances[instance].0),
         }
-        sim.instances[instance].1.restore_message_sender(own_sender);
+        // A handler that went to sleep keeps the slots: it resumes inside the same message
+        // (`00_elev_switch.cog` reads `GetSenderId()` after its `crossed` sleep), and the engine's
+        // coroutine keeps `+0x24..+0x30` until the next dispatch writes them.
+        if !sim.instances[instance].1.slept_in(&resolved) {
+            sim.instances[instance].1.restore_message_sender(own_sender);
+        }
     }
     fired
 }
@@ -30715,7 +30728,9 @@ fn setup(
                     rt.last_params.extend_from_slice(&[0.0, 0.0]);
                 }
                 let result = run_cog(&world.cogs, &mut sim, index, "created");
-                sim.instances[index].1.restore_message_sender(own_sender);
+                if !sim.instances[index].1.slept_in("created") {
+                    sim.instances[index].1.restore_message_sender(own_sender);
+                }
                 if let Err(error) = result && error != cog::SLEEPING {
                     println!("trigger: `{}`'s `created` failed: {error}", sim.instances[index].0);
                 }
@@ -32702,9 +32717,11 @@ fn route_replay(
         let body_at = warp_body(at, player.body.eye);
         let sector = solids.0.sector_for_body(body_at);
         if let Some(sim) = sim.as_deref() {
-            sim.world
-                .borrow_mut()
-                .teleport_player(&mut player.body, body_at, sector);
+            let mut rt = sim.world.borrow_mut();
+            rt.teleport_player(&mut player.body, body_at, sector);
+            // A warp is a fresh start: a leg that killed the body (a walk off a lift into a shaft)
+            // must not leave every later leg a corpse that cannot walk.
+            rt.revive_player();
         } else {
             player.body.pos = Vec3::from(body_at);
             if let Some(sector) = sector {
@@ -34860,6 +34877,42 @@ fn a_player_hit_runs_the_item_cogs_damaged_handlers_in_bin_order() {
         app.world().resource::<Sim>().world.borrow_mut().time = 0.0;
         app.update();
         assert_eq!(app.world().resource::<Sim>().world.borrow().time, 42.0);
+    }
+    /// `sithCog_SendMessageEx` (`0x4dedc0:52-56`) writes a cog's sender slots (`+0x24..+0x30`) when it
+    /// dispatches and nothing clears them, so a handler that sleeps resumes inside its message with
+    /// them intact: `00_elev_switch.cog`'s `crossed:` sleeps, then reads `GetSenderId() != 1` in the
+    /// `activated:` code it falls into. The bus put the slots back while the handler was suspended,
+    /// so that read saw 0 and the switch elevator never left its floor.
+    #[test]
+    fn a_sleeping_handler_resumes_with_its_message_sender() {
+        let script = cog::parse(
+            "symbols\nmessage crossed\nint id=-1 local\nend\ncode\ncrossed:\nSleep(0.25);\n\
+             id = GetSenderId();\nreturn;\nend\n",
+        )
+        .expect("parses");
+        let world = bare_world(HashMap::from([("switch.cog".to_string(), script)]));
+        let runtime = runtime::Runtime::handle(&world.level);
+        let mut vm = cog::Vm::with_world(runtime.clone());
+        world.cogs["switch.cog"].bind(&mut vm, &[]);
+        vm.script_name = "switch.cog".into();
+        let mut sim = Sim {
+            world: runtime,
+            instances: vec![("switch.cog".into(), vm)],
+            entities: HashMap::new(),
+            elapsed: 0.0,
+            reported: 0.0,
+            escaped: Default::default(),
+        };
+        let identity = runtime::SourceSender::new(runtime::SURFACE_SOURCE, 3170, Some(7));
+        assert_eq!(deliver_pending_messages(&world.cogs, &mut sim, vec![(0, "crossed", [0.0; 2], Some(1), Some(identity))]), 1);
+        assert!(sim.instances[0].1.sleeping(), "the handler went to sleep");
+        assert_eq!(sim.instances[0].1.sender, 1, "the sleeping handler kept its link id");
+        assert_eq!(sim.instances[0].1.var("id"), cog::Value::Num(-1.0), "nothing ran past the sleep yet");
+        // `resume_sleeping_labels`: once the clock passes the deadline the label runs on from
+        // the statement after the sleep.
+        sim.instances[0].1.now = sim.instances[0].1.sleep_until + 0.01;
+        run_cog(&world.cogs, &mut sim, 0, "crossed").expect("the handler resumes");
+        assert_eq!(sim.instances[0].1.var("id"), cog::Value::Num(1.0), "GetSenderId after the sleep is the link id");
     }
 
     #[test]
