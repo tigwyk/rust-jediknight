@@ -16716,6 +16716,41 @@ The legs that hold: 21 at nothing named (legs 6, 7, 8, 13, 14, 15, 18, 21, 30, 3
   at the door `3x3door_1` (thing 241) (legs 9, 10, 11); 5 at the door `2x3door_1` (things 26, 32,
   117, 275) (legs 17, 36, 37, 38, 45); 2 at the actor `stormtroop3` (legs 19, 20); 3 at the door
   `4x4door` (thing 25) (legs 23, 24, 25).
+*19a*, `level19a-route`. The spawn is sector 722; the path runs 111 adjoins to sector 733, the
+  farthest the search names. 111 legs, 100 cross (4 of them with a press of the key before the
+  hold). The door legs keep 3 walks through 3 leaves the key opened: 4 (cog 0), 7 (cog 2), 29 (cog
+  14); each cog's status symbol is latched. The level has no exit chain; `level_end` stays 0. 260
+  rows over 9324 ticks. Gate: 11 passed, 0 failed.
+The legs that hold: 8 at the door `2x3door_1` (things 23, 25) (legs 47, 48, 49, 50, 64, 65, 66, 67);
+  2 at nothing named (legs 79, 81); 1 at the actor `icommando` (leg 92).
+*19b*, `level19b-route`. The spawn is sector 39; the path runs 111 adjoins to sector 458, the
+  farthest the search names. 111 legs, 106 cross (0 of them with a press of the key before the
+  hold). No door leg is kept: no generic door opened to the key from its tour leg. The level has no
+  exit chain; `level_end` stays 0. 229 rows over 8208 ticks. Gate: 10 passed, 0 failed.
+The legs that hold: 2 at the door `2x3door_1` (thing 127) (legs 8, 9); 1 at nothing named (leg 100);
+  2 at the door `12_door3` (thing 129) (legs 104, 105).
+*20aboc*, `level20a-route`. The spawn is sector 16; the path runs 6 adjoins to sector 57, the
+  farthest the search names. 6 legs, 6 cross (0 of them with a press of the key before the hold). No
+  door leg is kept: no generic door opened to the key from its tour leg. The level has no exit
+  chain; `level_end` stays 0. 17 rows over 576 ticks. Gate: 10 passed, 0 failed.
+*20bboc*, `level20b-route`. The spawn is sector 16; the path runs 6 adjoins to sector 57, the
+  farthest the search names. 6 legs, 6 cross (0 of them with a press of the key before the hold). No
+  door leg is kept: no generic door opened to the key from its tour leg. The level has no exit
+  chain; `level_end` stays 0. 17 rows over 576 ticks. Gate: 10 passed, 0 failed.
+*21ajerec*, `level21a-route`. The spawn is sector 5; the path runs 3 adjoins to sector 12, the
+  farthest the search names. 3 legs, 3 cross (0 of them with a press of the key before the hold). No
+  door leg is kept: no generic door opened to the key from its tour leg. The level has no exit
+  chain; `level_end` stays 0. 11 rows over 360 ticks. Gate: 10 passed, 0 failed.
+*21bjerec*, `level21b-route`. The spawn is sector 5; the path runs 3 adjoins to sector 12, the
+  farthest the search names. 3 legs, 3 cross (0 of them with a press of the key before the hold). No
+  door leg is kept: no generic door opened to the key from its tour leg. The level has no exit
+  chain; `level_end` stays 0. 11 rows over 360 ticks. Gate: 10 passed, 0 failed.
+*06abarons*, `level6a-route`. The spawn is sector 35; the path runs 44 adjoins to sector 484, the
+  farthest the search names. 44 legs, 38 cross (3 of them with a press of the key before the hold).
+  No door leg is kept: no generic door opened to the key from its tour leg. The level has no exit
+  chain; `level_end` stays 0. 110 rows over 3924 ticks. Gate: 10 passed, 0 failed.
+The legs that hold: 2 at the door `06door3x2` (thing 36) (legs 28, 29); 4 at nothing named (legs 34,
+  35, 36, 37).
 
 **Checks.** Headless, in a shell with no `BK_*` variable set, on the release build of `main` after
 the merges of #286, #287 and #288 (rebuilt; no source change since), one gate per route:
@@ -16734,4 +16769,11 @@ the merges of #286, #287 and #288 (rebuilt; no source change since), one gate pe
 `route-gate.ps1 -Manifest tools/parity/routes/level16b-route-manifest.tsv`, 10 passed, 0 failed;
 `route-gate.ps1 -Manifest tools/parity/routes/level17a-route-manifest.tsv`, 10 passed, 0 failed;
 `route-gate.ps1 -Manifest tools/parity/routes/level17b-route-manifest.tsv`, 10 passed, 0 failed;
-`route-gate.ps1 -Manifest tools/parity/routes/level18-route-manifest.tsv`, 11 passed, 0 failed; each `SKIP retail`.
+`route-gate.ps1 -Manifest tools/parity/routes/level18-route-manifest.tsv`, 11 passed, 0 failed;
+`route-gate.ps1 -Manifest tools/parity/routes/level19a-route-manifest.tsv`, 11 passed, 0 failed;
+`route-gate.ps1 -Manifest tools/parity/routes/level19b-route-manifest.tsv`, 10 passed, 0 failed;
+`route-gate.ps1 -Manifest tools/parity/routes/level20a-route-manifest.tsv`, 10 passed, 0 failed;
+`route-gate.ps1 -Manifest tools/parity/routes/level20b-route-manifest.tsv`, 10 passed, 0 failed;
+`route-gate.ps1 -Manifest tools/parity/routes/level21a-route-manifest.tsv`, 10 passed, 0 failed;
+`route-gate.ps1 -Manifest tools/parity/routes/level21b-route-manifest.tsv`, 10 passed, 0 failed;
+`route-gate.ps1 -Manifest tools/parity/routes/level6a-route-manifest.tsv`, 10 passed, 0 failed; each `SKIP retail`.
