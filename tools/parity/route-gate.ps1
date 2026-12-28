@@ -100,7 +100,7 @@ function Resolve-PathUnderRoot([string]$Path) {
 function Read-RouteManifest([string]$Path) {
   $m = [pscustomobject]@{
     Level = $null; Plan = $null; Port = $null; Retail = $null; RetailWarp = $null; Provenance = $null
-    Mechanics = @(); Prereqs = @(); Uses = @(); AfterUse = $null; Cross = $null; Finals = @()
+    Mechanics = @(); Prereqs = @(); Uses = @(); AfterUse = $null; Cross = $null; Finals = @(); Ai = 'off'
   }
   foreach ($line in Get-Content -LiteralPath $Path) {
     if ($line -match '^\s*(#|$)') { continue }
@@ -118,6 +118,8 @@ function Read-RouteManifest([string]$Path) {
       'after_use' { $m.AfterUse = $f[1] }
       'cross' { $m.Cross = [pscustomobject]@{ Column = $f[1]; Axis = $f[2]; Value = [double]$f[3]; Text = $f[3] } }
       'final' { $m.Finals += [pscustomobject]@{ Column = $f[1]; Value = $f[2] } }
+      # `ai on`: a fight plan replays with the actors awake; every other plan runs `--no-ai`.
+      'ai' { $m.Ai = $f[1] }
     }
   }
   foreach ($key in 'Level', 'Plan', 'Port', 'Provenance') {
@@ -177,10 +179,15 @@ function Invoke-Replay([string]$Trace) {
   # The evidence checks below require that line for each manifest `use` thing: a plan that reached
   # the cog state some other way cannot produce it.
   $env:BK_USE_TRACE = '1'
+  # `--no-ai`: the route measures movement, not combat. Retail runs the same route under its
+  # `-devMode` `disableai` (see `retail-capture.ps1 -RouteWalk`), so both sides fight nothing. A
+  # fight plan (`ai on`) has no retail side and replays with the actors awake.
+  # (A one-element array unrolls to a string, and splatting a string passes its characters.)
+  $replayArgs = @('--start', $man.Level, '--replay', $RoutePath, '--route-trace', $Trace, '--route-manifest', $ManifestPath)
+  if ($man.Ai -ne 'on') { $replayArgs += '--no-ai' }
+  $replayArgs += '--mute'
   try {
-    # `--no-ai`: the route measures movement, not combat. Retail runs the same route under its
-    # `-devMode` `disableai` (see `retail-capture.ps1 -RouteWalk`), so both sides fight nothing.
-    & $Exe --start $man.Level --replay $RoutePath --route-trace $Trace --route-manifest $ManifestPath --no-ai --mute *> $log
+    & $Exe @replayArgs *> $log
     $script:ReplayExit = $LASTEXITCODE
   } finally {
     Remove-Item Env:BK_HEADLESS -ErrorAction SilentlyContinue
@@ -254,6 +261,8 @@ foreach ($line in Get-Content -LiteralPath $RoutePath) {
     'input' { $planTicks += [int]$f[1] }
     'wait' { $planTicks += [int]$f[1] }
     'use' { $planUses.Add($planTicks) }
+    # `fire` presses for a tick; `fire <ticks>` holds the trigger for that many.
+    'fire' { if ($f.Count -gt 1) { $planTicks += [int]$f[1] } }
     'warp' { $planWarps.Add($planTicks) }
     'switch' { $planSwitch = $true }
   }
