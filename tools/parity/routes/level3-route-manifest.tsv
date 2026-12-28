@@ -1,0 +1,26 @@
+level	03katarn
+plan	tools/parity/routes/level3-route.tsv
+port	tools/parity/routetrace/level3-route-port.tsv
+provenance	tools/parity/routes/level3-route-provenance.tsv
+mechanics	walk	floor	collision	use	cog messages	sleep	level end	audio state
+watch	goal_done2	39	done2
+level_end	level_end
+watch	door1_status	1	doorStatus
+latch	door1_opened	door1_status
+watch	door5_status	5	doorStatus
+latch	door5_opened	door5_status
+watch	door27_status	27	doorStatus
+latch	door27_opened	door27_status
+watch	door31_status	31	doorStatus
+latch	door31_opened	door31_status
+use	19
+use	26
+use	326
+use	124
+after_use	door1_opened
+final	goal_done2	1.000
+final	level_end	1
+final	door1_opened	1
+final	door5_opened	1
+final	door27_opened	1
+final	door31_opened	1

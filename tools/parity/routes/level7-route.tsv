@@ -1,0 +1,33 @@
+# level7-route (issue #7, "What remains" 3). A port oracle: no retail capture grades it. The plan is
+# shaped as level 2's (`level2-route.tsv`): posed warps, each a held-forward walk, `input` and `wait`
+# multiples of 36, no `fire`; a tick is the engine's own step (1/60 s), and a warp row keeps the
+# seven tab-separated fields retail's harness reads.
+#
+# Three parts. The spawn row stands at the level's own start for 1.2 s. The walkthrough then takes
+# the shortest chain of adjoins from the spawn sector to the sector farthest from the spawn by adjoin count (6 legs,
+# 6 of them cross; the others hold against what stands in the adjoin): the body is warped in
+# beside the adjoin and walks through it, so each leg holds the crossing, the far side's floor and
+# its ambience, and no leg depends on another. No generic door opened to the player key from its tour leg, so the plan has no door leg.
+# The level has no exit
+# chain yet, so the plan ends where the walkthrough does and `level_end` stays 0.
+# The path and each leg's result are in `docs/progress-log.md`.
+#
+# kind	name		x		y		z		yaw_deg
+warp	spawn	-	-	-	-
+wait	72
+warp	v	-1.450000	-0.450000	-0.280000	-0.0
+input	36	1	0
+use
+wait	72
+input	72	1	0
+warp	v	-2.000000	0.480000	0.120000	0.0
+input	72	1	0
+warp	v	-1.999999	0.680000	0.120000	0.0
+input	72	1	0
+warp	v	-1.999998	1.299996	-1.511300	-90.0
+input	72	1	0
+warp	v	-1.999998	1.299996	-1.511300	-0.0
+input	72	1	0
+warp	v	-1.999998	1.299996	-1.511300	-0.0
+input	72	1	0
+wait	72

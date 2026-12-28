@@ -1,0 +1,168 @@
+# level6-route (issue #7, "What remains" 3). A port oracle: no retail capture grades it. The plan is
+# shaped as level 2's (`level2-route.tsv`): posed warps, each a held-forward walk, `input` and `wait`
+# multiples of 36, no `fire`; a tick is the engine's own step (1/60 s), and a warp row keeps the
+# seven tab-separated fields retail's harness reads.
+#
+# Three parts. The spawn row stands at the level's own start for 1.2 s. The walkthrough then takes
+# the shortest chain of adjoins from the spawn sector to the sector farthest from the spawn by adjoin count (75 legs,
+# 63 of them cross; the others hold against what stands in the adjoin): the body is warped in
+# beside the adjoin and walks through it, so each leg holds the crossing, the far side's floor and
+# its ambience, and no leg depends on another. No generic door opened to the player key from its tour leg, so the plan has no door leg.
+# The level's exit is its chain's own gate,
+# `level6-chain-manifest.tsv`, which this route does not repeat.
+# The path and each leg's result are in `docs/progress-log.md`.
+#
+# kind	name		x		y		z		yaw_deg
+warp	spawn	-	-	-	-
+wait	72
+warp	v	22.541591	38.710851	1.020001	-73.3
+input	72	1	0
+warp	v	22.906535	38.791999	1.020001	0.0
+input	72	1	0
+warp	v	22.906538	38.891997	1.020001	0.0
+input	72	1	0
+warp	v	22.906532	40.291999	1.020001	0.0
+input	72	1	0
+warp	v	22.906574	40.591998	1.020001	0.0
+input	72	1	0
+warp	v	22.856556	40.911233	1.020000	0.0
+input	72	1	0
+warp	v	22.856556	41.542697	1.019998	-0.0
+input	72	1	0
+warp	v	23.023477	42.731237	1.820001	-180.0
+input	216	1	0
+warp	v	23.185990	42.332093	1.020000	-45.0
+input	72	1	0
+warp	v	23.636556	43.031216	1.020001	-90.0
+input	72	1	0
+warp	v	26.292502	42.951226	0.520001	180.0
+input	72	1	0
+warp	v	26.300836	42.851228	0.520001	180.0
+input	72	1	0
+warp	v	26.123214	41.551225	0.920001	180.0
+input	72	1	0
+warp	v	26.056548	41.351228	0.920001	180.0
+input	72	1	0
+warp	v	26.636545	40.781203	0.920001	-90.0
+input	72	1	0
+warp	v	26.736547	40.781241	1.420001	-90.0
+input	72	1	0
+warp	v	26.937552	39.169995	0.920001	180.0
+input	72	1	0
+warp	v	26.937552	39.069997	0.920001	180.0
+input	72	1	0
+warp	v	28.219989	38.599992	1.469945	90.0
+input	72	1	0
+warp	v	28.319991	38.715421	1.469945	90.0
+input	72	1	0
+warp	v	28.179986	38.689237	1.469945	-90.0
+input	72	1	0
+warp	v	28.668721	38.497887	1.469945	-0.0
+input	72	1	0
+warp	v	28.653739	38.454837	1.469945	180.0
+input	72	1	0
+warp	v	28.822165	38.344445	0.508182	180.0
+input	72	1	0
+warp	v	28.822130	38.054438	0.508182	-0.0
+input	72	1	0
+warp	v	29.064759	37.999443	0.508182	-90.0
+input	72	1	0
+warp	v	29.114755	37.999443	0.508182	-90.0
+input	72	1	0
+warp	v	29.539754	37.999445	0.283182	-90.0
+input	72	1	0
+warp	v	29.779754	38.224440	0.233182	90.0
+input	72	1	0
+warp	v	29.474933	38.224440	0.103181	180.0
+input	72	1	0
+warp	v	29.354755	38.224440	0.033181	90.0
+input	72	1	0
+warp	v	29.134754	38.019445	-0.041819	180.0
+input	72	1	0
+warp	v	29.047257	37.644441	-0.041819	180.0
+input	72	1	0
+warp	v	29.278206	36.474787	-0.368874	-3.8
+input	72	1	0
+warp	v	29.255510	36.401060	-0.368874	-90.0
+input	72	1	0
+warp	v	29.839791	36.368423	-0.368874	-90.0
+input	72	1	0
+warp	v	30.951216	36.368401	-0.368872	-90.0
+input	72	1	0
+warp	v	31.759863	36.368402	0.344945	-90.0
+input	72	1	0
+warp	v	32.591499	36.368391	0.444311	90.0
+input	72	1	0
+warp	v	33.658815	36.368397	0.444311	-90.0
+input	72	1	0
+warp	v	33.858813	36.334894	0.444317	-90.0
+input	72	1	0
+warp	v	34.028816	36.301384	0.444317	-0.0
+input	72	1	0
+warp	v	35.428827	36.438354	0.442284	0.0
+input	72	1	0
+warp	v	35.428825	36.488353	0.442284	0.0
+input	72	1	0
+warp	v	35.478836	37.038356	1.195000	0.0
+input	72	1	0
+warp	v	35.478836	37.063357	1.195000	0.0
+input	72	1	0
+warp	v	35.478836	37.088359	1.195000	0.0
+input	72	1	0
+warp	v	35.478828	37.113353	1.195000	0.0
+input	72	1	0
+warp	v	35.478825	37.288352	1.195000	0.0
+input	72	1	0
+warp	v	35.295489	37.413348	1.174166	0.0
+input	72	1	0
+warp	v	35.295489	37.488345	1.174166	0.0
+input	72	1	0
+warp	v	35.478825	37.788348	1.119999	0.0
+input	72	1	0
+warp	v	35.478825	38.108351	1.011667	176.6
+input	72	1	0
+warp	v	35.478828	37.878354	1.119999	180.0
+input	72	1	0
+warp	v	35.153832	35.728353	3.245000	180.0
+input	72	1	0
+warp	v	35.070357	33.843925	3.245000	-135.3
+input	72	1	0
+warp	v	36.282832	33.758663	3.245000	-90.0
+input	72	1	0
+warp	v	36.308825	33.657659	3.396000	-90.0
+input	72	1	0
+warp	v	37.534326	33.383658	3.245000	-90.0
+input	72	1	0
+warp	v	51.474429	33.465293	3.245000	-90.0
+input	72	1	0
+warp	v	52.108821	33.465298	3.245000	-90.0
+input	72	1	0
+warp	v	52.540409	32.833791	1.645001	180.0
+input	72	1	0
+warp	v	55.019817	32.593787	4.045000	-0.0
+input	72	1	0
+warp	v	55.499812	33.465290	3.245000	-90.0
+input	72	1	0
+warp	v	55.699817	33.463794	3.245000	-90.0
+input	72	1	0
+warp	v	56.002818	33.463794	3.245000	-90.0
+input	72	1	0
+warp	v	56.304820	33.463798	2.541001	-90.0
+input	72	1	0
+warp	v	57.499812	33.463798	3.245000	-90.0
+input	72	1	0
+warp	v	57.999820	33.463799	3.245000	-90.0
+input	72	1	0
+warp	v	58.999825	33.463800	3.445000	-90.0
+input	72	1	0
+warp	v	59.999830	33.463799	3.494999	-90.0
+input	72	1	0
+warp	v	60.999820	33.463796	3.695000	-90.0
+input	72	1	0
+warp	v	62.199817	33.531128	3.745000	-90.0
+input	72	1	0
+warp	v	62.246806	33.463794	3.745000	-90.0
+input	72	1	0
+warp	v	62.277812	33.463794	3.745000	-90.0
+input	72	1	0
+wait	72
