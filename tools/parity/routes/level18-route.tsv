@@ -1,0 +1,175 @@
+# level18-route (issue #7, "What remains" 3). A port oracle: no retail capture grades it. The plan is
+# shaped as level 2's (`level2-route.tsv`): posed warps, each a held-forward walk, `input` and `wait`
+# multiples of 36, no `fire`; a tick is the engine's own step (1/60 s), and a warp row keeps the
+# seven tab-separated fields retail's harness reads.
+#
+# Three parts. The spawn row stands at the level's own start for 1.2 s. The walkthrough then takes
+# the shortest chain of adjoins from the spawn sector to the sector farthest from the spawn by adjoin count (54 legs,
+# 20 of them cross; the others hold against what stands in the adjoin): the body is warped in
+# beside the adjoin and walks through it, so each leg holds the crossing, the far side's floor and
+# its ambience, and no leg depends on another. Then the door legs: every generic door (`00_door.cog`) whose leaf the player key opened from
+# 0.75 units, walked through.
+# The level has no exit
+# chain yet, so the plan ends where the walkthrough does and `level_end` stays 0.
+# The path and each leg's result are in `docs/progress-log.md`.
+#
+# kind	name		x		y		z		yaw_deg
+warp	spawn	-	-	-	-
+wait	72
+warp	d25	1.742165	-4.165389	-2.079997	-45.0
+input	72	1	0
+use
+wait	72
+input	72	1	0
+wait	36
+warp	d26	6.945044	-3.375749	-2.279997	-8.1
+input	72	1	0
+use
+wait	72
+input	72	1	0
+wait	36
+warp	d32	4.901000	-1.299500	2.720000	-90.0
+input	72	1	0
+use
+wait	72
+input	72	1	0
+wait	36
+warp	d115	2.084994	0.000000	1.220000	90.0
+input	72	1	0
+use
+wait	72
+input	72	1	0
+wait	36
+warp	d111	-2.649500	1.859998	10.020001	180.0
+input	72	1	0
+use
+wait	72
+input	72	1	0
+wait	36
+warp	d117	-0.501822	-1.900290	11.907271	-90.0
+input	72	1	0
+use
+wait	72
+input	72	1	0
+wait	36
+warp	d275	1.238052	-7.371640	-11.480006	90.0
+input	72	1	0
+use
+wait	72
+input	72	1	0
+wait	36
+warp	v	3.273023	-9.247967	-12.980009	-140.9
+input	72	1	0
+warp	v	3.273007	-9.247943	-12.980009	-137.1
+input	72	1	0
+warp	v	3.273006	-9.247942	-12.980009	-137.1
+input	72	1	0
+warp	v	3.273006	-9.247941	-12.980009	-141.2
+input	72	1	0
+warp	v	3.228477	-9.534928	-8.080006	-137.1
+input	72	1	0
+warp	v	3.254877	-12.042155	-2.884415	131.4
+input	144	1	0
+warp	v	1.853421	-12.728578	-3.478883	101.5
+input	72	1	0
+warp	v	0.538256	-11.220004	-6.470027	0.0
+input	72	1	0
+warp	v	0.000000	-8.420000	-8.079995	0.0
+input	72	1	0
+warp	v	0.048052	-8.070000	-6.579996	0.0
+input	72	1	0
+warp	v	0.048052	-7.958000	-6.579996	0.0
+input	72	1	0
+warp	v	-0.001948	-7.932000	-6.579996	0.0
+input	72	1	0
+warp	v	-0.002948	-7.075000	-6.579996	-180.0
+input	36	1	0
+use
+wait	72
+input	72	1	0
+warp	v	0.328052	-6.271641	-6.579996	-90.0
+input	72	1	0
+warp	v	0.378052	-6.271641	-6.579996	-90.0
+input	72	1	0
+warp	v	0.424052	-6.188308	-6.579996	-90.0
+input	72	1	0
+warp	v	0.947552	-6.271641	-10.980006	-90.0
+input	72	1	0
+warp	v	0.664052	-6.406307	-25.380011	90.0
+input	72	1	0
+warp	v	-0.166234	-5.491641	-3.579999	0.0
+input	72	1	0
+warp	v	0.179302	-4.691642	-3.579999	0.0
+input	72	1	0
+warp	v	0.179302	-4.591642	-3.579999	0.0
+input	72	1	0
+warp	v	0.228052	-4.271642	-5.779999	-90.0
+input	72	1	0
+warp	v	1.567620	-3.933993	-1.930000	-67.5
+input	36	1	0
+use
+wait	72
+input	72	1	0
+warp	v	2.164427	-3.743123	-2.079997	-45.0
+input	72	1	0
+warp	v	2.187640	-3.719910	-2.079997	-45.0
+input	72	1	0
+warp	v	2.520603	-3.266950	-2.079998	-90.0
+input	72	1	0
+warp	v	3.347709	-3.408364	-2.779980	150.9
+input	72	1	0
+warp	v	3.347710	-3.408364	-2.779980	75.3
+input	72	1	0
+warp	v	3.238761	-3.299414	-0.331468	45.0
+input	216	1	0
+warp	v	3.603927	-3.664570	-2.779980	45.0
+input	72	1	0
+warp	v	3.934613	-3.995259	-0.479996	-135.0
+input	72	1	0
+warp	v	4.005324	-4.065969	-0.479996	-135.0
+input	72	1	0
+warp	v	4.240679	-4.301322	-0.479995	-135.0
+input	72	1	0
+warp	v	4.311389	-4.372032	-0.479995	-135.0
+input	72	1	0
+warp	v	5.904787	-3.118042	-1.379991	45.0
+input	72	1	0
+warp	v	5.976414	-2.905057	-1.379991	45.0
+input	72	1	0
+warp	v	5.886992	-2.416126	-2.580001	-45.0
+input	72	1	0
+warp	v	6.175939	-2.092582	2.719996	-22.5
+input	72	1	0
+warp	v	6.287159	-1.120000	2.719995	0.0
+input	72	1	0
+warp	v	5.120000	0.000001	10.420001	90.0
+input	72	1	0
+warp	v	3.919999	0.000001	9.906410	90.0
+input	72	1	0
+warp	v	2.968977	0.000000	1.220000	90.0
+input	72	1	0
+warp	v	2.648977	-0.393589	11.807270	180.0
+input	72	1	0
+warp	v	2.694899	-1.210567	11.607269	157.5
+input	72	1	0
+warp	v	1.432299	-2.603054	11.607268	112.5
+input	72	1	0
+warp	v	0.719999	-2.648980	11.607268	90.0
+input	72	1	0
+warp	v	0.000008	-2.656327	-8.379996	-180.0
+input	72	1	0
+warp	v	-0.000000	-2.323004	-8.379996	-180.0
+input	72	1	0
+warp	v	0.000000	-1.780956	7.069994	-180.0
+input	72	1	0
+warp	v	0.000000	-0.995502	14.820022	0.0
+input	72	1	0
+warp	v	-0.000000	0.000000	3.073002	90.0
+input	72	1	0
+warp	v	-0.000000	-0.074260	3.073002	-0.0
+input	72	1	0
+warp	v	-0.045922	0.000000	3.073002	-90.0
+input	72	1	0
+warp	v	-0.596225	0.000000	11.103417	-90.0
+input	72	1	0
+wait	72
