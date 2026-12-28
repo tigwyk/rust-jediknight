@@ -113,7 +113,8 @@ function Read-RouteManifest([string]$Path) {
       'provenance' { $m.Provenance = $f[1] }
       'mechanics' { $m.Mechanics = @($f | Select-Object -Skip 1) }
       'prereq' { $m.Prereqs += $f[1] }
-      'use' { $m.Uses += $f[1] }
+      # `use <thing>`, or `use surface <n>` for a switch face: the use key reaches both (`UseHit`).
+      'use' { if ($f.Count -ge 3 -and $f[1] -eq 'surface') { $m.Uses += "surface $($f[2])" } else { $m.Uses += $f[1] } }
       'after_use' { $m.AfterUse = $f[1] }
       'cross' { $m.Cross = [pscustomobject]@{ Column = $f[1]; Axis = $f[2]; Value = [double]$f[3]; Text = $f[3] } }
       'final' { $m.Finals += [pscustomobject]@{ Column = $f[1]; Value = $f[2] } }
@@ -263,9 +264,9 @@ if ($planUses.Count -lt $man.Uses.Count) {
 }
 $logText = Get-Content -LiteralPath $log -Raw
 foreach ($thing in $man.Uses) {
-  $needle = "use: activated thing $thing"
+  $needle = if ($thing -like 'surface *') { "use: activated $thing" } else { "use: activated thing $thing" }
   if ($logText -notmatch ([regex]::Escape($needle) + '(\D|$)')) {
-    Write-Host ("FAIL  anti-synthetic: the replay log has no '{0}' line; the thing was not used through the use key" -f $needle)
+    Write-Host ("FAIL  anti-synthetic: the replay log has no '{0}' line; the target was not used through the use key" -f $needle)
     exit 1
   }
 }
@@ -330,7 +331,7 @@ for ($k = 0; $k -lt $man.Finals.Count; $k++) {
   }
 }
 if ($man.Uses.Count -gt 0) {
-  Write-Host ("PASS  anti-synthetic: the plan uses the player key, never ``switch``, and the replay names things {0}" -f ($man.Uses -join ' and '))
+  Write-Host ("PASS  anti-synthetic: the plan uses the player key, never ``switch``, and the replay names {0}" -f ($man.Uses -join ' and '))
 } else {
   Write-Host 'PASS  anti-synthetic: the plan never sends `switch`'
 }

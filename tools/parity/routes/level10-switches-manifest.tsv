@@ -1,0 +1,20 @@
+level	10cargo
+plan	tools/parity/routes/level10-switches.tsv
+port	tools/parity/routetrace/level10-switches-port.tsv
+provenance	tools/parity/routes/level10-switches-provenance.tsv
+mechanics	walk	floor	collision	use	cog messages	switch	lift	cog sleep
+use	surface	1065
+use	surface	1068
+use	surface	1125
+use	surface	1283
+use	surface	1864
+use	surface	1962
+use	surface	3419
+use	surface	3438
+use	surface	3442
+use	surface	3462
+use	surface	3744
+watch	door42_status	42	doorstatus
+latch	door42_opened	door42_status
+after_use	door42_opened
+final	door42_opened	1

@@ -1,0 +1,19 @@
+level	19b
+plan	tools/parity/routes/level19b-switches.tsv
+port	tools/parity/routetrace/level19b-switches-port.tsv
+provenance	tools/parity/routes/level19b-switches-provenance.tsv
+mechanics	walk	floor	collision	use	cog messages	switch	lift	cog sleep
+use	surface	288
+use	surface	1547
+use	surface	1743
+use	surface	3847
+use	surface	3916
+use	surface	3922
+use	surface	4022
+use	surface	4199
+use	surface	4223
+use	surface	4449
+watch	door2_status	2	doorstatus
+latch	door2_opened	door2_status
+after_use	door2_opened
+final	door2_opened	1

@@ -1,0 +1,44 @@
+level	18ascend
+plan	tools/parity/routes/level18-switches.tsv
+port	tools/parity/routetrace/level18-switches-port.tsv
+provenance	tools/parity/routes/level18-switches-provenance.tsv
+mechanics	walk	floor	collision	use	cog messages	switch	lift	cog sleep
+use	surface	872
+use	surface	1049
+use	surface	1055
+use	surface	1119
+use	surface	1131
+use	surface	1171
+use	surface	1183
+use	surface	1245
+use	surface	1330
+use	surface	1336
+use	surface	1369
+use	surface	1449
+use	surface	1455
+use	surface	1467
+use	surface	1473
+use	surface	3585
+use	surface	3625
+use	surface	3898
+use	surface	3910
+use	surface	4227
+use	surface	4233
+use	surface	4279
+use	surface	4285
+use	surface	4291
+use	surface	4315
+use	surface	4321
+use	surface	4796
+use	surface	4802
+use	surface	4814
+use	surface	4858
+use	surface	4864
+use	surface	5740
+watch	door65_status	65	doorstatus
+latch	door65_opened	door65_status
+watch	door97_status	97	doorstatus
+latch	door97_opened	door97_status
+after_use	door65_opened
+final	door65_opened	1
+final	door97_opened	1

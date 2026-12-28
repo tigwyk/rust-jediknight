@@ -16814,3 +16814,43 @@ level 2's route and chains 2, 3, 4 and 6, 11 passed each; the routes of 3, 7, 11
 17b, 20a, 20b, 21a, 21b and 6a, 10 passed each; the ten regenerated routes above (4, 12, 18 and
 19a 11 passed each; 6, 8, 9, 14 and 19b 10 passed each); all twenty-nine spawn walks, 10 passed
 each.
++
++## Switch and lift plans for the story levels
++
++**The engine.** A switch is a linked wall face: a `surface` symbol of a placed cog with a `linkid` whose script has an `activated:` label, often one side of a five-centimetre box of a sector with one portal into the room (level 1's `button` 3196 is sector 331, 0.05 wide). The use key, `sithPlayerActions_Activate` (`0x4fc0a0`), sweeps a 0.025 sphere `moveSize + 0.1` along the look with flag 2, through adjoins (`:50-52`): for `walkplayer` (`movesize=0.065`, level 1's template row) that is 0.165, so the player stands that close. The first hit that can answer ends the search: a linked surface gets message 1 through `sithCog_SurfaceSendMessage` (`0x4dfed0`), and `sithCog_SendMessageEx` (`0x4dedc0`) writes the link id the handler's `GetSenderId()` (`0x505cb0`) reads. The handlers then set the face's cel (`SetWallCel`, `0x500340`), play the button (`PlaySoundPos`, `0x4ff400`) and send the mover: `MoveToFrame` (`0x502720`, its speed scaled by 0.1) walks the thing along the keyframes the level gives that thing (`numframes=2 frame=(...)` in its row: level 1's thing 2 rises 0.75, thing 6 1.30), `sithTrackThing_MoveToFrame` (`0x4fa840`) drives it and `sithTrackThing_Arrivedidk` (`0x4faac0`) answers `arrived`; a body on the car's floor is attached to it (`sithThing_AttachThingToSurface`, `0x4cde80`) and rides. `00_std_elev.cog`: `crossed` on its lower adjoin, `Sleep(0.25)`, up; `arrived`, `SetTimer(2.0)`; `timer`, down. `00_elev_switch.cog` adds a button whose `activated` falls through from `crossed`, and reads `GetSenderId()` after its sleep (the fix two sections up).
++
++**The port.** One plan per level, `tools/parity/routes/<level>-switches.tsv`, shaped as the routes': posed warps, `input` and `wait` in multiples of 36, no `fire`; its own manifest, provenance and oracle. The generator reads the level file (`target/routeplan/switchplan.py`, throwaway): for every placed cog, a switch leg per linked wall face and a lift leg per thing the cog sends with `MoveToFrame`.
++
++- A switch leg: the body is warped into the room in front of the face, 0.13 from it (closer when the face is high: 0.15 less its depth above the floor's 0.16, never under 0.07), at the floor under that point, facing it; `wait 36`, `use`, `wait 108`. For a cog whose script writes a `doorstatus` word the leg presses twice, `wait 180`, `use`, `wait 180`: `04_garage.cog` sums `doorstatus` only at its next `activate`. Kept when the replay's use trace names the surface (`use: activated surface <n>`).
++- A lift leg: the body is warped onto the boarding floor beside the cog's lowest linked adjoin (the sector beside may be a 0.2 m stub, so the stand steps back to 0.3, 0.45, 0.6, 0.8 or 1.0 until a floor lies at the adjoin's foot), walks 72 ticks onto the car and stands 900: the cog's whole cycle. Kept when the body moved at least 0.5 up or down from its board (08escape88's beast lift rides down). The lifts run before the switches: `00_elev_switch.cog`'s button sends the car up with nobody in it, and a body that then walks into the empty shaft is left outside the world (seen once: z 5.08, below the car's floor at 6.15, when the car came back; not chased, a question on #7).
++
++Legs that hold are named, not kept: the AI is off, and a frozen actor at a button or in a doorway is the usual reason. Level 1: `reeyeesfist` 295 stands 0.04 from button 4348 and the key reached it instead (`use: activated thing 295`); `reeyeesbhgun` 280 and `reeyeesfist` 279 stand in the stub before car 401, and the body could not enter. A latch is watched only on a status word the script writes: `19_DoorTrigger.cog` and `19_doortoggle.cog` declare `doorstatus` and never write it, so 19a latches door 48 alone.
++
++**The levels.** A plan wherever a level has a linked switch face or a frame mover; the AI is off in every replay. The counts are the kept legs of the final plans, each read off the plan's own replay.
++
++| Level | Plan | Switch faces | Lifts | Door switches latched | Gate |
++|---|---|---|---|---|---|
++| 01narshadda | `level1-switches` | 9 | 4 | 11 | 11 passed |
++| 02narshadda | `level2-switches` | 6 | 2 | 32, 16 | 11 passed |
++| 03katarn | `level3-switches` | 3 | 0 | none (its door switches are `level3-route`'s) | 10 passed |
++| 04escapehouse | `level4-switches` | 4 | 2 | 3 | 11 passed |
++| 06bbarons | `level6-switches` | 8 | 1 | none | 10 passed |
++| 08escape88 | `level8-switches` | 5 | 1 | none | 10 passed |
++| 09fuelstation | `level9-switches` | 15 | 5 | none | 10 passed |
++| 10cargo | `level10-switches` | 11 | 2 | 42 | 11 passed |
++| 12escape | `level12-switches` | 20 | 5 | none | 10 passed |
++| 14tower | `level14-switches` | 12 | 0 | 30, 34, 42 | 11 passed |
++| 15maw | `level15-switches` | 2 | 0 | none | 10 passed |
++| 18ascend | `level18-switches` | 32 | 0 | 65, 97 | 11 passed |
++| 19a | `level19a-switches` | 24 | 4 | 48 | 11 passed |
++| 19b | `level19b-switches` | 10 | 0 | 2 | 11 passed |
++
++161 faces and 26 rides in fourteen levels. No leg in 06abarons, 07yun, 11gorc, 17asarris, 17bsarris, 20aboc, 20bboc, 21ajerec and 21bjerec: those levels load no cog with a linked switch face or a frame mover. 16aescapeship and 16bescapeship load twelve switches between them (`00_doorswitch.cog` three times, `16a_timer`, `16a_catwalk`, `16a_crowarm`) and keep none: every face is a wall panel whose centre stands above the eye, and the port's use key ranks a linked face by the distance from the eye to its **centre** (the `ponytail:` stand-in in `sith_player_actions_activate`), where the engine sweeps the look and hits the panel anywhere (`sithCollision_SearchForCollisions`, `0x4e8160`). That is the next thing to port; until then those switches have no replay.
++
++What else holds: 14tower's `2x2elev` 119 stands before the `upbutton` 3102 and an `icommandorpt` at `14_endit.cog`'s switch 3919; 18ascend's stormtroopers and officers stand at three of its call buttons (1189, 1348, 3904) and at `18_ventpuzzle.cog`'s switch; 19a's stormtroopers at `19_payload.cog`'s third switch; 19b's crates and stormtroopers at its door switch 1374; 08escape88's `kelldragon` 73 at the beast lift's button; 09fuelstation's `09_octdoor` and a `ug` at `09_fueltanks.cog`'s switch 563. The call-button elevators of 14tower and 18ascend are pressed and not ridden: their cogs (`00_elevcall.cog`) send a car by `MoveToFrame` with no adjoin to board through in the generator's reading, a leg to write by hand. The lifts that hold either never took the body (level 9's cars 108 and 590, 10cargo's 168, 12escape's 379 and 389: the walk stops short of the adjoin) or took it and did not move (level 1's car 302, level 2's 353); each is a leg to read in the engine before it is a defect.
++
++**Teeth.** The manifest names every kept face (`use surface <n>`; the gate's `use` row now takes that form, and its needle is the use trace's `surface <n>` line), and each kept cog whose script writes a `doorstatus` word has it watched, latched after the use and held at the last row. The rides are in the oracle's `z` column: each leg's rows are the body's height through the car's cycle.
++
++**Not heard, not seen.** Nothing on screen; headless replays.
++
++**Checks.** The fourteen gates of the table, on the release build of the section before's last commit, headless, in a shell with no `BK_*` variable set; every other gate on that build is in the section before.
