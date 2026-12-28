@@ -1,0 +1,10 @@
+level	14tower
+plan	tools/parity/routes/14tower-fight.tsv
+port	tools/parity/routetrace/14tower-fight-port.tsv
+provenance	tools/parity/routes/fight-provenance.tsv
+mechanics	walk	floor	collision	fire	damage	ai fire	ai awareness	cog messages	audio state
+ai	on
+thing	hp270	270
+thing	hp60	60
+thing	hp40	40
+thing	hp59	59

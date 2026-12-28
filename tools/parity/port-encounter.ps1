@@ -105,6 +105,9 @@ foreach ($row in $rows) {
   }
   $env:BK_ENCOUNTER_OUT = $trace
   if ($seedPath) { $env:BK_ENCOUNTER_SEED = $seedPath }
+  # No window: the timeline is read from the runtime, the screenshot is a scratch file, and a
+  # window takes the desktop's pointer while a gate sweep runs.
+  $env:BK_HEADLESS = '1'
   # `--frames` is the screenshot's frame, not a run length: the capture ends on the port's frame
   # budget (`BK_EXIT_FRAMES`), which this script has to set itself. Without it the run stops at
   # its first sample unless a caller leaked the variable into the shell.
@@ -115,6 +118,7 @@ foreach ($row in $rows) {
   } finally {
     Remove-Item Env:BK_ENCOUNTER_OUT -ErrorAction SilentlyContinue
     Remove-Item Env:BK_ENCOUNTER_SEED -ErrorAction SilentlyContinue
+    Remove-Item Env:BK_HEADLESS -ErrorAction SilentlyContinue
     if ($priorExitFrames) { $env:BK_EXIT_FRAMES = $priorExitFrames }
     else { Remove-Item Env:BK_EXIT_FRAMES -ErrorAction SilentlyContinue }
   }

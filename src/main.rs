@@ -16865,7 +16865,8 @@ struct RoutePlan {
     /// Ticks at which the script turns the body: `(tick, degrees)`. A turn takes no ticks, because the
     /// player's yaw is a mouse input, not movement — the sample grid stays on retail's cadence.
     yaws: Vec<(u32, f32)>,
-    /// Ticks at which the script presses the fire trigger. Like `use`, a `fire` row takes no ticks.
+    /// Ticks at which the script presses the fire trigger. A `fire` row takes no ticks; `fire <ticks>`
+    /// holds the trigger for that many ticks, which the plan's length counts (a fight plan).
     fires: Vec<u32>,
     /// Ticks at which the script pitches the view: `(tick, degrees)`, the mouse's other axis. The
     /// shot leaves along the body's yaw and pitch (`fire_player`).
@@ -16898,9 +16899,9 @@ const ROUTE_AUDIO_FIELDS: [&str; 7] =
 const ROUTE_TEXT_FIELDS: [&str; 2] = ["ambient", "sounds"];
 
 /// The manifest rows `route-gate.ps1` reads and the app accepts without using.
-const ROUTE_GATE_KEYS: [&str; 11] = [
+const ROUTE_GATE_KEYS: [&str; 12] = [
     "level", "plan", "port", "retail", "provenance", "mechanics", "prereq", "use", "after_use",
-    "cross", "final",
+    "cross", "final", "ai",
 ];
 
 /// A level's route manifest (`tools/parity/routes/<level>-manifest.tsv`, issue #24): the cog
@@ -16935,6 +16936,9 @@ enum RouteEvent {
     /// `level_end <column>`: `sithMain_SetEndLevel`'s (`0x4c4bf0`) never-cleared latch. A capture
     /// keeps the world it booted (the app clears `level_complete`), so the trace reads this latch.
     LevelEnd,
+    /// `thing <column> <thing>`: a thing's health, `-` once the thing is freed.
+    /// A fight plan reads each actor it fights: a kill is the column reaching 0.
+    Thing(usize),
 }
 
 impl RouteManifest {
@@ -17006,6 +17010,15 @@ impl RouteManifest {
                     let name = column(1)?;
                     columns.push(name.clone());
                     manifest.events.push((name, RouteEvent::LevelEnd));
+                }
+                "thing" => {
+                    if f.len() != 3 {
+                        return Err(fail("`thing` needs a column and a thing".to_string()));
+                    }
+                    let name = column(1)?;
+                    let thing = f[2].parse().map_err(|_| fail(format!("`{}` is not a thing index", f[2])))?;
+                    columns.push(name.clone());
+                    manifest.events.push((name, RouteEvent::Thing(thing)));
                 }
                 key if ROUTE_GATE_KEYS.contains(&key) => {}
                 other => return Err(fail(format!("unknown manifest row `{other}`"))),
@@ -17115,11 +17128,23 @@ impl RoutePlan {
                     plan.uses.push(plan.total);
                 }
                 Some("fire") => {
-                    // fire
-                    if f.len() != 1 {
-                        return Err(fail(format!("`fire` takes no values, got {} field(s)", f.len())));
+                    // fire, or `fire <ticks>`: hold the trigger for that many ticks.
+                    if f.len() > 2 {
+                        return Err(fail(format!("`fire` takes one tick count at most, got {} field(s)", f.len())));
                     }
-                    plan.fires.push(plan.total);
+                    let ticks: u32 = if f.len() == 2 {
+                        f[1].parse().ok().filter(|ticks: &u32| *ticks > 0)
+                            .ok_or_else(|| fail(format!("`{}` is not a tick count", f[1])))?
+                    } else {
+                        0
+                    };
+                    for _ in 0..ticks {
+                        plan.fires.push(plan.total);
+                        plan.total += 1;
+                    }
+                    if ticks == 0 {
+                        plan.fires.push(plan.total);
+                    }
                 }
                 Some("pitch") => {
                     // pitch <degrees>
@@ -17512,6 +17537,10 @@ fn write_route_trace_row(
             0,
         ),
         RouteEvent::LevelEnd => number(sim.map(|sim| f64::from(i32::from(sim.world.borrow().end_level_called))), 0),
+        RouteEvent::Thing(thing) => number(
+            sim.and_then(|sim| sim.world.borrow().things.get(*thing).map(|thing| f64::from(thing.health))),
+            1,
+        ),
     });
     // The mixer's state at this sample. No song is the engine's idle state (0 0 0); silence is an
     // empty `ambient`/`sounds`, so an audio cell is never `-`.
@@ -18579,6 +18608,12 @@ mod route_tests {
         let ok = RouteManifest::parse("level\tx\nwatch\tdoor\t0\ta\nlatch\topened\tdoor\nfinal\topened\t1\n")
             .expect("gate rows are accepted");
         assert_eq!(ok.events, vec![("opened".to_string(), RouteEvent::Latch(vec![0]))]);
+        // A fight plan reads each actor's health in its own column; `ai` is the gate's row alone.
+        let fight = RouteManifest::parse("level\tx\nai\ton\nthing\thp7\t7\n").expect("a fight manifest parses");
+        assert_eq!(fight.events, vec![("hp7".to_string(), RouteEvent::Thing(7))]);
+        assert_eq!(fight.fields()[ROUTE_CORE_FIELDS.len()], "hp7");
+        assert!(RouteManifest::parse("level\tx\nthing\thp7\tgunner\n").is_err(), "a thing row names an index");
+        assert!(RouteManifest::parse("level\tx\nthing\thealth\t7\n").is_err(), "a core column cannot be redeclared");
     }
 
     #[test]
@@ -18631,7 +18666,8 @@ input 72 1 0
     }
 
     /// `fire` and `pitch` take no ticks, like `use` and `yaw`: a kill a level script counts can be
-    /// scripted without moving the 600 ms sample grid.
+    /// scripted without moving the 600 ms sample grid. `fire <ticks>` holds the trigger for that many
+    /// ticks and counts them (a fight plan's hold).
     #[test]
     fn route_fire_and_pitch_rows_name_their_tick() {
         let plan = RoutePlan::parse("warp - - - - -\ninput 36 1 0\npitch -10\nfire\nwait 12\nfire\ninput 36 1 0\n")
@@ -18639,7 +18675,12 @@ input 72 1 0
         assert_eq!(plan.pitches, vec![(36, -10.0)]);
         assert_eq!(plan.fires, vec![36, 48]);
         assert_eq!(plan.total, 84);
-        assert!(RoutePlan::parse("warp - - - - -\nfire 2\ninput 1 0 0\n").is_err(), "`fire` takes no value");
+        let hold = RoutePlan::parse("warp - - - - -\nwait 36\nfire 2\nwait 12\n").expect("plan");
+        assert_eq!(hold.fires, vec![36, 37]);
+        assert_eq!(hold.total, 50);
+        assert_eq!(hold.input_at(37), RouteInput::default());
+        assert!(RoutePlan::parse("warp - - - - -\nfire 0\ninput 1 0 0\n").is_err(), "`fire 0` holds nothing");
+        assert!(RoutePlan::parse("warp - - - - -\nfire 2 3\ninput 1 0 0\n").is_err(), "`fire` takes one tick count");
     }
 
     /// The committed port oracle parses, carries the event columns, and compares to itself. Its

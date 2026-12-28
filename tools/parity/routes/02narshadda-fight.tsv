@@ -1,0 +1,10 @@
+# 02narshadda-fight (issue #7, "What remains" 3: the fights). A port oracle: no retail side, the
+# actors awake (`ai on`). One leg: the body is warped in front of hostile thing 11 (reeyeesgun,
+# rydefault.ai), along the actor's own facing, so its cone holds the body at once; it faces the actor, pitches
+# at its origin, `wait 12`, holds fire 180 ticks and stands 744 more. The columns are the bars and
+# each named actor's health: a kill is the column reaching 0.
+warp	f11	10.436108	-14.382189	1.920000	45.0
+pitch	-0.5
+wait	12
+fire	180
+wait	744
