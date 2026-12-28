@@ -32717,9 +32717,11 @@ fn route_replay(
         let body_at = warp_body(at, player.body.eye);
         let sector = solids.0.sector_for_body(body_at);
         if let Some(sim) = sim.as_deref() {
-            sim.world
-                .borrow_mut()
-                .teleport_player(&mut player.body, body_at, sector);
+            let mut rt = sim.world.borrow_mut();
+            rt.teleport_player(&mut player.body, body_at, sector);
+            // A warp is a fresh start: a leg that killed the body (a walk off a lift into a shaft)
+            // must not leave every later leg a corpse that cannot walk.
+            rt.revive_player();
         } else {
             player.body.pos = Vec3::from(body_at);
             if let Some(sector) = sector {

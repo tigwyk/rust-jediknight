@@ -14344,6 +14344,26 @@ impl Runtime {
         self.restore_requested = true;
     }
 
+    /// A replay's `warp` row stands for a fresh start: a body the route killed (a leg that walked
+    /// off a lift into a shaft, 09fuelstation's `09_secr_elev`) is stood up again at full health,
+    /// as a restore from the level's save does (`sithGamesave_RestoreFile`, `0x4dab70`), with its
+    /// template's physics flags, undoing the kill's own write (`sithPlayer_PlayerKilledAction`,
+    /// `0x4c9150:12`: `(physflags & !0x900) | 0x11`).
+    pub(crate) fn revive_player(&mut self) {
+        let Some(i) = self.local_player() else { return };
+        if !self.player_dead && self.things[i].flags & 0x200 == 0 {
+            return;
+        }
+        let template = self.templates[i].clone();
+        let t = &mut self.things[i];
+        t.health = t.max_health;
+        t.flags &= !0x200;
+        t.phys_flags = self.template_phys_flags.get(&template).copied().unwrap_or(0);
+        self.player_dead = false;
+        self.restore_requested = false;
+        self.death_prompt_at = None;
+    }
+
     /// `sithPlayer_PlayerKilledAction` (`0x4c9150`), from `sithActor_KillActor` for a player: the
     /// thing's physflags become `(physflags & !0x900) | 0x11` (`:12`), it becomes dead (`0x200`)
     /// and loses `SITH_AF_` `0x2000`, its movement resets (`sithPhysics_ResetThingMovement`,
@@ -17503,6 +17523,11 @@ impl Runtime {
         body.published_vel = [0.0; 3];
         self.publish_player(body);
         if let Some(player) = self.local_player() {
+            // `TeleportThing` (`0x503b60:20-22`) detaches a thing that has a seat or a parent
+            // before it moves it. The body's own seat was cleared above, but the thing's stayed:
+            // a body warped out of a pit it had fallen into kept the pit floor as its seat, and
+            // its next walk would not land (09fuelstation, a lift leg after a fall).
+            self.sith_thing_detach_thing(player);
             self.things[player].vel = [0.0; 3];
             body.published_pose = Some((self.things[player].pos, body.sector));
         }
@@ -23956,6 +23981,26 @@ mod tests {
         assert_eq!((body.vel, body.step_rollover), ([0.0, 0.0], 0.0));
     }
 
+    /// `TeleportThing` (`0x503b60:20-22`): a thing with a seat or a parent is detached before it
+    /// moves. The player's body was warped out of a pit with the pit floor still as its thing's
+    /// seat, and the next walk would not land.
+    #[test]
+    fn a_teleport_detaches_the_body_seat() {
+        let world = World::new(door_runtime());
+        let player = world.borrow().local_player().expect("a local player");
+        {
+            let mut rt = world.borrow_mut();
+            rt.things[player].floor_attach = Some(crate::collide::Attach {
+                normal: [0.0, 0.0, 1.0], point: [0.0; 3], surface: None, thing: None, friction: 0.0,
+            });
+        }
+        let mut body = walk_body(Vec3::new(0.0, 0.0, 0.0));
+        world.borrow_mut().teleport_player(&mut body, [1.0, 1.0, 0.0], Some(0));
+        let rt = world.borrow();
+        assert!(rt.things[player].floor_attach.is_none(), "the pit floor stayed the body's seat after the warp");
+        assert!(body.attach.is_none());
+    }
+
     /// `sithPlayer_KillPlayer` (`0x4c91e0`): the pit death deals no damage; the head pitch resets
     /// and the game restores (the port's death flag).
     #[test]
@@ -23968,6 +24013,26 @@ mod tests {
         assert!(rt.player_dead && rt.restore_requested);
         assert_eq!(rt.things[0].health, health);
         assert_eq!(rt.things[0].head_pitch, 0.0);
+    }
+
+    /// A replay's warp stands for a fresh start: after a kill, the body is alive again at full
+    /// health with its template's physics flags, and no restore is pending.
+    #[test]
+    fn a_revived_player_stands_at_full_health() {
+        let mut rt = door_runtime();
+        let player = rt.local_player().expect("a local player");
+        let max = rt.things[player].max_health;
+        let phys = rt.things[player].phys_flags;
+        rt.things[player].health = 0.0;
+        rt.things[player].flags |= 0x200;
+        rt.sith_player_kill_player();
+        assert!(rt.player_dead && rt.restore_requested);
+        assert_eq!(rt.things[player].phys_flags, (phys & !0x900) | 0x11);
+        rt.revive_player();
+        assert_eq!(rt.things[player].health, max);
+        assert_eq!(rt.things[player].flags & 0x200, 0, "the body is still dead");
+        assert_eq!(rt.things[player].phys_flags, phys, "the kill's physics flags stayed");
+        assert!(!rt.player_dead && !rt.restore_requested);
     }
 
     /// `sithPlayer_Update`'s pit arm (`0x4c89d0:93-113`): an unattached physics mover falling
