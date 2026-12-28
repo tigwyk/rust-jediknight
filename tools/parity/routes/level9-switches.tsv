@@ -4,7 +4,8 @@
 #
 # Two kinds of leg, independent of one another. A switch leg (15): the body stands 0.13 units from a
 # linked wall face of a placed cog that answers the use key (a five-centimetre box of a sector with one portal
-# into the room, or a face of the room itself), facing it, and presses use. The reach is the engine's own,
+# into the room, or a face of the room itself), facing it, a `pitch` row aimed at the face's centre (a plate
+# off the eye's height is not met by a level look), and presses use. The reach is the engine's own,
 # `movesize + 0.1` = 0.165 for `walkplayer` (`sithPlayerActions_Activate`, `0x4fc0a0:50-52`), so the body
 # must stand that close. A lift leg (5): the body is warped onto the floor beside the adjoin a cog
 # sends its elevator's `crossed` through (`lower_adjoin0`, or the cog's lowest linked adjoin), walks onto the
@@ -28,62 +29,77 @@ warp	e123	12.524497	5.101002	-1.705003	180.0
 input	72	1	0
 wait	900
 warp	s808	10.249993	6.420001	-4.380003	0.0
+pitch	-4.4
 wait	36
 use
 wait	108
 warp	s820	9.449992	6.180001	-2.030011	180.0
+pitch	-4.4
 wait	36
 use
 wait	108
 warp	s985	12.469992	4.200001	-2.605011	-90.0
+pitch	-4.4
 wait	36
 use
 wait	108
 warp	s1610	8.129993	2.550001	-0.730003	90.0
+pitch	-4.4
 wait	36
 use
 wait	108
 warp	s3382	13.075993	19.898011	-8.379999	0.0
+pitch	-4.4
 wait	36
 use
 wait	108
 warp	s3280	12.024997	19.510009	-5.180002	180.0
+pitch	-4.4
 wait	36
 use
 wait	108
 warp	s3279	11.824997	19.510009	-5.180002	180.0
+pitch	-4.4
 wait	36
 use
 wait	108
 warp	s3278	11.624997	19.510009	-5.180002	180.0
+pitch	-4.4
 wait	36
 use
 wait	108
 warp	s4928	32.365188	-1.098193	-7.005004	180.0
+pitch	6.6
 wait	36
 use
 wait	108
 warp	s6757	31.224992	-14.217632	-34.530176	180.0
+pitch	-8.5
 wait	36
 use
 wait	108
 warp	s9099	38.321734	-10.240576	-7.180001	90.0
+pitch	-4.4
 wait	36
 use
 wait	108
 warp	s18	9.794348	7.425014	-5.080000	90.0
+pitch	-6.0
 wait	36
 use
 wait	108
 warp	s9225	12.495998	4.550002	-0.430004	-90.0
+pitch	-24.8
 wait	36
 use
 wait	108
 warp	s9254	33.571719	-9.440482	-34.580016	90.0
+pitch	-4.4
 wait	36
 use
 wait	108
 warp	s7587	33.811717	-8.750005	-31.880019	-90.0
+pitch	-8.3
 wait	36
 use
 wait	108

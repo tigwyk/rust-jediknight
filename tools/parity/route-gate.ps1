@@ -181,10 +181,14 @@ function Invoke-Replay([string]$Trace) {
     # `--no-ai`: the route measures movement, not combat. Retail runs the same route under its
     # `-devMode` `disableai` (see `retail-capture.ps1 -RouteWalk`), so both sides fight nothing.
     & $Exe --start $man.Level --replay $RoutePath --route-trace $Trace --route-manifest $ManifestPath --no-ai --mute *> $log
+    $script:ReplayExit = $LASTEXITCODE
   } finally {
     Remove-Item Env:BK_HEADLESS -ErrorAction SilentlyContinue
     Remove-Item Env:BK_USE_TRACE -ErrorAction SilentlyContinue
   }
+  # A replay that ends before its last tick (three in one batch: 06bbarons, 09fuelstation, 19a's
+  # switch plans) shows only as a determinism failure; its exit code says whether it crashed.
+  if ($script:ReplayExit -ne 0) { throw "the replay exited with code $script:ReplayExit before its trace was complete ($Trace); see $log" }
   if (-not (Test-Path -LiteralPath $Trace)) { throw "the replay wrote no trace ($Trace); see $log" }
 }
 

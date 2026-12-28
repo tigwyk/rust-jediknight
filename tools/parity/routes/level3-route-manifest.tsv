@@ -15,7 +15,7 @@ watch	door31_status	31	doorStatus
 latch	door31_opened	door31_status
 use	19
 use	26
-use	326
+use	327
 use	124
 after_use	door1_opened
 final	goal_done2	1.000
