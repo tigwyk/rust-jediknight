@@ -1251,6 +1251,13 @@ impl Vm {
         self.resume.as_ref().map(|(name, _, _)| name.as_str())
     }
 
+    /// Whether `label` is the one sitting in a `sleep` (`run_label_inner` answers `Ok` for a handler
+    /// that went to sleep, so a caller that restores state around a delivery asks this): the handler
+    /// is suspended inside its message and resumes there.
+    pub fn slept_in(&self, label: &str) -> bool {
+        self.sleeping() && self.sleeping_label().is_some_and(|name| name.eq_ignore_ascii_case(label))
+    }
+
     /// Take the cog's due single-slot `SetTimer` event.
     pub fn take_due_timers(&mut self) -> Option<(i64, [f64; 2])> {
         if self.timer.is_some_and(|at| self.now >= at) {
