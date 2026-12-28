@@ -1,0 +1,89 @@
+# level9-switches (issue #7, "What remains" 3: the switches and lifts). A port oracle: no retail capture grades
+# it. The plan is shaped as level 2's (`level2-route.tsv`): posed warps, `input` and `wait` multiples of 36,
+# no `fire`; a tick is the engine's own step (1/60 s), and a warp row keeps the seven tab-separated fields.
+#
+# Two kinds of leg, independent of one another. A switch leg (15): the body stands 0.13 units from a
+# linked wall face of a placed cog that answers the use key (a five-centimetre box of a sector with one portal
+# into the room, or a face of the room itself), facing it, and presses use. The reach is the engine's own,
+# `movesize + 0.1` = 0.165 for `walkplayer` (`sithPlayerActions_Activate`, `0x4fc0a0:50-52`), so the body
+# must stand that close. A lift leg (5): the body is warped onto the floor beside the adjoin a cog
+# sends its elevator's `crossed` through (`lower_adjoin0`, or the cog's lowest linked adjoin), walks onto the
+# car and stands through the cog's cycle: up at the cog's speed, its sleep, down. The car's frame, the
+# body's ride and the cog's clock are all the port's; the oracle pins them.
+# Each leg's stand, its adjoin and its result are in `docs/progress-log.md`.
+## kind	name		x		y		z		yaw_deg
+warp	e3	11.224992	2.121668	-2.180003	180.0
+input	72	1	0
+wait	900
+warp	e10	11.899992	3.950001	-3.448336	-90.0
+input	72	1	0
+wait	900
+warp	e31	12.499992	20.129511	-5.080002	-90.0
+input	72	1	0
+wait	900
+warp	e58	37.941724	-9.965483	-31.130008	180.0
+input	72	1	0
+wait	900
+warp	e123	12.524497	5.101002	-1.705003	180.0
+input	72	1	0
+wait	900
+warp	s808	10.249993	6.420001	-4.380003	0.0
+wait	36
+use
+wait	108
+warp	s820	9.449992	6.180001	-2.030011	180.0
+wait	36
+use
+wait	108
+warp	s985	12.469992	4.200001	-2.605011	-90.0
+wait	36
+use
+wait	108
+warp	s1610	8.129993	2.550001	-0.730003	90.0
+wait	36
+use
+wait	108
+warp	s3382	13.075993	19.898011	-8.379999	0.0
+wait	36
+use
+wait	108
+warp	s3280	12.024997	19.510009	-5.180002	180.0
+wait	36
+use
+wait	108
+warp	s3279	11.824997	19.510009	-5.180002	180.0
+wait	36
+use
+wait	108
+warp	s3278	11.624997	19.510009	-5.180002	180.0
+wait	36
+use
+wait	108
+warp	s4928	32.365188	-1.098193	-7.005004	180.0
+wait	36
+use
+wait	108
+warp	s6757	31.224992	-14.217632	-34.530176	180.0
+wait	36
+use
+wait	108
+warp	s9099	38.321734	-10.240576	-7.180001	90.0
+wait	36
+use
+wait	108
+warp	s18	9.794348	7.425014	-5.080000	90.0
+wait	36
+use
+wait	108
+warp	s9225	12.495998	4.550002	-0.430004	-90.0
+wait	36
+use
+wait	108
+warp	s9254	33.571719	-9.440482	-34.580016	90.0
+wait	36
+use
+wait	108
+warp	s7587	33.811717	-8.750005	-31.880019	-90.0
+wait	36
+use
+wait	108

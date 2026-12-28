@@ -1,0 +1,26 @@
+# level3-switches (issue #7, "What remains" 3: the switches and lifts). A port oracle: no retail capture grades
+# it. The plan is shaped as level 2's (`level2-route.tsv`): posed warps, `input` and `wait` multiples of 36,
+# no `fire`; a tick is the engine's own step (1/60 s), and a warp row keeps the seven tab-separated fields.
+#
+# Two kinds of leg, independent of one another. A switch leg (3): the body stands 0.13 units from a
+# linked wall face of a placed cog that answers the use key (a five-centimetre box of a sector with one portal
+# into the room, or a face of the room itself), facing it, and presses use. The reach is the engine's own,
+# `movesize + 0.1` = 0.165 for `walkplayer` (`sithPlayerActions_Activate`, `0x4fc0a0:50-52`), so the body
+# must stand that close. A lift leg (0): the body is warped onto the floor beside the adjoin a cog
+# sends its elevator's `crossed` through (`lower_adjoin0`, or the cog's lowest linked adjoin), walks onto the
+# car and stands through the cog's cycle: up at the cog's speed, its sleep, down. The car's frame, the
+# body's ride and the cog's clock are all the port's; the oracle pins them.
+# Each leg's stand, its adjoin and its result are in `docs/progress-log.md`.
+## kind	name		x		y		z		yaw_deg
+warp	s4040	2.849473	8.702369	0.035000	45.0
+wait	36
+use
+wait	108
+warp	s4037	2.699451	8.552347	0.035000	45.0
+wait	36
+use
+wait	108
+warp	s50	0.774999	1.920000	-0.055000	0.0
+wait	36
+use
+wait	108

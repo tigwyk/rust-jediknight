@@ -1,0 +1,30 @@
+# level14-switches: mechanic -> engine function provenance (issue #7). The same columns and statuses as
+# `level2-route-provenance.tsv`; the rows are that route's, plus the switch, lift and sleep rows.
+walk	sithControl_PlayerMovement	0x4d8a00	step_player	src/runtime.rs	ported	
+walk	sithPhysics_UpdatePlayerPhysics	0x4f6860	step_player	src/runtime.rs	ported	
+floor	sithPhysics_FindFloor	0x4f5550	find_floor	src/collide.rs	ported	
+collision	sithCollision_MoveThing	0x4e7950	move_thing_with	src/collide.rs	ported	
+collision	sithCollision_SearchForSurfaceCollisions	0x4e86d0	search_for_surface_collisions	src/collide.rs	ported	
+collision	sithCollision_SearchForThingCollisions	0x4e8430	thing_contacts	src/collide.rs	ported	
+collision	sithCollision_SearchForCollisions	0x4e8160	search_for_collisions	src/collide.rs	ported	
+use	sithPlayerActions_Activate	0x4fc0a0	sith_player_actions_activate	src/runtime.rs	ported	
+use	sithPlayerActions_Activate	0x4fc0a0	use_key	src/main.rs	ported	
+cog messages	sithCog_SendMessage	0x4debe0	deliver_cog_messages	src/main.rs	ported	
+cog messages	sithCog_ThingSendMessageEx	0x4dfaf0	deliver_thing_messages	src/main.rs	ported	
+walk	sithTime_Advance	0x4dd640	advance_engine_clock	src/main.rs	ported	
+use	sithCogFunction_SetWallCel	0x500340	call	src/runtime.rs	ported	
+switch	sithCogFunction_GetWallCel	0x500300	call	src/runtime.rs	ported	
+switch	sithCogFunction_PlaySoundPos	0x4ff400	call	src/runtime.rs	ported	
+switch	sithCogFunction_GetSenderId	0x505cb0	call_verb	src/cog.rs	ported	
+switch	sithCogFunction_SetTimer	0x506340	call_verb	src/cog.rs	ported	
+lift	sithCogFunction_MoveToFrame	0x502720	call	src/runtime.rs	ported	
+lift	sithTrackThing_MoveToFrame	0x4fa840	move_to_frame	src/runtime.rs	ported	
+lift	sithTrackThing_Arrivedidk	0x4faac0	sith_track_thing_arrived	src/runtime.rs	ported	
+lift	sithCogFunction_IsThingMoving	0x502cb0	call	src/runtime.rs	ported	
+lift	sithCogFunction_GetCurFrame	0x502bc0	call	src/runtime.rs	ported	
+lift	sithThing_AttachThingToSurface	0x4cde80	sith_thing_attach_thing_to_surface	src/runtime.rs	ported	
+lift	sithPhysics_FindFloor	0x4f5550	find_floor	src/collide.rs	ported	
+cog messages	sithCog_SurfaceSendMessage	0x4dfed0	sith_cog_surface_send_message	src/runtime.rs	ported	
+cog messages	sithCog_SendMessageEx	0x4dedc0	deliver_pending_messages	src/main.rs	ported	
+cog sleep	sithCogFunction_Sleep	0x505e00	call_verb	src/cog.rs	ported	
+cog sleep	sithCog_ProcessCog	0x4e0300	resume_sleeping_labels	src/main.rs	ported	
