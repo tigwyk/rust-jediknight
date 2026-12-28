@@ -16777,3 +16777,40 @@ the merges of #286, #287 and #288 (rebuilt; no source change since), one gate pe
 `route-gate.ps1 -Manifest tools/parity/routes/level21a-route-manifest.tsv`, 10 passed, 0 failed;
 `route-gate.ps1 -Manifest tools/parity/routes/level21b-route-manifest.tsv`, 10 passed, 0 failed;
 `route-gate.ps1 -Manifest tools/parity/routes/level6a-route-manifest.tsv`, 10 passed, 0 failed; each `SKIP retail`.
++
++## A handler that sleeps keeps its message's sender slots
++
++**The engine.** `sithCog_SendMessageEx` (`0x4dedc0`) writes a cog's sender words when it dispatches a message: `param_1[9] = param_7` (the link id, `+0x24`), `param_1[10] = param_4` (`+0x28`), `param_1[0xb] = param_3` (`+0x2c`), `param_1[0xc] = param_6` (`+0x30`), then `sithCogExec_ExecuteMessage`. Nothing clears the words after the run. A handler that sleeps (`sithCogFunction_Sleep`, `0x505e00`) is a coroutine `sithCog_ProcessCog` (`0x4e0300`) resumes inside the same message, and `GetSenderId` (`0x505cb0`) reads `+0x24` as it was written.
++
++**The port.** Every delivery saved the four fields before the run and put them back after it: `deliver_pending_messages`, `deliver_thing_messages`, `CogHost::deliver_now`, `CogHost::message`, `broadcast` and the `created` dispatch. It did so also for a handler that had gone to sleep, because `run_label_inner` answers `Ok` for a label that sleeps (only a label re-entered while it sleeps answers `::sleeping`), so the arm meant for it never saw one. The handler resumed with the sender it had before the message. `00_elev_switch.cog`'s `crossed:` sleeps `start_wait`, falls through into `activated:`'s `if (GetSenderId() != 1) return;`, read 0 and returned: every elevator of that script stayed on its floor when boarded, while its button's `activated`, which sleeps first, came through its own message and worked. `00_std_elev.cog` reads no sender after its sleep, so its lifts rode.
++
++**What moved.** The deliveries now ask `Vm::slept_in(label)` before restoring: a label sitting in a sleep keeps the slots until the next dispatch writes them, as the engine's words do. No replay that existed changes (no route boards a switch elevator); the switch and lift plans two sections down are what the fix lets run.
++
++**Teeth.** `a_sleeping_handler_resumes_with_its_message_sender` (`src/main.rs`): a `crossed` handler sleeps, then stores `GetSenderId()`; after the delivery the VM's sender is the link id, and after the resume the stored value is 1.
++
++**Not heard, not seen.** Nothing on screen; a headless replay and a unit test.
++
++**Checks.** 735 unit tests pass.
++
++## A warp detaches the body's seat and revives a body the route killed
++
++**The engine.** `TeleportThing` (`0x503b60`) detaches a thing that has a seat or a parent before it moves it (`if (*(int *)(thing + 0x34) != 0) sithThing_DetachThing(thing)`, `:20-22`), then copies the pose, `sithThing_SetSector` and, for a type the rule names, `sithPhysics_FindFloor`. A player the game kills is restored from the save (`sithGamesave_RestoreFile`, `0x4dab70`): alive, at the saved health. `sithPlayer_PlayerKilledAction` (`0x4c9150:12`) writes the thing's physflags `(physflags & !0x900) | 0x11` and the dead flag `0x200`.
++
++**The port.** `Runtime::teleport_player` cleared the body's own seat (`body.attach`) and not the thing's: the player's thing kept the floor it had landed on, and a warped body stood on that stale seat, about 0.1 above the floor it had been put on (`landed false` at every leg's first row). It is engine-true now at every warp (`sith_thing_detach_thing`): the thing's seat goes, and the body settles on the floor under it.
++
++The second half was found by the switch and lift plans. 09fuelstation's `09_secr_elev` leg walks the body onto a secret lift and off it into a shaft: the fall kills it (health 0 at the leg's tick 216, `sithPlayer_Update`'s pit arm and the fall damage). A replay has no save to restore, so the body stayed a corpse, `read_controls` withheld its input, and every later leg of the level held: six lifts that ride alone never boarded after it. A route's `warp` row is a fresh start, so `route_replay` now calls `Runtime::revive_player` on each warp: a dead body is stood up at `max_health`, its dead flag cleared, its physflags its template's, no restore pending. The same two-leg plan rides after the fix (health 100 at the second leg's first row, z −3.49 → −2.61 → −3.41).
++
++**What moved.** Ten route oracles, each copied from the trace the gate wrote on this build and each rerun green below. Two causes, the two fixes. The revive first: level 4's route killed the body in its walk (tick 7668), level 8's in its second leg (tick 432) and level 12's at tick 3024, and every later leg was a corpse's; the regenerated oracles carry health 100 from the warp after each death (level 4: 69 `health` rows; level 8: 52 and 39 `shields` rows, a living body's; level 12: 58) and the walked legs' `x`, `y`, `z`, `sector`, `vel_*` and footsteps (level 4: 26 `x`, 22 `y`, 16 `sector` rows from tick 7704; level 8: 17 to 19 of each from tick 252; level 12: 29 `y`, 25 `x`, 19 `sector` from tick 3060). The plans are unchanged: their legs are still the trial's kept ones, and the legs a corpse held are the next walk's to try. Then the detach: the rows after a warp differ by the settle, in `z` (level 9's tick 3348, −5.0801 → −5.1855; level 6's `y`, `z`, `vel_y`, `vel_z` at tick 3924), in that floor's footsteps (`sounds`: level 12 x39, level 4 x27, level 6 x14, level 9 x5, 19a x5, 14 and 18 x1, 19b and 10 x2) and, from the lower ear, in the loop volumes and the ambient of the sector the body ends in (`ambient_vol`: level 9 x14, level 8 x14, level 18 x10; `ambient`: level 18 x6, level 8 x6, level 14 x2). Two levels' bodies now die one row earlier, because the leg's first step differs by the settle: level 14's `health` 100 → 0 at tick 828 with `bodyfall03.wav` at 864, level 18's at tick 3276; level 19a's `x`, `y`, `vel_*` at tick 108 and four `sounds` rows are the same settle.
++
++One harness fact, named and not widened: a gate run killed midway left a 45-row trace of level 12's 143; copied over the oracle, the gate still passed 11, because the compare walks the oracle's rows and the coverage the replay's. A truncated oracle is not caught.
++
++**Teeth.** `a_teleport_detaches_the_body_seat` and `a_revived_player_stands_at_full_health` (`src/runtime.rs`).
++
++**Not heard, not seen.** Nothing on screen; headless replays and unit tests.
++
++**Checks.** 737 unit tests pass. Every gate rerun on this build, headless, in a shell with no `BK_*`
+variable set: level 1's route 12 passed, 0 failed, 1 drift (the known `sector` 339 against 349);
+level 2's route and chains 2, 3, 4 and 6, 11 passed each; the routes of 3, 7, 11, 15, 16a, 16b, 17a,
+17b, 20a, 20b, 21a, 21b and 6a, 10 passed each; the ten regenerated routes above (4, 12, 18 and
+19a 11 passed each; 6, 8, 9, 14 and 19b 10 passed each); all twenty-nine spawn walks, 10 passed
+each.
