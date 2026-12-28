@@ -9152,44 +9152,62 @@ fn main() {
             called
         };
         assert!(called > 0, "a frame path never reported `arrived`");
-        // `activate`: the use action messages the nearest linked surface in front of the player. The
-        // check runs it against a real surface centre, so the target selection is exercised, not just
-        // the queue.
+        // `activate`: the use action is the engine's sweep (`sithPlayerActions_Activate`, `0x4fc0a0`), a
+        // 0.025 sphere `moveSize + 0.1` along the look over the level's own geometry. The body is
+        // posed 0.13 in front of a linked face, in the face's sector and facing it, and the sweep must
+        // name that face; facing away, it must not. Three faces are enough.
+        let solids = std::sync::Arc::new(collide::build(&world.level));
+        rt.solids = Some(solids.clone());
         let mut activated = 0usize;
-        if let Some((_, _, surface)) = rt.surface_links.first().copied() {
-            if let Some(centre) = rt.surfaces.get(surface).map(|s| s.center) {
-                // Stand a unit short of the surface, facing it. The reach is passed **explicitly**:
-                // the live use action uses the engine's `moveSize + 0.1` (0.16), and this check is
-                // about which surface the scan picks, not how far it reaches.
-                let eye = [centre[0] - 1.0, centre[1], centre[2] + 1.0];
-                // The engine searches the body's sector: stand in the surface's own room.
-                let sector = rt.surface_sector.get(surface).copied().unwrap_or(-1);
-                let hit = rt.sith_player_actions_activate(0, eye, [1.0, 0.0, 0.0], 3.0, sector);
-                println!("  use at {eye:?} facing +X reached surface {hit:?} (wanted {surface})");
-                assert_eq!(
-                    hit,
-                    Some(crate::runtime::UseHit::Surface(surface)),
-                    "the use action missed the linked surface"
-                );
-                // Facing away must not reach *that* surface. Another linked surface may legitimately
-                // be behind the player, so the assertion is about this one, not about emptiness.
-                // The wait is the engine's, so the clock has to move before the second sweep.
-                rt.time += 0.25;
-                let behind = rt.sith_player_actions_activate(0, eye, [-1.0, 0.0, 0.0], 3.0, sector);
-                assert_ne!(
-                    behind,
-                    Some(crate::runtime::UseHit::Surface(surface)),
-                    "the use action reached the surface behind the player"
-                );
-                println!("  facing away reached {behind:?}, not {surface}");
-                activated += rt
-                    .pending_messages
-                    .iter()
-                    .filter(|(_, label, _, _, _)| *label == "activate")
-                    .count();
-            }
+        let mut tried = 0usize;
+        let surface_links = rt.surface_links.clone();
+        for (_, _, surface) in surface_links {
+            let Some(owner) = rt.surface_sector.get(surface).copied().and_then(|s| usize::try_from(s).ok()) else {
+                continue;
+            };
+            let Some(face) = solids.walls.iter().chain(&solids.faces).find(|f| f.surface == surface) else {
+                continue;
+            };
+            tried += 1;
+            let n = face.verts.len().max(1) as f32;
+            let centre = face.verts.iter().fold([0.0f32; 3], |a, v| [a[0] + v[0] / n, a[1] + v[1] / n, a[2] + v[2] / n]);
+            let offset = |sign: f32| [centre[0] + face.normal[0] * 0.13 * sign, centre[1] + face.normal[1] * 0.13 * sign, centre[2] + face.normal[2] * 0.13 * sign];
+            // The pose lies on the side of the face its own sector is on; the look points back at it.
+            let pose = [(1.0, offset(1.0)), (-1.0, offset(-1.0))]
+                .into_iter()
+                .find(|(_, p)| solids.inside_sector_with_gates(owner, *p, 0.0, rt.gates()))
+                .map(|(sign, p)| ([face.normal[0] * sign, face.normal[1] * sign, face.normal[2] * sign], p));
+            let (Some((toward, eye)), true) = (pose, tried <= 3) else { continue };
+            rt.things[0].pos = eye;
+            rt.things[0].sector = owner as i32;
+            let reach = rt.activate_reach(0);
+            let look = [-toward[0], -toward[1], -toward[2]];
+            let hit = rt.sith_player_actions_activate(0, eye, look, reach, owner as i32);
+            println!("  use at {eye:?} facing the face reached {hit:?} (wanted surface {surface})");
+            assert_eq!(
+                hit,
+                Some(crate::runtime::UseHit::Surface(surface)),
+                "the use sweep missed the linked face it was posed against"
+            );
+            // Facing away must not reach *that* face. Another linked face may legitimately be behind
+            // the body, so the assertion is about this one, not about emptiness. The wait is the
+            // engine's, so the clock has to move before the second sweep.
+            rt.time += 0.25;
+            let behind = rt.sith_player_actions_activate(0, eye, toward, reach, owner as i32);
+            assert_ne!(
+                behind,
+                Some(crate::runtime::UseHit::Surface(surface)),
+                "the use sweep reached the face behind the body"
+            );
+            println!("  facing away reached {behind:?}, not {surface}");
+            activated += rt
+                .pending_messages
+                .iter()
+                .filter(|(_, label, _, _, _)| *label == "activate")
+                .count();
         }
-        println!("triggers: {activated} `activate` message(s) from the use action");
+        println!("triggers: {activated} `activate` message(s) from the use sweep over {tried} linked face(s)");
+        assert!(tried > 0, "no linked face of this level has a solid polygon to sweep");
         assert!(activated > 0, "the use action queued no `activate` message");
         // `crossed`: the segment test against a linked surface's own polygon. A pass straight through
         // the centre counts; a pass parallel to it, offset above, does not.
@@ -9243,8 +9261,7 @@ fn main() {
         // stopped by the geometry and its cogs told.
         let stopped;
         {
-            let solids = collide::build(&world.level);
-            rt.solids = Some(std::sync::Arc::new(solids));
+            rt.solids = Some(solids.clone());
             let thing = rt
                 .things
                 .iter()
@@ -12473,8 +12490,14 @@ fn main() {
         let handle = runtime::Runtime::handle(&world.level);
         handle.borrow_mut().wire_links(&world.level.cogs, &world.cogs);
         // The collision world, for the chain's last link: a doorway the solver refused must become one it
-        // allows, or opening the door changes nothing a body can walk through.
-        let solids = collide::build(&world.level);
+        // allows, or opening the door changes nothing a body can walk through. The use action sweeps it
+        // (`0x4fc0a0`), so it carries the leaves as the game's frame lists them (`SolidShapes::place`).
+        let solids = std::sync::Arc::new(collide::build(&world.level));
+        {
+            let rt = handle.borrow();
+            solids.set_things(SolidShapes::build(&world).place(&rt.things, &rt.templates, |i| rt.created_thing_serial(i).is_some(), |i| rt.thing_collide.get(&i).copied(), |i| rt.thing_size.get(&i).copied(), |i| rt.signature.get(i).copied()));
+        }
+        handle.borrow_mut().solids = Some(solids.clone());
         // Every instance runs `startup` at load, as the engine does — and a door's whole state lives
         // there: `cog_00_door.cog`'s `startup` reads `GetThingSector(door0)` into the *local*
         // `doorSector` and shuts that sector, which is what `activate` later reopens.
@@ -12508,22 +12531,33 @@ fn main() {
         };
         assert!(!candidates.is_empty(), "no linked thing in this level listens on `activate`");
         let mut outcome = None;
+        // The player's own body: the sweep's pair gate admits a leaf (type 7) to a player (type 10).
+        let player = handle
+            .borrow()
+            .templates
+            .iter()
+            .position(|t| t.eq_ignore_ascii_case("walkplayer"))
+            .expect("a level has a walkplayer");
         for (instance, thing) in &candidates {
             let eye = {
                 let rt = handle.borrow();
                 let Some(t) = rt.things.get(*thing) else { continue };
-                [t.pos[0] + 1.0, t.pos[1], t.pos[2]]
+                [t.pos[0] + 0.1, t.pos[1], t.pos[2]]
             };
-            // Look straight at it from one unit away: the use action is a look, not a touch. The reach
-            // here is explicit (the live path uses the engine's 0.16 sweep); this check is about the
-            // link chain, not the radius.
+            // Look straight at it from 0.1 away, with the engine's own sweep and reach
+            // (`moveSize + 0.1`): the body is posed in the leaf's sector beside it, as a player at
+            // the door stands. The check is about the link chain, so any linked thing answering is
+            // enough.
             let dir = [-1.0f32, 0.0, 0.0];
             let (_used, before) = {
                 let mut rt = handle.borrow_mut();
                 let before = (rt.sector_flags.clone(), rt.adjoin_flags.clone());
-                // Same sector scope the engine's search has: this thing's own room.
+                // The leaf's own room: the search starts where the eye is.
                 let sector = rt.things.get(*thing).map(|t| t.sector).unwrap_or(-1);
-                let used = rt.sith_player_actions_activate(0, eye, dir, 3.0, sector);
+                let reach = rt.activate_reach(player);
+                rt.things[player].pos = eye;
+                rt.things[player].sector = sector;
+                let used = rt.sith_player_actions_activate(player, eye, dir, reach, sector);
                 (used, before)
             };
             // Another linked thing can be nearer than the one this candidate names; what matters is that

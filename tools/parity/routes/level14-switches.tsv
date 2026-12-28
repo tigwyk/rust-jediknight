@@ -4,7 +4,8 @@
 #
 # Two kinds of leg, independent of one another. A switch leg (12): the body stands 0.13 units from a
 # linked wall face of a placed cog that answers the use key (a five-centimetre box of a sector with one portal
-# into the room, or a face of the room itself), facing it, and presses use. The reach is the engine's own,
+# into the room, or a face of the room itself), facing it, a `pitch` row aimed at the face's centre (a plate
+# off the eye's height is not met by a level look), and presses use. The reach is the engine's own,
 # `movesize + 0.1` = 0.165 for `walkplayer` (`sithPlayerActions_Activate`, `0x4fc0a0:50-52`), so the body
 # must stand that close. A lift leg (0): the body is warped onto the floor beside the adjoin a cog
 # sends its elevator's `crossed` through (`lower_adjoin0`, or the cog's lowest linked adjoin), walks onto the
@@ -13,60 +14,72 @@
 # Each leg's stand, its adjoin and its result are in `docs/progress-log.md`.
 ## kind	name		x		y		z		yaw_deg
 warp	s1957	-0.470005	-6.532464	2.611542	135.0
+pitch	-4.1
 wait	36
 use
 wait	180
 use
 wait	180
 warp	s1951	-0.424332	-7.058970	2.611542	-45.0
+pitch	-4.1
 wait	36
 use
 wait	180
 use
 wait	180
 warp	s2847	9.425002	12.030000	2.620000	-180.0
+pitch	-4.1
 wait	36
 use
 wait	108
 warp	s778	9.530002	11.946143	5.620000	90.0
+pitch	-4.1
 wait	36
 use
 wait	108
 warp	s2865	8.550093	-0.212262	2.620002	90.0
+pitch	-4.1
 wait	36
 use
 wait	180
 use
 wait	180
 warp	s3581	8.550093	0.062738	2.620001	90.0
+pitch	-4.1
 wait	36
 use
 wait	180
 use
 wait	180
 warp	s3084	5.338067	-5.855329	3.811548	-45.0
+pitch	-14.0
 wait	36
 use
 wait	108
 warp	s3090	5.592627	-5.890684	3.211542	45.0
+pitch	-4.1
 wait	36
 use
 wait	108
 warp	s3200	3.895570	-7.517031	3.211542	45.0
+pitch	-4.1
 wait	36
 use
 wait	180
 use
 wait	180
 warp	s2886	10.147065	6.665440	3.320000	90.0
+pitch	6.1
 wait	36
 use
 wait	108
 warp	s931	9.170000	10.450000	2.620000	-90.0
+pitch	-4.1
 wait	36
 use
 wait	108
 warp	s1402	9.090093	-0.337262	2.620002	-90.0
+pitch	-4.1
 wait	36
 use
 wait	108

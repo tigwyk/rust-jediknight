@@ -16,7 +16,6 @@ latch	door43_opened	door43_status
 use	25
 use	26
 use	32
-use	132
 use	111
 use	117
 after_use	door4_opened

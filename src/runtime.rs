@@ -16127,24 +16127,6 @@ impl Runtime {
         self.ir_mode = on;
     }
 
-    /// Whether sector `other` is in the use action's collision search from `sector`.
-    ///
-    /// `sithCollision_SearchForCollisions` (`0x4e8160`) adds a sector to the sweep only when the
-    /// sphere reaches one of its adjoins, and `sithPlayerActions_Activate` (`0x4fc0a0`) calls it with
-    /// a 0.025 radius (`0x3ccccccd`) along the **look**, so a body standing in the doorway reaches the
-    /// leaf's stub sector and a plate deeper in the next room is not in the search.
-    fn in_use_search(&self, sector: i32, other: i32, eye: [f32; 3], dir: [f32; 3], reach: f32) -> bool {
-        if other == sector {
-            return true;
-        }
-        let (Ok(sector), Ok(other)) = (usize::try_from(sector), usize::try_from(other)) else {
-            return false;
-        };
-        self.solids
-            .as_deref()
-            .is_some_and(|solids| solids.in_search_chain(sector, other, eye, dir, reach, 0.025))
-    }
-
     /// `sithPlayerActions_Activate`'s reach for one body: `movesize + 0.1`
     /// (`*(float *)(thing + 0x2c) - _DAT_00523200`, and the constant at `0x523200` is -0.1). The
     /// player's use key calls the same rule. A template without a `movesize` falls back to the
@@ -16378,19 +16360,17 @@ impl Runtime {
     ///    pre-rotated by its own PYR (`+0x15c`) for an actor or the player, plus the `+0x168` eye
     ///    offset. The caller passes the port's equivalents because the player's `PlayerBody` carries
     ///    the eye height and the pitch that a `ThingState` does not;
-    /// 3. `sithCollision_FindSectorInRadius(sector, eye, eye, 0)` (`0x4e71b0`) answers the sector it
-    ///    is given for a body whose eye is inside it, and that sector is the sweep's start;
-    /// 4. `sithCollision_SearchForCollisions(sector, body, eye, look, moveSize - (-0.1), 0.025, 2)`
-    ///    (`0x4e8160`) sweeps a 0.025 sphere `moveSize + 0.1` along the look. Its collisions pop
-    ///    nearest-first and the **first one that can answer ends the search**: a thing whose type is
-    ///    neither a weapon (3) nor an item (5) and whose flags carry `SITH_TF_COGLINKED` (0x400) gets
-    ///    message id 1 (`activated`) through `sithCog_ThingSendMessage(thing, body, 1)`; a surface
-    ///    whose `+0x10` bit 2 is set gets it through `sithCog_SurfaceSendMessage(surface, body, 1)`.
-    ///    Both halves rank together, because the engine pops one stack.
-    ///
-    /// `ponytail:` the hits are the port's `ThingSolid`/surface-centre geometry (a surface has no
-    /// polygon at runtime), only linked targets are tested (the engine skips an unlinked hit too),
-    /// and the looked-at test stands in for the sweep's direction — the reach is the engine's own.
+    /// 3. `sithCollision_FindSectorInRadius(sector, pos, eye, 0)` (`0x4e71b0`) names the sector the
+    ///    eye lies in, clamping the eye onto the first wall on the way, and that sector is the sweep's
+    ///    start. A body with no level geometry, or outside every sector, finds nothing;
+    /// 4. `sithPuppet_PlayMode(body, 0x17)`, then `sithCollision_SearchForCollisions(sector, body,
+    ///    eye, look, moveSize - (-0.1), 0.025, 2)` (`0x4e8160`) sweeps a 0.025 sphere `moveSize + 0.1`
+    ///    along the look, through every adjoin it reaches. Its collisions pop nearest-first and the
+    ///    **first one that can answer ends the search**: a thing whose type is neither a weapon (3)
+    ///    nor an item (5) and whose flags carry `SITH_TF_COGLINKED` (0x400) gets message id 1
+    ///    (`activated`) through `sithCog_ThingSendMessage(thing, body, 1)`; a surface whose `+0x10`
+    ///    bit 2 is set gets it through `sithCog_SurfaceSendMessage(surface, body, 1)`. Both halves
+    ///    rank together, because the engine pops one stack; a hit that cannot answer is popped past.
     pub fn sith_player_actions_activate(
         &mut self,
         body: usize,
@@ -16403,81 +16383,76 @@ impl Runtime {
             return None;
         }
         self.last_activate = self.time;
-        // `sithPuppet_PlayMode(body, 0x17)` (`0x4fc0a0:43`): the `activate` row, once the eye's
-        // sector is found.
-        if sector >= 0 {
-            self.sith_puppet_play_mode(body, 0x17);
-        }
+        let solids = self.solids.clone()?;
+        let Some(start) = usize::try_from(sector).ok().filter(|s| *s < solids.sectors.len()) else {
+            return None;
+        };
+        let mut probe = eye;
+        let here = solids.find_sector_in_radius(start, self.things[body].pos, &mut probe, 0.0, self.gates());
+        // `sithPuppet_PlayMode(body, 0x17)` (`0x4fc0a0:43`), once the eye's sector is found.
+        self.sith_puppet_play_mode(body, 0x17);
+        let t = &self.things[body];
+        let mover = crate::collide::MoveState {
+            signature: self.signature.get(body).copied(),
+            pos: t.pos,
+            sector: here,
+            vel: t.vel,
+            remainder: [0.0; 3],
+            phys_flags: t.phys_flags,
+            kind: self.types.get(body).copied().unwrap_or(0) as u32,
+            move_type: 1,
+            collide: self.collide_type(
+                body,
+                self.templates.get(body).and_then(|n| self.template_collide.get(n)).copied().unwrap_or(1),
+            ),
+            flags: t.flags,
+            attach: t.floor_attach,
+            attach_flags: t.attach_flags,
+            owner: t.owner,
+            type_flags: t.type_flags,
+            owner_signature: t.owner_signature,
+            water_surface: None,
+        };
+        // The engine skips the mover itself (`0x4e8430:76`): the body's own volume is not a hit.
+        let mut search = crate::collide::CollisionSearch::new();
+        search.exclude_thing(body);
+        solids.search_for_collisions(here, Some(&mover), probe, dir, reach, 0.025, self.gates(), 2, &mut search);
         let trace = std::env::var_os("BK_USE_TRACE").is_some();
-        // `sithCog_LinkCog` (`0x4df610`) sets `surface + 0x10 |= 2` and `thing |= 0x400` as it records
-        // a link, so the link tables are that flag: a scribed target is a candidate, nothing else is.
-        let mut stack: Vec<(f32, UseHit)> = Vec::new();
-        for (_, _, surface) in self.surface_links.clone() {
-            let owner = self.surface_sector.get(surface).copied().unwrap_or(-1);
-            if !self.in_use_search(sector, owner, eye, dir, reach) {
-                continue;
-            }
-            let Some(centre) = self.surfaces.get(surface).map(|s| s.center) else { continue };
-            let (dx, dy, dz) = (centre[0] - eye[0], centre[1] - eye[1], centre[2] - eye[2]);
-            let flat = (dx * dx + dy * dy).sqrt();
-            let dist = (flat * flat + dz * dz).sqrt();
-            let dot = if flat > 0.01 {
-                (dx / flat) * dir[0] + (dy / flat) * dir[1]
-            } else {
-                1.0
-            };
+        if trace { println!("use: sector {start} -> {here}"); }
+        while let Some(record) = search.pop() {
+            let kind = record.kind();
+            let crate::collide::CollisionRecord::Solid(hit) = record else { continue };
             if trace {
                 println!(
-                    "use-candidate: surface {surface} sector {owner} centre {centre:?} dist {dist:.2} dot {dot:.2}"
+                    "use-hit: {} at {:.3}",
+                    if kind & 2 != 0 {
+                        format!("surface {}", hit.surface)
+                    } else {
+                        format!("thing {:?}", hit.thing.map(|t| t.thing))
+                    },
+                    hit.distance
                 );
             }
-            if dist <= reach && dot >= 0.3 {
-                stack.push((dist, UseHit::Surface(surface)));
+            if kind & 2 != 0 {
+                // `sithCog_LinkCog` (`0x4df610`) sets `surface + 0x10 |= 2`: a linked face answers.
+                if self.surface_flags.get(hit.surface).copied().unwrap_or(0) & SITH_SURFACE_COG_LINKED != 0 {
+                    self.sith_cog_surface_send_message(hit.surface, Some(body), "activate");
+                    return Some(UseHit::Surface(hit.surface));
+                }
+            } else if kind & 1 != 0
+                && let Some(target) = hit.thing.map(|t| t.thing)
+            {
+                // The engine's activate skips a weapon (type 3) and an item (type 5) hit: those are
+                // fired or picked up, not used.
+                if !matches!(self.types.get(target).copied(), Some(3) | Some(5))
+                    && self.things.get(target).is_some_and(|t| t.flags & TF_CAPTURED != 0)
+                {
+                    self.sith_cog_thing_send_message(target, Some(body), "activate");
+                    return Some(UseHit::Thing(target));
+                }
             }
         }
-        for (_, _, target) in self.thing_links.clone() {
-            if target == body { continue; }
-            // The engine's activate **skips a weapon (type 3) and an item (type 5)** hit: those are
-            // fired or picked up, not used.
-            if matches!(self.types.get(target).copied(), Some(3) | Some(5)) {
-                continue;
-            }
-            let Some(thing) = self.things.get(target) else { continue };
-            let (pos, thing_sector, flags) = (thing.pos, thing.sector, thing.flags);
-            if flags & TF_CAPTURED == 0 || !self.in_use_search(sector, thing_sector, eye, dir, reach) {
-                continue;
-            }
-            let (dx, dy, dz) = (pos[0] - eye[0], pos[1] - eye[1], pos[2] - eye[2]);
-            let flat = (dx * dx + dy * dy).sqrt();
-            let dist = (flat * flat + dz * dz).sqrt();
-            let dot = if flat > 0.01 {
-                (dx / flat) * dir[0] + (dy / flat) * dir[1]
-            } else {
-                1.0
-            };
-            if trace {
-                println!(
-                    "use-thing: thing {target} sector {thing_sector} (want {sector}) pos {pos:?} dist {dist:.2} dot {dot:.2}"
-                );
-            }
-            if dist <= reach && dot >= 0.3 {
-                stack.push((dist, UseHit::Thing(target)));
-            }
-        }
-        stack.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let (_, hit) = *stack.first()?;
-        match hit {
-            // The message id is 1 (`activated`), which resolves through the cog's message table; the
-            // sender is the body, so `GetSenderRef()` names the thing that used it while
-            // `GetSenderId()` stays the link id (`00_doorswitch.cog` branches on 1 and 2).
-            UseHit::Thing(thing) => {
-                self.sith_cog_thing_send_message(thing, Some(body), "activate");
-            }
-            UseHit::Surface(surface) => {
-                self.sith_cog_surface_send_message(surface, Some(body), "activate");
-            }
-        }
-        Some(hit)
+        None
     }
 
     /// Which instances are linked to `thing`, so a damage or death can message them.
@@ -34606,211 +34581,185 @@ mod tests {
         assert_eq!(quiet.ai_tick(0, 0.1), 0, "an actor without `BlindFire` fired");
     }
 
-    /// `sithPlayerActions_Activate` (`0x4fc0a0`): the use sweep takes a linked thing unless it is a
-    /// **weapon (type 3) or an item (type 5)** — those are fired or picked up, not used — and its
-    /// reach is `moveSize + 0.1` (the `-0.1` at `0x523200` subtracted, not a second 0.1 sphere), **0.16** units
-    /// for the player. The old port used 3.0, which is why its cantina switch fired from 0.8 units
-    /// where retail's own use action does nothing.
-    #[test]
-    fn the_use_action_skips_weapons_and_stops_at_the_engine_reach() {
+    /// A room (`collide::test_room`, sector 0) with the body at its origin and, in front of it, a
+    /// linked weapon (type 3) when `bolt` is given and a door leaf (type 7: `_decor`, the base of
+    /// every `_structure` chain, is `type=cog`) that is linked when `linked` is set. Each is a
+    /// `ThingSolid` of radius 0.05 in the sector named with its position.
+    fn use_room(bolt: Option<([f32; 3], usize)>, door: ([f32; 3], usize), linked: bool) -> Runtime {
         let mut rt = door_runtime();
         let base = rt.things[0].clone();
-        let mut bolt = base.clone();
-        bolt.pos = [-0.1, 0.0, 0.0]; // nearer, but a weapon: fired, not used
-        bolt.flags |= TF_CAPTURED;
-        let mut door = base.clone();
-        door.pos = [-0.1, 0.0, 0.0]; // inside the 0.16 sweep
-        door.flags |= TF_CAPTURED; // `sithCog_LinkCog` (`0x4df610`) sets it on every linked thing
-        rt.things = vec![base.clone(), bolt, door];
-        rt.templates = vec!["walkplayer".into(), "+bryarbolt".into(), "door".into()];
-        rt.types = vec![10, 3, 0];
-        rt.things[0].flags |= TF_CAPTURED;
-        rt.thing_links.push((1, 0, 0));
-        rt.thing_links.push((0, 1, 1));
-        rt.thing_links.push((0, 2, 2));
-        let used = rt.sith_player_actions_activate(0, [0.0; 3], [-1.0, 0.0, 0.0], 0.16, 7);
-        assert_eq!(
-            used,
-            Some(UseHit::Thing(2)),
-            "the use action took a weapon instead of the door: {used:?}"
-        );
+        rt.things[0].sector = 0;
+        let mut things = vec![rt.things[0].clone()];
+        let mut templates = vec!["walkplayer".to_string()];
+        let mut types = vec![10];
+        let mut solids = vec![];
+        let solid = |index: usize, pos: [f32; 3], sector: usize, kind: u32, flags: u32| crate::collide::ThingSolid {
+            index,
+            centre: pos,
+            origin: pos,
+            radius: 0.05,
+            z_min: pos[2] - 0.05,
+            z_max: pos[2] + 0.05,
+            sector,
+            half: None,
+            yaw: 0.0,
+            angles: [0.0; 3],
+            mesh: None,
+            thing_flags: flags,
+            collide: 1,
+            owner: None,
+            owner_signature: None,
+            kind,
+            signature: 0,
+            item: false,
+        };
+        if let Some((pos, sector)) = bolt {
+            let mut shot = base.clone();
+            shot.pos = pos;
+            shot.sector = sector as i32;
+            shot.flags |= TF_CAPTURED;
+            things.push(shot);
+            templates.push("+bryarbolt".to_string());
+            types.push(3);
+            solids.push(solid(1, pos, sector, 3, TF_CAPTURED));
+            rt.thing_links.push((1, 0, 1));
+        }
+        let (pos, sector) = door;
+        let mut leaf = base.clone();
+        leaf.pos = pos;
+        leaf.sector = sector as i32;
+        if linked {
+            leaf.flags |= TF_CAPTURED;
+        }
+        let index = things.len();
+        things.push(leaf);
+        templates.push("2x3door".to_string());
+        types.push(7);
+        // `sithCog_LinkCog` (`0x4df610`) sets 0x400 on every linked thing; an unlinked leaf keeps 0.
+        solids.push(solid(index, pos, sector, 7, if linked { TF_CAPTURED } else { 0 }));
+        rt.thing_links.push((0, 1, index));
+        rt.things = things;
+        rt.templates = templates;
+        rt.types = types;
+        let room = crate::collide::test_room();
+        room.set_things(solids);
+        rt.solids = Some(std::sync::Arc::new(room));
+        rt
+    }
+
+    /// `sithPlayerActions_Activate` (`0x4fc0a0`): the sweep pops nearest-first and a hit that cannot
+    /// answer is popped past — a **weapon (type 3)** is fired, not used, so the leaf behind it
+    /// answers; the reach is `moveSize + 0.1` (the `-0.1` at `0x523200` subtracted, not a second 0.1
+    /// sphere), **0.165** for the player, so a leaf half a unit away is past it; and a thing without
+    /// `SITH_TF_COGLINKED` is not a candidate.
+    #[test]
+    fn the_use_sweep_pops_nearest_first_and_skips_what_cannot_answer() {
+        let mut rt = use_room(Some(([-0.1, 0.0, 0.0], 0)), ([-0.13, 0.0, 0.0], 0), true);
+        let used = rt.sith_player_actions_activate(0, [0.0; 3], [-1.0, 0.0, 0.0], 0.165, 0);
+        assert_eq!(used, Some(UseHit::Thing(2)), "the use sweep took the weapon, not the leaf: {used:?}");
         assert!(
-            rt.pending_messages
-                .iter()
-                .any(|(_, label, _, sender, _)| *label == "activate" && *sender == Some(2)),
-            "the door's script was not messaged: {:?}",
+            rt.pending_messages.iter().any(|(instance, label, _, link, _)| *instance == 0 && *label == "activate" && *link == Some(1)),
+            "the leaf's script was not messaged: {:?}",
             rt.pending_messages
         );
 
-        // The same door one step further out is beyond the sweep and is not used.
-        let mut far = door_runtime();
-        let mut door = far.things[0].clone();
-        door.pos = [-0.5, 0.0, 0.0];
-        door.flags |= TF_CAPTURED;
-        far.things = vec![far.things[0].clone(), door];
-        far.templates = vec!["walkplayer".into(), "door".into()];
-        far.types = vec![10, 0];
-        far.thing_links.push((0, 2, 1));
+        let mut far = use_room(None, ([-0.5, 0.0, 0.0], 0), true);
         assert_eq!(
-            far.sith_player_actions_activate(0, [0.0; 3], [-1.0, 0.0, 0.0], 0.16, 7),
+            far.sith_player_actions_activate(0, [0.0; 3], [-1.0, 0.0, 0.0], 0.165, 0),
             None,
-            "a door half a unit away was used past the engine's 0.16 sweep"
+            "a leaf half a unit away was used past the engine's 0.165 sweep"
         );
 
-        // A thing without a cog link is not a candidate: `sithCog_LinkCog` never set 0x400 on it.
-        let mut unlinked = door_runtime();
-        let mut door = unlinked.things[0].clone();
-        door.pos = [-0.1, 0.0, 0.0];
-        unlinked.things = vec![unlinked.things[0].clone(), door];
-        unlinked.templates = vec!["walkplayer".into(), "door".into()];
-        unlinked.types = vec![10, 0];
-        unlinked.thing_links.push((0, 2, 1));
+        let mut unlinked = use_room(None, ([-0.1, 0.0, 0.0], 0), false);
         assert_eq!(
-            unlinked.sith_player_actions_activate(0, [0.0; 3], [-1.0, 0.0, 0.0], 0.16, 7),
+            unlinked.sith_player_actions_activate(0, [0.0; 3], [-1.0, 0.0, 0.0], 0.165, 0),
             None,
             "an unlinked thing answered the use action"
         );
     }
 
-    /// The two poses level 1's exit route depends on, at their measured positions.
-    ///
-    /// The door piece (`thing 4`, `2x3door`) is at `(1.200002, 9.650073, 6.35)`. The route warps to
-    /// eye `(1.28, 9.62, 6.357114)`, sector 60, yaw 105 (west) — a **port stop pose derived from the
-    /// level geometry**, not a retail measurement: committed `walkplayer` placement 174's eye is
-    /// `(1.400084, 9.700065, 6.357114)`, 0.206 from the leaf and outside the reach, and no walktrace
-    /// of the exit door exists. From the derived pose the eye is ~0.086 from the door origin, inside
-    /// the `moveSize + 0.1 = 0.165` reach (`sithPlayerActions_Activate`, `0x4fc0a0`), and the facing
-    /// dot is 0.81. The earlier `walk_door0` stop pose `(1.30, 9.14)` facing north is 0.52 away: the
-    /// pose, not the reach, is why that walk never opened the door.
-    ///
-    /// The one-way door (`thing 47`, `00_1waydoor.cog`) is used from the tunnel (sector 407, what the
-    /// script's `inside` symbol names); its own origin is 0.087-0.116 from the body resting against
-    /// the shut leaf in the door's stub (sector 223, the route's next sector), inside the same reach.
-    ///
-    /// Both bodies stand in a **different** sector from their target, so each fixture carries the
-    /// doorway plane the 0.165 sweep crosses: the sector scope here is the engine's search
-    /// (`sithCollision_SearchForCollisions`), not an equality test.
+    /// `collide::test_room` with its west wall (x = -2) the linked surface 9, spanning z `span`,
+    /// and the body at the origin in sector 0.
+    fn panel_room(span: [f32; 2]) -> Runtime {
+        let mut rt = door_runtime();
+        rt.things[0].sector = 0;
+        rt.surfaces = (0..10)
+            .map(|_| SurfaceState { center: [-2.0, 0.0, (span[0] + span[1]) * 0.5], cel: 0.0, offset: [0.0; 2], light: 0.0 })
+            .collect();
+        rt.surface_sector = vec![0; 10];
+        rt.surface_flags = vec![0; 10];
+        rt.surface_flags[9] = SITH_SURFACE_COG_LINKED; // what `sithCog_LinkCog` writes
+        rt.surface_links = vec![(0, 5, 9)];
+        let mut room = crate::collide::test_room();
+        room.walls[1].verts = vec![[-2.0, -1.0, span[0]], [-2.0, 1.0, span[0]], [-2.0, 1.0, span[1]], [-2.0, -1.0, span[1]]];
+        room.walls[1].surface = 9;
+        room.wall_of.remove(&2);
+        room.wall_of.insert(9, 1);
+        for plane in &mut room.sectors[0] {
+            if plane.surface == 2 {
+                plane.surface = 9;
+            }
+        }
+        rt.solids = Some(std::sync::Arc::new(room));
+        rt
+    }
+
+    /// The sweep follows the look, not a face's centre: a wall panel whose centre stands above the
+    /// eye is used when the look meets its polygon. The stand-in ranked a linked face by the
+    /// distance from the eye to its centre, which is why 16a's and 16b's wall switches kept no leg.
     #[test]
-    fn the_level_1_door_poses_are_inside_the_use_sweep() {
-        // One doorway plane standing in for the level's own: the sweep from the body's room reaches
-        // `room` only across it, which is the engine's rule.
-        let with_door = |pos: [f32; 3],
-                         room: i32,
-                         body: usize,
-                         normal: [f32; 3],
-                         point: [f32; 3]| {
-            let mut rt = door_runtime();
-            let base = rt.things[0].clone();
-            let mut door = base.clone();
-            door.pos = pos;
-            door.sector = room;
-            door.flags |= TF_CAPTURED;
-            rt.things = vec![base, door];
-            rt.templates = vec!["walkplayer".into(), "2x3door".into()];
-            rt.types = vec![10, 0];
-            rt.thing_links.push((0, 0, 1));
-            let mut solids = crate::collide::Solids::default();
-            solids.portals = vec![Vec::new(); 408];
-            solids.portals[body].push(crate::collide::Portal {
-                adjoin: room as usize,
-                link: 0,
-                verts: Vec::new(),
-                normal,
-                point,
-            });
-            rt.solids = Some(std::sync::Arc::new(solids));
-            rt
-        };
-
-        // Door 0 from the exit warp: eye (1.28, 9.62, 6.357114) in sector 60, the leaf in 74, and the
-        // doorway plane half-way along yaw 105's `(-sin, cos)`.
-        let yaw = 105f32.to_radians();
-        let look = [-yaw.sin(), yaw.cos(), 0.0];
-        let plane = [
-            1.28 + look[0] * 0.05,
-            9.62 + look[1] * 0.05,
-            6.357114 + look[2] * 0.05,
-        ];
-        let mut door0 = with_door([1.200002, 9.650073, 6.35], 74, 60, look, plane);
-        let used = door0.sith_player_actions_activate(
-            0,
-            [1.28, 9.62, 6.357114],
-            look,
-            0.165,
-            60,
-        );
-        assert_eq!(
-            used,
-            Some(UseHit::Thing(1)),
-            "the door pose did not reach the linked door: {used:?}"
-        );
+    fn the_use_sweep_follows_the_look_not_the_face_centre() {
+        // The panel spans z -0.1 to 0.7: its centre is 0.3 above the eye, its polygon is not.
+        let mut rt = panel_room([-0.1, 0.7]);
+        rt.things[0].pos = [-1.87, 0.0, 0.0];
+        let used = rt.sith_player_actions_activate(0, [-1.87, 0.0, 0.0], [-1.0, 0.0, 0.0], 0.165, 0);
+        assert_eq!(used, Some(UseHit::Surface(9)), "the panel above the eye was not swept: {used:?}");
         assert!(
-            door0
-                .pending_messages
-                .iter()
-                .any(|(_, label, _, sender, _)| *label == "activate" && *sender == Some(0)),
-            "the door's script was not messaged: {:?}",
-            door0.pending_messages
+            rt.pending_messages.iter().any(|(_, label, _, sender, _)| *label == "activate" && *sender == Some(5)),
+            "the panel's script was not messaged: {:?}",
+            rt.pending_messages
         );
-
-        // The `walk_door0` stop pose (north-facing, 0.52 away) is refused by the same runtime.
-        let mut stop = with_door([1.200002, 9.650073, 6.35], 74, 60, look, plane);
+        // Looking away, the panel is behind the body. The wait is the engine's, so the clock moves.
+        rt.time += 0.25;
         assert_eq!(
-            stop.sith_player_actions_activate(
-                0,
-                [1.30, 9.14, 6.357114],
-                [0.0, 1.0, 0.0],
-                0.165,
-                60
-            ),
+            rt.sith_player_actions_activate(0, [-1.87, 0.0, 0.0], [1.0, 0.0, 0.0], 0.165, 0),
             None,
-            "the north-facing stop pose used the door it cannot reach or face"
+            "the sweep reached the panel behind the body"
         );
+    }
 
-        // The one-way door from inside the tunnel: the body in 407, the shut leaf in the stub (223).
-        let mut tunnel = with_door(
-            [-4.05, 13.95, 4.375],
-            223,
-            407,
-            [0.0, 1.0, 0.0],
-            [-4.05, 13.915, 4.357114],
-        );
-        let used = tunnel.sith_player_actions_activate(
-            0,
-            [-4.05, 13.865, 4.357114],
-            [0.0, 1.0, 0.0],
-            0.165,
-            407,
-        );
+    /// A leaf in the stub sector behind a doorway: the sweep crosses every adjoin its sphere
+    /// reaches (`sithCollision_SearchForCollisions`, `0x4e8160`), so a body in the doorway uses it.
+    /// Behind a force field (`ClearAdjoinFlags`, adjoin flag 2 cleared) the surface search routes
+    /// the adjoin down its wall path, the stub is never searched, and the leaf stays out of reach.
+    #[test]
+    fn the_use_sweep_crosses_a_doorway_and_stops_at_a_force_field() {
+        let mut rt = use_room(None, ([-0.1, 0.0, 0.0], 1), true);
+        let room = std::sync::Arc::get_mut(rt.solids.as_mut().expect("the room")).expect("a fresh room");
+        room.sectors.push(Vec::new());
+        room.boxes.push(None);
+        room.portals = vec![
+            vec![crate::collide::Portal { adjoin: 1, link: 0, verts: Vec::new(), normal: [-1.0, 0.0, 0.0], point: [-0.05, 0.0, 0.0] }],
+            Vec::new(),
+        ];
+        let used = rt.sith_player_actions_activate(0, [0.0; 3], [-1.0, 0.0, 0.0], 0.165, 0);
+        assert_eq!(used, Some(UseHit::Thing(1)), "the leaf behind the doorway was not swept: {used:?}");
+
+        let mut field = use_room(None, ([-0.1, 0.0, 0.0], 1), true);
+        let room = std::sync::Arc::get_mut(field.solids.as_mut().expect("the room")).expect("a fresh room");
+        room.sectors.push(Vec::new());
+        room.boxes.push(None);
+        room.portals = vec![
+            vec![crate::collide::Portal { adjoin: 1, link: 0, verts: Vec::new(), normal: [-1.0, 0.0, 0.0], point: [-0.05, 0.0, 0.0] }],
+            Vec::new(),
+        ];
+        // `ClearAdjoinFlags(0, 2)`: the switched word lives in the runtime's table, which the
+        // search reads before the file's.
+        field.adjoin_flags[0] &= !crate::collide::ADJOIN_MOVE;
         assert_eq!(
-            used,
-            Some(UseHit::Thing(1)),
-            "the tunnel pose did not reach the one-way door: {used:?}"
-        );
-
-        // Both halves rank together, because the engine pops one stack: a plate nearer the eye than
-        // the leaf is the one that answers, and the leaf is not messaged.
-        let mut both = with_door([1.200002, 9.650073, 6.35], 74, 60, look, plane);
-        both.surfaces = vec![SurfaceState {
-            center: [1.20, 9.70, 6.357],
-            cel: 0.0,
-            offset: [0.0; 2],
-            light: 0.0,
-        }];
-        both.surface_sector = vec![74];
-        both.surface_links = vec![(0, 2, 0)];
-        let used = both.sith_player_actions_activate(
-            0,
-            [1.28, 9.70, 6.357],
-            [-1.0, 0.0, 0.0],
-            0.165,
-            60,
-        );
-        assert_eq!(used, Some(UseHit::Surface(0)), "the nearer plate did not win: {used:?}");
-        assert!(
-            both.pending_messages.iter().all(|(_, _, _, sender, _)| *sender == Some(2)),
-            "the leaf was messaged as well as the plate: {:?}",
-            both.pending_messages
+            field.sith_player_actions_activate(0, [0.0; 3], [-1.0, 0.0, 0.0], 0.165, 0),
+            None,
+            "the sweep crossed a force field"
         );
     }
 
@@ -34952,69 +34901,71 @@ mod tests {
         assert_eq!(rt.ai_last_seen_at.get(&1), Some(&rt.time));
     }
 
-    /// The surface half of the same sweep: a linked surface is used when its centre is inside the
-    /// engine's 0.16-unit reach and not when it is outside — the switch case the port over-reached
-    /// from 0.8 units before round 271.
+    /// The surface half of the sweep stops at the engine's reach (`moveSize + 0.1`, the `-0.1` at
+    /// `0x523200` subtracted): a linked plate 0.13 away is used, the same plate half a unit away is
+    /// not — the switch case the port over-reached from 0.8 units before round 271.
     #[test]
     fn the_surface_use_stops_at_the_engine_reach() {
-        let surface = |center: [f32; 3]| SurfaceState {
-            center,
-            cel: 0.0,
-            offset: [0.0; 2],
-            light: 0.0,
-        };
-        let mut near = door_runtime();
-        near.surfaces = vec![surface([-0.1, 0.0, 0.0]), surface([-0.5, 0.0, 0.0])];
-        near.surface_sector = vec![0, 0];
-        near.surface_links = vec![(0, 2, 0), (0, 3, 1)];
+        let mut near = panel_room([-1.0, 1.0]);
+        near.things[0].pos = [-1.87, 0.0, 0.0];
         assert_eq!(
-            near.sith_player_actions_activate(0, [0.0; 3], [-1.0, 0.0, 0.0], 0.16, 0),
-            Some(UseHit::Surface(0)),
+            near.sith_player_actions_activate(0, [-1.87, 0.0, 0.0], [-1.0, 0.0, 0.0], 0.165, 0),
+            Some(UseHit::Surface(9)),
             "the plate inside the sweep was not used"
         );
         assert!(
             near.pending_messages
                 .iter()
-                .any(|(instance, label, _, sender, _)| *instance == 0 && *label == "activate" && *sender == Some(2)),
+                .any(|(instance, label, _, sender, _)| *instance == 0 && *label == "activate" && *sender == Some(5)),
             "the plate's script was not messaged: {:?}",
             near.pending_messages
         );
 
-        let mut far = door_runtime();
-        far.surfaces = vec![surface([-0.5, 0.0, 0.0])];
-        far.surface_sector = vec![0];
-        far.surface_links = vec![(0, 3, 0)];
+        let mut far = panel_room([-1.0, 1.0]);
+        far.things[0].pos = [-1.5, 0.0, 0.0];
         assert_eq!(
-            far.sith_player_actions_activate(0, [0.0; 3], [-1.0, 0.0, 0.0], 0.16, 0),
+            far.sith_player_actions_activate(0, [-1.5, 0.0, 0.0], [-1.0, 0.0, 0.0], 0.165, 0),
             None,
-            "a plate half a unit away was used past the engine's 0.16 sweep"
+            "a plate half a unit away was used past the engine's 0.165 sweep"
         );
     }
 
-    /// The engine searches **the body's sector** for a switch (`sithPlayerActions_Activate`,
-    /// `0x4fc0a0`): the cantina plate belongs to sector 7's surface slice while the player stands in 260,
-    /// which is why retail's `doorstatus` stays 0 at every measured pose (rounds 302-303). A linked plate
-    /// in another room must not be searched.
+    /// A plate in the next room is swept only through its doorway (`sithCollision_SearchForCollisions`,
+    /// `0x4e8160`: a sector joins the search when the sphere touches one of its adjoins, and a hit
+    /// counts only inside the reach). The cantina plate retail never used belongs to another
+    /// sector's slice; from a pose whose sweep does not reach that room's doorway it is not used,
+    /// and from one beside the doorway it is.
     #[test]
-    fn the_use_scan_ignores_a_plate_an_adjoining_room_owns() {
-        let mut rt = door_runtime();
-        rt.surfaces = vec![SurfaceState {
-            center: [-0.1, 0.0, 0.0],
-            cel: 0.0,
-            offset: [0.0; 2],
-            light: 0.0,
-        }];
-        rt.surface_links = vec![(0, 2, 0)];
-        rt.surface_sector = vec![7];
+    fn the_use_scan_reaches_the_next_room_only_through_its_doorway() {
+        let mut rt = panel_room([-1.0, 1.0]);
+        rt.surface_flags[9] = 0;
+        rt.surface_flags[8] = SITH_SURFACE_COG_LINKED;
+        rt.surface_links = vec![(0, 5, 8)];
+        let room = std::sync::Arc::get_mut(rt.solids.as_mut().expect("the room")).expect("a fresh room");
+        // Room 1 lies past a doorway at x = -0.2, its far wall the linked plate 8 at x = -0.25.
+        let verts = vec![[-0.25, -1.0, -1.0], [-0.25, 1.0, -1.0], [-0.25, 1.0, 1.0], [-0.25, -1.0, 1.0]];
+        room.walls.push(crate::collide::Face { normal: [-1.0, 0.0, 0.0], point: [-0.25, 0.0, 0.0], verts: verts.clone(), surface: 8 });
+        room.wall_of.insert(8, room.walls.len() - 1);
+        room.sectors = vec![room.sectors.remove(0), vec![crate::collide::Plane { normal: [-1.0, 0.0, 0.0], point: [-0.25, 0.0, 0.0], surface: 8 }]];
+        room.boxes = vec![None, None];
+        room.portals = vec![
+            vec![crate::collide::Portal { adjoin: 1, link: 0, verts, normal: [-1.0, 0.0, 0.0], point: [-0.2, 0.0, 0.0] }],
+            Vec::new(),
+        ];
+        // From the origin the sphere touches the doorway at 0.175, past the 0.165 reach: room 1 is
+        // never searched.
         assert_eq!(
-            rt.sith_player_actions_activate(0, [0.0; 3], [-1.0, 0.0, 0.0], 0.16, 260),
+            rt.sith_player_actions_activate(0, [0.0; 3], [-1.0, 0.0, 0.0], 0.165, 0),
             None,
-            "a plate in sector 7 was used from sector 260"
+            "a plate past an unreached doorway was used"
         );
+        // Beside the doorway, the touch is at 0.075 and the plate at 0.125.
+        rt.things[0].pos = [-0.1, 0.0, 0.0];
+        rt.time += 0.25;
         assert_eq!(
-            rt.sith_player_actions_activate(0, [0.0; 3], [-1.0, 0.0, 0.0], 0.16, 7),
-            Some(UseHit::Surface(0)),
-            "the plate's own sector did not reach it"
+            rt.sith_player_actions_activate(0, [-0.1, 0.0, 0.0], [-1.0, 0.0, 0.0], 0.165, 0),
+            Some(UseHit::Surface(8)),
+            "the plate through the reached doorway was not used"
         );
     }
 
@@ -35024,32 +34975,25 @@ mod tests {
     #[test]
     fn the_use_action_waits_250_ms_once_a_level_has_a_master_cog() {
         let with_plate = || {
-            let mut rt = door_runtime();
-            rt.surfaces = vec![SurfaceState {
-                center: [-0.1, 0.0, 0.0],
-                cel: 0.0,
-                offset: [0.0; 2],
-                light: 0.0,
-            }];
-            rt.surface_links = vec![(0, 2, 0)];
-            rt.surface_sector = vec![7];
+            let mut rt = panel_room([-1.0, 1.0]);
+            rt.things[0].pos = [-1.87, 0.0, 0.0];
             rt.master_cog = Some(0);
             rt
         };
         let mut rt = with_plate();
-        assert!(rt.sith_player_actions_activate(0, [0.0; 3], [-1.0, 0.0, 0.0], 0.16, 7).is_some());
+        assert!(rt.sith_player_actions_activate(0, [-1.87, 0.0, 0.0], [-1.0, 0.0, 0.0], 0.165, 0).is_some());
         assert!(
-            rt.sith_player_actions_activate(0, [0.0; 3], [-1.0, 0.0, 0.0], 0.16, 7).is_none(),
+            rt.sith_player_actions_activate(0, [-1.87, 0.0, 0.0], [-1.0, 0.0, 0.0], 0.165, 0).is_none(),
             "the sweep ran again at the same clock"
         );
         rt.time = 0.249;
         assert!(
-            rt.sith_player_actions_activate(0, [0.0; 3], [-1.0, 0.0, 0.0], 0.16, 7).is_none(),
+            rt.sith_player_actions_activate(0, [-1.87, 0.0, 0.0], [-1.0, 0.0, 0.0], 0.165, 0).is_none(),
             "a press 249 ms after the last was allowed"
         );
         rt.time = 0.25;
         assert!(
-            rt.sith_player_actions_activate(0, [0.0; 3], [-1.0, 0.0, 0.0], 0.16, 7).is_some(),
+            rt.sith_player_actions_activate(0, [-1.87, 0.0, 0.0], [-1.0, 0.0, 0.0], 0.165, 0).is_some(),
             "a press at exactly 250 ms was refused"
         );
 
@@ -35057,10 +35001,10 @@ mod tests {
         let mut no_master = with_plate();
         no_master.master_cog = None;
         no_master.time = 0.0;
-        assert!(no_master.sith_player_actions_activate(0, [0.0; 3], [-1.0, 0.0, 0.0], 0.16, 7).is_some());
+        assert!(no_master.sith_player_actions_activate(0, [-1.87, 0.0, 0.0], [-1.0, 0.0, 0.0], 0.165, 0).is_some());
         assert!(
             no_master
-                .sith_player_actions_activate(0, [0.0; 3], [-1.0, 0.0, 0.0], 0.16, 7)
+                .sith_player_actions_activate(0, [-1.87, 0.0, 0.0], [-1.0, 0.0, 0.0], 0.165, 0)
                 .is_some(),
             "a level without a master cog waited"
         );
@@ -36321,39 +36265,66 @@ mod tests {
 
     /// `opendoors` (handler 0x50abc0) runs the **player's activate action** on the actor's own body:
     /// the engine calls `sithPlayerActions_Activate` and messages a captured thing in front with
-    /// `activated` (id 1). The port reuses the use scans, so an actor facing a closed door queues its
+    /// `activated` (id 1). The port reuses the use sweep, so an actor facing a closed door queues its
     /// `activate` — which is what stops it from being trapped behind the door.
     #[test]
     fn an_actor_with_opendoors_activates_the_door_in_front() {
-        let mut rt = door_runtime();
-        let base = rt.things[0].clone();
-        // Player at the origin, the actor at the origin facing -x (the port's forward is
-        // `(-sin, cos)`), and a door thing **0.12** units along -x (the cantina plate's measured
-        // in-reach pose), linked to cog 0 as link 3. `sithCog_LinkCog` (`0x4df610`) also sets the
-        // thing's captured bit. The reach is the actor's `movesize + 0.1`,
-        // the engine's own activate rule, so a door a body-length away is *not* in reach.
-        let mut actor = base.clone();
-        actor.pos = [0.0, 0.0, 0.0];
-        actor.yaw = 90.0;
-        let mut door = base.clone();
-        door.pos = [-0.12, 0.0, 0.0];
-        door.flags |= TF_CAPTURED;
-        rt.things = vec![base, actor, door];
-        rt.templates = vec!["walkplayer".into(), "tuskan".into(), "door".into()];
-        rt.types = vec![10, 2, 0];
-        rt.ai.insert(
-            1,
-            crate::ai::parse(
-                "alignment=-1.0, rank=0.5, fov=180, maxstep=0.3, sightdist=5.0, heardist=2.0, accuracy=0.15\n\n\
-                 OpenDoors\n",
-            ),
+        // One room (sector 0): the actor at the origin facing -x (the port's forward is
+        // `(-sin, cos)`), a door leaf `door_x` along -x (a type-7 solid of radius 0.05, linked to cog 0
+        // as link 3; `sithCog_LinkCog` (`0x4df610`) also sets its captured bit), and the class `class`.
+        // The reach is the actor's `movesize + 0.1`, the engine's own activate rule, so a door a
+        // body-length away is *not* in reach.
+        let room = |door_x: f32, class: &str| {
+            let mut rt = door_runtime();
+            let base = rt.things[0].clone();
+            let mut actor = base.clone();
+            actor.pos = [0.0, 0.0, 0.0];
+            actor.yaw = 90.0;
+            actor.sector = 0;
+            let mut door = base.clone();
+            door.pos = [-door_x, 0.0, 0.0];
+            door.sector = 0;
+            door.flags |= TF_CAPTURED;
+            let door_pos = door.pos;
+            let player = rt.things[0].clone();
+            rt.things = vec![player, actor, door];
+            rt.templates = vec!["walkplayer".into(), "tuskan".into(), "2x3door".into()];
+            rt.types = vec![10, 2, 7];
+            rt.ai.insert(1, crate::ai::parse(class));
+            rt.thing_links.push((0, 3, 2));
+            // `00_door.cog` declares its doors `mask=0x405` (world, actor, player): the default
+            // `0x401` would not hear an actor's activate.
+            rt.link_masks.insert((THING_SOURCE, 0, 3, 2), 0x405);
+            // `FUN_0050abc0` runs the activate only while the AI flag word's bit `0x1` (moved) is set.
+            rt.ai_flags.insert(1, 0x3); // opendoors: accept 2, the handler itself needs the moving bit 1
+            let solids = crate::collide::test_room();
+            solids.set_things(vec![crate::collide::ThingSolid {
+                index: 2,
+                centre: door_pos,
+                origin: door_pos,
+                radius: 0.05,
+                z_min: -0.05,
+                z_max: 0.05,
+                sector: 0,
+                half: None,
+                yaw: 0.0,
+                angles: [0.0; 3],
+                mesh: None,
+                thing_flags: TF_CAPTURED,
+                collide: 1,
+                owner: None,
+                owner_signature: None,
+                kind: 7,
+                signature: 0,
+                item: false,
+            }]);
+            rt.solids = Some(std::sync::Arc::new(solids));
+            rt
+        };
+        let mut rt = room(
+            0.12,
+            "alignment=-1.0, rank=0.5, fov=180, maxstep=0.3, sightdist=5.0, heardist=2.0, accuracy=0.15\n\nOpenDoors\n",
         );
-        rt.thing_links.push((0, 3, 2));
-        // `00_door.cog` declares its doors `mask=0x405` (world, actor, player): the default `0x401`
-        // would not hear an actor's activate.
-        rt.link_masks.insert((THING_SOURCE, 0, 3, 2), 0x405);
-        // `FUN_0050abc0` runs the activate only while the AI flag word's bit `0x1` (moved) is set.
-        rt.ai_flags.insert(1, 0x3); // opendoors: accept 2, the handler itself needs the moving bit 1
 
         rt.ai_tick(0, 0.1);
         assert!(
@@ -36387,23 +36358,7 @@ mod tests {
         );
 
         // The same door at 0.93 — the pose retail's use action refuses — is out of reach.
-        let mut far = door_runtime();
-        let base = far.things[0].clone();
-        let mut actor = base.clone();
-        actor.pos = [0.0, 0.0, 0.0];
-        actor.yaw = 90.0;
-        let mut door = base.clone();
-        door.pos = [-0.93, 0.0, 0.0];
-        door.flags |= TF_CAPTURED;
-        far.things = vec![base, actor, door];
-        far.templates = vec!["walkplayer".into(), "tuskan".into(), "door".into()];
-        far.types = vec![10, 2, 0];
-        far.ai.insert(
-            1,
-            crate::ai::parse("alignment=-1.0, rank=0.5, fov=180\n\nOpenDoors\n"),
-        );
-        far.thing_links.push((0, 3, 2));
-        far.ai_flags.insert(1, 0x3);
+        let mut far = room(0.93, "alignment=-1.0, rank=0.5, fov=180\n\nOpenDoors\n");
         far.ai_tick(0, 0.1);
         assert!(
             far.pending_messages.is_empty(),
@@ -36412,20 +36367,7 @@ mod tests {
         );
 
         // Without the instinct the same body does nothing to the door.
-        let mut quiet = door_runtime();
-        let base = quiet.things[0].clone();
-        let mut actor = base.clone();
-        actor.pos = [0.0, 0.0, 0.0];
-        actor.yaw = 90.0;
-        let mut door = base.clone();
-        door.pos = [-1.5, 0.0, 0.0];
-        door.flags |= TF_CAPTURED;
-        quiet.things = vec![base, actor, door];
-        quiet.templates = vec!["walkplayer".into(), "tuskan".into(), "door".into()];
-        quiet.types = vec![10, 2, 0];
-        quiet.ai.insert(1, crate::ai::parse("alignment=-1.0, rank=0.5, fov=180\n\nLookForTarget 500.0\n"));
-        quiet.thing_links.push((0, 3, 2));
-        quiet.ai_flags.insert(1, 0x3);
+        let mut quiet = room(0.12, "alignment=-1.0, rank=0.5, fov=180\n\nLookForTarget 500.0\n");
         quiet.ai_tick(0, 0.1);
         assert!(
             quiet.pending_messages.is_empty(),

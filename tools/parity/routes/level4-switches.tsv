@@ -4,7 +4,8 @@
 #
 # Two kinds of leg, independent of one another. A switch leg (4): the body stands 0.13 units from a
 # linked wall face of a placed cog that answers the use key (a five-centimetre box of a sector with one portal
-# into the room, or a face of the room itself), facing it, and presses use. The reach is the engine's own,
+# into the room, or a face of the room itself), facing it, a `pitch` row aimed at the face's centre (a plate
+# off the eye's height is not met by a level look), and presses use. The reach is the engine's own,
 # `movesize + 0.1` = 0.165 for `walkplayer` (`sithPlayerActions_Activate`, `0x4fc0a0:50-52`), so the body
 # must stand that close. A lift leg (2): the body is warped onto the floor beside the adjoin a cog
 # sends its elevator's `crossed` through (`lower_adjoin0`, or the cog's lowest linked adjoin), walks onto the
@@ -19,18 +20,22 @@ warp	e204	21.099998	4.049987	-7.979968	0.0
 input	72	1	0
 wait	900
 warp	s5510	7.501076	-45.004882	-12.479959	-0.0
+pitch	-14.5
 wait	36
 use
 wait	108
 warp	s5714	20.370017	-37.710023	-12.905007	-90.0
+pitch	-14.5
 wait	36
 use
 wait	108
 warp	s5720	21.095024	-38.070001	-12.030000	-180.0
+pitch	-14.5
 wait	36
 use
 wait	108
 warp	s5738	21.570014	-37.975003	-12.030000	-90.0
+pitch	-14.5
 wait	36
 use
 wait	180

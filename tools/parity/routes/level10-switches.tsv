@@ -2,9 +2,10 @@
 # it. The plan is shaped as level 2's (`level2-route.tsv`): posed warps, `input` and `wait` multiples of 36,
 # no `fire`; a tick is the engine's own step (1/60 s), and a warp row keeps the seven tab-separated fields.
 #
-# Two kinds of leg, independent of one another. A switch leg (11): the body stands 0.13 units from a
+# Two kinds of leg, independent of one another. A switch leg (10): the body stands 0.13 units from a
 # linked wall face of a placed cog that answers the use key (a five-centimetre box of a sector with one portal
-# into the room, or a face of the room itself), facing it, and presses use. The reach is the engine's own,
+# into the room, or a face of the room itself), facing it, a `pitch` row aimed at the face's centre (a plate
+# off the eye's height is not met by a level look), and presses use. The reach is the engine's own,
 # `movesize + 0.1` = 0.165 for `walkplayer` (`sithPlayerActions_Activate`, `0x4fc0a0:50-52`), so the body
 # must stand that close. A lift leg (2): the body is warped onto the floor beside the adjoin a cog
 # sends its elevator's `crossed` through (`lower_adjoin0`, or the cog's lowest linked adjoin), walks onto the
@@ -19,48 +20,54 @@ warp	e75	-3.631004	6.504646	-3.979998	142.4
 input	72	1	0
 wait	900
 warp	s3438	-3.532249	2.087736	-1.579997	180.0
+pitch	1.0
 wait	36
 use
 wait	108
 warp	s3442	-2.662470	2.087748	-1.579997	180.0
+pitch	-0.9
 wait	36
 use
 wait	108
 warp	s1065	-2.727965	6.230966	-1.180000	-142.4
+pitch	-4.4
 wait	36
 use
 wait	108
 warp	s1068	-3.481941	6.238589	-1.180000	142.4
+pitch	-3.3
 wait	36
 use
 wait	108
 warp	s1962	1.026250	1.839995	-2.179999	180.0
-wait	36
-use
-wait	108
-warp	s1864	1.980000	1.872509	-3.079998	0.0
+pitch	-10.4
 wait	36
 use
 wait	108
 warp	s3419	-2.750000	2.582743	-1.579997	-90.0
+pitch	-0.9
 wait	36
 use
 wait	108
 warp	s1125	-2.370705	3.923515	-2.180000	45.0
+pitch	6.6
 wait	36
 use
 wait	108
 warp	s1283	-3.874940	3.976894	-2.179999	-135.0
+pitch	6.6
 wait	36
 use
 wait	108
 warp	s3744	-2.621741	13.354959	-4.530003	0.0
+pitch	6.6
 wait	36
 use
 wait	180
 use
 wait	180
 warp	s3462	-2.923049	2.845720	-1.579997	0.0
+pitch	-0.9
 wait	36
 use
 wait	108
