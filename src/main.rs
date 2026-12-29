@@ -23,6 +23,7 @@ mod nav;
 mod overlay_map;
 mod key;
 mod level_mat;
+mod lights;
 mod palette;
 mod pan;
 mod par;
@@ -13239,7 +13240,7 @@ fn main() {
         .init_resource::<CommandLine>()
         .init_resource::<ListenerFrame>()
         .init_resource::<sky::SkyAngles>()
-        .init_resource::<sky::SkyMaterials>()
+        .init_resource::<level_mat::LevelMaterials>()
         // A hard frame budget runs whatever else is happening, menu open or not: a gate that forgets to
         // quit must not be able to sit on a window (and hang a whole `--gates` sweep).
         .add_systems(Update, (exit_after_frames, engine_fov))
@@ -13281,7 +13282,7 @@ fn main() {
                     cull_sectors.before(deliver_cog_messages).before(deliver_thing_messages),
                     rebuild_surfaces,
                     sky_follows_camera,
-                    sky_follows_view.after(place_camera),
+                    materials_follow_view.after(place_camera),
                     ambient_follows_view.after(camera_sector_follows_focus),
                     play_exit,
                 )
@@ -21442,7 +21443,7 @@ impl Batch {
     fullbright: bool,
     // Whether `level.wesl` draws: a sky face's texel is the shader's rule then, and the mesh carries
     // the offsets alone, as the engine reads no texture vertex of a sky face (`sithRenderSky`).
-    sky_shader: bool,
+    level_shader: bool,
 ) {
     let base = self.positions.len() as u32;
     let n = surface.verts.len();
@@ -21463,8 +21464,13 @@ impl Batch {
         let Some(p) = level.vertices.get(vi as usize) else { return };
         self.positions.push(*p);
         self.normals.push(normal);
-        self.sky.push([sky_kind, 0.0]);
-        let uv = if sky_shader && sky_kind != 0.0 {
+        let intensity = surface.intensities.get(k).copied().unwrap_or(1.0);
+        // `uv_b.y` carries the baked light's ramp scale, which the shader multiplies the camera's
+        // dynamic light by as it does the baked term (`sithRender_BuildDynamicLights` adds the
+        // lights to the vertex's light before the colormap); a sky face and a full-lit one take none.
+        let scale = if is_sky_surface(surface) || fullbright { 0.0 } else { tex::Palette::light_scale(intensity) };
+        self.sky.push([sky_kind, scale]);
+        let uv = if level_shader && sky_kind != 0.0 {
             [scroll[0] / tex_size.0, scroll[1] / tex_size.1]
         } else if ti >= 0 {
                 match level.texverts.get(ti as usize) {
@@ -21479,9 +21485,8 @@ impl Batch {
             } else {
                 [0.0, 0.0]
             };
-            self.uvs.push(uv);
-            let intensity = surface.intensities.get(k).copied().unwrap_or(1.0);
-            // JK bakes per-vertex light into the level and applies a separate
+        self.uvs.push(uv);
+        // JK bakes per-vertex light into the level and applies a separate
             // distance colormap at draw time. We reproduce only the baked term,
             // so the intensity is used directly rather than rescaled.
             //
@@ -21490,13 +21495,13 @@ impl Batch {
             // with the sky pass, unshaded. Passing the baked value through renders
             // every open sky as black. `surfflags & 0x200` is what the shipped
             // levels mark them with — ordinary faces are 0x0/0x4/0x5.
-            let l = if is_sky_surface(surface) || fullbright {
+            let l = if scale == 0.0 {
                 1.0
             } else {
                 // Through the `.cmp` light ramp, not a linear scale: the tables carry the level's
                 // own darkening curve (§6). A script's `SetSectorLight`/`SurfaceLightAnim` rides on
                 // top as the engine's `extraLight` does.
-                (tex::Palette::light_scale(intensity) * light).clamp(0.02, 2.0)
+                (scale * light).clamp(0.02, 2.0)
             };
             // The alpha channel is free in this shader and carries the surface's cel: a world texture
             // with more than one frame is packed into one column (like a sprite), and `level.wesl`
@@ -23017,8 +23022,8 @@ fn rebuild_surfaces(
     mut face_entities: Local<std::collections::BTreeMap<(usize, usize), (i32, bool, Entity, Handle<Mesh>)>>,
     mut face_materials: Local<HashMap<(i32, bool), Drawn>>,
     mut seen: Local<(u32, u32, u32)>,
-    // A sky face a script changed draws on its own material, which the frame's sky mapping has to reach.
-    mut sky_materials: ResMut<sky::SkyMaterials>,
+    // A face a script changed draws on its own material, which the frame's uniforms have to reach.
+    mut noted: ResMut<level_mat::LevelMaterials>,
 ) {
     let _span = Span::new("rebuild_surfaces");
     let (Some(sim), Some(world), Some(batches), Some(collisions)) =
@@ -23138,6 +23143,7 @@ fn rebuild_surfaces(
                             ..level_params.textured(world.images.get(&material))
                         },
                         sky: Default::default(),
+                        lights: Default::default(),
                     }));
                 }
                 let mut plain = StandardMaterial {
@@ -23154,8 +23160,8 @@ fn rebuild_surfaces(
                 Drawn::Standard(materials.add(plain))
             })
             .clone();
-        if let (true, Drawn::Level(handle)) = (is_sky_surface(&world.level.surfaces[surface]), &drawn) {
-            sky_materials.note(handle);
+        if let Drawn::Level(handle) = &drawn {
+            noted.note(handle);
         }
         for sector in claimed(surface) {
             let built = to_mesh(batch.clone());
@@ -30316,8 +30322,8 @@ fn setup(
     // One material per texture, shared by every sector batch that draws it.
     let mut handles: HashMap<i32, Handle<StandardMaterial>> = HashMap::new();
     let mut shader_handles: HashMap<(i32, bool), Handle<level_mat::LevelMaterial>> = HashMap::new();
-    // The materials a sky face draws with, for the frame's sky mapping (`sky_follows_view`).
-    let mut sky_materials = sky::SkyMaterials::default();
+    // The level materials, for the frame's uniforms (`materials_follows_view`).
+    let mut noted = level_mat::LevelMaterials::default();
     let level_params = level_mat::params(fade_test.0);
     let plain_params = level_mat::unshaded();
     let mut by_sector: Vec<Vec<Entity>> = vec![Vec::new(); level.sectors.len()];
@@ -30372,12 +30378,11 @@ fn setup(
                             ..if shader_on { level_params } else { plain_params }.textured(world.images.get(&mat_idx))
                         },
                         sky: Default::default(),
+                        lights: Default::default(),
                     })
                 })
                 .clone();
-            if shader_on && surface_batches.1.get(&(sector, mat_idx, blended)).is_some_and(|surfaces| surfaces.iter().any(|s| is_sky_surface(&level.surfaces[*s]))) {
-                sky_materials.note(&shaded);
-            }
+            noted.note(&shaded);
             let id = commands
                 .spawn((
                     Mesh3d(mesh_handle),
@@ -30405,7 +30410,7 @@ fn setup(
     let (entities, actors) = spawn_models(&mut commands, &world, &mut meshes, &mut materials, &mut images);
     commands.insert_resource(Actors(actors));
     commands.insert_resource(surface_batches);
-    commands.insert_resource(sky_materials);
+    commands.insert_resource(noted);
     commands.insert_resource(Created::default());
     // The player's weapon: the template's own `weapon=`, else the first template that is
     // a projectile — a weapon type with a launch velocity and a damage value.
@@ -32874,19 +32879,23 @@ fn sky_follows_camera(
     }
 }
 
-/// `sithRenderSky_Update` (`0x4f2dd0`) and the projection distance it reads (`rdCamera_BuildFOV`'s
-/// `param_1[0xf]`): the frame's half of the sky mappings, from the placed camera's angles and the
-/// canvas, into every material a sky face draws with (`sky::SkyParams::frame`). The canvas is the
-/// window's in pixels; a run without a window sees through the harness's 640x480.
-fn sky_follows_view(
+/// The frame's half of what `level.wesl` reads per pixel, into every level material:
+/// `sithRenderSky_Update` (`0x4f2dd0`) with the projection distance it reads (`rdCamera_BuildFOV`'s
+/// `param_1[0xf]`), from the placed camera's angles and the canvas (`sky::SkyParams::frame`; the
+/// canvas is the window's in pixels, and a run without a window sees through the harness's
+/// 640x480), and `sithRender_BuildVisibleSectorList`'s light table (`Runtime::camera_lights`) from
+/// the camera's position.
+fn materials_follow_view(
     angles: Res<sky::SkyAngles>,
-    marked: Res<sky::SkyMaterials>,
+    noted: Res<level_mat::LevelMaterials>,
     world: Option<Res<World>>,
+    sim: Option<Res<Sim>>,
+    listener: Res<ListenerFrame>,
     window: Query<&Window, With<PrimaryWindow>>,
     mut materials: ResMut<Assets<level_mat::LevelMaterial>>,
 ) {
     let (Some(world), Some(angles)) = (world, angles.0) else { return };
-    if marked.0.is_empty() {
+    if noted.0.is_empty() {
         return;
     }
     let viewport = window
@@ -32904,11 +32913,18 @@ fn sky_follows_view(
         level.sky_z,
         viewport,
     );
-    for handle in &marked.0 {
-        if let Some(mut material) = materials.get_mut(handle)
-            && material.sky != frame
-        {
-            material.sky = frame;
+    let lights = match (sim.as_ref(), listener.0) {
+        (Some(sim), Some([eye, _, _])) => lights::LightList::new(sim.world.borrow().camera_lights(eye)),
+        _ => lights::LightList::default(),
+    };
+    for handle in &noted.0 {
+        if let Some(mut material) = materials.get_mut(handle) {
+            if material.sky != frame {
+                material.sky = frame;
+            }
+            if material.lights != lights {
+                material.lights = lights;
+            }
         }
     }
 }
@@ -34618,7 +34634,7 @@ mod registration_tests {
             .insert_resource(Assets::<Image>::default())
             .insert_resource(LevelShader(shader))
             .insert_resource(FadeTest(fade_test))
-            .init_resource::<sky::SkyMaterials>()
+            .init_resource::<level_mat::LevelMaterials>()
             .add_systems(Update, rebuild_surfaces);
         (app, handle)
     }

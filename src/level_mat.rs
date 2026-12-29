@@ -118,6 +118,24 @@ pub struct LevelMaterial {
     /// (`sky::SkyParams::frame`). Every material carries it; only a sky face's vertices read it.
     #[uniform(3)]
     pub sky: crate::sky::SkyParams,
+    /// The camera's dynamic lights, written every frame (`materials_follow_view`): the nearest
+    /// thirty-two things' lights, which the shader sums onto a fragment by distance.
+    #[uniform(4)]
+    pub lights: crate::lights::LightList,
+}
+
+/// The level materials, noted as they are made (the level's and a changed face's), so the frame's
+/// uniforms reach every one (`materials_follow_view`).
+#[derive(Resource, Default)]
+pub(crate) struct LevelMaterials(pub Vec<Handle<LevelMaterial>>);
+
+impl LevelMaterials {
+    /// A level material, once.
+    pub(crate) fn note(&mut self, material: &Handle<LevelMaterial>) {
+        if !self.0.iter().any(|held| held == material) {
+            self.0.push(material.clone());
+        }
+    }
 }
 
 impl Material for LevelMaterial {

@@ -33,10 +33,20 @@ struct SkyParams {
     ceiling_z: f32,
 };
 
+// The camera's dynamic lights (`lights::LightList`): position and intensity, and how many.
+struct LightList {
+    lights: array<vec4<f32>, 32>,
+    count: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
+};
+
 @group(3) @binding(0) var base_color_texture: texture_2d<f32>;
 @group(3) @binding(1) var base_color_sampler: sampler;
 @group(3) @binding(2) var<uniform> params: LevelParams;
 @group(3) @binding(3) var<uniform> sky: SkyParams;
+@group(3) @binding(4) var<uniform> lights: LightList;
 
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
@@ -87,7 +97,28 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // A face with the `0x2` flag draws at the engine's one alpha, `0x5a` of 255
     // (`rdCache_SendFaceListToHardware`, `0043b1c0:139`); every other face is opaque.
     var cover = select(1.0, 0x5a / 255.0, params.translucent > 0.5);
-    var base = vec4<f32>(tex.rgb * in.color.rgb, cover);
+    // The camera's dynamic lights (`sithRender_BuildDynamicLights`, `0x4c79a0`): a light adds its
+    // intensity less 0.8 a unit to a fragment within `intensity / 0.8` (`rdCamera_SetAttenuation`),
+    // and the walk stops once the sum reaches 1 (`:84`). The sum rides the baked light's ramp scale,
+    // `uv_b.y`, as the engine adds it to a vertex's light before the colormap. The level meshes
+    // carry `uv_b`; a model's does not, and takes none.
+    var lit = 0.0;
+    @if(VERTEX_UVS_B)
+    {
+        let n = u32(lights.count);
+        for (var i: u32 = 0u; i < n; i++) {
+            let light = lights.lights[i];
+            let r = distance(in.world_position.xyz, light.xyz);
+            if (r < light.w / 0.8) {
+                lit += light.w - r * 0.8;
+            }
+            if (lit >= 1.0) {
+                break;
+            }
+        }
+        lit *= in.uv_b.y;
+    }
+    var base = vec4<f32>(tex.rgb * (in.color.rgb + lit), cover);
     // The light ramp's distance term: near geometry is untouched, far geometry walks toward the
     // colormap's darkest table, which is what the retail renderer does with its brightness tables.
     let d = distance(in.world_position.xyz, view.world_position.xyz);

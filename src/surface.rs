@@ -140,8 +140,10 @@ pub(crate) struct SurfaceScene {
     look: SurfaceLook,
     /// Whether `level.wesl` draws these batches. A sky face's texel is the shader's rule then
     /// (`sithRenderSky`, `sky.rs`), and its vertices carry the offsets alone: the engine reads no
-    /// texture vertex of a sky face. Under the standard materials the authored ones stay.
-    sky_shader: bool,
+    /// texture vertex of a sky face; a thing's light reaches a fragment by its distance there
+    /// (`sithRender_BuildDynamicLights`, `lights.rs`), so the baked sum a standard material keeps
+    /// is left out; and the sky's authored texture vertices stay under those materials.
+    level_shader: bool,
 }
 
 impl Default for SurfaceScene {
@@ -152,11 +154,8 @@ impl Default for SurfaceScene {
 
 impl SurfaceScene {
     /// Snapshot the runtime's surface tables.
-    pub(crate) fn new(rt: &runtime::Runtime, sky_shader: bool) -> Self {
-        Self {
-            look: SurfaceLook::of(rt),
-            sky_shader,
-        }
+    pub(crate) fn new(rt: &runtime::Runtime, level_shader: bool) -> Self {
+        Self::with_shader(SurfaceLook::of(rt), level_shader)
     }
 
     /// Build from a caller-provided snapshot. The CLI probes use this to isolate one column; the
@@ -166,8 +165,13 @@ impl SurfaceScene {
     }
 
     /// Build from a caller-provided snapshot, saying whether the level shader draws the batches.
-    pub(crate) fn with_shader(look: SurfaceLook, sky_shader: bool) -> Self {
-        Self { look, sky_shader }
+    pub(crate) fn with_shader(mut look: SurfaceLook, level_shader: bool) -> Self {
+        if level_shader {
+            // The shader sums the camera's lights per fragment (`lights.rs`); the baked sum stays
+            // with the standard materials.
+            look.thing_light = Vec::new();
+        }
+        Self { look, level_shader }
     }
 
     /// Build the world's batches from this snapshot.
@@ -179,7 +183,7 @@ impl SurfaceScene {
         hidden: &std::collections::BTreeSet<usize>,
         only_scrolling: bool,
     ) -> Built {
-        build_world(level, geometry, images, hidden, &self.look, only_scrolling, self.sky_shader)
+        build_world(level, geometry, images, hidden, &self.look, only_scrolling, self.level_shader)
     }
 
     /// One surface on its own, as a script's `SetSurfaceMat` or `SetFaceType` leaves it: the polygon
@@ -211,7 +215,7 @@ impl SurfaceScene {
             surface_light(&self.look, index, owner),
             self.look.scroll(index, surface.surfflags),
             self.look.fullbright(index),
-            self.sky_shader,
+            self.level_shader,
         );
         Some(batch)
     }
@@ -302,7 +306,7 @@ fn build_world(
     hidden: &std::collections::BTreeSet<usize>,
     look: &SurfaceLook,
     only_scrolling: bool,
-    sky_shader: bool,
+    level_shader: bool,
 ) -> Built {
     let claims = &geometry.surface_claims;
     // A surface can be listed by several overlapping sector ranges (a trigger volume inside a
@@ -361,7 +365,7 @@ fn build_world(
                     light,
                     scroll,
                     look.fullbright(index),
-                    sky_shader,
+                    level_shader,
                 );
         }
         for &sector in owners {
@@ -379,7 +383,7 @@ fn build_world(
                     light,
                     scroll,
                     look.fullbright(index),
-                    sky_shader,
+                    level_shader,
                 );
         }
     }

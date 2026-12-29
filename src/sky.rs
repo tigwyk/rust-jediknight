@@ -20,10 +20,8 @@
 //! mesh carries only the flag ([`KIND`]) and the offsets. [`horizon_texel`] and [`ceiling_texel`]
 //! are the shader's arithmetic in Rust, held to the engine's numbers.
 
-use bevy::prelude::{Handle, Resource};
+use bevy::prelude::Resource;
 use bevy::render::render_resource::ShaderType;
-
-use crate::level_mat::LevelMaterial;
 
 /// The current camera's angles in degrees, (pitch, yaw, roll), as `sithCamera_Update` leaves them at
 /// `+0x70`..`+0x78` (`rdMatrix_ExtractAngles34`, `0x4c5c93`) for the frame's sky mapping. `None`
@@ -31,19 +29,6 @@ use crate::level_mat::LevelMaterial;
 #[derive(Resource, Default, Clone, Copy)]
 pub(crate) struct SkyAngles(pub Option<[f32; 3]>);
 
-/// The level materials a sky face draws with. Materials are shared per texture, so this is a handful
-/// per level, and `sky_follows_view` writes the frame's [`SkyParams`] into each.
-#[derive(Resource, Default)]
-pub(crate) struct SkyMaterials(pub Vec<Handle<LevelMaterial>>);
-
-impl SkyMaterials {
-    /// A material a sky face draws with, once.
-    pub(crate) fn note(&mut self, material: &Handle<LevelMaterial>) {
-        if !self.0.iter().any(|held| held == material) {
-            self.0.push(material.clone());
-        }
-    }
-}
 
 /// The sky kind a sky face's vertices carry in `Mesh::ATTRIBUTE_UV_1`, as the shader reads it: 0 is
 /// an ordinary face, 1 the horizon sky and 2 the ceiling sky. The engine's test takes the horizon
