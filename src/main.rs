@@ -37,6 +37,7 @@ mod sft;
 mod cutscene;
 mod smk;
 mod smack;
+mod sky;
 mod snd;
 mod spr;
 mod tdo;
@@ -13237,6 +13238,8 @@ fn main() {
         .init_resource::<CameraSector>()
         .init_resource::<CommandLine>()
         .init_resource::<ListenerFrame>()
+        .init_resource::<sky::SkyAngles>()
+        .init_resource::<sky::SkyMaterials>()
         // A hard frame budget runs whatever else is happening, menu open or not: a gate that forgets to
         // quit must not be able to sit on a window (and hang a whole `--gates` sweep).
         .add_systems(Update, (exit_after_frames, engine_fov))
@@ -13278,6 +13281,7 @@ fn main() {
                     cull_sectors.before(deliver_cog_messages).before(deliver_thing_messages),
                     rebuild_surfaces,
                     sky_follows_camera,
+                    sky_follows_view.after(place_camera),
                     ambient_follows_view.after(camera_sector_follows_focus),
                     play_exit,
                 )
@@ -21419,6 +21423,9 @@ pub(crate) struct Batch {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
+    /// `Mesh::ATTRIBUTE_UV_1`: the sky kind a vertex of a sky face carries (`sky::HORIZON`,
+    /// `sky::CEILING`), 0 for every other face, which `level.wesl` reads.
+    sky: Vec<[f32; 2]>,
     colors: Vec<[f32; 4]>,
     indices: Vec<u32>,
 }
@@ -21431,20 +21438,35 @@ impl Batch {
         tex_size: (f32, f32),
         cel: f32,
         light: f32,
-        scroll: [f32; 2],
-        fullbright: bool,
-    ) {
-        let base = self.positions.len() as u32;
-        let n = surface.verts.len();
-        let Some(normal) = polygon_normal(level, surface) else {
-            return;
-        };
+    scroll: [f32; 2],
+    fullbright: bool,
+    // Whether `level.wesl` draws: a sky face's texel is the shader's rule then, and the mesh carries
+    // the offsets alone, as the engine reads no texture vertex of a sky face (`sithRenderSky`).
+    sky_shader: bool,
+) {
+    let base = self.positions.len() as u32;
+    let n = surface.verts.len();
+    let Some(normal) = polygon_normal(level, surface) else {
+        return;
+    };
+    // `sithRender_RenderSectors` (`004c6c40:245-253`): the horizon arm wherever `0x200` is set,
+    // the ceiling arm for `0x400` alone.
+    let sky_kind = if surface.surfflags & SURFFLAG_SKY != 0 {
+        sky::HORIZON
+    } else if surface.surfflags & SURFFLAG_CEILING_SKY != 0 {
+        sky::CEILING
+    } else {
+        0.0
+    };
 
-        for (k, &(vi, ti)) in surface.verts.iter().enumerate() {
-            let Some(p) = level.vertices.get(vi as usize) else { return };
-            self.positions.push(*p);
-            self.normals.push(normal);
-            let uv = if ti >= 0 {
+    for (k, &(vi, ti)) in surface.verts.iter().enumerate() {
+        let Some(p) = level.vertices.get(vi as usize) else { return };
+        self.positions.push(*p);
+        self.normals.push(normal);
+        self.sky.push([sky_kind, 0.0]);
+        let uv = if sky_shader && sky_kind != 0.0 {
+            [scroll[0] / tex_size.0, scroll[1] / tex_size.1]
+        } else if ti >= 0 {
                 match level.texverts.get(ti as usize) {
                     // `SlideWall` offsets the texture in **texels**, which is what a `.jkl` texvert
                     // already is, so the scroll goes in before the divide into UV space.
@@ -21516,6 +21538,11 @@ fn to_mesh(batch: Batch) -> Mesh {
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, batch.positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, batch.normals);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, batch.uvs);
+    // A model's faces are not surfaces: the batch never marked them, and the mesh carries no `uv_b`
+    // for the shader to read.
+    if !batch.sky.is_empty() {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, batch.sky);
+    }
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, batch.colors);
     mesh.insert_indices(Indices::U32(batch.indices));
     mesh
@@ -22990,6 +23017,8 @@ fn rebuild_surfaces(
     mut face_entities: Local<std::collections::BTreeMap<(usize, usize), (i32, bool, Entity, Handle<Mesh>)>>,
     mut face_materials: Local<HashMap<(i32, bool), Drawn>>,
     mut seen: Local<(u32, u32, u32)>,
+    // A sky face a script changed draws on its own material, which the frame's sky mapping has to reach.
+    mut sky_materials: ResMut<sky::SkyMaterials>,
 ) {
     let _span = Span::new("rebuild_surfaces");
     let (Some(sim), Some(world), Some(batches), Some(collisions)) =
@@ -23034,7 +23063,7 @@ fn rebuild_surfaces(
             (rt.geomode_epoch, rt.surface_epoch, rt.scroll_epoch),
             hidden,
             own,
-            SurfaceScene::new(&rt),
+            SurfaceScene::new(&rt, level_shader.0),
         )
     };
     if epoch == *seen {
@@ -23106,8 +23135,9 @@ fn rebuild_surfaces(
                         params: level_mat::LevelParams {
                             cels: world.material_cels.get(&material).copied().unwrap_or(1) as f32,
                             translucent: if blended { 1.0 } else { 0.0 },
-                            ..level_params
+                            ..level_params.textured(world.images.get(&material))
                         },
+                        sky: Default::default(),
                     }));
                 }
                 let mut plain = StandardMaterial {
@@ -23124,6 +23154,9 @@ fn rebuild_surfaces(
                 Drawn::Standard(materials.add(plain))
             })
             .clone();
+        if let (true, Drawn::Level(handle)) = (is_sky_surface(&world.level.surfaces[surface]), &drawn) {
+            sky_materials.note(handle);
+        }
         for sector in claimed(surface) {
             let built = to_mesh(batch.clone());
             if let Some((_, _, _, mesh)) = face_entities.get_mut(&(surface, sector)) {
@@ -30267,7 +30300,9 @@ fn setup(
     // Surfaces a script has hidden before the world was built (`GEOMETRY_NONE`). Scripts start before
     // the meshes are built, so a level that hides glass in `startup` is already accounted for here;
     // anything later goes through `rebuild_surfaces`.
-    let built = SurfaceScene::default().build(level, &geometry, &world.images, &Default::default(), false);
+    let shader_on = level_shader.0;
+    let built = SurfaceScene::with_shader(SurfaceLook::default(), shader_on)
+        .build(level, &geometry, &world.images, &Default::default(), false);
     let (batches, skipped, keys) = (built.batches, built.skipped, built.keys);
     let no_mat = level.surfaces.iter().filter(|s| s.material < 0).count();
     let few_verts = level.surfaces.iter().filter(|s| s.verts.len() < 3).count();
@@ -30280,8 +30315,9 @@ fn setup(
 
     // One material per texture, shared by every sector batch that draws it.
     let mut handles: HashMap<i32, Handle<StandardMaterial>> = HashMap::new();
-    let shader_on = level_shader.0;
     let mut shader_handles: HashMap<(i32, bool), Handle<level_mat::LevelMaterial>> = HashMap::new();
+    // The materials a sky face draws with, for the frame's sky mapping (`sky_follows_view`).
+    let mut sky_materials = sky::SkyMaterials::default();
     let level_params = level_mat::params(fade_test.0);
     let plain_params = level_mat::unshaded();
     let mut by_sector: Vec<Vec<Entity>> = vec![Vec::new(); level.sectors.len()];
@@ -30333,11 +30369,15 @@ fn setup(
                         params: level_mat::LevelParams {
                             cels: world.material_cels.get(&mat_idx).copied().unwrap_or(1) as f32,
                             translucent: if blended { 1.0 } else { 0.0 },
-                            ..if shader_on { level_params } else { plain_params }
+                            ..if shader_on { level_params } else { plain_params }.textured(world.images.get(&mat_idx))
                         },
+                        sky: Default::default(),
                     })
                 })
                 .clone();
+            if shader_on && surface_batches.1.get(&(sector, mat_idx, blended)).is_some_and(|surfaces| surfaces.iter().any(|s| is_sky_surface(&level.surfaces[*s]))) {
+                sky_materials.note(&shaded);
+            }
             let id = commands
                 .spawn((
                     Mesh3d(mesh_handle),
@@ -30365,6 +30405,7 @@ fn setup(
     let (entities, actors) = spawn_models(&mut commands, &world, &mut meshes, &mut materials, &mut images);
     commands.insert_resource(Actors(actors));
     commands.insert_resource(surface_batches);
+    commands.insert_resource(sky_materials);
     commands.insert_resource(Created::default());
     // The player's weapon: the template's own `weapon=`, else the first template that is
     // a projectile — a weapon type with a launch velocity and a damage value.
@@ -32029,7 +32070,7 @@ fn death_camera_pose(body: Vec3) -> CameraPose {
 /// `docs/formats.md` §24). The engine never states a *vertical* angle: it fixes the horizontal one and
 /// lets the taller axis follow, so a 4:3 screen shows 73.7 degrees vertically and a 16:9 window 58.7 —
 /// which is why Bevy, whose `PerspectiveProjection.fov` is the vertical angle, has to derive it.
-const ENGINE_H_FOV_DEG: f32 = 90.0;
+pub(crate) const ENGINE_H_FOV_DEG: f32 = 90.0;
 
 /// The vertical angle that gives `ENGINE_H_FOV_DEG` horizontally at this aspect.
 fn vertical_fov(aspect: f32) -> f32 {
@@ -32833,6 +32874,45 @@ fn sky_follows_camera(
     }
 }
 
+/// `sithRenderSky_Update` (`0x4f2dd0`) and the projection distance it reads (`rdCamera_BuildFOV`'s
+/// `param_1[0xf]`): the frame's half of the sky mappings, from the placed camera's angles and the
+/// canvas, into every material a sky face draws with (`sky::SkyParams::frame`). The canvas is the
+/// window's in pixels; a run without a window sees through the harness's 640x480.
+fn sky_follows_view(
+    angles: Res<sky::SkyAngles>,
+    marked: Res<sky::SkyMaterials>,
+    world: Option<Res<World>>,
+    window: Query<&Window, With<PrimaryWindow>>,
+    mut materials: ResMut<Assets<level_mat::LevelMaterial>>,
+) {
+    let (Some(world), Some(angles)) = (world, angles.0) else { return };
+    if marked.0.is_empty() {
+        return;
+    }
+    let viewport = window
+        .single()
+        .map(|window| {
+            let size = window.resolution.physical_size();
+            (size.x as f32, size.y as f32)
+        })
+        .unwrap_or(HARNESS_VIEWPORT);
+    let level = &world.level;
+    let frame = sky::SkyParams::frame(
+        angles,
+        level.sky_pixels_per_rev,
+        level.horizon_distance,
+        level.sky_z,
+        viewport,
+    );
+    for handle in &marked.0 {
+        if let Some(mut material) = materials.get_mut(handle)
+            && material.sky != frame
+        {
+            material.sky = frame;
+        }
+    }
+}
+
 /// `--replay`: advance the scripted route one tick and hand `read_controls` this tick's input.
 ///
 /// It runs **before** `read_controls` so a leg's warp is in place for that leg's first step, and it
@@ -33335,6 +33415,8 @@ fn place_camera(
     mut trace_tick: Local<u32>,
     // The mixer listens from the camera this placed, as the engine's mixer reads the current one.
     mut listener: ResMut<ListenerFrame>,
+    // The sky reads the same camera's angles, as `sithRenderSky_Update` does.
+    mut sky_angles: ResMut<sky::SkyAngles>,
 ) {
     if !frame.read {
         return;
@@ -33533,6 +33615,13 @@ fn place_camera(
         }
     }
     listener.0 = Some([tf.translation.to_array(), tf.forward().to_array(), tf.right().to_array()]);
+    // `sithCamera_Update` ends in `rdMatrix_ExtractAngles34` on the camera's frame (`0x4c5c93`),
+    // whose rows are its right, look and up: the velocity lean is in the roll the sky turns by.
+    sky_angles.0 = Some(path_rotation::extract_angles([
+        tf.right().to_array(),
+        tf.forward().to_array(),
+        tf.up().to_array(),
+    ]));
 }
 
 // ---------------------------------------------------------------------------
@@ -34529,6 +34618,7 @@ mod registration_tests {
             .insert_resource(Assets::<Image>::default())
             .insert_resource(LevelShader(shader))
             .insert_resource(FadeTest(fade_test))
+            .init_resource::<sky::SkyMaterials>()
             .add_systems(Update, rebuild_surfaces);
         (app, handle)
     }

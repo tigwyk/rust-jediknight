@@ -17,17 +17,61 @@ struct LevelParams {
     infra: f32,
     cels: f32,
     translucent: f32,
-    pad1: f32,
-    pad2: f32,
+    tex_w: f32,
+    tex_h: f32,
+};
+
+// The current camera's half of the sky mappings (`sky::SkyParams`).
+struct SkyParams {
+    horizon_u: f32,
+    horizon_v: f32,
+    sin_roll: f32,
+    cos_roll: f32,
+    texels_per_pixel: f32,
+    centre_x: f32,
+    centre_y: f32,
+    ceiling_z: f32,
 };
 
 @group(3) @binding(0) var base_color_texture: texture_2d<f32>;
 @group(3) @binding(1) var base_color_sampler: sampler;
 @group(3) @binding(2) var<uniform> params: LevelParams;
+@group(3) @binding(3) var<uniform> sky: SkyParams;
 
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     var uv = in.uv;
+    // A sky face (`sithRenderSky`, `sky.rs`): the mesh's UVs carry only the offsets, in UV units, and
+    // the texel itself is a rule of the screen. `uv_b.x` is the face's kind: 1 the horizon sky, 2 the
+    // ceiling sky (`sky::HORIZON`, `sky::CEILING`). A model's mesh carries no `uv_b`.
+    @if(VERTEX_UVS_B)
+    {
+        if (in.uv_b.x > 0.5) {
+            let size = vec2<f32>(params.tex_w, params.tex_h);
+            var texel = vec2<f32>(0.0);
+            if (in.uv_b.x < 1.5) {
+                // `sithRenderSky_HorizonFaceToPlane` (`0x4f2e30`): the pixel's offset from the canvas
+                // centre, turned by the camera's roll, in texels, plus the view angles' scroll.
+                let p = (in.position.xy - vec2<f32>(sky.centre_x, sky.centre_y)) * sky.texels_per_pixel;
+                texel = vec2<f32>(
+                    p.x * sky.cos_roll - p.y * sky.sin_roll + sky.horizon_u,
+                    p.x * sky.sin_roll + p.y * sky.cos_roll + sky.horizon_v);
+            } else {
+                // `sithRenderSky_CeilingFaceToPlane` (`0x4f2f60`): the line of sight followed to the
+                // plane `z = Ceiling Sky Z`, 1000 units when the plane is not ahead, and the texel is
+                // that point's world x and y times 16.
+                let eye = view.world_position.xyz;
+                let dir = normalize(in.world_position.xyz - eye);
+                var t = 1000.0;
+                let d = sky.ceiling_z - eye.z;
+                if (d > 0.00001 && dir.z > 0.00001 && dir.z * 1000.0 >= d && d <= 1000.0) {
+                    t = d / dir.z;
+                }
+                texel = (eye.xy + t * dir.xy) * 16.0;
+            }
+            uv = fract(uv + texel / size);
+        }
+    }
     // A world texture with more than one frame is packed into one column, cel 0 at the top, exactly
     // like a sprite's `.mat` — so the surface's cel (carried in the vertex colour's alpha) picks the
     // band and the sampling wraps inside it. Single-cel materials, which is almost all of them, skip

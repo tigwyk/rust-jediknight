@@ -86,10 +86,12 @@ impl SurfaceLook {
     /// The texel offset a scrolling surface's texture is drawn at: its own (`SlideWall`) or, for a
     /// sky face, the world-wide sky offset of that kind.
     pub(crate) fn scroll(&self, surface: usize, flags: u32) -> [f32; 2] {
-        let sky = if flags & SURFFLAG_CEILING_SKY != 0 {
-            self.sky[1]
-        } else if flags & SURFFLAG_SKY != 0 {
+        // The horizon arm wherever `0x200` is set, as `sithRender_RenderSectors` takes it
+        // (`004c6c40:245-253`); the ceiling's only for `0x400` alone.
+        let sky = if flags & SURFFLAG_SKY != 0 {
             self.sky[0]
+        } else if flags & SURFFLAG_CEILING_SKY != 0 {
+            self.sky[1]
         } else {
             [0.0; 2]
         };
@@ -134,23 +136,38 @@ impl SurfaceLook {
 
 /// The surface draw state for one frame: a runtime snapshot plus the batching pass that consumes it.
 /// Callers hold this value instead of passing a ten-field look snapshot through every build call.
-#[derive(Default)]
 pub(crate) struct SurfaceScene {
     look: SurfaceLook,
+    /// Whether `level.wesl` draws these batches. A sky face's texel is the shader's rule then
+    /// (`sithRenderSky`, `sky.rs`), and its vertices carry the offsets alone: the engine reads no
+    /// texture vertex of a sky face. Under the standard materials the authored ones stay.
+    sky_shader: bool,
+}
+
+impl Default for SurfaceScene {
+    fn default() -> Self {
+        Self::from_look(SurfaceLook::default())
+    }
 }
 
 impl SurfaceScene {
     /// Snapshot the runtime's surface tables.
-    pub(crate) fn new(rt: &runtime::Runtime) -> Self {
+    pub(crate) fn new(rt: &runtime::Runtime, sky_shader: bool) -> Self {
         Self {
             look: SurfaceLook::of(rt),
+            sky_shader,
         }
     }
 
     /// Build from a caller-provided snapshot. The CLI probes use this to isolate one column; the
     /// normal path is [`Self::new`].
     pub(crate) fn from_look(look: SurfaceLook) -> Self {
-        Self { look }
+        Self::with_shader(look, true)
+    }
+
+    /// Build from a caller-provided snapshot, saying whether the level shader draws the batches.
+    pub(crate) fn with_shader(look: SurfaceLook, sky_shader: bool) -> Self {
+        Self { look, sky_shader }
     }
 
     /// Build the world's batches from this snapshot.
@@ -162,7 +179,7 @@ impl SurfaceScene {
         hidden: &std::collections::BTreeSet<usize>,
         only_scrolling: bool,
     ) -> Built {
-        build_world(level, geometry, images, hidden, &self.look, only_scrolling)
+        build_world(level, geometry, images, hidden, &self.look, only_scrolling, self.sky_shader)
     }
 
     /// One surface on its own, as a script's `SetSurfaceMat` or `SetFaceType` leaves it: the polygon
@@ -194,6 +211,7 @@ impl SurfaceScene {
             surface_light(&self.look, index, owner),
             self.look.scroll(index, surface.surfflags),
             self.look.fullbright(index),
+            self.sky_shader,
         );
         Some(batch)
     }
@@ -284,6 +302,7 @@ fn build_world(
     hidden: &std::collections::BTreeSet<usize>,
     look: &SurfaceLook,
     only_scrolling: bool,
+    sky_shader: bool,
 ) -> Built {
     let claims = &geometry.surface_claims;
     // A surface can be listed by several overlapping sector ranges (a trigger volume inside a
@@ -342,6 +361,7 @@ fn build_world(
                     light,
                     scroll,
                     look.fullbright(index),
+                    sky_shader,
                 );
         }
         for &sector in owners {
@@ -359,6 +379,7 @@ fn build_world(
                     light,
                     scroll,
                     look.fullbright(index),
+                    sky_shader,
                 );
         }
     }
@@ -419,6 +440,45 @@ mod tests {
             .expect("surface batch keyed by sector and material");
         assert_eq!(batch.indices.len(), 3, "one triangle");
         assert_eq!(built.keys.get(&(0, 0, false)).map(Vec::as_slice), Some(&[0][..]));
+    }
+
+    /// `sithRenderSky` reads no texture vertex of a sky face: under the level shader its vertices
+    /// carry their kind (`sky::HORIZON`, `sky::CEILING`) and the offsets alone, the world's sky
+    /// offset of their kind plus the face's own, in UV units; under the standard materials the
+    /// authored texture vertices stay, and the kind is still marked.
+    #[test]
+    fn a_sky_face_carries_its_kind_and_the_offsets_alone() {
+        let mut level = triangle_level();
+        level.surfaces[0].surfflags = SURFFLAG_CEILING_SKY | 0x4;
+        let geometry = crate::collide::build(&level);
+        let mut look = SurfaceLook::default();
+        look.sky = [[3.5, -2.0], [12.0, -16.0]];
+        look.scrolls = vec![[0.25, 0.5]];
+
+        let under_shader = SurfaceScene::with_shader(look.clone(), true)
+            .build(&level, &geometry, &Default::default(), &Default::default(), false)
+            .batches
+            .remove(&(0, 0, false))
+            .expect("the sky face's batch");
+        assert_eq!(under_shader.uvs, vec![[12.25, -15.5]; 3], "the ceiling offset and the face's own, over a 1x1 texture");
+        assert_eq!(under_shader.sky, vec![[crate::sky::CEILING, 0.0]; 3]);
+
+        let plain = SurfaceScene::with_shader(look, false)
+            .build(&level, &geometry, &Default::default(), &Default::default(), false)
+            .batches
+            .remove(&(0, 0, false))
+            .expect("the sky face's batch");
+        assert_eq!(plain.uvs, vec![[12.25, -15.5], [13.25, -15.5], [12.25, -14.5]], "the authored texture vertices plus the same offsets");
+        assert_eq!(plain.sky, vec![[crate::sky::CEILING, 0.0]; 3]);
+
+        // Both flags set: the horizon arm wins (`004c6c40:245-253`).
+        level.surfaces[0].surfflags = SURFFLAG_SKY | SURFFLAG_CEILING_SKY;
+        let both = SurfaceScene::from_look(SurfaceLook::default())
+            .build(&level, &geometry, &Default::default(), &Default::default(), false)
+            .batches
+            .remove(&(0, 0, false))
+            .expect("the sky face's batch");
+        assert_eq!(both.sky, vec![[crate::sky::HORIZON, 0.0]; 3]);
     }
 
     /// A face shipped translucent (`faceflags & 0x2`) draws at alpha `0x5a` in the engine's blended
@@ -583,7 +643,7 @@ mod tests {
             rt.surface_cels = vec![2];
             rt.material_cel.insert(0, 1.0);
         }
-        let scene = SurfaceScene::new(&world.borrow());
+        let scene = SurfaceScene::new(&world.borrow(), true);
         let built = scene.build(&level, &geometry, &Default::default(), &Default::default(), false);
 
         assert_eq!(built.batches.len(), 1);
