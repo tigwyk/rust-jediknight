@@ -20,6 +20,7 @@ mod jks;
 mod jkl;
 mod menus;
 mod nav;
+mod overlay_map;
 mod key;
 mod level_mat;
 mod palette;
@@ -1834,11 +1835,13 @@ fn main() {
         // The status bar's bitmaps carry no palette: like every other level asset they
         // index the colormap, so `--level` picks it and the campaign's first level
         // stands in when none was named.
-        let level = level_name.clone().or_else(|| start_level(&gobs));
+        let level = level_name
+            .clone()
+            .or_else(|| start_level(&gobs))
+            .map(|l| String::from_utf8_lossy(&gobs.read(&l).unwrap_or_default()).into_owned())
+            .map(|t| jkl::parse(&t));
         let palette = level
-            .as_deref()
-            .map(|l| String::from_utf8_lossy(&gobs.read(l).unwrap_or_default()).into_owned())
-            .map(|t| jkl::parse(&t))
+            .as_ref()
             .and_then(|l| l.colormaps.first().cloned())
             .and_then(|c| gobs.read(&c))
             .and_then(|d| tex::Palette::parse(&d))
@@ -1866,6 +1869,31 @@ fn main() {
         // key by bin (`jkHudInv_Draw` `0x4094a0:27-66`).
         hud.carried = vec![21, 41, 46];
         let mut canvas = ui::Canvas::new(640, 480);
+        // A capture aid for the MAP key's overlay (`sithOverlayMap`, `src/overlay_map.rs`):
+        // `BK_AUTOMAP=1` draws it under the status bar from the walkplayer's start with every room
+        // latched seen, as the flood reaches them from there; the count is printed so the map
+        // cannot quietly go blank.
+        if std::env::var_os("BK_AUTOMAP").is_some()
+            && let Some(level) = level.as_ref()
+            && let Some(thing) = level.things.iter().find(|t| t.template.eq_ignore_ascii_case("walkplayer"))
+        {
+            let solids = collide::build(level);
+            let mut automap = overlay_map::OverlayMap::default();
+            automap.toggle();
+            let seen = vec![0x4000u32; level.sectors.len()];
+            let stats = automap.draw(
+                &mut canvas,
+                &palette,
+                level,
+                &solids.portals,
+                &seen,
+                thing.pos,
+                PLAYER_RADIUS,
+                thing.sector.max(0) as usize,
+                thing.yaw,
+            );
+            println!("automap: {} room(s), {} edge(s) from the walkplayer's start", stats.sectors, stats.edges);
+        }
         hud::draw(&mut canvas, &hud::Art::load(&gobs), &palette, &hud);
         // The message area: `jkStringOutput`/`jkPrintUNIString` compose a line and this draws it where
         // the engine does. `BK_HUD_MESSAGE` is a capture aid, so the line can be seen and hashed
@@ -13237,6 +13265,8 @@ fn main() {
                     // The player's inventory controls (`0x4d2920`-`0x4d3013`, unnamed in `decomp/`):
                     // the force-power keys, before `sithUpdate` with the weapon keys.
                     power_keys.after(read_controls).before(sith_update),
+                    // The same callback's map keys (`0x4d89ab`-`0x4d89f3`): Tab, `=` and `-`.
+                    automap_keys.after(read_controls).before(sith_update),
                     // Pinned, not left to the scheduler. `sithRender_RenderThing` (`0x4c8070`) sends
                     // `sighted` in the render pass, and the engine's `sithCog_SendMessage` (`0x4debe0`)
                     // runs the label at once (`sithCogExec_ExecuteMessage`): the handler is that
@@ -14897,6 +14927,8 @@ struct Overlay {
     /// The map panel's own view: the euler the arrow elements step and the D-pad pans
     /// (`MapCamera::arrow`). Zeroed when the screen opens, as `jkGuiMap_Show` zeroes it.
     map: ui::MapCamera,
+    /// The MAP key's map over the view (`sithOverlayMap`).
+    automap: overlay_map::OverlayMap,
     /// Redraw the canvas on the next frame.
     dirty: bool,
 }
@@ -14942,6 +14974,7 @@ impl Overlay {
             canvas: ui::Canvas::new(ui::CANVAS[0] as u32, ui::CANVAS[1] as u32),
             image: Handle::default(),
             map: ui::MapCamera::default(),
+            automap: overlay_map::OverlayMap::default(),
             dirty: true,
         }
     }
@@ -15330,6 +15363,7 @@ fn refresh_overlay(
     gobs: Res<Archives>,
     world: Option<Res<World>>,
     player: Option<Res<Player>>,
+    solids: Option<Res<Collision>>,
     screens: Option<Res<Screens>>,
     assets: Option<Res<UiAssets>>,
     catalog: Option<Res<DebugCatalog>>,
@@ -15445,14 +15479,35 @@ fn refresh_overlay(
         }
         // `BK_NO_HUD=1` draws the world alone. A parity capture of the first-person weapon needs it:
         // the status bar's item tile and gauges sit over the arm the measurement is about.
-        None if std::env::var_os("BK_NO_HUD").is_none() => hud::draw_selected(
-            &mut overlay.canvas,
-            &assets.hud,
-            &assets.palette,
-            &hud,
-            Some(inv_selected),
-            inventory_open,
-        ),
+        None if std::env::var_os("BK_NO_HUD").is_none() => {
+            // `sithOverlayMap_Draw` (`0x4d92c0`) comes first in `jkHud_Draw` (`0x407c10:96-101`),
+            // under the panels: the map of the rooms the renderer has drawn, from the canvas's
+            // centre. The player's `size` is the walkplayer's `size=0.065` (`thing + 0x2c`), and the
+            // yaw the current camera's, which is its focus thing's.
+            let Overlay { automap, canvas, .. } = &mut *overlay;
+            if let (true, Some(world), Some(solids), Some(sim)) =
+                (automap.on, world.as_deref(), solids.as_deref(), sim.as_deref())
+            {
+                let rt = sim.world.borrow();
+                let focus = rt.camera_focus_thing().unwrap_or_else(|| rt.player_thing());
+                if let (Some(thing), Some(focus)) = (rt.things.get(rt.player_thing()), rt.things.get(focus))
+                    && let Ok(sector) = usize::try_from(thing.sector)
+                {
+                    automap.draw(
+                        canvas,
+                        &assets.palette,
+                        &world.level,
+                        &solids.0.portals,
+                        &rt.sector_flags,
+                        thing.pos,
+                        PLAYER_RADIUS,
+                        sector,
+                        focus.yaw,
+                    );
+                }
+            }
+            hud::draw_selected(canvas, &assets.hud, &assets.palette, &hud, Some(inv_selected), inventory_open);
+        }
         None => {}
     }
     // The message area: `jkStringOutput`/`jkPrintUNIString` compose a line, resolve their `.uni`
@@ -27136,6 +27191,31 @@ fn power_keys(
         }
         deliver_pending_messages(&level.cogs, &mut sim, sent);
     }
+}
+
+/// The player's control callback's last three reads (`0x4d89ab`-`0x4d89f3`, unnamed in `decomp/`):
+/// the MAP control `0x21` on the press toggles the overlay map (`sithOverlayMap_ToggleMap`), and
+/// INCREASE `0x22` and DECREASE `0x23` zoom it every frame they are held (`sithControl_GetKey`
+/// reads them after the use key). `sithControl_RegisterKeyboardBindings` (`0x4d7d40`) binds them to
+/// DIK `0xf` (Tab), `0xd` (`=`) and `0xc` (`-`). An open command line reads no key. The canvas is
+/// redrawn every frame the map is on and once more when it closes: the engine draws the map into
+/// each frame under the status bar.
+fn automap_keys(keys: Res<ButtonInput<KeyCode>>, line: Res<CommandLine>, mut overlay: ResMut<Overlay>) {
+    if line.open {
+        return;
+    }
+    let mut redraw = overlay.automap.on;
+    if keys.just_pressed(KeyCode::Tab) {
+        overlay.automap.toggle();
+        redraw = true;
+    }
+    if keys.pressed(KeyCode::Equal) {
+        overlay.automap.zoom_in();
+    }
+    if keys.pressed(KeyCode::Minus) {
+        overlay.automap.zoom_out();
+    }
+    overlay.dirty |= redraw;
 }
 
 /// `sithWeapon_ProcessWeaponControls` (`0x4d5830`) for the local player, every frame before

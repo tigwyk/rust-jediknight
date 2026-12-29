@@ -572,27 +572,49 @@ impl Canvas {
         }
     }
 
-    /// Put one pixel, in palette colour `index`, ignoring anything outside the canvas.
-    pub fn put(&mut self, x: i32, y: i32, palette: &[[u8; 3]; 256], index: u8) {
+    /// Put one pixel, in palette colour `index`, ignoring anything outside the canvas; `false`
+    /// when it was.
+    pub fn put(&mut self, x: i32, y: i32, palette: &[[u8; 3]; 256], index: u8) -> bool {
         if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
-            return;
+            return false;
         }
         let [r, g, b] = palette[index as usize];
         let at = ((y as u32 * self.width + x as u32) * 4) as usize;
         self.rgba[at..at + 4].copy_from_slice(&[r, g, b, 255]);
+        true
     }
 
     /// A straight line, one pixel at a time (Bresenham): the map is drawn as line work.
-    pub fn line(&mut self, from: [i32; 2], to: [i32; 2], palette: &[[u8; 3]; 256], index: u8) {
+    pub fn line(&mut self, from: [i32; 2], to: [i32; 2], palette: &[[u8; 3]; 256], index: u8) -> bool {
+        self.line_masked(from, to, palette, index, u32::MAX)
+    }
+
+    /// `rdPrimit2_DrawClippedLine` (`0x446ac0`) in an 8-bit buffer: Bresenham, and the seventh
+    /// argument a stipple mask the walk shifts one bit a step, wrapping (`:56-75`): `0xffffffff`
+    /// is solid, `0xcccccccc` two pixels on and two off. Says whether any pixel landed on the
+    /// canvas, the engine's own answer for a line the clip rect refused (`rdClip_Line2`).
+    pub fn line_masked(
+        &mut self,
+        from: [i32; 2],
+        to: [i32; 2],
+        palette: &[[u8; 3]; 256],
+        index: u8,
+        mask: u32,
+    ) -> bool {
         let (mut x, mut y) = (from[0], from[1]);
         let (dx, dy) = ((to[0] - x).abs(), -(to[1] - y).abs());
         let (sx, sy) = (if x < to[0] { 1 } else { -1 }, if y < to[1] { 1 } else { -1 });
         let mut err = dx + dy;
+        let mut bit = 0x8000_0000u32;
+        let mut drew = false;
         loop {
-            self.put(x, y, palette, index);
+            if mask & bit != 0 {
+                drew |= self.put(x, y, palette, index);
+            }
             if x == to[0] && y == to[1] {
                 break;
             }
+            bit = if bit == 1 { 0x8000_0000 } else { bit >> 1 };
             let e2 = 2 * err;
             if e2 >= dy {
                 err += dy;
@@ -603,6 +625,7 @@ impl Canvas {
                 y += sy;
             }
         }
+        drew
     }
 
     /// Draw the field-log map panel: the level's walls as line work around the player.
