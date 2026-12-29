@@ -299,6 +299,17 @@ port reads `cog=` alone); what sets the super-shield and force-surge player word
 which has no scale behind it in `decomp/` (the port cites `jkHud.c:147`). Sound: the `chatter_wav`
 draw and `sithSound_FreeUpMemory`'s eviction order.
 
+**The not-read list, read** (the progress log's "The MAP key's overlay map, and the second pass's
+not-read list read"). Two rows came out of it: `sithOverlayMap` (`0x4d9180`-`0x4d9c40`), the map the
+MAP key draws over the view, was not ported at all and now is (`src/overlay_map.rs`, Tab and `=`/`-`);
+and `sithCamera_SearchSectorInRadius`'s thing filter (`0x4c60d9-0x4c60fb`: a thing hit at distance 0
+is passed over) is in `collide::camera_passes`. The rest: the `move=path` focus, a restore's camera,
+the panels' blit order, `jkHudInv_InputInit`'s F1 to F8, the item table's `cog` pair and the
+`chatter_wav` draw are as the port has them or need nothing; the super words are the scripts' own;
+`sithSound_FreeUpMemory` has no ceiling to work under in the port. One is the owner's to rule on:
+`HUD_SCALE = 2` — the engine copies its panels 1:1, so on a 640x480 canvas retail's panel is 59x60
+where the port's is 118x120.
+
 **Checked and are not gaps.** The status bar's meters: the engine draws bin `0xd` on `stBat.bm` at
 `(mips - 1) * v / 200` and bin `0x3c` on `stShield.bm` at `(200 - v) * (mips - 1) / 200` (the bitmap
 table in `jkHud_Open` at `0x5259e8` names the slots), and the port's `Fill` for `stBat` and `Deplete`

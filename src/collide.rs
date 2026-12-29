@@ -2512,6 +2512,9 @@ impl LevelGeometry {
         self.search_for_collisions(sector, None, focus, dir, len, radius, Gates::default(), 0x800, &mut search);
         while let Some(record) = search.pop() {
             let CollisionRecord::Solid(hit) = record else { continue };
+            if self.camera_passes(&hit) {
+                continue;
+            }
             // `Sweep::point` is where the sphere's centre contacts the plane, which is exactly where
             // the engine puts the camera — it does not back off by the radius again.
             {
@@ -2525,6 +2528,18 @@ impl LevelGeometry {
             }
         }
         (want, None)
+    }
+
+    /// `sithCamera_SearchSectorInRadius`'s one filter (`0x4c6050:37-49`, `0x4c60d9-0x4c60fb`): a
+    /// thing hit (`& 1`) is passed over when its thing's type (`+0xc`) is 5 (an item) or 3 (a
+    /// weapon), or when the hit is at distance **0** (`_DAT_00522dcc`) — the sweep starts inside
+    /// the focus's own floor, a lift or a catwalk, and must run on through it; every other hit
+    /// stops the sweep at its distance.
+    fn camera_passes(&self, hit: &Sweep) -> bool {
+        hit.thing.is_some_and(|contact| {
+            hit.distance == 0.0
+                || self.things().iter().any(|thing| thing.index == contact.thing && (thing.kind == 3 || thing.kind == 5))
+        })
     }
 
     /// `sithCamera_SearchSectorInRadius`'s answer (`0x4c6050`): the sector a sweep of `radius` from
@@ -2547,6 +2562,9 @@ impl LevelGeometry {
             match record {
                 CollisionRecord::Crossing { sector, .. } => here = sector,
                 CollisionRecord::Solid(hit) => {
+                    if self.camera_passes(&hit) {
+                        continue;
+                    }
                     *to = [
                         hit.distance * dir[0] + focus[0],
                         hit.distance * dir[1] + focus[1],
@@ -4921,6 +4939,62 @@ mod tests {
             .expect("the turned leaf did not stop the body");
         assert!((travel - 0.2225).abs() < 1e-4, "the turned leaf stopped at {travel}");
         assert!(normal[0] > 0.99, "the turned leaf's normal was {normal:?}");
+    }
+
+    /// `sithCamera_SearchSectorInRadius` (`0x4c6050:37-49`) passes a thing hit at distance 0: the
+    /// camera's sweep starts where the focus stands, touching the catwalk or lift under it
+    /// (`_walkstruct`, `collide=3`), and must run on through that contact to the wall behind; a
+    /// thing met further along still stops it.
+    #[test]
+    fn the_camera_sweep_passes_over_the_thing_the_focus_stands_on() {
+        // A slab 0.05 thick, z 0 to 0.05, whose top is the plane the focus stands on, as a
+        // `collide=3` mesh.
+        let slab = |y0: f32, y1: f32| ThingSolid { signature: 0,
+            index: 7,
+            centre: [0.0, (y0 + y1) / 2.0, 0.025],
+            origin: [0.0, (y0 + y1) / 2.0, 0.025],
+            radius: 1.0,
+            z_min: 0.0,
+            z_max: 0.05,
+            sector: 0,
+            half: Some([1.0, (y1 - y0) / 2.0]),
+            yaw: 0.0,
+            angles: [0.0; 3],
+            mesh: Some(vec![vec![
+                Face {
+                    normal: [0.0, 0.0, 1.0],
+                    point: [0.0, (y0 + y1) / 2.0, 0.05],
+                    verts: vec![[-1.0, y0, 0.05], [1.0, y0, 0.05], [1.0, y1, 0.05], [-1.0, y1, 0.05]],
+                    surface: usize::MAX,
+                },
+                Face {
+                    normal: [0.0, -1.0, 0.0],
+                    point: [0.0, y0, 0.025],
+                    verts: vec![[-1.0, y0, 0.0], [1.0, y0, 0.0], [1.0, y0, 0.05], [-1.0, y0, 0.05]],
+                    surface: usize::MAX,
+                },
+            ]].into()),
+            thing_flags: 0,
+            collide: 3,
+            owner: None,
+            owner_signature: None,
+            kind: 7,
+            item: false,
+        };
+        let focus = [0.0, 0.0, 0.05];
+        // Under the focus and all along the sweep: touched at distance 0, passed over.
+        let mut room = seam_floor();
+        room.set_things(vec![slab(-1.0, 1.0)]);
+        let (got, hit) = room.camera_pull(0, focus, [0.0, 0.3, 0.05], 0.02);
+        assert_eq!(hit, None, "the sweep stopped on the thing it started on");
+        assert_eq!(got, [0.0, 0.3, 0.05]);
+        // The same slab starting at y = 0.1, out from under the focus: the sweep meets its side
+        // face at 0.08 and stops there.
+        let mut room = seam_floor();
+        room.set_things(vec![slab(0.1, 1.1)]);
+        let (got, hit) = room.camera_pull(0, focus, [0.0, 0.3, 0.05], 0.02);
+        assert!(hit.is_some(), "the sweep ran through the thing ahead");
+        assert!((got[1] - 0.08).abs() < 1e-4, "the camera stopped at {got:?}");
     }
 
     /// `support` answers the question a plane list cannot: is the body *over* this face?
