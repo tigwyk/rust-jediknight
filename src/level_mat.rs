@@ -45,8 +45,10 @@ pub struct LevelParams {
     /// a face, `0x5a` where an opaque face is `0xff` (`rdCache_SendFaceListToHardware`,
     /// `0043b1c0:134-141`). `level.wesl` writes the number.
     pub translucent: f32,
-    pub _pad1: f32,
-    pub _pad2: f32,
+    /// The texture's size in texels: a sky face's texel (`sithRenderSky`, `sky.rs`) is divided by it
+    /// on the way to a sample.
+    pub tex_w: f32,
+    pub tex_h: f32,
 }
 
 /// The level's own parameters, short of a material's cel count. The fade colours come from the
@@ -85,8 +87,22 @@ impl Default for LevelParams {
             infra: 0.0,
             cels: 1.0,
             translucent: 0.0,
-            _pad1: 0.0,
-            _pad2: 0.0,
+            tex_w: 1.0,
+            tex_h: 1.0,
+        }
+    }
+}
+
+impl LevelParams {
+    /// The same parameters for the texture `image`, whose size in texels a sky face's mapping divides
+    /// by (`sithRenderSky_HorizonFaceToPlane` samples the `.mat` as the rasterizer wraps it).
+    pub fn textured(self, image: Option<&Image>) -> Self {
+        match image {
+            Some(image) => {
+                let size = image.texture_descriptor.size;
+                LevelParams { tex_w: size.width as f32, tex_h: size.height as f32, ..self }
+            }
+            None => self,
         }
     }
 }
@@ -98,6 +114,10 @@ pub struct LevelMaterial {
     pub base_color_texture: Option<Handle<Image>>,
     #[uniform(2)]
     pub params: LevelParams,
+    /// The current camera's half of the sky mappings, written every frame the camera turns
+    /// (`sky::SkyParams::frame`). Every material carries it; only a sky face's vertices read it.
+    #[uniform(3)]
+    pub sky: crate::sky::SkyParams,
 }
 
 impl Material for LevelMaterial {

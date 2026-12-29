@@ -113,6 +113,11 @@ pub struct Level {
     pub(crate) cog_allocations: Vec<CogAllocation>,
     pub gravity: f32,
     pub sky_z: f32,
+    /// `Horizon Distance`: the horizon sky's texel reach across half the screen. `sithRenderSky_Open`
+    /// (`0x4f2d30`) keeps it as `world + 0xe0`, and `sithRenderSky_Update` (`0x4f2dd0`) divides it by
+    /// the camera's projection distance in pixels (`rdCamera_BuildFOV`'s `w / tan(fov / 2)`), which is
+    /// the texels a screen pixel of the horizon sky spans.
+    pub horizon_distance: f32,
     /// `Horizon Sky Offset`: the horizon sky plane's starting texel offset.
     pub horizon_sky_offset: [f32; 2],
     /// `Ceiling Sky Offset`: the same for the ceiling sky plane.
@@ -370,6 +375,7 @@ pub fn parse(text: &str) -> Level {
     let mut level = Level {
         gravity: 4.0,
         sky_z: 20.0,
+        horizon_distance: 100.0,
         sky_pixels_per_rev: 768.0,
         ..Default::default()
     };
@@ -393,6 +399,10 @@ pub fn parse(text: &str) -> Level {
         } else if lower.starts_with("ceiling sky z") {
             if let Some(v) = nth_f32(line, 3) {
                 level.sky_z = v;
+            }
+        } else if lower.starts_with("horizon distance") {
+            if let Some(v) = nth_f32(line, 2) {
+                level.horizon_distance = v;
             }
         } else if lower.starts_with("horizon sky offset") {
             // `Horizon Sky Offset   0.000000 0.000000`: the plane's starting texel offset.
@@ -889,6 +899,7 @@ mod tests {
         let level = parse(text);
         assert!((level.gravity - 4.0).abs() < 1e-6, "gravity not read");
         assert!((level.sky_z - 15.0).abs() < 1e-6, "the ceiling sky z not read");
+        assert!((level.horizon_distance - 100.0).abs() < 1e-6, "the horizon distance not read");
         assert_eq!(level.horizon_sky_offset, [3.5, -2.0], "the horizon sky offset not read");
         assert_eq!(level.ceiling_sky_offset, [1.0, 0.5], "the ceiling sky offset not read");
         assert!((level.sky_pixels_per_rev - 768.0).abs() < 1e-6, "the pixels-per-rev not read");
