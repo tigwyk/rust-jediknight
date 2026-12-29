@@ -5796,6 +5796,21 @@ impl Runtime {
         out
     }
 
+    /// `sithRender_RenderThings` (`0x4c7be0:33-40, 131-150`): the light level a thing draws at,
+    /// through its sector's colormap: the sector's `ambient + extraLight` clamped to 0..1
+    /// (`DAT_0082fc68`'s `+4` and `+8`), and, for a thing in use whose `light` is over zero, no
+    /// lower than that light clamped: a lamp's model is never darker than the lamp.
+    pub fn thing_light_level(&self, thing: usize) -> Option<f32> {
+        let body = self.things.get(thing)?;
+        let sector = usize::try_from(body.sector).ok()?;
+        let level = (self.sector_light_baked.get(sector)? + self.sectors.get(sector)?.light).clamp(0.0, 1.0);
+        if body.flags & 1 != 0 && body.light > 0.0 {
+            Some(level.max(body.light.clamp(0.0, 1.0)))
+        } else {
+            Some(level)
+        }
+    }
+
     /// `sithRender_BuildVisibleSectorList`'s light table (`004c6650:67-92`, through
     /// `rdCamera_AddLight` `0x443c80`): every thing in use with `thingflags & 0x80012` clear whose
     /// `+0x118` is over zero, at its position with that intensity, and a saber's light at its tip
@@ -23565,6 +23580,29 @@ mod tests {
         assert_eq!(lights.len(), 32);
         assert_eq!(&lights[..3], &[([1.0, 0.0, 0.0], 0.6), ([3.0, 0.0, 0.0], 0.5), ([0.0, 4.0, 0.0], 0.8)]);
         assert_eq!(lights[31].0[0], 33.0, "the table ends at the twenty-ninth of the thirty-five small lamps");
+    }
+
+    /// `sithRender_RenderThings` (`0x4c7be0:33-40, 131-150`): the sector's `ambient + extraLight`
+    /// clamped, raised to the thing's own light when it is in use and the light is over zero.
+    #[test]
+    fn a_thing_draws_at_its_sector_s_light_and_never_below_its_own() {
+        let mut rt = door_runtime();
+        rt.things[0].sector = 0;
+        rt.sector_light_baked = vec![0.3];
+        assert_eq!(rt.thing_light_level(0), Some(0.3));
+        rt.sectors[0].light = 0.2;
+        assert!((rt.thing_light_level(0).unwrap() - 0.5).abs() < 1e-6, "a script's light adds to the sector's");
+        rt.things[0].light = 0.3;
+        assert!((rt.thing_light_level(0).unwrap() - 0.5).abs() < 1e-6, "a light under the sector's does not lower it");
+        rt.things[0].light = 0.8;
+        rt.things[0].flags = 0;
+        assert!((rt.thing_light_level(0).unwrap() - 0.5).abs() < 1e-6, "a thing out of use takes the sector's alone");
+        rt.things[0].flags = 1;
+        assert!((rt.thing_light_level(0).unwrap() - 0.8).abs() < 1e-6, "a lamp is as bright as its own light");
+        rt.things[0].light = 3.0;
+        rt.sectors[0].light = 0.9;
+        assert_eq!(rt.thing_light_level(0), Some(1.0), "both clamp to full");
+        assert_eq!(rt.thing_light_level(7), None, "no such thing");
     }
 
     fn walk_body(pos: Vec3) -> PlayerBody {
