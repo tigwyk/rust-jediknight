@@ -13360,6 +13360,7 @@ fn main() {
                 route_replay.before(read_controls).before(use_key),
                 goal_probe.after(sith_update).before(place_camera).before(cull_sectors),
                 camera_sector_follows_focus.after(sith_update),
+                things_take_sector_light.after(actors_follow_runtime),
             )
                 .run_if(no_screen_open),
         )
@@ -32929,6 +32930,106 @@ fn materials_follow_view(
     }
 }
 
+/// A model part that draws at its thing's sector light: its material is its own, cloned from the
+/// shared one on first sight (the level shares one per material name), and its colour is the tint
+/// the shared one had — white, or the grey of a model with no texture — times the last scale written.
+#[derive(Component)]
+struct SectorLit {
+    own: Handle<StandardMaterial>,
+    tint: LinearRgba,
+    scale: f32,
+}
+
+/// One part at one light: a part not yet its own takes a clone of its material; a part whose
+/// material was replaced since (the weapon swapped) takes a fresh clone; a part whose scale moved
+/// has its colour rewritten.
+fn light_part(
+    entity: Entity,
+    material: &MeshMaterial3d<StandardMaterial>,
+    lit: Option<Mut<SectorLit>>,
+    scale: f32,
+    commands: &mut Commands,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    fn clone_part(
+        entity: Entity,
+        material: &Handle<StandardMaterial>,
+        scale: f32,
+        commands: &mut Commands,
+        materials: &mut Assets<StandardMaterial>,
+    ) {
+        let Some(shared) = materials.get(material) else { return };
+        let tint = shared.base_color.to_linear();
+        let own = materials.add(StandardMaterial { base_color: (tint * scale).into(), ..shared.clone() });
+        commands
+            .entity(entity)
+            .insert((MeshMaterial3d(own.clone()), SectorLit { own, tint, scale }));
+    }
+    match lit {
+        Some(mut lit) if lit.own == material.0 => {
+            if lit.scale != scale {
+                if let Some(mut own) = materials.get_mut(&lit.own) {
+                    own.base_color = (lit.tint * scale).into();
+                }
+                lit.scale = scale;
+            }
+        }
+        Some(lit) => {
+            // The marker outlived its material: a swap put a shared handle back on the part.
+            drop(lit);
+            clone_part(entity, &material.0, scale, commands, materials);
+        }
+        None => clone_part(entity, &material.0, scale, commands, materials),
+    }
+}
+
+/// `sithRender_RenderThings` (`0x4c7be0:33-40, 131-150`): a thing draws at its sector's light
+/// level through the sector's colormap, raised to its own light (`Runtime::thing_light_level`).
+/// The port's models are unlit, so the level goes in as the material's colour, through the
+/// level's ramp as the colormap does (`light_scale`). The viewmodel takes the player's level
+/// (`jkPlayer_DrawPov` `0x405520:69`). The level's own faces keep their baked vertex light.
+fn things_take_sector_light(
+    sim: Option<Res<Sim>>,
+    created: Option<Res<Created>>,
+    mut parts: ParamSet<(
+        Query<(Entity, &MeshMaterial3d<StandardMaterial>, Option<&mut SectorLit>)>,
+        Query<(Entity, &MeshMaterial3d<StandardMaterial>, Option<&mut SectorLit>), With<ViewmodelMesh>>,
+    )>,
+    mut commands: Commands,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let _span = Span::new("things_take_sector_light");
+    let Some(sim) = sim else { return };
+    let rt = sim.world.borrow();
+    let scale_of = |thing: usize| rt.thing_light_level(thing).map(tex::Palette::light_scale);
+    {
+        let mut parts = parts.p0();
+        for (thing, entities) in &sim.entities {
+            let Some(scale) = scale_of(*thing) else { continue };
+            for entity in entities {
+                if let Ok((_, material, lit)) = parts.get_mut(*entity) {
+                    light_part(*entity, material, lit, scale, &mut commands, &mut materials);
+                }
+            }
+        }
+        if let Some(created) = &created {
+            for (thing, (_, entities)) in &created.drawn {
+                let Some(scale) = scale_of(*thing) else { continue };
+                for entity in entities {
+                    if let Ok((_, material, lit)) = parts.get_mut(*entity) {
+                        light_part(*entity, material, lit, scale, &mut commands, &mut materials);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(scale) = scale_of(rt.player_thing()) {
+        for (entity, material, lit) in &mut parts.p1() {
+            light_part(entity, material, lit, scale, &mut commands, &mut materials);
+        }
+    }
+}
+
 /// `--replay`: advance the scripted route one tick and hand `read_controls` this tick's input.
 ///
 /// It runs **before** `read_controls` so a leg's warp is in place for that leg's first step, and it
@@ -38317,5 +38418,70 @@ mod model_winding_tests {
         let mesh = tdo::Mesh { vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], faces: vec![face], ..Default::default() };
         let normal = triangle_normal(&model_mesh(&tdo::Model { meshes: vec![mesh], ..Default::default() }, 0, (1.0, 1.0)));
         assert!(normal[2] < 0.0, "a face without a normal keeps its winding, got {normal:?}");
+    }
+}
+
+/// `things_take_sector_light`'s per-part work (`light_part`): a part takes a clone of its material
+/// on first sight, keeps it while its scale holds, has its colour rewritten when the scale moves,
+/// and takes a fresh clone when a swap put the shared handle back.
+#[cfg(test)]
+mod sector_light_tests {
+    use super::*;
+
+    /// The scale the test's system writes, set between updates.
+    #[derive(Resource)]
+    struct Scale(f32);
+
+    #[test]
+    fn a_part_takes_its_own_material_and_keeps_it_while_its_light_holds() {
+        let mut app = App::new();
+        app.insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Scale(0.5))
+            .add_systems(
+                Update,
+                |mut commands: Commands,
+                 mut materials: ResMut<Assets<StandardMaterial>>,
+                 scale: Res<Scale>,
+                 mut parts: Query<(Entity, &MeshMaterial3d<StandardMaterial>, Option<&mut SectorLit>)>| {
+                    for (entity, material, lit) in &mut parts {
+                        light_part(entity, material, lit, scale.0, &mut commands, &mut materials);
+                    }
+                },
+            );
+        let shared = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial { base_color: Color::linear_rgb(0.5, 0.5, 0.5), ..Default::default() });
+        let part = app.world_mut().spawn(MeshMaterial3d(shared.clone())).id();
+        let state = |app: &App| {
+            app.world()
+                .get::<MeshMaterial3d<StandardMaterial>>(part)
+                .map(|material| {
+                    let scale = app.world().get::<SectorLit>(part).map_or(f32::NAN, |lit| lit.scale);
+                    let red = app
+                        .world()
+                        .resource::<Assets<StandardMaterial>>()
+                        .get(&material.0)
+                        .map_or(f32::NAN, |own| own.base_color.to_linear().red);
+                    (material.0.id(), scale, red)
+                })
+                .expect("the part")
+        };
+        app.update();
+        let (first, scale, red) = state(&app);
+        assert_ne!(first, shared.id(), "the part still draws with the shared material");
+        assert!((scale - 0.5).abs() < 1e-6 && (red - 0.25).abs() < 1e-6, "the tint times the scale: {scale} {red}");
+        app.world_mut().resource_mut::<Scale>().0 = 0.75;
+        app.update();
+        let (same, scale, red) = state(&app);
+        assert_eq!(same, first, "a moved scale keeps the part's own material");
+        assert!((scale - 0.75).abs() < 1e-6 && (red - 0.375).abs() < 1e-6, "the colour is rewritten: {scale} {red}");
+        // A weapon swap put the shared handle back on the part: it takes a fresh clone.
+        app.world_mut().entity_mut(part).insert(MeshMaterial3d(shared.clone()));
+        app.update();
+        let (again, scale, red) = state(&app);
+        assert_ne!(again, first, "the shared handle stayed on the part");
+        assert_ne!(again, shared.id(), "the shared handle stayed on the part");
+        assert!((scale - 0.75).abs() < 1e-6 && (red - 0.375).abs() < 1e-6, "the fresh clone carries the scale: {scale} {red}");
     }
 }
