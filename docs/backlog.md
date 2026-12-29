@@ -423,6 +423,16 @@ stay gaps only if multiplayer is wanted.
 | A thing's light and texture modes (`SetThingLightMode` to `SetThingCurTexMode`) and the headlight. A face's light mode is routed (`Runtime::call`'s `setfacelightmode`, `surface.rs`'s `light_modes`); the thing's modes have no render state, and the headlight is the software renderer's (`rdActive_BuildSpans` `0x44be00`). No shipped script calls the verbs. Closed: nothing a script or a capture can see | `rdActive_BuildSpans` `0x44be00`, the verb bodies `SetThingLightMode` to `SetThingCurTexMode` | closed |
 | A thing's thrust, the third bullet: not a gap, the word's writers are filed under "Checked and not gaps" | `SetThingThrust` `0x504540` | closed |
 
+## Tier 1, fourth pass: the per-pixel rendering the port drew its own way
+
+The second pass left the renderer's own passes unread. Read now, against the port's level shader:
+
+| Item | Engine | Size |
+|---|---|---|
+| The sky pass. Ported (#297): a horizon face is a screen texture turned with the view, a ceiling face the line of sight projected onto `z = Ceiling Sky Z` (`sky.rs`, `level.wesl`). The face keeps its own depth where the engine gives it the far plane's or its plane's | `sithRenderSky_*` `0x4f2d30`-`0x4f2f60` | closed |
+| The camera's dynamic lights. Ported (#298): a thing's `light` reaches `intensity / 0.8` units and falls off at 0.8 a unit; the port summed it into the sector. The nearest thirty-two lights, not the visible sectors' first thirty-two; the headlight arm left out | `sithRender_BuildVisibleSectorList` `0x4c6650:67-92`, `rdCamera_AddLight` `0x443c80`, `sithRender_BuildDynamicLights` `0x4c79a0` | closed |
+| A thing's model takes no light: the port draws every model full-bright (`StandardMaterial { unlit: true }`), where the engine shades each model vertex by the camera's ambient and the dynamic lights. `sithRender_RenderThings` (`0x4c7be0:33-40, 131-150`) sets the ambient per visible sector to `clamp(ambient + extraLight, 0, 1)` and, for a thing with `light > 0`, to `max(that, clamp(light, 0, 1))`; `sithRender_Open` sets lighting mode 3, so `rdModel3_DrawMesh` (`0x446110:100-146`) gathers the lights within `radius + model radius` of the model's centre and `rdLight_CalcVertexIntensities` (`0x44b710`) gives each vertex `sum((intensity - distance * 0.8) * max(0, dot(normal, to_light)))`, cut at 1. The face then draws through the sector's colormap at that level. The weapon model is drawn the same way from the player's sector (`jkPlayer_DrawPov` `0x405520:69`). Port: per-entity materials (`mat_cache` shares one per material name across every thing), a level per thing from its sector, `light_scale` as the level's ramp, the directional term from `lights::LightList` | `sithRender_RenderThings` `0x4c7be0`, `rdLight_CalcVertexIntensities` `0x44b710` | open |
+
 ## Read, not ported
 
 The 66 absent verbs no shipped script calls were decompiled whole in Ghidra. Each is a field getter
@@ -440,7 +450,9 @@ or setter, and what a port needs sorts them:
 - Fields the port has no render state for: a thing's and a face's light and texture modes
   (`SetThingLightMode` to `SetThingCurTexMode`, `GetFaceTexMode`/`SetFaceTexMode`), and
   `Get/SetHeadLightIntensity`: the headlight (`thing + 0x194`) that the software renderer adds to
-  each span's light (`rdActive_BuildSpans`, `0x44be00`); the port's lighting has none.
+  each span's light (`rdActive_BuildSpans`, `0x44be00`) and `sithRender_BuildVisibleSectorList:76-87`
+  makes a camera light of, at the thing's `+0x188`; the port's camera lights
+  (`Runtime::camera_lights`) leave that arm out with them.
 - `SetThingGeoMode` (`0x5041a0`) writes the desired mode (`thing + 0xcc`) that `jkSetInvis`
   (`0x40a730`) copies to the drawn one (`+ 0xf8`); the port's `SetThingCurGeoMode` writes the drawn
   mode itself.

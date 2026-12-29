@@ -735,10 +735,10 @@ pub struct ThingState {
     /// own axes. The engine integrates it into the orientation every physics step, which is how a
     /// hurled crate tumbles.
     pub rot_vel: [f32; 3],
-    /// `ThingLight`/`SetThingLight`/`ThingLightAnim`: how much light this thing emits. Retail uses it
-    /// in the dynamic-light pass, which this build does not have, so it is summed into the light of
-    /// the sector the thing stands in — a lamp brightens its room and a broken one stops.
-    /// A ramp is a `SurfaceAnim` record (`0x40000`) that `sithSurface_Tick` walks.
+    /// `ThingLight`/`SetThingLight`/`ThingLightAnim` (`+0x118`): how much light this thing emits,
+    /// which the camera's dynamic-light pass takes at the thing's position (`+0xb8`;
+    /// `sithRender_BuildVisibleSectorList`, `004c6650:70-75`). A ramp is a `SurfaceAnim` record
+    /// (`0x40000`) that `sithSurface_Tick` walks.
     pub light: f32,
     /// `thing + 0x2c`, the radius `sithCollision_MoveThing` sweeps: `None` while the template's
     /// own `size=` / `movesize=` answers; the weapon handlers write the field when a typeflag
@@ -3406,6 +3406,14 @@ pub struct Runtime {
     /// Each saber thing's blade length (`saber + 0xbc`), which `jkSaber_UpdateLength` (`0x40b6d0`)
     /// grows to the `jkSetSaberInfo` length (`+0x94`) at 0.3 a second and shrinks at that rate.
     pub saber_length: std::collections::BTreeMap<usize, f32>,
+    /// `thing + 0x1a4` by thing: the blade's light, `(length / full) * 0.6` as `jkSaber_UpdateLength`
+    /// writes it, 0.6 out and 0 in. The camera's light table takes it at the tip
+    /// (`sithRender_BuildVisibleSectorList`, `004c6650:88-92`).
+    pub saber_brightness: std::collections::BTreeMap<usize, f32>,
+    /// `thing + 0x198` by thing: the hilt node's world position plus the blade along the node's
+    /// second orientation vector, which `jkSaber_UpdateCollision` (`0x40b860:73-75`) writes as soon
+    /// as the node's matrix resolves.
+    pub saber_tip: std::collections::BTreeMap<usize, [f32; 3]>,
     /// `jkSaber_PolylineRand`'s word (`poly + 0x64`) by thing: the strip's texel v offset in
     /// pixels, and the update frame it last stepped in ([`Self::jk_saber_polyline_rand`]).
     pub saber_walk: std::collections::BTreeMap<usize, f32>,
@@ -4598,6 +4606,8 @@ impl Runtime {
             thing_capture_cog: BTreeMap::new(),
             class_skill: BTreeMap::new(),
             saber_length: Default::default(),
+            saber_brightness: Default::default(),
+            saber_tip: Default::default(),
             saber_walk: Default::default(),
             saber_walk_frame: Default::default(),
             saber_armed: Default::default(),
@@ -5770,9 +5780,9 @@ impl Runtime {
             .filter(|_| self.things.get(index).is_some_and(|thing| !thing.destroyed))
     }
 
-    /// The light a thing emits, summed per sector: what the renderer adds to a sector's own light.
-    /// Retail lights a radius around the thing; this build has one baked sector light, so the sum is
-    /// the granularity available (`ponytail:` a per-surface distance falloff is the upgrade).
+    /// The light a thing emits, summed per sector, for the standard materials, which have no
+    /// dynamic-light pass: the sum is the granularity they have. The level shader takes
+    /// [`Self::camera_lights`] instead.
     pub fn thing_light_by_sector(&self) -> Vec<f32> {
         let mut out = vec![0.0f32; self.sectors.len()];
         for thing in &self.things {
@@ -5784,6 +5794,37 @@ impl Runtime {
             }
         }
         out
+    }
+
+    /// `sithRender_BuildVisibleSectorList`'s light table (`004c6650:67-92`, through
+    /// `rdCamera_AddLight` `0x443c80`): every thing in use with `thingflags & 0x80012` clear whose
+    /// `+0x118` is over zero, at its position with that intensity, and a saber's light at its tip
+    /// (`+0x1a4` over zero), thirty-two at most. The engine walks the visible sectors and takes the
+    /// first thirty-two in that order; the port has no per-frame visible list, so it keeps the
+    /// thirty-two nearest the eye, which are the ones a vertex can meet. The headlight arm
+    /// (`+0x194`, `+0x130 & 4`) is not taken: no shipped script calls `SetHeadlightIntensity` and
+    /// no template carries the field.
+    pub fn camera_lights(&self, eye: [f32; 3]) -> Vec<([f32; 3], f32)> {
+        let mut lights: Vec<([f32; 3], f32)> = self
+            .things
+            .iter()
+            .enumerate()
+            .filter(|(_, thing)| !thing.destroyed && thing.flags & 1 != 0 && thing.flags & 0x80012 == 0)
+            .filter_map(|(index, thing)| {
+                if thing.light > 0.0 {
+                    return Some((thing.pos, thing.light));
+                }
+                let brightness = self.saber_brightness.get(&index).copied().unwrap_or(0.0);
+                (brightness > 0.0)
+                    .then(|| (self.saber_tip.get(&index).copied().unwrap_or(thing.pos), brightness))
+            })
+            .collect();
+        let near = |light: &([f32; 3], f32)| {
+            (light.0[0] - eye[0]).powi(2) + (light.0[1] - eye[1]).powi(2) + (light.0[2] - eye[2]).powi(2)
+        };
+        lights.sort_by(|a, b| near(a).total_cmp(&near(b)));
+        lights.truncate(32);
+        lights
     }
 
     /// Advance `ChangeSoundVol`'s and `StopSound`'s fades: the mixer reads `sound_volume`, so the
@@ -7818,7 +7859,7 @@ impl Runtime {
     /// record loses bit 0; a dead one (`0x200`) or a corpse (type 9) takes the retract bit (8).
     /// Bit 4 grows the blade (`saber + 0xbc`) by `DAT_00836c0c * 0.3` (`_DAT_005220c4`) a frame,
     /// bit 8 shrinks it by the same, each writing `thing + 0x1a4` as `(length / full) * 0.6`
-    /// (`_DAT_005220c8`; no reader of that thing word is in `decomp/`, and the port keeps none);
+    /// (`_DAT_005220c8`; the camera's light table reads it, [`Runtime::camera_lights`]);
     /// grown to the full length it clamps there, clears both and sets bit 0; shrunk to 0 or below
     /// (`_DAT_005220b4`) it is 0, with both bits and bit 0 cleared. Bit `0x80` puts the blade out
     /// at once. The sweep half (`:63-66`): the hilt's node
@@ -7842,24 +7883,32 @@ impl Runtime {
         }
         let flags = self.things[thing].jk_flags;
         let length = self.saber_length.entry(thing).or_insert(0.0);
+        // `thing + 0x1a4`, the blade's light: `(length / full) * 0.6` (`_DAT_005220c8`) as the
+        // blade moves, 0.6 (`0x3f19999a`) when it is out, 0 when it is in.
+        let brightness = self.saber_brightness.entry(thing).or_insert(0.0);
         if flags & 4 != 0 {
             *length += dt * 0.3;
+            *brightness = (*length / info.length) * 0.6;
             if info.length <= *length {
                 *length = info.length;
+                *brightness = 0.6;
                 self.things[thing].jk_flags = flags & !0xc | 1;
             } else {
                 self.things[thing].jk_flags = flags & !8;
             }
         } else if flags & 8 != 0 {
             *length -= dt * 0.3;
+            *brightness = (*length / info.length) * 0.6;
             if *length <= 0.0 {
                 *length = 0.0;
+                *brightness = 0.0;
                 self.things[thing].jk_flags = flags & !0xd;
             } else {
                 self.things[thing].jk_flags = flags & !4;
             }
         } else if flags & 0x80 != 0 {
             *length = info.length;
+            *brightness = 0.6;
             self.things[thing].jk_flags = flags & !0xc | 1;
         }
         let Some(&[hilt, second]) = self
@@ -7899,18 +7948,12 @@ impl Runtime {
         self.saber_walk[&thing]
     }
 
-    /// `jkSaber_UpdateCollision` (`0x40b860`) up to its first solid. The ray starts at the hilt
-    /// node's world position (`rdModel3_GetMeshMatrix`: the thing's orientation over the posed
-    /// node) and runs along the node's second orientation vector, the one y multiplies in
-    /// `rdMatrix_TransformPoint34`, for the record's `dist` with no radius. Adjoins are stepped
-    /// over; a surface or a thing ends the sweep, as the engine's two arms both return.
-    fn jk_saber_search(&self, thing: usize, node: usize) -> Option<SaberHit> {
-        let record = self.saber_record.get(&thing).filter(|record| record.active)?;
+    /// The hilt node's world position (`rdModel3_GetMeshMatrix`: the thing's orientation over the
+    /// posed node) and its second orientation vector, the one y multiplies in
+    /// `rdMatrix_TransformPoint34`: the frame the sweep runs in and the tip is placed by, `None`
+    /// where the node does not resolve.
+    fn saber_node_frame(&self, thing: usize, node: usize) -> Option<([f32; 3], [f32; 3])> {
         let body = self.things.get(thing)?;
-        // Marker 4 sets bit 1 (`LAB_004e4b10`); marker 5 clears it.
-        if body.jk_flags & 2 == 0 {
-            return None;
-        }
         let model = self.body_models.get(&self.templates.get(thing)?.to_ascii_lowercase())?;
         let playing = self.key_tracks.get(&thing).and_then(|tracks| tracks.get(&1).or_else(|| tracks.get(&0)));
         let (key, frame) = match playing {
@@ -7921,10 +7964,27 @@ impl Runtime {
         };
         let posed = crate::tdo::pose_nodes(model, key, frame);
         let world = crate::tdo::local_matrix(body.pos, [body.pitch, body.yaw, body.roll]).then(posed.get(node)?);
-        let dir = [world.rot[0][1], world.rot[1][1], world.rot[2][1]];
+        Some((world.pos, [world.rot[0][1], world.rot[1][1], world.rot[2][1]]))
+    }
+
+    /// `jkSaber_UpdateCollision` (`0x40b860`) up to its first solid, in the frame
+    /// [`Self::saber_node_frame`] built: the ray starts at the hilt and runs along the second
+    /// orientation vector for the record's `dist` with no radius. Adjoins are stepped over; a
+    /// surface or a thing ends the sweep, as the engine's two arms both return.
+    fn jk_saber_search(
+        &self,
+        thing: usize,
+        frame: ([f32; 3], [f32; 3]),
+    ) -> Option<SaberHit> {
+        let record = self.saber_record.get(&thing).filter(|record| record.active)?;
+        let body = self.things.get(thing)?;
+        // Marker 4 sets bit 1 (`LAB_004e4b10`); marker 5 clears it.
+        if body.jk_flags & 2 == 0 {
+            return None;
+        }
+        let (mut base, dir) = frame;
         let solids = self.solids.as_deref()?;
         let sector = usize::try_from(body.sector).ok().filter(|s| *s < solids.sectors.len())?;
-        let mut base = world.pos;
         let sector = solids.find_sector_in_radius(sector, body.pos, &mut base, 0.0, self.gates());
         let name = self.templates.get(thing).map(|name| name.to_ascii_lowercase());
         let mover = crate::collide::MoveState { signature: self.signature.get(thing).copied(),
@@ -7980,7 +8040,13 @@ impl Runtime {
                 record.things.clear();
             }
         }
-        let Some(hit) = self.jk_saber_search(thing, node) else { return };
+        let Some((hilt, dir)) = self.saber_node_frame(thing, node) else { return };
+        // `0x40b860:73-75`: the tip is the hilt node's world position plus the blade along the
+        // node's second orientation vector, written before any of the sweep's tests.
+        let blade = self.saber_length.get(&thing).copied().unwrap_or(0.0);
+        self.saber_tip
+            .insert(thing, [hilt[0] + blade * dir[0], hilt[1] + blade * dir[1], hilt[2] + blade * dir[2]]);
+        let Some(hit) = self.jk_saber_search(thing, (hilt, dir)) else { return };
         let damage = self.saber_record.get(&thing).map_or(0.0, |record| record.damage);
         let (mut surfaces, mut things) = self
             .saber_record
@@ -23470,6 +23536,37 @@ mod tests {
         rt
     }
 
+    /// `sithRender_BuildVisibleSectorList`'s light table (`004c6650:67-92`): a thing's `light` at
+    /// its position, a saber's at its tip, none for a destroyed thing, one out of use or one with
+    /// `thingflags` 0x2, 0x10 or 0x80000; the thirty-two nearest the eye at most.
+    #[test]
+    fn the_camera_takes_the_things_lights_and_a_saber_s_at_its_tip() {
+        let mut rt = door_runtime();
+        rt.things[0].flags = 1;
+        rt.things[0].light = 0.5;
+        rt.things[0].pos = [3.0, 0.0, 0.0];
+        let lamp = ThingState { flags: 1, light: 0.8, pos: [0.0, 4.0, 0.0], ..Default::default() };
+        let dead = ThingState { flags: 1, light: 9.0, destroyed: true, ..Default::default() };
+        let culled = ThingState { flags: 1 | 0x10, light: 9.0, ..Default::default() };
+        let out_of_use = ThingState { flags: 0, light: 9.0, ..Default::default() };
+        let blade = ThingState { flags: 1, pos: [10.0, 0.0, 0.0], ..Default::default() };
+        rt.things.extend([lamp, dead, culled, out_of_use, blade]);
+        rt.saber_brightness.insert(5, 0.6);
+        rt.saber_tip.insert(5, [1.0, 0.0, 0.0]);
+        assert_eq!(
+            rt.camera_lights([0.0; 3]),
+            vec![([1.0, 0.0, 0.0], 0.6), ([3.0, 0.0, 0.0], 0.5), ([0.0, 4.0, 0.0], 0.8)]
+        );
+        // Thirty-two at most, the nearest kept.
+        for x in 5..40 {
+            rt.things.push(ThingState { flags: 1, light: 0.1, pos: [x as f32, 0.0, 0.0], ..Default::default() });
+        }
+        let lights = rt.camera_lights([0.0; 3]);
+        assert_eq!(lights.len(), 32);
+        assert_eq!(&lights[..3], &[([1.0, 0.0, 0.0], 0.6), ([3.0, 0.0, 0.0], 0.5), ([0.0, 4.0, 0.0], 0.8)]);
+        assert_eq!(lights[31].0[0], 33.0, "the table ends at the twenty-ninth of the thirty-five small lamps");
+    }
+
     fn walk_body(pos: Vec3) -> PlayerBody {
         PlayerBody {
             pos,
@@ -29630,12 +29727,14 @@ mod tests {
         rt.weapon = Some("saber".into());
         rt.jk_saber_update_length(0, step);
         assert!(!rt.saber_shown(0) && (rt.saber_length[&0] - 0.01).abs() < 1e-6, "one step grows 0.3 / 30 = 0.01");
+        assert!((rt.saber_brightness[&0] - 0.01 / 0.3 * 0.6).abs() < 1e-5, "the light is `(length / full) * 0.6` as the blade moves");
         for _ in 0..28 {
             rt.jk_saber_update_length(0, step);
         }
         assert!(!rt.saber_shown(0) && (rt.saber_length[&0] - 0.29).abs() < 1e-5, "twenty-nine steps are short of 0.3");
         rt.jk_saber_update_length(0, step);
         assert!(rt.saber_shown(0) && (rt.saber_length[&0] - 0.3).abs() < 1e-5, "the thirtieth step lights it at the full length");
+        assert!((rt.saber_brightness[&0] - 0.6).abs() < 1e-6, "a blade fully out is 0.6 bright");
         // `jkDisableSaber` (`weap_saber.cog`'s `selected` and `deselected`) clears the sweep only.
         rt.call("jkDisableSaber", &[Value::Num(0.0)]);
         assert!(rt.saber_shown(0), "the disable put the blade away");
@@ -29648,6 +29747,7 @@ mod tests {
         assert!(rt.saber_shown(0), "the blade went dark before it was in");
         rt.jk_saber_update_length(0, step);
         assert!(!rt.saber_shown(0) && rt.saber_length[&0] == 0.0, "the blade is in and dark");
+        assert_eq!(rt.saber_brightness[&0], 0.0, "the blade's light is out");
         assert_eq!(rt.things[0].jk_flags & 0xd, 0, "the request bits and the lit bit are clear");
         // A dead saber thing retracts even while it is still the weapon.
         rt.weapon = Some("saber".into());
